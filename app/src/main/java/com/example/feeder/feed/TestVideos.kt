@@ -1,21 +1,54 @@
 package com.example.feeder.feed
 
+/** Origin platform of a feed item; drives the source badge in the UI. */
+enum class Source(val badge: String) {
+    YOUTUBE("YT"),
+    REDDIT("REDDIT"),
+    X("X"),
+    INSTAGRAM("IG"),
+    TIKTOK("TIKTOK"),
+}
+
 /**
- * Hardcoded Phase 1 test videos.
- *
- * Direct MP4 streams so Media3 ExoPlayer can play them without extraction.
- * Phase 2/3: page URLs from YouTube, Reddit, X, Instagram and TikTok will be
- * resolved to direct stream URLs just-in-time via YoutubeDL-Boom (yt-dlp)
- * and fed into the same pager.
+ * A feed item: the public video/post page URL. The direct stream URL is
+ * resolved just-in-time by [StreamResolver] (embedded yt-dlp) — CDN stream
+ * URLs expire within hours, so they are never hardcoded here.
+ */
+data class TestVideo(
+    val pageUrl: String,
+    val source: Source,
+)
+
+/**
+ * Hardcoded Phase 1 test items — one real public video/post per platform.
+ * Phase 2 replaces this list with the WorkManager candidate pool from Room.
  */
 object TestVideos {
-    // Public, direct MP4 streams (verified HTTP 200 + range requests).
-    // NOTE: the old gtv-videos-bucket URLs now return 403 AccessDenied.
-    val urls = listOf(
-        "https://storage.googleapis.com/exoplayer-test-media-0/BigBuckBunny_320x180.mp4",
-        "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4",
-        // W3C bunny trailer.mp4 is 853x480 (odd width) — hardware MediaCodec
-        // decoders reject it despite format_supported=YES. Use a 1280x720 H.264 instead.
-        "https://test-videos.co.uk/vids/jellyfish/mp4/h264/720/Jellyfish_720_10s_1MB.mp4",
+    val videos = listOf(
+        TestVideo(
+            // Big Buck Bunny 60fps 4K — official Blender Foundation short film.
+            pageUrl = "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            source = Source.YOUTUBE,
+        ),
+        TestVideo(
+            // "One of the best shots of all time" — video post on r/nextfuckinglevel.
+            pageUrl = "https://www.reddit.com/r/nextfuckinglevel/comments/1yds5zn/one_of_the_best_shots_of_all_time",
+            source = Source.REDDIT,
+        ),
+        TestVideo(
+            // "Starship is reentering the atmosphere" — video post by @SpaceX.
+            pageUrl = "https://x.com/SpaceX/status/2104595426099728734",
+            source = Source.X,
+        ),
+        TestVideo(
+            // Public Instagram reel.
+            pageUrl = "https://www.instagram.com/reel/DJ4MEPMsSH7/",
+            source = Source.INSTAGRAM,
+        ),
+        TestVideo(
+            // "Summer" by @looooooooch — the most-liked TikTok video (80M+ likes).
+            pageUrl = "https://www.tiktok.com/@looooooooch/video/7332342275151760642",
+            source = Source.TIKTOK,
+        ),
     )
 }

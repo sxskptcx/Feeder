@@ -19,6 +19,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // youtubedl-android (junkfood02) is also published via JitPack.
+        maven("https://jitpack.io")
     }
 }
 

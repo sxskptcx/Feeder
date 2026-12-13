@@ -19,16 +19,18 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // YoutubeDL-Boom ships arm64-v8a (and armeabi-v7a) binaries only.
-            abiFilters += "arm64-v8a"
+            // youtubedl-android ships arm64-v8a (devices) and x86_64 (emulator).
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
     packaging {
         jniLibs {
-            // YoutubeDL-Boom runs its bundled yt-dlp/ffmpeg binaries from the
-            // native library directory, so they must be extracted at install
-            // time. The Python/aria2c bundles are zip files named *.zip.so
+            // Legacy packaging = .so files are extracted to the native library
+            // dir at install time (android:extractNativeLibs=true). Required so
+            // the bundled python can link its support libs at exec time —
+            // otherwise every yt-dlp run dies with a libandroid-support.so
+            // linker crash. The Python/FFmpeg bundles are zips named *.zip.so
             // and must never be stripped.
             useLegacyPackaging = true
             keepDebugSymbols += "**/*.zip.so"
@@ -65,8 +67,8 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.ui)
-    implementation(libs.youtubedl.boom)
-    implementation(libs.youtubedl.boom.commons)
+    implementation(libs.youtubedl.android.library)
+    implementation(libs.youtubedl.android.ffmpeg)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
