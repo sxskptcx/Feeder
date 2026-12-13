@@ -17,6 +17,22 @@ android {
         versionName = "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // YoutubeDL-Boom ships arm64-v8a (and armeabi-v7a) binaries only.
+            abiFilters += "arm64-v8a"
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // YoutubeDL-Boom runs its bundled yt-dlp/ffmpeg binaries from the
+            // native library directory, so they must be extracted at install
+            // time. The Python/aria2c bundles are zip files named *.zip.so
+            // and must never be stripped.
+            useLegacyPackaging = true
+            keepDebugSymbols += "**/*.zip.so"
+        }
     }
 
     buildTypes {
@@ -40,11 +56,17 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material3.window.size)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.ui)
+    implementation(libs.youtubedl.boom)
+    implementation(libs.youtubedl.boom.commons)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
