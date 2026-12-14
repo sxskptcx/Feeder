@@ -13,6 +13,8 @@ import java.io.File
 private const val CANDIDATES_FILE = "feed_candidates.json"
 private const val WATCH_HISTORY_FILE = "feed_watch_history.json"
 private const val INTERESTS_FILE = "feed_interests.json"
+private const val EAT_EVENTS_FILE = "eat_events.json"
+private const val USER_MENU_FILE = "user_menu.json"
 
 /** User interest with weight, stored as JSON. */
 @Serializable
@@ -28,6 +30,37 @@ data class StoredWatchHistory(
     val watchedAt: Long,
     val watchDurationSec: Int,
     val completed: Boolean,
+)
+
+/** One "eat" (double-tap = like) signal, stored as JSON. */
+@Serializable
+data class StoredEatEvent(
+    val videoId: String,
+    val platform: String,
+    val pageUrl: String,
+    val title: String,
+    val creator: String,
+    val timestamp: Long,
+    val foodEmoji: String,
+)
+
+/** One topic in the user's editable menu. */
+@Serializable
+data class StoredMenuItem(
+    val id: String,
+    val topic: String,
+    val weight: Double = 1.0,
+    val source: String = "AUTO",
+    val eatCount: Int = 0,
+    val lastEaten: Long = 0,
+)
+
+/** The user's complete editable menu. */
+@Serializable
+data class StoredUserProfile(
+    val menuItems: List<StoredMenuItem> = emptyList(),
+    val totalEats: Int = 0,
+    val lastUpdated: Long = 0,
 )
 
 /**
@@ -51,6 +84,8 @@ class FeedStorage private constructor(
     private val candidatesFile: File get() = File(storageDir, CANDIDATES_FILE)
     private val watchHistoryFile: File get() = File(storageDir, WATCH_HISTORY_FILE)
     private val interestsFile: File get() = File(storageDir, INTERESTS_FILE)
+    private val eatEventsFile: File get() = File(storageDir, EAT_EVENTS_FILE)
+    private val userMenuFile: File get() = File(storageDir, USER_MENU_FILE)
 
     // ------------------------------------------------------------------
     // Candidates
@@ -144,6 +179,61 @@ class FeedStorage private constructor(
         }
     }
 
+    // ------------------------------------------------------------------
+    // Eat Events (Phase 2.5a — Eating Interaction Foundation)
+    // ------------------------------------------------------------------
+
+    /** Append an eat event to the append-only log. */
+    suspend fun appendEatEvent(event: StoredEatEvent) {
+        val existing = loadEatEvents()
+        val updated = existing + listOf(event)
+        saveEatEvents(updated)
+    }
+
+    /** Load all eat events from disk. */
+    suspend fun loadEatEvents(): List<StoredEatEvent> {
+        return try {
+            val text = eatEventsFile.readText()
+            json.decodeFromString<StoredEatEventList>(text).items
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Returns the set of page URLs that have already been eaten. */
+    suspend fun eatenPageUrls(): Set<String> {
+        return loadEatEvents().map { it.pageUrl }.toSet()
+    }
+
+    private suspend fun saveEatEvents(events: List<StoredEatEvent>) {
+        val jsonStr = json.encodeToString(StoredEatEventList(events))
+        scope.launch {
+            eatEventsFile.writeText(jsonStr)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // User Menu (Phase 2.5b — User Menu UI)
+    // ------------------------------------------------------------------
+
+    /** Save the user profile (menu + stats) to disk. */
+    suspend fun saveUserProfile(profile: StoredUserProfile) {
+        val jsonStr = json.encodeToString(profile)
+        scope.launch {
+            userMenuFile.writeText(jsonStr)
+        }
+    }
+
+    /** Load the user profile from disk. */
+    suspend fun loadUserProfile(): StoredUserProfile {
+        return try {
+            val text = userMenuFile.readText()
+            json.decodeFromString(text)
+        } catch (e: Exception) {
+            StoredUserProfile()
+        }
+    }
+
     companion object {
         @Volatile private var instance: FeedStorage? = null
 
@@ -162,6 +252,10 @@ private data class StoredCandidates(val items: List<FeedItem>)
 /** Wrapper for serializing a list of StoredWatchHistory. */
 @Serializable
 private data class StoredWatchHistoryList(val items: List<StoredWatchHistory>)
+
+/** Wrapper for serializing a list of StoredEatEvent. */
+@Serializable
+private data class StoredEatEventList(val items: List<StoredEatEvent>)
 
 /** Read-only view of a candidate exposed to the UI layer. */
 @Serializable

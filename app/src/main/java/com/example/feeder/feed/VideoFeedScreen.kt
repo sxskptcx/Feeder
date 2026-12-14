@@ -6,6 +6,8 @@ import android.net.Uri
 import android.util.Log
 import android.view.LayoutInflater
 import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
@@ -22,6 +25,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -37,6 +41,7 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -45,16 +50,26 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableIntStateOf
+import kotlinx.coroutines.Job
+import kotlin.random.Random
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.util.UUID
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -76,6 +91,7 @@ import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
@@ -88,6 +104,17 @@ private const val BUFFER_FOR_PLAYBACK_MS = 1_000
 private const val BUFFER_AFTER_REBUFFER_MS = 2_000
 private const val PLAYBACK_ERROR_TAG = "FeederPlayback"
 private val HTTP_RESPONSE_CODE_PATTERN = Regex("""Response code:\s*(\d{3})""")
+
+/** Two taps within this window (ms) count as a double-tap → eat. */
+private const val DOUBLE_TAP_WINDOW_MS = 300L
+
+/** Overshooting ease-out used for the emoji "pop" (scale 0 → 1). */
+private fun easeOutBack(t: Float): Float {
+    val c1 = 1.70158f
+    val c3 = c1 + 1f
+    val u = t - 1f
+    return 1f + c3 * u * u * u + c1 * u * u
+}
 
 /** Removes control characters and blank fields before headers reach ExoPlayer. */
 private fun sanitizePlayerHeaders(headers: Map<String, String>): Map<String, String> {
@@ -200,7 +227,7 @@ fun VideoFeedScreen(
     val settledPage = pagerState.settledPage
     LaunchedEffect(settledPage) {
         feed.pageStates[settledPage] = PageState.Loading
-        val stream = try {
+        val stream: ResolvedStream? = try {
             if (feedItems.isNotEmpty() && settledPage < feedItems.size) {
                 val candidate = feedItems[settledPage]
                 repository.resolveStreamFor(candidate)
@@ -209,9 +236,11 @@ fun VideoFeedScreen(
             }
         } catch (e: Exception) {
             feed.pageStates[settledPage] = PageState.Failed(e.message ?: "Extractor failed")
-            throw e
+            null
         }
-        feed.pageStates[settledPage] = PageState.Ready(stream)
+        if (stream != null) {
+            feed.pageStates[settledPage] = PageState.Ready(stream)
+        }
     }
 
     // Feed the settled page's resolved stream into the shared player.
@@ -228,10 +257,24 @@ fun VideoFeedScreen(
     // 60/40 split; compact windows keep the full-screen player and overlay.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
     if (!useSplitLayout) {
-        FeedPager(feed, pagerState, feedItems, showOverlay = true, modifier = modifier.fillMaxSize())
+        FeedPager(
+            feed = feed,
+            pagerState = pagerState,
+            items = feedItems,
+            repository = repository,
+            showOverlay = true,
+            modifier = modifier.fillMaxSize(),
+        )
     } else {
         Row(modifier = modifier.fillMaxSize()) {
-            FeedPager(feed, pagerState, feedItems, showOverlay = false, modifier = Modifier.weight(0.6f))
+            FeedPager(
+                feed = feed,
+                pagerState = pagerState,
+                items = feedItems,
+                repository = repository,
+                showOverlay = false,
+                modifier = Modifier.weight(0.6f),
+            )
             InfoPanel(feed, pagerState, feedItems, modifier = Modifier.weight(0.4f))
         }
     }
@@ -531,6 +574,7 @@ private fun FeedPager(
     feed: FeedController,
     pagerState: PagerState,
     items: List<FeedItem>,
+    repository: FeedRepository,
     showOverlay: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -590,10 +634,11 @@ private fun FeedPager(
         ) { page ->
             val item = items[page]
             VideoPage(
-                video = TestVideo(item.pageUrl, Source.valueOf(item.source)),
+                item = item,
                 state = feed.pageStates[page],
                 isActive = page == pagerState.settledPage,
                 feed = feed,
+                repository = repository,
                 showOverlay = showOverlay,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -660,13 +705,18 @@ private fun SeekableScrubBar(
 
 @Composable
 private fun VideoPage(
-    video: TestVideo,
+    item: FeedItem,
     state: PageState?,
     isActive: Boolean,
     feed: FeedController,
+    repository: FeedRepository,
     showOverlay: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+
     // Only the active page polls playback progress, so off-screen pages do no
     // periodic recomposition while the user scrolls.
     var progress by remember { mutableFloatStateOf(0f) }
@@ -687,18 +737,199 @@ private fun VideoPage(
         }
     }
 
+    // Eat state: whether this video has already been eaten.
+    var isEaten by remember { mutableStateOf(false) }
+    LaunchedEffect(item.pageUrl) {
+        scope.launch {
+            isEaten = repository.isEaten(item.pageUrl)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Food emoji particles (Phase 2.5a — Eating Interaction)
+    // Each double-tap spawns a particle exactly at the tap position. It pops
+    // in a random direction along a ballistic arc, then falls to the bottom
+    // of the screen with naturally accelerating speed and fades out.
+    // ------------------------------------------------------------------
+
+    /** Food emoji pool — a random food emoji pops wherever you double-tap. */
+    val FOOD_EMOJI_POOL = listOf(
+        "🍕", "🍔", "🍩", "🍟", "🌮", "🍣", "🍦", "🍿", "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓",
+        "🫐", "🍈", "🍒", "🍑", "🍍", "🥥", "🥝", "🍅", "🍆", "🥑", "🥦", "🥬", "🥒", "🌶️", "🌽", "🥕",
+        "🥔", "🍠", "🥐", "🥖", "🥨", "🧀", "🥚", "🍳", "🧈", "🥞", "🧇", "🥯", "🥪", "🌭", "🍝", "🍜",
+    )
+
+    /** One emoji particle spawned on a double-tap at the exact tap position. */
+    data class EmojiParticle(
+        val id: String,
+        val emoji: String,
+        /** Tap position in px, relative to this page's top-left corner. */
+        val x: Float,
+        val y: Float,
+        /** Initial horizontal velocity in px/s — random sideways direction. */
+        val vx: Float,
+        /** Initial vertical velocity in px/s — negative, so the emoji pops upward. */
+        val vy: Float,
+        /** Gravity in px/s² — makes the fall accelerate naturally. */
+        val gravity: Float,
+        /** Random size multiplier so spammed emojis don't stack identically. */
+        val sizeScale: Float,
+        /** Random tumble in degrees over the whole flight. */
+        val rotation: Float,
+    )
+
+    /** Active emoji particles currently animating on screen. */
+    val emojiParticles = remember { mutableStateListOf<EmojiParticle>() }
+
+    /** Height of this page in px — particles fall past this to leave the screen. */
+    var containerHeightPx by remember { mutableIntStateOf(0) }
+
+    /** Spawn a new emoji particle exactly at [position] (px from the page's top-left). */
+    fun spawnEmoji(emoji: String, position: Offset) {
+        val particle = EmojiParticle(
+            id = UUID.randomUUID().toString(),
+            emoji = emoji,
+            x = position.x,
+            y = position.y,
+            // Random launch velocity — mostly upward with a random sideways
+            // component, so each emoji pops in its own direction on a curved arc.
+            vx = (Random.nextFloat() - 0.5f) * 600f,      // -300..+300 px/s
+            vy = -(300f + Random.nextFloat() * 700f),      // -1000..-300 px/s (up)
+            gravity = 1600f + Random.nextFloat() * 800f,   // 1600..2400 px/s²
+            sizeScale = 0.8f + Random.nextFloat() * 0.45f, // 0.8..1.25
+            rotation = (Random.nextFloat() - 0.5f) * 50f,  // ±25°
+        )
+        emojiParticles.add(particle)
+        // Remove after animation completes
+        scope.launch {
+            delay(2200)
+            emojiParticles.removeIf { it.id == particle.id }
+        }
+        try {
+            vibrator.vibrate(40L)
+        } catch (e: Exception) {
+            // Vibration permission not granted; silently skip.
+        }
+    }
+
+    val source = Source.valueOf(item.source)
+
+    /** Handles a double-tap (eat): emoji overlay at [position], haptics, persistence. */
+    fun handleEat(emoji: String, position: Offset) {
+        spawnEmoji(emoji, position)
+        scope.launch {
+            repository.recordEat(item, foodEmoji = emoji)
+            isEaten = true
+        }
+    }
+
+    // Tap timing state — detectTapGestures reliably detects double-taps.
+    var lastTapTime by remember { mutableStateOf(0L) }
+    var lastTapPosition by remember { mutableStateOf(Offset.Zero) }
+    var pendingTapJob by remember { mutableStateOf<Job?>(null) }
+
     Box(
         modifier = modifier
-            // Tap-to-pause on the active page (the built-in controller is off,
-            // so Compose sees the taps).
-            .pointerInput(isActive) {
+            // Track page height so particles can fall past the bottom edge.
+            .onGloballyPositioned { containerHeightPx = it.size.height }
+            // Tap-to-pause on single tap, eat on double-tap (active page only).
+            // Stable key (Unit) so the pointer session never restarts on
+            // recomposition — that was killing tap detection on emulators.
+            .pointerInput(Unit) {
                 if (isActive) {
-                    detectTapGestures {
-                        feed.player.playWhenReady = !feed.player.playWhenReady
-                    }
+                    detectTapGestures(
+                        // onTap receives the exact tap Offset in this Compose version.
+                        onTap = { offset ->
+                            val now = System.currentTimeMillis()
+                            val timeSinceLastTap = now - lastTapTime
+                            lastTapTime = now
+                            lastTapPosition = offset
+
+                            // Cancel any pending single-tap (pause) action.
+                            pendingTapJob?.cancel()
+
+                            if (timeSinceLastTap > 0 && timeSinceLastTap <= DOUBLE_TAP_WINDOW_MS) {
+                                // Double-tap detected → eat exactly where tapped.
+                                val emoji = FOOD_EMOJI_POOL.random(Random)
+                                handleEat(emoji, lastTapPosition)
+                            } else {
+                                // Wait to see if a second tap arrives before
+                                // treating this as a single tap (pause/play).
+                                pendingTapJob = scope.launch {
+                                    delay(DOUBLE_TAP_WINDOW_MS)
+                                    pendingTapJob = null
+                                    if (isActive) {
+                                        feed.player.playWhenReady = !feed.player.playWhenReady
+                                    }
+                                }
+                            }
+                        },
+                    )
                 }
             },
     ) {
+        // Emoji particles render regardless of overlay/active state, so a
+        // double-tap emoji is always visible — even if the user swipes to the
+        // next page mid-animation or the split layout hides the overlay.
+        for (particle in emojiParticles) {
+            key(particle.id) {
+                // Drive 0 → 1 ourselves with an explicit Animatable.
+                // animateFloatAsState(targetValue = 1f) starts AT 1f on first
+                // composition and never animates (verified in animation-core
+                // source), which rendered the particle at alpha 0 = invisible.
+                val anim = remember { Animatable(0f) }
+                LaunchedEffect(particle.id) {
+                    anim.animateTo(1f, animationSpec = tween(durationMillis = 2200))
+                }
+                // Read in composition so the particle recomposes every frame and
+                // the animation is guaranteed to advance.
+                val p = anim.value
+                val t = p * 2.2f // seconds since spawn
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        // Anchor the glyph at the exact tap position; the
+                        // graphicsLayer below centers it on the tap via size/2.
+                        // wrapContentSize (no fixed 56.dp box) so the glyph is
+                        // never clipped, no matter the font scale.
+                        .offset { IntOffset(particle.x.roundToInt(), particle.y.roundToInt()) }
+                        .wrapContentSize(),
+                ) {
+                    Text(
+                        text = particle.emoji,
+                        style = MaterialTheme.typography.displaySmall.copy(
+                            fontSize = 56.sp * particle.sizeScale,
+                            lineHeight = 56.sp * particle.sizeScale * 1.3f,
+                        ),
+                        modifier = Modifier.graphicsLayer {
+                            // Ballistic motion: constant horizontal velocity plus
+                            // gravity → the emoji pops in a random direction along a
+                            // curved arc, then falls with naturally increasing speed.
+                            val dx = particle.vx * t
+                            val dy = particle.vy * t + 0.5f * particle.gravity * t * t
+                            translationX = dx - size.width / 2f
+                            translationY = dy - size.height / 2f
+                            // Quick pop-in with overshoot over the first ~15%.
+                            val popEased = easeOutBack((p / 0.15f).coerceIn(0f, 1f))
+                            scaleX = popEased
+                            scaleY = popEased
+                            // Gentle random tumble while flying.
+                            rotationZ = particle.rotation * p
+                            // Fade out as it passes the bottom edge of the screen.
+                            val bottomY = (containerHeightPx.takeIf { it > 0 } ?: 2000) + 120f
+                            val yPos = particle.y + dy
+                            alpha = when {
+                                yPos <= bottomY - 120f -> 1f
+                                yPos >= bottomY + 40f -> 0f
+                                else -> 1f - (yPos - (bottomY - 120f)) / 160f
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
         if (!isActive) return@Box
 
         when (state) {
@@ -766,7 +997,21 @@ private fun VideoPage(
         }
 
         if (showOverlay) {
-            SourceBadge(video.source, Modifier.align(Alignment.TopStart).padding(12.dp))
+            SourceBadge(source, Modifier.align(Alignment.TopStart).padding(12.dp))
+
+            // "Eaten" badge: shows once the user has double-tapped this video.
+            if (isEaten) {
+                Text(
+                    text = "🍽️ Eaten",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), CircleShape),
+                )
+            }
+
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -798,7 +1043,7 @@ private fun VideoPage(
                     }
                     else -> {
                         Text(
-                            text = video.pageUrl,
+                            text = item.pageUrl,
                             color = Color.White.copy(alpha = 0.8f),
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
@@ -843,7 +1088,7 @@ private fun InfoPanel(
     val context = LocalContext.current
     val page = pagerState.settledPage
     val item = items[page]
-    val video = TestVideo(item.pageUrl, Source.valueOf(item.source))
+    val source = Source.valueOf(item.source)
     val total = items.size
     val state = feed.pageStates[page]
 
@@ -859,7 +1104,7 @@ private fun InfoPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SourceBadge(video.source)
+            SourceBadge(source)
             Text(
                 text = "Item ${page + 1} of $total",
                 style = MaterialTheme.typography.labelMedium,
@@ -895,12 +1140,12 @@ private fun InfoPanel(
 
         Text("Original link", style = MaterialTheme.typography.labelMedium)
         Text(
-            text = video.pageUrl,
+            text = item.pageUrl,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary,
         )
         Button(onClick = {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(video.pageUrl)))
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.pageUrl)))
         }) {
             Text("Open original")
         }
