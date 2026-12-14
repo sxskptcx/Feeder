@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlinSerialization)
 }
 
 android {
@@ -70,6 +71,14 @@ dependencies {
     implementation(libs.androidx.media3.ui)
     implementation(libs.youtubedl.android.library)
     implementation(libs.youtubedl.android.ffmpeg)
+    // Phase 2: DataStore for user interests + JSON file storage for candidate pool
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.androidx.datastore.core)
+    implementation(libs.kotlinx.serialization.json)
+    // Phase 2: WorkManager background discovery worker
+    implementation(libs.androidx.work.runtime.ktx)
+    // Phase 2: Media3 datasource for cache-aware data sources
+    implementation(libs.androidx.media3.datasource)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

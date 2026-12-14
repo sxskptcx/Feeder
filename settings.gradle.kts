@@ -9,6 +9,7 @@ pluginManagement {
         }
         mavenCentral()
         gradlePluginPortal()
+        maven("https://maven.pkg.jetbrains.space/public/p/kotlin/org/jetbrains/kotlin/m2")
     }
 }
 plugins {

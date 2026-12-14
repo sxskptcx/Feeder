@@ -28,6 +28,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Slider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,6 +37,7 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +69,10 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
-import kotlinx.coroutines.CancellationException
+import com.example.feeder.cache.PreCacheManager
+import com.example.feeder.repository.FeedRepository
+import com.example.feeder.storage.FeedItem
+import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -82,42 +87,7 @@ private const val MAX_BUFFER_MS = 30_000
 private const val BUFFER_FOR_PLAYBACK_MS = 1_000
 private const val BUFFER_AFTER_REBUFFER_MS = 2_000
 private const val PLAYBACK_ERROR_TAG = "FeederPlayback"
-private const val FEED_TAG = "FeederFeed"
-private const val MAX_RESOLVE_ATTEMPTS = 4
-private const val RESOLVE_RETRY_BASE_MS = 5_000L
 private val HTTP_RESPONSE_CODE_PATTERN = Regex("""Response code:\s*(\d{3})""")
-
-/**
- * Resolves one page, retrying transient failures (network hiccups, the yt-dlp
- * binary being replaced by the background updater, rate limits, ...).
- */
-private suspend fun resolvePageWithRetry(page: Int, feed: FeedController) {
-    var attempt = 0
-    while (true) {
-        try {
-            val stream = StreamResolver.resolve(TestVideos.videos[page].pageUrl)
-            feed.pageStates[page] = PageState.Ready(stream)
-            return
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (e: Throwable) {
-            attempt++
-            if (attempt >= MAX_RESOLVE_ATTEMPTS) {
-                feed.pageStates[page] = PageState.Failed(e.message ?: "Extractor failed")
-                Log.e(FEED_TAG, "Pre-resolve failed for page $page after $attempt attempts", e)
-                return
-            }
-            Log.w(
-                FEED_TAG,
-                "Pre-resolve attempt $attempt failed for page $page; retrying",
-                e,
-            )
-            // Keep the page in a loading state while the retry is pending.
-            feed.pageStates[page] = PageState.Loading
-            delay(RESOLVE_RETRY_BASE_MS * attempt)
-        }
-    }
-}
 
 /** Removes control characters and blank fields before headers reach ExoPlayer. */
 private fun sanitizePlayerHeaders(headers: Map<String, String>): Map<String, String> {
@@ -185,24 +155,66 @@ fun VideoFeedScreen(
     val feed = remember { FeedController(context) }
     DisposableEffect(feed) { onDispose { feed.release() } }
 
-    val pagerState = rememberPagerState(pageCount = { TestVideos.videos.size })
+    // Phase 2: FeedStorage (DataStore + JSON) + FeedRepository for the candidate pool.
+    val scope = rememberCoroutineScope()
+    val storage = remember { FeedStorage.getInstance(context, scope) }
+    val repository = remember { FeedRepository(storage, scope) }
+    val cache = remember { PreCacheManager.getInstance(context) }
 
-    // Pre-resolve every test video at startup, starting with the first visible
-    // page. yt-dlp extractions are serialized inside StreamResolver, so the
-    // first video resolves in seconds and later swipes hit the app-wide cache.
-    // A failed attempt is retried because the first app launch may still be
-    // downloading the weekly yt-dlp update in the background.
+    // Seed default user interests on first run (Phase 3 will wire the feedback buttons).
     LaunchedEffect(Unit) {
-        for (page in TestVideos.videos.indices) {
-            feed.pageStates[page] = PageState.Loading
-            launch { resolvePageWithRetry(page, feed) }
+        repository.seedDefaultInterests()
+    }
+
+    // Load unplayed candidates from storage. Falls back to the Phase 1 test
+    // videos when the pool is empty (first run before the discovery worker has
+    // populated storage).
+    var candidates by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        scope.launch {
+            candidates = repository.loadCandidates()
         }
     }
 
-    // Feed the settled page's resolved stream into the shared player. The
-    // player and its surface are kept alive across switches; only the media
-    // source is replaced, which is what makes swiping feel instantaneous.
+    // Unified list used for both page count and pager content: storage
+    // candidates when available, otherwise Phase 1 test videos mapped to
+    // FeedItem so the pager never indexes into an empty list.
+    val feedItems = if (candidates.isNotEmpty()) candidates else testVideosAsFeedItems()
+
+    val pageCount = feedItems.size
+    val pagerState = rememberPagerState(pageCount = { pageCount })
+
+    // Phase 2: pre-fetch the next 3-5 items into cache when the user
+    // settles on a page, so swiping is instant.
+    LaunchedEffect(pagerState.settledPage) {
+        val next = if (feedItems.isNotEmpty()) {
+            val start = (pagerState.settledPage + 1).coerceAtMost(feedItems.size - 1)
+            feedItems.subList(start, (start + 5).coerceAtMost(feedItems.size))
+        } else {
+            emptyList<FeedItem>()
+        }
+        cache.prefetchNext(next, count = 5)
+    }
+
+    // Resolve the settled page's stream just-in-time via StreamResolver.
     val settledPage = pagerState.settledPage
+    LaunchedEffect(settledPage) {
+        feed.pageStates[settledPage] = PageState.Loading
+        val stream = try {
+            if (feedItems.isNotEmpty() && settledPage < feedItems.size) {
+                val candidate = feedItems[settledPage]
+                repository.resolveStreamFor(candidate)
+            } else {
+                resolveLegacy(settledPage, feed)
+            }
+        } catch (e: Exception) {
+            feed.pageStates[settledPage] = PageState.Failed(e.message ?: "Extractor failed")
+            throw e
+        }
+        feed.pageStates[settledPage] = PageState.Ready(stream)
+    }
+
+    // Feed the settled page's resolved stream into the shared player.
     val settledState = feed.pageStates[settledPage]
     LaunchedEffect(settledPage, settledState) {
         when (val s = settledState) {
@@ -216,14 +228,33 @@ fun VideoFeedScreen(
     // 60/40 split; compact windows keep the full-screen player and overlay.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
     if (!useSplitLayout) {
-        FeedPager(feed, pagerState, showOverlay = true, modifier = modifier.fillMaxSize())
+        FeedPager(feed, pagerState, feedItems, showOverlay = true, modifier = modifier.fillMaxSize())
     } else {
         Row(modifier = modifier.fillMaxSize()) {
-            FeedPager(feed, pagerState, showOverlay = false, modifier = Modifier.weight(0.6f))
-            InfoPanel(feed, pagerState, modifier = Modifier.weight(0.4f))
+            FeedPager(feed, pagerState, feedItems, showOverlay = false, modifier = Modifier.weight(0.6f))
+            InfoPanel(feed, pagerState, feedItems, modifier = Modifier.weight(0.4f))
         }
     }
 }
+
+/** Resolves a stream for a legacy TestVideo (Phase 1 fallback path). */
+private suspend fun resolveLegacy(page: Int, feed: FeedController): ResolvedStream {
+    val url = TestVideos.videos[page].pageUrl
+    return StreamResolver.resolve(url)
+}
+
+/** Maps Phase 1 TestVideos to FeedItem for fallback when storage pool is empty. */
+private fun testVideosAsFeedItems(): List<FeedItem> =
+    TestVideos.videos.mapIndexed { index, tv ->
+        FeedItem(
+            id = index.toLong(),
+            pageUrl = tv.pageUrl,
+            source = tv.source.name,
+            title = tv.pageUrl,
+            creator = "Unknown",
+            durationSec = 0,
+        )
+    }
 
 /** One shared ExoPlayer for the whole feed + per-page resolution state. */
 private class FeedController(context: Context) {
@@ -482,6 +513,12 @@ private class FeedController(context: Context) {
         }
     }
 
+    /** Seek the current playback to [positionMs]. No-op if nothing is loaded. */
+    fun seekTo(positionMs: Long) {
+        if (player.playbackState == Player.STATE_IDLE) return
+        player.seekTo(positionMs)
+    }
+
     fun release() {
         activePlayerView?.player = null
         activePlayerView = null
@@ -493,6 +530,7 @@ private class FeedController(context: Context) {
 private fun FeedPager(
     feed: FeedController,
     pagerState: PagerState,
+    items: List<FeedItem>,
     showOverlay: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -533,7 +571,7 @@ private fun FeedPager(
                                 // skip multiple pages.
                                 if (abs(scrollAccumulator) >= wheelTickThreshold) {
                                     val direction = if (scrollAccumulator > 0f) 1 else -1
-                                    val lastIndex = TestVideos.videos.lastIndex
+                                    val lastIndex = items.lastIndex
                                     val targetPage =
                                         (pagerState.currentPage + direction).coerceIn(0, lastIndex)
                                     if (targetPage != pagerState.currentPage &&
@@ -550,8 +588,9 @@ private fun FeedPager(
                     }
                 },
         ) { page ->
+            val item = items[page]
             VideoPage(
-                video = TestVideos.videos[page],
+                video = TestVideo(item.pageUrl, Source.valueOf(item.source)),
                 state = feed.pageStates[page],
                 isActive = page == pagerState.settledPage,
                 feed = feed,
@@ -585,6 +624,38 @@ private fun PlayerSurface(
             playerView.value?.let(feed::detachPlayerView)
         }
     }
+}
+
+/** Seekable scrub bar for the active page. Users can drag to skip through the video. */
+@Composable
+private fun SeekableScrubBar(
+    feed: FeedController,
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    var isSeeking by remember { mutableStateOf(false) }
+    var seekValue by remember { mutableFloatStateOf(0f) }
+
+    Slider(
+        value = if (isSeeking) seekValue else progress.coerceIn(0f, 1f),
+        onValueChange = { value ->
+            isSeeking = true
+            seekValue = value
+            val positionMs = (value * feed.player.duration.toFloat()).toLong()
+                .coerceIn(0L, feed.player.duration)
+            feed.seekTo(positionMs)
+        },
+        onValueChangeFinished = {
+            isSeeking = false
+            val positionMs = (seekValue * feed.player.duration.toFloat()).toLong()
+                .coerceIn(0L, feed.player.duration)
+            feed.seekTo(positionMs)
+        },
+        enabled = feed.player.duration > 0,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+    )
 }
 
 @Composable
@@ -735,13 +806,10 @@ private fun VideoPage(
                         )
                     }
                 }
-                LinearProgressIndicator(
-                    progress = { progress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    color = Color.White,
-                    trackColor = Color.White.copy(alpha = 0.3f),
+                SeekableScrubBar(
+                    feed = feed,
+                    progress = progress,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -769,11 +837,14 @@ private fun SourceBadge(source: Source, modifier: Modifier = Modifier) {
 private fun InfoPanel(
     feed: FeedController,
     pagerState: PagerState,
+    items: List<FeedItem>,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val page = pagerState.settledPage
-    val video = TestVideos.videos[page]
+    val item = items[page]
+    val video = TestVideo(item.pageUrl, Source.valueOf(item.source))
+    val total = items.size
     val state = feed.pageStates[page]
 
     Column(
@@ -790,7 +861,7 @@ private fun InfoPanel(
         ) {
             SourceBadge(video.source)
             Text(
-                text = "Item ${page + 1} of ${TestVideos.videos.size}",
+                text = "Item ${page + 1} of $total",
                 style = MaterialTheme.typography.labelMedium,
             )
         }
