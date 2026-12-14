@@ -71,14 +71,73 @@ Use Jetpack Compose WindowSizeClass to adapt seamlessly between folded phone scr
 4. One-tap "More like this" and "Less like this" buttons that immediately update the user's preference vectors in Room/DataStore and re-sort upcoming queue items.
 
 # ================================================================================
-5. PHASED IMPLEMENTATION ROADMAP
+5. PHASE 1 IMPLEMENTATION STATE (CURRENT)
 
-Phase 1: Core Player and Extractor MVP
+5.1 Stream Resolver — StreamResolver.kt
 
-* Initialize Android Studio Jetpack Compose project (minSdk = 26, arm64-v8a).
-* Integrate YoutubeDL-Boom / youtubedl-android and Media3 ExoPlayer.
-* Build the VerticalPager feed with WindowSizeClass two-pane support for the Z Fold 6 inner screen.
-* Verify back-to-back playback of 5 hardcoded test URLs (one each from YouTube, Reddit, X, Instagram, and TikTok).
+Resolves each test URL to a direct playable stream URL + metadata, using the fastest
+available path per platform with yt-dlp as the universal fallback:
+
+* YouTube — Fast path via public Invidious API (https://yt.chocolatemoo53.com,
+  inv.nadeko.net, invidious.nerdvpn.de tried in order with short timeouts).
+  Resolves in ~1.5–2.5s. Selects an adaptive H.264 video track capped at 1080p /
+  ~5 Mbps plus an AAC audio track (e.g. itags 298/140), merged at playback time
+  via Media3 MergingMediaSource. Falls back to embedded yt-dlp
+  (best[ext=mp4][height<=1920]/best[ext=mp4]/best) if all Invidious instances fail.
+* X / Twitter — FxTwitter metadata API (api.fxtwitter.com/status/<id>) returns a
+  progressive MP4 capped at 480p (~800 kbps) so clips decode smoothly even on
+  emulator / low-end hardware. Falls back to yt-dlp.
+* TikTok — TikWM API (tikwm.com) returns the direct MP4 URL; bypasses yt-dlp.
+* Reddit — Arctic Shift public archive (arctic-shift.photon-reddit.com) with up to
+  3 short retries on HTTP 422/timeout; rxddit.com Open Graph metadata as fallback.
+  Uses the HLS playlist URL (includes audio) or progressive MP4 fallback.
+* Instagram — yt-dlp only; login/cookie-gated reels may fail (known limitation).
+
+Extraction is serialized with a Kotlin Mutex (extractionMutex) so concurrent
+Python processes don't thrash mobile CPU. Repeated resolutions for the same URL
+share one app-scoped Deferred through a cache map. Each extraction logs its
+duration and uses --cache-dir, --socket-timeout 10, --no-warnings,
+--ignore-config, and bounded retries.
+
+5.2 Background yt-dlp Updater
+
+A best-effort weekly STABLE update runs in the background after a 15s grace
+period and only when no extraction is active. It never blocks video resolution.
+A failed or skipped update retries on the next process start. The bundled
+yt-dlp (2025.11.12) remains fully functional for first install.
+
+5.3 Playback — VideoFeedScreen.kt + texture_player_view.xml
+
+* One fixed SurfaceView-backed PlayerView sits behind the VerticalPager for the
+  feed's lifetime. Page switches only replace the media source via
+  ExoPlayer.setMediaSource(); the surface is never stopped or cleared, so
+  swiping between pages is frame-stable.
+* Buffer profile: 10s min / 30s max / 1s playback / 2s after rebuffer.
+* Track selector caps video at 1920×1920 and 6 Mbps bitrate.
+* Progress ticker polls only the active page at 500ms.
+* Wheel scrolling uses animateScrollToPage with an in-progress guard;
+  beyondViewportPageCount = 1.
+
+5.4 Test URLs (hardcoded in TestVideos.kt, Phase 1 MVP)
+
+| Page | Platform | URL | Resolution Path |
+|------|----------|-----|-----------------|
+| 0 | YouTube | youtube.com/watch?v=aqz-KE-bpKQ | Invidious API (~2s) |
+| 1 | Reddit | reddit.com/r/nextfuckinglevel/comments/1yds5zn/... | Arctic Shift (~2s cached / ~15s cold) |
+| 2 | X | x.com/SpaceX/status/2104595426099728734 | FxTwitter 480p MP4 |
+| 3 | Instagram | instagram.com/reel/DJ4MEPMsSH7/ | yt-dlp fallback (~6–8s) |
+| 4 | TikTok | tiktok.com/@looooooooch/video/7332342275151760642 | TikWM API |
+
+5.5 Known Limitations
+
+* Instagram reels are cookie/login-gated for some content; yt-dlp reports
+  "rate-limit reached or login required" without cookies.
+* Invidious instances can go offline intermittently; yt-dlp fallback covers
+  this but takes ~40s on emulator due to YouTube's JS challenge in QuickJS.
+* Emulator gfxinfo shows ~15% jank during rapid swipes (software rendering on
+  x86_64 emulator); real arm64 hardware decodes 480p/720p H.264 smoothly.
+
+5.6 Phased Roadmap (Remaining)
 
 Phase 2: Room Database, WorkManager Alternator, and SimpleCache
 

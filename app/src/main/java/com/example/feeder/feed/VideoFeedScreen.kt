@@ -39,14 +39,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,21 +60,64 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** How many pages after the settled page get pre-resolved for instant swipes. */
-private const val PRE_RESOLVE_AHEAD = 2
+/** Streaming targets a stable 10-30 s forward buffer with a 1 s startup. */
+private const val MIN_BUFFER_MS = 10_000
+private const val MAX_BUFFER_MS = 30_000
+private const val BUFFER_FOR_PLAYBACK_MS = 1_000
+private const val BUFFER_AFTER_REBUFFER_MS = 2_000
 private const val PLAYBACK_ERROR_TAG = "FeederPlayback"
+private const val FEED_TAG = "FeederFeed"
+private const val MAX_RESOLVE_ATTEMPTS = 4
+private const val RESOLVE_RETRY_BASE_MS = 5_000L
 private val HTTP_RESPONSE_CODE_PATTERN = Regex("""Response code:\s*(\d{3})""")
+
+/**
+ * Resolves one page, retrying transient failures (network hiccups, the yt-dlp
+ * binary being replaced by the background updater, rate limits, ...).
+ */
+private suspend fun resolvePageWithRetry(page: Int, feed: FeedController) {
+    var attempt = 0
+    while (true) {
+        try {
+            val stream = StreamResolver.resolve(TestVideos.videos[page].pageUrl)
+            feed.pageStates[page] = PageState.Ready(stream)
+            return
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Throwable) {
+            attempt++
+            if (attempt >= MAX_RESOLVE_ATTEMPTS) {
+                feed.pageStates[page] = PageState.Failed(e.message ?: "Extractor failed")
+                Log.e(FEED_TAG, "Pre-resolve failed for page $page after $attempt attempts", e)
+                return
+            }
+            Log.w(
+                FEED_TAG,
+                "Pre-resolve attempt $attempt failed for page $page; retrying",
+                e,
+            )
+            // Keep the page in a loading state while the retry is pending.
+            feed.pageStates[page] = PageState.Loading
+            delay(RESOLVE_RETRY_BASE_MS * attempt)
+        }
+    }
+}
 
 /** Removes control characters and blank fields before headers reach ExoPlayer. */
 private fun sanitizePlayerHeaders(headers: Map<String, String>): Map<String, String> {
@@ -143,29 +187,21 @@ fun VideoFeedScreen(
 
     val pagerState = rememberPagerState(pageCount = { TestVideos.videos.size })
 
-    // Pre-resolve the settled page plus the next two so swiping stays fast.
-    // The resolver owns the extraction coroutine; cancelling this UI waiter on
-    // a swipe does not cancel the shared app-scoped extraction.
-    LaunchedEffect(pagerState.settledPage) {
-        val last = TestVideos.videos.lastIndex
-        for (page in pagerState.settledPage..minOf(pagerState.settledPage + PRE_RESOLVE_AHEAD, last)) {
-            if (feed.pageStates[page] is PageState.Ready) continue
+    // Pre-resolve every test video at startup, starting with the first visible
+    // page. yt-dlp extractions are serialized inside StreamResolver, so the
+    // first video resolves in seconds and later swipes hit the app-wide cache.
+    // A failed attempt is retried because the first app launch may still be
+    // downloading the weekly yt-dlp update in the background.
+    LaunchedEffect(Unit) {
+        for (page in TestVideos.videos.indices) {
             feed.pageStates[page] = PageState.Loading
-            launch {
-                try {
-                    val stream = StreamResolver.resolve(TestVideos.videos[page].pageUrl)
-                    feed.pageStates[page] = PageState.Ready(stream)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    feed.pageStates[page] = PageState.Failed(e.message ?: "Extractor failed")
-                }
-            }
+            launch { resolvePageWithRetry(page, feed) }
         }
     }
 
-    // Feed the settled page's resolved stream into the shared player. Every
-    // switch clears the old surface and stops playback before loading a new item.
+    // Feed the settled page's resolved stream into the shared player. The
+    // player and its surface are kept alive across switches; only the media
+    // source is replaced, which is what makes swiping feel instantaneous.
     val settledPage = pagerState.settledPage
     val settledState = feed.pageStates[settledPage]
     LaunchedEffect(settledPage, settledState) {
@@ -206,14 +242,35 @@ private class FeedController(context: Context) {
     private var currentPage: Int = -1
     private var activePlayerView: PlayerView? = null
 
-    /** Page whose current media item has reached Player.STATE_READY. */
-    var readyPage by mutableStateOf<Int?>(null)
-
     val player: ExoPlayer = createPlayer(context)
 
     private fun createPlayer(context: Context): ExoPlayer {
         initializeRedirectCookieHandler()
+        // Keep a comfortable forward buffer so long videos play through
+        // network jitter without rebuffering, while still starting after only
+        // ~1 second of media.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                MIN_BUFFER_MS,
+                MAX_BUFFER_MS,
+                BUFFER_FOR_PLAYBACK_MS,
+                BUFFER_AFTER_REBUFFER_MS,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+        // Cap resolution/bitrate for adaptive streams. The YouTube test item is
+        // a 4K 60 fps clip; decoding 4K in a scrolling feed is what makes
+        // playback choppy on phones.
+        val trackSelector = DefaultTrackSelector(context).apply {
+            setParameters(
+                buildUponParameters()
+                    .setMaxVideoSize(1920, 1920)
+                    .setMaxVideoBitrate(6_000_000),
+            )
+        }
         return ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .setTrackSelector(trackSelector)
             .build()
             .apply { repeatMode = Player.REPEAT_MODE_ONE }
     }
@@ -229,23 +286,27 @@ private class FeedController(context: Context) {
         StreamResolver.initialize(context)
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                Log.d(
+                    PLAYBACK_ERROR_TAG,
+                    "playbackState=$playbackState isPlaying=${player.isPlaying} " +
+                        "playWhenReady=${player.playWhenReady}",
+                )
                 isBuffering = playbackState == Player.STATE_BUFFERING
-                val playingUri = player.currentMediaItem
-                    ?.localConfiguration
-                    ?.uri
-                    ?.toString()
-                if (playbackState == Player.STATE_READY && playingUri == expectedStreamUrl) {
-                    readyPage = currentPage
+                if (playbackState == Player.STATE_READY) {
                     playbackError = null
-                } else {
-                    readyPage = null
                 }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                Log.d(
+                    PLAYBACK_ERROR_TAG,
+                    "playWhenReady=$playWhenReady reason=$reason",
+                )
             }
 
             override fun onPlayerErrorChanged(error: PlaybackException?) {
                 if (error != null) {
                     isBuffering = false
-                    readyPage = null
                     playbackError = if (
                         error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
                         isCurrentTikTok()
@@ -260,6 +321,11 @@ private class FeedController(context: Context) {
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
+                Log.d(
+                    PLAYBACK_ERROR_TAG,
+                    "onIsPlayingChanged=$playing state=${player.playbackState} " +
+                        "playWhenReady=${player.playWhenReady}",
+                )
                 isPlaying = playing
             }
         })
@@ -317,79 +383,88 @@ private class FeedController(context: Context) {
         return null
     }
 
+    /**
+     * The feed owns exactly one player view for its lifetime. Attaching it never
+     * stops playback or tears down the surface: page switches only replace the
+     * media source, so swiping does not drop frames on surface re-creation.
+     */
     fun attachPlayerView(view: PlayerView) {
-        if (activePlayerView === view) return
-
-        // A new settled page owns the only surface. Clear the previous page's
-        // surface before handing the player to this page.
-        player.clearVideoSurface()
-        player.stop()
-        readyPage = null
+        if (activePlayerView === view && view.player === player) return
         activePlayerView?.player = null
         activePlayerView = view
         view.player = player
     }
 
     fun detachPlayerView(view: PlayerView) {
-        view.player = null
+        if (view.player === player) {
+            view.player = null
+        }
         if (activePlayerView === view) {
-            player.clearVideoSurface()
-            player.stop()
             activePlayerView = null
-            readyPage = null
         }
     }
 
     fun play(page: Int, stream: ResolvedStream) {
-        currentPage = page
-        currentPageUrl = stream.pageUrl
-        readyPage = null
-        playbackError = null
-
         // Sanitize every header before it can reach HttpURLConnection. This
         // prevents CR/LF injection and malformed yt-dlp headers from crashing
         // media preparation.
         val headers = sanitizePlayerHeaders(stream.httpHeaders)
-        currentHeaders = headers
-
         val streamUrl = stream.streamUrl.trim()
+
         if (!isSafePlayerUrl(streamUrl)) {
             expectedStreamUrl = null
-            try {
-                player.clearVideoSurface()
-                player.stop()
-            } catch (error: Throwable) {
-                Log.e(PLAYBACK_ERROR_TAG, "Unable to clear invalid media", error)
-            }
             playbackError = "Invalid media URL"
+            if (player.playbackState != Player.STATE_IDLE) player.stop()
             return
         }
+
+        // The same item can be replayed by recompositions / listener updates.
+        // Re-preparing it would restart from zero; leave the current playback
+        // untouched instead.
+        if (
+            currentPage == page &&
+            expectedStreamUrl == streamUrl &&
+            player.playbackState != Player.STATE_IDLE
+        ) {
+            player.play()
+            return
+        }
+
+        currentPage = page
+        currentPageUrl = stream.pageUrl
         expectedStreamUrl = streamUrl
+        currentHeaders = headers
+        playbackError = null
 
         try {
-            // Detach the old TextureView and stop the old item before switching.
-            // Reattach afterward because clearVideoSurface() also clears the
-            // PlayerView's current TextureView surface.
-            val view = activePlayerView
-            view?.player = null
-            player.clearVideoSurface()
-            player.stop()
-            view?.player = player
-
             // Build the HTTP factory for this item so User-Agent, Cookie,
             // Referer, and any other yt-dlp headers are scoped to this source.
-            val mediaItem = MediaItem.fromUri(streamUrl)
             val dataSourceFactory = DefaultHttpDataSource.Factory()
                 .setUserAgent(headers["User-Agent"] ?: defaultUserAgent)
                 .setDefaultRequestProperties(headers)
                 .setAllowCrossProtocolRedirects(true)
-            val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
-                .createMediaSource(mediaItem)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(15_000)
+            val audioUrl = stream.audioStreamUrl
+            val mediaSource = if (audioUrl.isNullOrBlank()) {
+                // Let Media3 detect the container from the URL/content type
+                // (progressive MP4, Reddit HLS, ...).
+                DefaultMediaSourceFactory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(streamUrl))
+            } else {
+                // YouTube adaptive streams deliver video and audio separately;
+                // merging them keeps playback in one player/surface.
+                MergingMediaSource(
+                    ProgressiveMediaSource.Factory(dataSourceFactory)
+                        .createMediaSource(MediaItem.fromUri(streamUrl)),
+                    ProgressiveMediaSource.Factory(dataSourceFactory)
+                        .createMediaSource(MediaItem.fromUri(audioUrl)),
+                )
+            }
             player.setMediaSource(mediaSource)
             player.prepare()
             player.play()
         } catch (error: Throwable) {
-            readyPage = null
             playbackError = "Unable to prepare video: " +
                 (error.message ?: error::class.java.simpleName)
             Log.e(PLAYBACK_ERROR_TAG, playbackError ?: "Unable to prepare video", error)
@@ -400,16 +475,16 @@ private class FeedController(context: Context) {
         currentPage = -1
         currentPageUrl = null
         expectedStreamUrl = null
-        readyPage = null
-        player.clearVideoSurface()
-        player.stop()
+        playbackError = null
+        // Keep the surface attached: only the media is cleared.
+        if (player.playbackState != Player.STATE_IDLE) {
+            player.stop()
+        }
     }
 
     fun release() {
         activePlayerView?.player = null
         activePlayerView = null
-        player.clearVideoSurface()
-        player.stop()
         player.release()
     }
 }
@@ -421,22 +496,99 @@ private fun FeedPager(
     showOverlay: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    VerticalPager(state = pagerState, modifier = modifier.fillMaxSize()) { page ->
-        VideoPage(
-            page = page,
-            video = TestVideos.videos[page],
-            state = feed.pageStates[page],
-            isActive = page == pagerState.settledPage,
-            feed = feed,
-            showOverlay = showOverlay,
-            modifier = Modifier.fillMaxSize(),
-        )
+    val coroutineScope = rememberCoroutineScope()
+    // On Android, PointerInputChange.scrollDelta is measured in mouse-wheel tick units
+    // (typically ±1.0 per notch), NOT pixels. One accumulated tick unit == one page flip.
+    // The accumulator also lets sub-tick trackpad deltas add up to a full page.
+    val wheelTickThreshold = 1f
+    var scrollAccumulator by remember { mutableFloatStateOf(0f) }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        // One player surface for the whole feed, fixed behind the pager. Pages
+        // only draw overlays, so scrolling never re-creates the video surface.
+        PlayerSurface(feed = feed, modifier = Modifier.fillMaxSize())
+
+        VerticalPager(
+            state = pagerState,
+            beyondViewportPageCount = 1,
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    while (true) {
+                        val pointerEvent = awaitPointerEventScope { awaitPointerEvent() }
+                        if (pointerEvent.type == PointerEventType.Scroll) {
+                            // Ignore events already claimed by another gesture handler.
+                            if (pointerEvent.changes.any { it.isConsumed }) continue
+
+                            val deltaY = pointerEvent.changes
+                                .map { it.scrollDelta.y }
+                                .fold(0f) { acc, v -> acc + v }
+
+                            if (deltaY != 0f) {
+                                // Claim the scroll so nothing else (e.g. a nested scrollable) fights us.
+                                pointerEvent.changes.forEach { it.consume() }
+                                scrollAccumulator += deltaY
+                                // Debounce: flip exactly one page once a full tick unit
+                                // accumulates, then reset so a single tick/swipe cannot
+                                // skip multiple pages.
+                                if (abs(scrollAccumulator) >= wheelTickThreshold) {
+                                    val direction = if (scrollAccumulator > 0f) 1 else -1
+                                    val lastIndex = TestVideos.videos.lastIndex
+                                    val targetPage =
+                                        (pagerState.currentPage + direction).coerceIn(0, lastIndex)
+                                    if (targetPage != pagerState.currentPage &&
+                                        !pagerState.isScrollInProgress
+                                    ) {
+                                        coroutineScope.launch {
+                                            pagerState.animateScrollToPage(targetPage)
+                                        }
+                                    }
+                                    scrollAccumulator = 0f
+                                }
+                            }
+                        }
+                    }
+                },
+        ) { page ->
+            VideoPage(
+                video = TestVideos.videos[page],
+                state = feed.pageStates[page],
+                isActive = page == pagerState.settledPage,
+                feed = feed,
+                showOverlay = showOverlay,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+/** Inflates the feed's only player view; always attached while the feed is composed. */
+@Composable
+private fun PlayerSurface(
+    feed: FeedController,
+    modifier: Modifier = Modifier,
+) {
+    val playerView = remember { mutableStateOf<PlayerView?>(null) }
+    AndroidView(
+        factory = { context ->
+            LayoutInflater.from(context)
+                .inflate(R.layout.texture_player_view, null, false) as PlayerView
+        },
+        update = { view ->
+            playerView.value = view
+            feed.attachPlayerView(view)
+        },
+        modifier = modifier,
+    )
+    DisposableEffect(feed) {
+        onDispose {
+            playerView.value?.let(feed::detachPlayerView)
+        }
     }
 }
 
 @Composable
 private fun VideoPage(
-    page: Int,
     video: TestVideo,
     state: PageState?,
     isActive: Boolean,
@@ -444,59 +596,62 @@ private fun VideoPage(
     showOverlay: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    // Handle on the inflated view so the player surface can be released on dispose.
-    val playerViewRef = remember { mutableStateOf<PlayerView?>(null) }
-    DisposableEffect(feed) {
-        onDispose {
-            playerViewRef.value?.let(feed::detachPlayerView)
+    // Only the active page polls playback progress, so off-screen pages do no
+    // periodic recomposition while the user scrolls.
+    var progress by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(isActive, feed) {
+        if (!isActive) {
+            progress = 0f
+            return@LaunchedEffect
         }
-    }
-
-    // Lightly polled playback progress for the scrub bar.
-    val progress by produceState(0f, feed.player) {
         while (true) {
-            val p = feed.player
-            value = if (p.duration > 0) p.currentPosition.toFloat() / p.duration.toFloat() else 0f
-            delay(250)
+            val player = feed.player
+            progress = if (player.duration > 0) {
+                (player.currentPosition.toFloat() / player.duration.toFloat())
+                    .coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            delay(500)
         }
     }
-    val isCurrentPageReady = isActive && feed.readyPage == page
 
     Box(
         modifier = modifier
-            .background(Color.Black)
             // Tap-to-pause on the active page (the built-in controller is off,
             // so Compose sees the taps).
             .pointerInput(isActive) {
-                detectTapGestures {
-                    if (isActive) feed.player.playWhenReady = !feed.player.playWhenReady
+                if (isActive) {
+                    detectTapGestures {
+                        feed.player.playWhenReady = !feed.player.playWhenReady
+                    }
                 }
             },
     ) {
-        AndroidView(
-            factory = { ctx ->
-                LayoutInflater.from(ctx)
-                    .inflate(R.layout.texture_player_view, null, false) as PlayerView
-            },
-            update = { view ->
-                playerViewRef.value = view
-                // Only the settled page owns the player surface; attaching the same
-                // player to several pager pages makes them steal the surface.
-                if (isActive) {
-                    feed.attachPlayerView(view)
-                } else {
-                    feed.detachPlayerView(view)
-                }
-            },
-            modifier = Modifier
-                .fillMaxSize()
-                .alpha(if (isCurrentPageReady) 1f else 0f),
-        )
+        if (!isActive) return@Box
 
-        if (isActive) {
-            when (state) {
-                // Subtle loading state while yt-dlp resolves the stream URL.
-                null, PageState.Loading -> {
+        when (state) {
+            // Subtle loading state while yt-dlp resolves the stream URL.
+            null, PageState.Loading -> {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(36.dp),
+                )
+            }
+            is PageState.Failed -> {
+                Text(
+                    text = "Couldn't load this video\n${state.message}",
+                    color = Color(0xFFFF6B6B),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(16.dp),
+                )
+            }
+            is PageState.Ready -> {
+                if (feed.isBuffering && feed.playbackError == null) {
                     CircularProgressIndicator(
                         color = Color.White,
                         modifier = Modifier
@@ -504,9 +659,9 @@ private fun VideoPage(
                             .size(36.dp),
                     )
                 }
-                is PageState.Failed -> {
+                feed.playbackError?.let { message ->
                     Text(
-                        text = "Couldn't load this video\n${state.message}",
+                        text = message,
                         color = Color(0xFFFF6B6B),
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier
@@ -514,100 +669,80 @@ private fun VideoPage(
                             .padding(16.dp),
                     )
                 }
-                is PageState.Ready -> {
-                    if (feed.isBuffering && feed.playbackError == null) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(36.dp),
-                        )
-                    }
-                    feed.playbackError?.let { message ->
-                        Text(
-                            text = message,
-                            color = Color(0xFFFF6B6B),
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(16.dp),
-                        )
-                    }
-                    if (!feed.isPlaying && feed.playbackError == null) {
-                        // Paused: play affordance in the center.
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(72.dp)
-                                .background(Color.Black.copy(alpha = 0.55f), CircleShape),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Canvas(modifier = Modifier.size(36.dp)) {
-                                drawPath(
-                                    Path().apply {
-                                        moveTo(size.width * 0.25f, size.height * 0.15f)
-                                        lineTo(size.width * 0.25f, size.height * 0.85f)
-                                        lineTo(size.width * 0.9f, size.height * 0.5f)
-                                        close()
-                                    },
-                                    Color.White,
-                                )
-                            }
+                if (!feed.isPlaying && feed.playbackError == null) {
+                    // Paused: play affordance in the center.
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(72.dp)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(modifier = Modifier.size(36.dp)) {
+                            drawPath(
+                                Path().apply {
+                                    moveTo(size.width * 0.25f, size.height * 0.15f)
+                                    lineTo(size.width * 0.25f, size.height * 0.85f)
+                                    lineTo(size.width * 0.9f, size.height * 0.5f)
+                                    close()
+                                },
+                                Color.White,
+                            )
                         }
                     }
                 }
             }
+        }
 
-            if (showOverlay) {
-                SourceBadge(video.source, Modifier.align(Alignment.TopStart).padding(12.dp))
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .padding(16.dp),
-                ) {
-                    when (val s = state) {
-                        is PageState.Ready -> {
-                            Text(
-                                text = s.stream.title,
-                                color = Color.White,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${s.stream.creator} • ${formatDuration(s.stream.durationSec)}",
-                                color = Color.White.copy(alpha = 0.8f),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        is PageState.Failed -> {
-                            Text(
-                                text = "Resolution failed — ${s.message}",
-                                color = Color(0xFFFF6B6B),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                        else -> {
-                            Text(
-                                text = video.pageUrl,
-                                color = Color.White.copy(alpha = 0.8f),
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+        if (showOverlay) {
+            SourceBadge(video.source, Modifier.align(Alignment.TopStart).padding(12.dp))
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(16.dp),
+            ) {
+                when (val s = state) {
+                    is PageState.Ready -> {
+                        Text(
+                            text = s.stream.title,
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${s.stream.creator} • ${formatDuration(s.stream.durationSec)}",
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
-                    LinearProgressIndicator(
-                        progress = { progress.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp),
-                        color = Color.White,
-                        trackColor = Color.White.copy(alpha = 0.3f),
-                    )
+                    is PageState.Failed -> {
+                        Text(
+                            text = "Resolution failed — ${s.message}",
+                            color = Color(0xFFFF6B6B),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = video.pageUrl,
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.3f),
+                )
             }
         }
     }

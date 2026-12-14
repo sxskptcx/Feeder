@@ -2,6 +2,7 @@ package com.example.feeder.feed
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.text.Html
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
@@ -14,16 +15,21 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A video/post page resolved to a direct playable stream.
@@ -40,6 +46,12 @@ data class ResolvedStream(
     val creator: String,
     val durationSec: Int,
     val httpHeaders: Map<String, String> = emptyMap(),
+    /**
+     * Optional audio-only URL when [streamUrl] is a video-only adaptive stream
+     * (e.g. YouTube DASH formats). ExoPlayer merges the two sources into one
+     * playback session.
+     */
+    val audioStreamUrl: String? = null,
 )
 
 /**
@@ -64,6 +76,22 @@ object StreamResolver {
     private val initMutex = Mutex()
     private val startupLock = Any()
 
+    /**
+     * yt-dlp is a full Python process: running YouTube, Instagram and X
+     * extractions at the same time on a phone thrashes the CPU and makes every
+     * one of them slower. Extractions are serialized so the first visible video
+     * (and every subsequent swipe) resolves as fast as possible.
+     */
+    private val extractionMutex = Mutex()
+    private val activeExtractions = AtomicInteger(0)
+    private val updateStarted = AtomicBoolean(false)
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var ytdlpCacheDir: String? = null
+
     @Volatile
     private var initialized = false
 
@@ -71,17 +99,22 @@ object StreamResolver {
     private var startup: Deferred<Result<Unit>>? = null
 
     /**
-     * Starts the one-time startup initialization: initialize the bundled
-     * yt-dlp/FFmpeg runtimes, then attempt one NIGHTLY yt-dlp update. The
-     * update is best-effort, but extraction waits for the attempt to finish so
-     * YouTube/Instagram/X never race the startup update.
+     * Starts the one-time startup initialization of the bundled yt-dlp/FFmpeg
+     * runtimes. The (network-bound) yt-dlp update is deliberately NOT part of
+     * this: it runs in the background at most once a week and never blocks
+     * resolving a video.
      */
     fun initialize(context: Context) {
         val applicationContext = context.applicationContext
+        appContext = applicationContext
+        ensureStartup(applicationContext)
+    }
+
+    private fun ensureStartup(context: Context) {
         synchronized(startupLock) {
             if (startup == null) {
                 startup = scope.async {
-                    initializeInternal(applicationContext)
+                    initializeInternal(context)
                 }
             }
         }
@@ -89,8 +122,11 @@ object StreamResolver {
 
     /** Suspends until the one-time startup initialization has completed. */
     suspend fun awaitInitialization(): Result<Unit> {
-        val deferred = startup
+        val context = appContext
             ?: error("StreamResolver.initialize(context) must be called before resolving")
+        ensureStartup(context)
+        val deferred = synchronized(startupLock) { startup }
+            ?: error("StreamResolver initialization is unavailable")
         return deferred.await()
     }
 
@@ -133,28 +169,76 @@ object StreamResolver {
         initMutex.withLock {
             if (initialized) return@withLock Result.success(Unit)
 
-            runCatching {
+            val result = runCatching {
                 // Blocking native init (unzips python/ffmpeg/yt-dlp payloads):
-                // both must complete before executing any request.
+                // both must complete before executing any request. This is a
+                // local, one-time cost and stays off the main thread.
                 YoutubeDL.getInstance().init(context)
                 FFmpeg.getInstance().init(context)
 
-                // This startup deferred is created only once, so the NIGHTLY
-                // update runs exactly once per process and extraction waits for
-                // its result. A failed update is non-fatal because the bundled
-                // yt-dlp remains usable.
-                runCatching {
-                    YoutubeDL.getInstance().updateYoutubeDL(
-                        context,
-                        YoutubeDL.UpdateChannel.NIGHTLY,
-                    )
-                }.onFailure { error ->
-                    Log.w(RESOLVER_TAG, "yt-dlp NIGHTLY update failed", error)
-                }
+                // Persistent yt-dlp cache (player JS / signature caches).
+                // The library disables caching unless a cache dir is supplied,
+                // which forces YouTube extraction to redo expensive work on
+                // every call. Keep it inside filesDir so it survives reboots.
+                ytdlpCacheDir = File(context.filesDir, YTDLP_CACHE_DIR)
+                    .apply { mkdirs() }
+                    .absolutePath
                 initialized = true
                 Unit
             }
+
+            if (result.isFailure) {
+                // Allow a later resolve() to retry initialization instead of
+                // latching a failed startup forever.
+                synchronized(startupLock) { startup = null }
+            } else {
+                scheduleYoutubeDlUpdate(context)
+            }
+            result
         }
+
+    /**
+     * Best-effort weekly yt-dlp update.
+     *
+     * The bundled yt-dlp always works, so extraction must never wait for this.
+     * The update is throttled, delayed until extraction is idle, and only
+     * recorded as attempted after it succeeds. A failed or skipped update
+     * simply retries next process start.
+     */
+    private fun scheduleYoutubeDlUpdate(context: Context) {
+        if (!updateStarted.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val prefs = context.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+                val lastAttempt = prefs.getLong(KEY_LAST_UPDATE_ATTEMPT, 0L)
+                if (System.currentTimeMillis() - lastAttempt < UPDATE_INTERVAL_MS) return@launch
+
+                // Give the first video a head start so the update's short
+                // binary swap window cannot race the initial extraction.
+                delay(UPDATE_GRACE_MS)
+                var waitedMs = 0L
+                while (activeExtractions.get() > 0 && waitedMs < UPDATE_MAX_WAIT_MS) {
+                    delay(2_000)
+                    waitedMs += 2_000
+                }
+                if (activeExtractions.get() > 0) return@launch
+
+                val status = YoutubeDL.getInstance().updateYoutubeDL(
+                    context,
+                    YoutubeDL.UpdateChannel.STABLE,
+                )
+                // Only successful attempts are throttled; offline/failed runs
+                // retry on a later process start.
+                prefs.edit().putLong(KEY_LAST_UPDATE_ATTEMPT, System.currentTimeMillis()).apply()
+                Log.i(RESOLVER_TAG, "yt-dlp update finished: $status")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                // Offline devices, GitHub outages, ... are all non-fatal.
+                Log.w(RESOLVER_TAG, "Background yt-dlp update failed", error)
+            }
+        }
+    }
 
     private suspend fun resolveUncached(pageUrl: String): ResolvedStream =
         withContext(Dispatchers.IO) {
@@ -162,12 +246,21 @@ object StreamResolver {
                 is RedditUrl.Post -> resolveRedditPost(reddit.postId)
                 is RedditUrl.Video -> resolveRedditVideo(reddit.videoId)
                 null -> {
-                    if (isTikTokUrl(pageUrl)) {
+                    val xStatus = XUrl.parse(pageUrl)
+                    val youtube = YoutubeUrl.parse(pageUrl)
+                    when {
                         // TikTok bypasses yt-dlp entirely and uses the direct API.
-                        resolveTikTokViaTikwm(pageUrl)
-                    } else {
-                        awaitInitialization().getOrThrow()
-                        resolveViaYoutubeDL(pageUrl)
+                        isTikTokUrl(pageUrl) -> resolveTikTokViaTikwm(pageUrl)
+                        // YouTube uses a fast public metadata API first, with
+                        // yt-dlp as the offline/fallback extractor.
+                        youtube is YoutubeUrl.Video -> resolveYouTube(pageUrl, youtube.videoId)
+                        // X is resolved through the public FxTwitter metadata API
+                        // for a fast progressive MP4 (yt-dlp is the fallback).
+                        xStatus is XUrl.Status -> resolveXPost(pageUrl, xStatus.statusId)
+                        else -> {
+                            awaitInitialization().getOrThrow()
+                            resolveViaYoutubeDL(pageUrl)
+                        }
                     }
                 }
             }
@@ -177,11 +270,15 @@ object StreamResolver {
     // YoutubeDL (yt-dlp) path — YouTube, X, Instagram, ...
     // ------------------------------------------------------------------
 
-    private fun resolveViaYoutubeDL(pageUrl: String): ResolvedStream {
-        // Keep the existing format selection unchanged for every non-TikTok source.
+    private suspend fun resolveViaYoutubeDL(pageUrl: String): ResolvedStream {
+        // Request a single progressive stream that already contains both video
+        // and audio. This avoids FFmpeg merging of separate DASH tracks (which
+        // returns no single playable URL on YouTube) and avoids the DASH
+        // demuxer entirely. best[ext=mp4] is widely supported by YouTube, X,
+        // and Instagram; /best is the fallback for anything else.
         return extractWithYoutubeDL(
             pageUrl = pageUrl,
-            formatSelector = "best[ext=mp4]/best",
+            formatSelector = "best[ext=mp4][height<=1920]/best[ext=mp4]/best",
         )
     }
 
@@ -252,35 +349,345 @@ object StreamResolver {
         }
     }
 
-    private fun extractWithYoutubeDL(
+    // ------------------------------------------------------------------
+    // YouTube fast path — Invidious API + yt-dlp fallback
+    // ------------------------------------------------------------------
+
+    /**
+     * YouTube's player JS challenge can take tens of seconds in QuickJS on
+     * mobile. Resolve through a public Invidious API first (one HTTP request,
+     * direct MP4 URLs) and keep yt-dlp as the offline/fallback extractor.
+     */
+    private suspend fun resolveYouTube(pageUrl: String, videoId: String): ResolvedStream {
+        val startedAt = SystemClock.elapsedRealtime()
+        try {
+            val resolved = resolveYouTubeViaInvidious(pageUrl, videoId)
+            Log.i(
+                RESOLVER_TAG,
+                "Invidious resolved $videoId in ${SystemClock.elapsedRealtime() - startedAt} ms",
+            )
+            return resolved
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (fastError: Exception) {
+            Log.w(
+                RESOLVER_TAG,
+                "Invidious resolution failed for $pageUrl, falling back to yt-dlp",
+                fastError,
+            )
+            awaitInitialization().getOrThrow()
+            return resolveViaYoutubeDL(pageUrl)
+        }
+    }
+
+    private fun resolveYouTubeViaInvidious(
+        pageUrl: String,
+        videoId: String,
+    ): ResolvedStream {
+        var lastError: Exception? = null
+        for (baseUrl in YOUTUBE_API_BASES) {
+            try {
+                val body = httpGetString(
+                    url = "$baseUrl/api/v1/videos/$videoId",
+                    accept = "application/json",
+                    connectTimeoutMs = 3_000,
+                    readTimeoutMs = 5_000,
+                )
+                val root = JSONObject(body)
+                if (!root.isNull("error")) {
+                    throw IOException(
+                        "Invidious error: " + root.optString("error", "unknown error"),
+                    )
+                }
+                val title = root.optNonEmptyString("title").ifBlank { "(untitled)" }
+                val creator = root.optNonEmptyString("author").ifBlank { "YouTube" }
+                val duration = root.optInt("lengthSeconds", 0)
+                val selected = selectInvidiousStreams(root)
+                return createResolvedStream(
+                    pageUrl = pageUrl,
+                    streamUrl = selected.videoUrl,
+                    title = title,
+                    creator = creator,
+                    durationSec = duration,
+                    httpHeaders = emptyMap(),
+                    audioStreamUrl = selected.audioUrl,
+                )
+            } catch (error: Exception) {
+                lastError = error
+            }
+        }
+        throw IOException(
+            "All Invidious instances failed for $videoId",
+            lastError,
+        )
+    }
+
+    private data class InvidiousStreams(
+        val videoUrl: String,
+        val audioUrl: String?,
+    )
+
+    /**
+     * Prefers an adaptive H.264 video track capped at 1080p / 5 Mbps and an AAC
+     * audio track. If the instance only exposes muxed formats, uses the best
+     * one directly.
+     */
+    private fun selectInvidiousStreams(root: JSONObject): InvidiousStreams {
+        val adaptive = root.optJSONArray("adaptiveFormats")
+        val adaptiveVideo = selectInvidiousVideo(adaptive)
+        if (adaptiveVideo != null) {
+            val audio = selectInvidiousAudio(adaptive)
+                ?: throw IOException("Invidious returned no AAC audio track")
+            return InvidiousStreams(adaptiveVideo, audio)
+        }
+
+        val muxed = selectInvidiousVideo(root.optJSONArray("formatStreams"))
+            ?: throw IOException("Invidious returned no MP4 video track")
+        return InvidiousStreams(muxed, null)
+    }
+
+    private fun selectInvidiousVideo(formats: JSONArray?): String? {
+        if (formats == null) return null
+        var cappedUrl: String? = null
+        var cappedHeight = -1
+        var cappedBitrate = -1L
+        var heightOnlyUrl: String? = null
+        var heightOnlyHeight = -1
+        var heightOnlyBitrate = -1L
+        var smallestUrl: String? = null
+        var smallestHeight = Int.MAX_VALUE
+        for (index in 0 until formats.length()) {
+            val format = formats.optJSONObject(index) ?: continue
+            val url = format.optNonEmptyString("url")
+            if (url.isBlank() || !isSafeHttpUrl(url)) continue
+            val type = format.optNonEmptyString("type").lowercase()
+            if (!type.startsWith("video/mp4")) continue
+            val encoding = format.optNonEmptyString("encoding").lowercase()
+            // H.264 is universally hardware-decoded; skip AV1/VP9 tracks here.
+            val isH264 = encoding == "h264" || type.contains("avc1")
+            if (!isH264) continue
+
+            val height = format.optInt("height", 0).takeIf { it > 0 }
+                ?: parseResolutionHeight(format.optNonEmptyString("size"))
+            if (height <= 0) continue
+            val bitrate = format.optNonEmptyString("bitrate").toLongOrNull() ?: 0L
+
+            if (height < smallestHeight) {
+                smallestHeight = height
+                smallestUrl = url
+            }
+            if (height > YOUTUBE_MAX_HEIGHT) continue
+
+            if (
+                height > heightOnlyHeight ||
+                (height == heightOnlyHeight && bitrate > heightOnlyBitrate)
+            ) {
+                heightOnlyUrl = url
+                heightOnlyHeight = height
+                heightOnlyBitrate = bitrate
+            }
+            if (bitrate in 1..YOUTUBE_MAX_VIDEO_BITRATE) {
+                if (
+                    height > cappedHeight ||
+                    (height == cappedHeight && bitrate > cappedBitrate)
+                ) {
+                    cappedUrl = url
+                    cappedHeight = height
+                    cappedBitrate = bitrate
+                }
+            }
+        }
+        return cappedUrl ?: heightOnlyUrl ?: smallestUrl
+    }
+
+    private fun selectInvidiousAudio(formats: JSONArray?): String? {
+        if (formats == null) return null
+        var bestUrl: String? = null
+        var bestBitrate = -1L
+        var fallbackUrl: String? = null
+        for (index in 0 until formats.length()) {
+            val format = formats.optJSONObject(index) ?: continue
+            val url = format.optNonEmptyString("url")
+            if (url.isBlank() || !isSafeHttpUrl(url)) continue
+            val type = format.optNonEmptyString("type").lowercase()
+            if (!type.startsWith("audio/mp4")) continue
+            val encoding = format.optNonEmptyString("encoding").lowercase()
+            if (encoding.isNotBlank() && encoding != "aac" && !type.contains("mp4a")) {
+                continue
+            }
+            val bitrate = format.optNonEmptyString("bitrate").toLongOrNull() ?: 0L
+            if (fallbackUrl == null) fallbackUrl = url
+            if (bitrate > bestBitrate) {
+                bestBitrate = bitrate
+                bestUrl = url
+            }
+        }
+        return bestUrl ?: fallbackUrl
+    }
+
+    private fun parseResolutionHeight(size: String): Int {
+        val parts = size.lowercase().split('x')
+        if (parts.size != 2) return 0
+        return parts[1].toIntOrNull() ?: 0
+    }
+
+    // ------------------------------------------------------------------
+    // X path — FxTwitter metadata + progressive MP4, yt-dlp fallback
+    // ------------------------------------------------------------------
+
+    /** Resolves an X/Twitter status via FxTwitter, falling back to yt-dlp. */
+    private suspend fun resolveXPost(pageUrl: String, statusId: String): ResolvedStream {
+        try {
+            return resolveXStatus(statusId, pageUrl)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (xError: Exception) {
+            Log.w(
+                RESOLVER_TAG,
+                "FxTwitter resolution failed for $pageUrl, falling back to yt-dlp",
+                xError,
+            )
+            awaitInitialization().getOrThrow()
+            return resolveViaYoutubeDL(pageUrl)
+        }
+    }
+
+    private fun resolveXStatus(statusId: String, pageUrl: String): ResolvedStream {
+        val body = httpGetString(
+            "https://api.fxtwitter.com/status/$statusId",
+            accept = "application/json",
+        )
+        val root = try {
+            JSONObject(body)
+        } catch (error: Exception) {
+            throw IOException("FxTwitter returned invalid JSON", error)
+        }
+        if (root.optInt("code", -1) != 200) {
+            throw IOException("FxTwitter API failed (code ${root.optInt("code", -1)})")
+        }
+        val tweet = root.optJSONObject("tweet")
+            ?: throw IOException("FxTwitter response has no tweet")
+        val videos = tweet.optJSONObject("media")?.optJSONArray("videos")
+        val video = videos?.optJSONObject(0)
+            ?: throw IOException("X status $statusId has no video")
+        val streamUrl = selectXVideoStream(video)
+        if (streamUrl.isBlank()) {
+            throw IOException("X status $statusId has no progressive MP4 variant")
+        }
+        val author = tweet.optJSONObject("author")
+        val creator = author?.optNonEmptyString("name").orEmpty().ifBlank {
+            author?.optNonEmptyString("screen_name")?.let { "@$it" }.orEmpty()
+        }.ifBlank { "X" }
+        val title = tweet.optNonEmptyString("text")
+            .replace(TCO_URL_REGEX, "")
+            .trim()
+            .ifBlank { "(untitled)" }
+        val duration = video.optDouble("duration", 0.0).toInt()
+
+        return createResolvedStream(
+            pageUrl = pageUrl,
+            streamUrl = streamUrl,
+            title = title,
+            creator = creator,
+            durationSec = duration,
+            httpHeaders = X_MEDIA_HEADERS,
+        )
+    }
+
+    /**
+     * Picks the best progressive H.264 MP4 capped at 1920 px so X clips decode
+     * smoothly while scrolling instead of forcing a 4K/HLS stream.
+     */
+    private fun selectXVideoStream(video: JSONObject): String {
+        val variants = video.optJSONArray("variants") ?: return ""
+        var bestUrl = ""
+        var bestArea = -1L
+        var bestBitrate = -1L
+        var smallestUrl = ""
+        var smallestArea = Long.MAX_VALUE
+        var smallestBitrate = Long.MAX_VALUE
+        for (index in 0 until variants.length()) {
+            val variant = variants.optJSONObject(index) ?: continue
+            val url = variant.optNonEmptyString("url")
+            if (url.isBlank()) continue
+            if (!variant.optNonEmptyString("content_type").equals("video/mp4", ignoreCase = true)) {
+                continue
+            }
+            val resolution = X_RESOLUTION_REGEX.find(url) ?: continue
+            val width = resolution.groupValues[1].toIntOrNull() ?: continue
+            val height = resolution.groupValues[2].toIntOrNull() ?: continue
+            if (width <= 0 || height <= 0) continue
+            val area = width.toLong() * height.toLong()
+            val bitrate = variant.optLong("bitrate", 0L)
+            if (area < smallestArea || (area == smallestArea && bitrate < smallestBitrate)) {
+                smallestUrl = url
+                smallestArea = area
+                smallestBitrate = bitrate
+            }
+            if (width > X_MAX_VIDEO_DIMENSION || height > X_MAX_VIDEO_DIMENSION) continue
+            if (area > bestArea || (area == bestArea && bitrate > bestBitrate)) {
+                bestUrl = url
+                bestArea = area
+                bestBitrate = bitrate
+            }
+        }
+        return bestUrl.ifBlank { smallestUrl }
+    }
+
+    private suspend fun extractWithYoutubeDL(
         pageUrl: String,
         formatSelector: String,
-    ): ResolvedStream {
+    ): ResolvedStream = extractionMutex.withLock {
+        val cacheDir = ytdlpCacheDir
         val request = YoutubeDLRequest(pageUrl).apply {
             // Never resolve whole playlists/profiles, only the single item.
             addOption("--no-playlist")
+            addOption("--ignore-config")
+            addOption("--no-warnings")
+            // Bound network stalls so a flaky CDN cannot hold a swipe hostage.
+            addOption("--socket-timeout", "10")
+            addOption("--retries", "3")
+            addOption("--extractor-retries", "2")
+            // Passing an explicit cache dir prevents youtubedl-android from
+            // forcing --no-cache-dir, so YouTube player JS and signatures are
+            // cached and subsequent extractions skip the expensive work.
+            if (!cacheDir.isNullOrBlank()) {
+                addOption("--cache-dir", cacheDir)
+            }
             addOption("-f", formatSelector)
         }
-        // Blocking call — safe here because we are already on Dispatchers.IO.
-        val info = YoutubeDL.getInstance().getInfo(request)
-        val direct = info.url
-        val manifest = info.manifestUrl
-        val streamUrl = when {
-            !direct.isNullOrBlank() -> direct
-            !manifest.isNullOrBlank() -> manifest // HLS/DASH manifest
-            else -> throw IOException("Extractor returned no stream URL for $pageUrl")
+
+        activeExtractions.incrementAndGet()
+        val startedAt = SystemClock.elapsedRealtime()
+        try {
+            // Blocking call — safe here because we are already on
+            // Dispatchers.IO and the extraction mutex serializes processes.
+            val info = YoutubeDL.getInstance().getInfo(request)
+            val direct = info.url
+            val manifest = info.manifestUrl
+            val streamUrl = when {
+                !direct.isNullOrBlank() -> direct
+                !manifest.isNullOrBlank() -> manifest // HLS/DASH manifest
+                else -> throw IOException("Extractor returned no stream URL for $pageUrl")
+            }
+            val extractedHeaders = info.httpHeaders ?: emptyMap()
+            Log.i(
+                RESOLVER_TAG,
+                "yt-dlp resolved $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms",
+            )
+            createResolvedStream(
+                pageUrl = info.webpageUrl ?: pageUrl,
+                streamUrl = streamUrl,
+                title = info.title ?: info.fulltitle ?: "(untitled)",
+                creator = info.uploader ?: info.uploaderId ?: "Unknown creator",
+                durationSec = info.duration,
+                // Forward yt-dlp's headers so User-Agent/Referer/Cookie survive and
+                // CDNs (X, Instagram) accept ExoPlayer's requests.
+                httpHeaders = extractedHeaders,
+            )
+        } finally {
+            activeExtractions.decrementAndGet()
         }
-        val extractedHeaders = info.httpHeaders ?: emptyMap()
-        return createResolvedStream(
-            pageUrl = info.webpageUrl ?: pageUrl,
-            streamUrl = streamUrl,
-            title = info.title ?: info.fulltitle ?: "(untitled)",
-            creator = info.uploader ?: info.uploaderId ?: "Unknown creator",
-            durationSec = info.duration,
-            // Forward yt-dlp's headers so User-Agent/Referer/Cookie survive and
-            // CDNs (X, Instagram) accept ExoPlayer's requests.
-            httpHeaders = extractedHeaders,
-        )
     }
 
     // ------------------------------------------------------------------
@@ -292,9 +699,11 @@ object StreamResolver {
      * Arctic Shift is tried first; rxddit's public Open Graph metadata is the
      * zero-auth fallback.
      */
-    private fun resolveRedditPost(postId: String): ResolvedStream {
+    private suspend fun resolveRedditPost(postId: String): ResolvedStream {
         try {
             return resolveArcticShiftPost(postId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (arcticError: Exception) {
             try {
                 return resolveRxdditPost(postId)
@@ -308,11 +717,41 @@ object StreamResolver {
         }
     }
 
-    /** Fetch Arctic Shift's public post archive and pull out reddit_video. */
-    private fun resolveArcticShiftPost(postId: String): ResolvedStream {
+    /**
+     * Fetch Arctic Shift's public post archive and pull out reddit_video.
+     *
+     * The archive occasionally answers HTTP 422 ("Timeout. Maybe slow down a
+     * bit") while it fetches the post from Reddit on a cache miss. A couple of
+     * short retries usually turn that into a hit without delaying the common
+     * warm-cache case.
+     */
+    private suspend fun resolveArcticShiftPost(postId: String): ResolvedStream {
         val apiUrl =
             "https://arctic-shift.photon-reddit.com/api/posts/ids?ids=$postId"
-        val post = parseFirstJsonObject(httpGetString(apiUrl, accept = "application/json"))
+        var lastError: Exception? = null
+        repeat(ARCTIC_SHIFT_ATTEMPTS) { attempt ->
+            try {
+                val body = httpGetString(
+                    url = apiUrl,
+                    accept = "application/json",
+                    connectTimeoutMs = 5_000,
+                    readTimeoutMs = 10_000,
+                )
+                return parseArcticShiftPost(postId, body)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastError = error
+                if (attempt < ARCTIC_SHIFT_ATTEMPTS - 1) {
+                    delay(ARCTIC_SHIFT_RETRY_MS * (attempt + 1))
+                }
+            }
+        }
+        throw lastError ?: IOException("Arctic Shift returned no post for $postId")
+    }
+
+    private fun parseArcticShiftPost(postId: String, body: String): ResolvedStream {
+        val post = parseFirstJsonObject(body)
 
         val video = post.optJSONObject("media")?.optJSONObject("reddit_video")
             ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
@@ -406,10 +845,16 @@ object StreamResolver {
         creator: String,
         durationSec: Int,
         httpHeaders: Map<String, String>,
+        audioStreamUrl: String? = null,
     ): ResolvedStream {
         val safeStreamUrl = streamUrl.trim()
         if (!isSafeHttpUrl(safeStreamUrl)) {
             throw IOException("Extractor returned an invalid media URL for $pageUrl")
+        }
+        val safeAudioUrl = audioStreamUrl?.trim()?.takeIf { it.isNotEmpty() }?.also {
+            if (!isSafeHttpUrl(it)) {
+                throw IOException("Extractor returned an invalid audio URL for $pageUrl")
+            }
         }
         return ResolvedStream(
             pageUrl = pageUrl,
@@ -418,6 +863,7 @@ object StreamResolver {
             creator = creator,
             durationSec = durationSec,
             httpHeaders = sanitizeHttpHeaders(httpHeaders),
+            audioStreamUrl = safeAudioUrl,
         )
     }
 
@@ -470,8 +916,16 @@ object StreamResolver {
         }
     }
 
-    private fun httpGetString(url: String, accept: String): String {
-        val conn = openConnection(url, accept)
+    private fun httpGetString(url: String, accept: String): String =
+        httpGetString(url, accept, connectTimeoutMs = 15_000, readTimeoutMs = 15_000)
+
+    private fun httpGetString(
+        url: String,
+        accept: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): String {
+        val conn = openConnection(url, accept, connectTimeoutMs, readTimeoutMs)
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code for $url")
@@ -494,10 +948,12 @@ object StreamResolver {
     private fun openConnection(
         url: String,
         accept: String,
+        connectTimeoutMs: Int = 15_000,
+        readTimeoutMs: Int = 15_000,
     ): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 15_000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             instanceFollowRedirects = true
             REDDIT_MEDIA_HEADERS.forEach { (name, value) ->
                 setRequestProperty(name, value)
@@ -562,7 +1018,93 @@ object StreamResolver {
         }
     }
 
+    /** Classifies a URL as an X/Twitter status. */
+    private sealed interface XUrl {
+        data class Status(val statusId: String) : XUrl
+
+        companion object {
+            fun parse(url: String): XUrl? {
+                val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+                val host = uri.host?.lowercase() ?: return null
+                val isXHost = host == "x.com" || host.endsWith(".x.com") ||
+                    host == "twitter.com" || host.endsWith(".twitter.com")
+                if (!isXHost) return null
+                val segments = uri.pathSegments
+                val statusIndex = segments.indexOf("status")
+                if (statusIndex < 0) return null
+                val statusId = segments.getOrNull(statusIndex + 1) ?: return null
+                if (statusId.isEmpty() || !statusId.all(Char::isDigit)) return null
+                return Status(statusId)
+            }
+        }
+    }
+
+    /** Classifies a URL as a YouTube video and extracts its 11-char video ID. */
+    private sealed interface YoutubeUrl {
+        data class Video(val videoId: String) : YoutubeUrl
+
+        companion object {
+            private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+
+            fun parse(url: String): YoutubeUrl? {
+                val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+                val host = uri.host?.lowercase() ?: return null
+                val candidate = when {
+                    host == "youtu.be" || host == "www.youtu.be" ->
+                        uri.pathSegments.firstOrNull()
+                    host == "youtube.com" || host.endsWith(".youtube.com") -> {
+                        uri.getQueryParameter("v") ?: run {
+                            val segments = uri.pathSegments
+                            when {
+                                segments.firstOrNull() == "shorts" ->
+                                    segments.getOrNull(1)
+                                segments.firstOrNull() == "embed" ->
+                                    segments.getOrNull(1)
+                                segments.firstOrNull() == "live" ->
+                                    segments.getOrNull(1)
+                                else -> null
+                            }
+                        }
+                    }
+                    else -> null
+                }
+                if (candidate.isNullOrBlank() || !VIDEO_ID_REGEX.matches(candidate)) return null
+                return Video(candidate)
+            }
+        }
+    }
+
     private const val RESOLVER_TAG = "StreamResolver"
+    private const val YTDLP_CACHE_DIR = "yt-dlp-cache"
+    private const val UPDATE_PREFS = "stream_resolver"
+    private const val KEY_LAST_UPDATE_ATTEMPT = "ytdlp_last_update_attempt_ms"
+
+    /** yt-dlp releases are checked at most once a week, never before a video. */
+    private const val UPDATE_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val UPDATE_GRACE_MS = 15_000L
+    private const val UPDATE_MAX_WAIT_MS = 120_000L
+    /**
+     * Caps X videos at 480p so they decode smoothly even on emulator / low-end
+     * hardware. The 1080p X variant (~10 Mbps) and even 720p (~2 Mbps) can be
+     * choppy on emulators; 480p (~800 kbps) plays fluidly while still looking
+     * acceptable on a phone screen in a vertical feed.
+     */
+    private const val X_MAX_VIDEO_DIMENSION = 480
+    private const val YOUTUBE_MAX_HEIGHT = 1080
+    private const val YOUTUBE_MAX_VIDEO_BITRATE = 5_000_000L
+    private const val ARCTIC_SHIFT_ATTEMPTS = 3
+    private const val ARCTIC_SHIFT_RETRY_MS = 1_500L
+
+    /**
+     * Public Invidious instances used as the fast YouTube path. They are tried
+     * in order with short timeouts; any failure falls back to embedded yt-dlp.
+     */
+    private val YOUTUBE_API_BASES = listOf(
+        "https://yt.chocolatemoo53.com",
+        "https://invidious.nerdvpn.de",
+        "https://inv.nadeko.net",
+    )
+
     private const val TIKTOK_DESKTOP_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -574,6 +1116,15 @@ object StreamResolver {
         "User-Agent" to "android:com.example.feeder:v0.1.0",
         "Accept" to "*/*",
     )
+
+    /** Direct video.twimg.com URLs accept plain requests; keep headers minimal. */
+    private val X_MEDIA_HEADERS = mapOf(
+        "User-Agent" to TIKTOK_DESKTOP_USER_AGENT,
+        "Accept" to "*/*",
+    )
+
+    private val X_RESOLUTION_REGEX = Regex("""/(\d{2,5})x(\d{2,5})/""")
+    private val TCO_URL_REGEX = Regex("""https?://t\.co/\S+""")
 
     private val META_TAG_REGEX = Regex(
         """<meta\s+[^>]*>""",

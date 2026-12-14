@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- TextureView-backed player. Controller off: the Compose overlay owns
-     tap-to-pause, so taps are not consumed by the built-in controller. -->
+<!-- A single SurfaceView-backed player is shared by the whole feed. SurfaceView
+     uses the hardware compositor (no extra GPU texture copy), which keeps video
+     playback smooth while the Compose pager scrolls above it. Controller off:
+     the Compose overlay owns tap-to-pause, so taps are not consumed here. -->
 <androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    app:surface_type="texture_view"
+    android:background="@android:color/black"
     app:resize_mode="fit"
+    app:surface_type="surface_view"
     app:use_controller="false" />
