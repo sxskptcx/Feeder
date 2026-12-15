@@ -33,12 +33,38 @@ class FeedRepository(
     private val scope: CoroutineScope,
 ) {
 
-    /** Load unplayed candidates for the UI to observe. */
+    /** Load all candidate rows (played + unplayed) — used to merge new discoveries into a live session without shifting pager indices. */
     suspend fun loadCandidates(): List<FeedItem> =
         storage.loadCandidates()
 
+    /** Load only unplayed candidates (initial feed content on app start). */
+    suspend fun loadUnplayedCandidates(): List<FeedItem> =
+        storage.loadUnplayedCandidates()
+
     /** Count of unplayed candidates currently in the pool. */
     suspend fun unplayedCount(): Int = storage.countUnplayed()
+
+    /**
+     * First-run seeding: when the pool is completely empty (fresh install,
+     * offline), insert the Phase 1 test videos so the feed always has
+     * something to show while the first discovery cycle runs.
+     * Returns true if seeds were inserted.
+     */
+    suspend fun seedTestVideosIfEmpty(): Boolean {
+        if (storage.loadCandidates().isNotEmpty()) return false
+        val seeds = com.example.feeder.feed.TestVideos.videos.mapIndexed { index, tv ->
+            FeedItem(
+                id = (index + 1).toLong(),
+                pageUrl = tv.pageUrl,
+                source = tv.source.name,
+                title = tv.pageUrl,
+                creator = "Unknown",
+                durationSec = 0,
+            )
+        }
+        storage.appendCandidates(seeds)
+        return true
+    }
 
     /**
      * Insert a batch of discovered candidates (called by the discovery worker).

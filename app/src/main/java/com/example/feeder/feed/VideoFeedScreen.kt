@@ -52,7 +52,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableIntStateOf
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,12 +87,15 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
 import com.example.feeder.cache.PreCacheManager
+import com.example.feeder.discovery.DiscoveryWorker
+import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import java.net.CookieHandler
 import java.net.CookieManager
@@ -193,14 +198,22 @@ fun VideoFeedScreen(
         repository.seedDefaultInterests()
     }
 
-    // Load unplayed candidates from storage. Falls back to the Phase 1 test
-    // videos when the pool is empty (first run before the discovery worker has
-    // populated storage).
+    // Load unplayed candidates from storage. On a fresh install the pool is
+    // empty, so the Phase 1 test videos are seeded as regular pool rows and a
+    // first discovery run is enqueued; from then on the DiscoveryWorker keeps
+    // appending random candidates from all 5 platforms (infinite scroll).
     var candidates by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
+    var unplayedCount by remember { mutableIntStateOf(0) }
+    var poolStats by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     LaunchedEffect(Unit) {
-        scope.launch {
-            candidates = repository.loadCandidates()
+        withContext(Dispatchers.IO) {
+            repository.seedTestVideosIfEmpty()
+            val unplayed = repository.loadUnplayedCandidates()
+            candidates = unplayed
+            unplayedCount = unplayed.size
+            poolStats = unplayed.groupingBy { it.source }.eachCount()
         }
+        DiscoveryWorker.enqueue(context)
     }
 
     // Unified list used for both page count and pager content: storage
@@ -210,6 +223,30 @@ fun VideoFeedScreen(
 
     val pageCount = feedItems.size
     val pagerState = rememberPagerState(pageCount = { pageCount })
+
+    // Infinite scroll: poll storage for newly discovered candidates and
+    // APPEND only (never reorder/remove) so pager indices stay stable while
+    // the user scrolls. When the settled page gets near the end of the list,
+    // enqueue another discovery run so the feed keeps growing.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(4_000)
+            withContext(Dispatchers.IO) {
+                val unplayed = repository.loadUnplayedCandidates()
+                val known = candidates.map { it.pageUrl }.toSet()
+                val fresh = unplayed.filter { it.pageUrl !in known }
+                if (fresh.isNotEmpty()) {
+                    candidates = candidates + fresh
+                }
+                unplayedCount = unplayed.size
+                poolStats = unplayed.groupingBy { it.source }.eachCount()
+            }
+            val nearEnd = pagerState.settledPage >= candidates.size - 3
+            if (nearEnd && unplayedCount < PoolTargets.MAX_UNPLAYED) {
+                DiscoveryWorker.enqueue(context)
+            }
+        }
+    }
 
     // Phase 2: pre-fetch the next 3-5 items into cache when the user
     // settles on a page, so swiping is instant.
@@ -263,6 +300,8 @@ fun VideoFeedScreen(
             items = feedItems,
             repository = repository,
             showOverlay = true,
+            unplayedCount = unplayedCount,
+            poolStats = poolStats,
             modifier = modifier.fillMaxSize(),
         )
     } else {
@@ -273,9 +312,18 @@ fun VideoFeedScreen(
                 items = feedItems,
                 repository = repository,
                 showOverlay = false,
+                unplayedCount = unplayedCount,
+                poolStats = poolStats,
                 modifier = Modifier.weight(0.6f),
             )
-            InfoPanel(feed, pagerState, feedItems, modifier = Modifier.weight(0.4f))
+            InfoPanel(
+                feed,
+                pagerState,
+                feedItems,
+                unplayedCount = unplayedCount,
+                poolStats = poolStats,
+                modifier = Modifier.weight(0.4f),
+            )
         }
     }
 }
@@ -576,6 +624,8 @@ private fun FeedPager(
     items: List<FeedItem>,
     repository: FeedRepository,
     showOverlay: Boolean,
+    unplayedCount: Int,
+    poolStats: Map<String, Int>,
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -640,6 +690,8 @@ private fun FeedPager(
                 feed = feed,
                 repository = repository,
                 showOverlay = showOverlay,
+                unplayedCount = unplayedCount,
+                poolStats = poolStats,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -711,6 +763,8 @@ private fun VideoPage(
     feed: FeedController,
     repository: FeedRepository,
     showOverlay: Boolean,
+    unplayedCount: Int,
+    poolStats: Map<String, Int>,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -748,8 +802,9 @@ private fun VideoPage(
     // ------------------------------------------------------------------
     // Food emoji particles (Phase 2.5a — Eating Interaction)
     // Each double-tap spawns a particle exactly at the tap position. It pops
-    // in a random direction along a ballistic arc, then falls to the bottom
-    // of the screen with naturally accelerating speed and fades out.
+    // up fast in a random direction, decelerates to its peak, then falls to
+    // the bottom of the screen with drag-limited acceleration (terminal
+    // velocity) — ballistic motion with air drag, so it feels physical.
     // ------------------------------------------------------------------
 
     /** Food emoji pool — a random food emoji pops wherever you double-tap. */
@@ -770,11 +825,13 @@ private fun VideoPage(
         val vx: Float,
         /** Initial vertical velocity in px/s — negative, so the emoji pops upward. */
         val vy: Float,
-        /** Gravity in px/s² — makes the fall accelerate naturally. */
+        /** Gravity in px/s² — drives the fall. */
         val gravity: Float,
+        /** Air drag coefficient in 1/s — limits fall speed to a terminal velocity. */
+        val drag: Float,
         /** Random size multiplier so spammed emojis don't stack identically. */
         val sizeScale: Float,
-        /** Random tumble in degrees over the whole flight. */
+        /** Small random tilt component in degrees, mixed with the pop direction. */
         val rotation: Float,
     )
 
@@ -791,18 +848,20 @@ private fun VideoPage(
             emoji = emoji,
             x = position.x,
             y = position.y,
-            // Random launch velocity — mostly upward with a random sideways
-            // component, so each emoji pops in its own direction on a curved arc.
-            vx = (Random.nextFloat() - 0.5f) * 600f,      // -300..+300 px/s
-            vy = -(300f + Random.nextFloat() * 700f),      // -1000..-300 px/s (up)
-            gravity = 1600f + Random.nextFloat() * 800f,   // 1600..2400 px/s²
+            // Random launch velocity — fast and high pop, mostly upward with a
+            // random sideways component; strong gravity + air drag make the
+            // fall accelerate quickly toward terminal velocity.
+            vx = (Random.nextFloat() - 0.5f) * 700f,       // -350..+350 px/s
+            vy = -(1300f + Random.nextFloat() * 700f),     // -2000..-1300 px/s (up)
+            gravity = 3800f + Random.nextFloat() * 1600f,  // 3800..5400 px/s²
+            drag = 1.2f + Random.nextFloat() * 0.8f,       // 1.2..2.0 /s
             sizeScale = 0.8f + Random.nextFloat() * 0.45f, // 0.8..1.25
             rotation = (Random.nextFloat() - 0.5f) * 50f,  // ±25°
         )
         emojiParticles.add(particle)
         // Remove after animation completes
         scope.launch {
-            delay(2200)
+            delay(2000)
             emojiParticles.removeIf { it.id == particle.id }
         }
         try {
@@ -879,12 +938,13 @@ private fun VideoPage(
                 // source), which rendered the particle at alpha 0 = invisible.
                 val anim = remember { Animatable(0f) }
                 LaunchedEffect(particle.id) {
-                    anim.animateTo(1f, animationSpec = tween(durationMillis = 2200))
+                    anim.animateTo(1f, animationSpec = tween(durationMillis = 2000))
                 }
                 // Read in composition so the particle recomposes every frame and
-                // the animation is guaranteed to advance.
+                // the animation is guaranteed to advance. tween is linear, so p
+                // advances in real time and t below is true elapsed seconds.
                 val p = anim.value
-                val t = p * 2.2f // seconds since spawn
+                val t = p * 2f // seconds since spawn
 
                 Box(
                     modifier = Modifier
@@ -903,19 +963,29 @@ private fun VideoPage(
                             lineHeight = 56.sp * particle.sizeScale * 1.3f,
                         ),
                         modifier = Modifier.graphicsLayer {
-                            // Ballistic motion: constant horizontal velocity plus
-                            // gravity → the emoji pops in a random direction along a
-                            // curved arc, then falls with naturally increasing speed.
-                            val dx = particle.vx * t
-                            val dy = particle.vy * t + 0.5f * particle.gravity * t * t
+                            // Ballistic motion WITH air drag: v' = g - k·v, so the
+                            // emoji pops up fast, decelerates to its peak, then
+                            // falls with speed increasing toward terminal velocity
+                            // g/k — physical, not a scripted straight-line fall.
+                            val k = particle.drag
+                            val decay = exp((-k * t).toDouble()).toFloat() // e^(-k·t)
+                            val dx = particle.vx * (1f - decay) / k
+                            val dy = (particle.gravity / k) * t +
+                                (particle.vy - particle.gravity / k) * (1f - decay) / k
                             translationX = dx - size.width / 2f
                             translationY = dy - size.height / 2f
-                            // Quick pop-in with overshoot over the first ~15%.
-                            val popEased = easeOutBack((p / 0.15f).coerceIn(0f, 1f))
-                            scaleX = popEased
-                            scaleY = popEased
-                            // Gentle random tumble while flying.
-                            rotationZ = particle.rotation * p
+                            // Snappy pop, not a pull-up: visible immediately at
+                            // ~75% size, then a fast overshoot to ~110% within the
+                            // first ~7% of the flight before settling at 100%.
+                            val popEased = easeOutBack((p / 0.07f).coerceIn(0f, 1f))
+                            val s = maxOf(popEased, 0.75f)
+                            scaleX = s
+                            scaleY = s
+                            // Tilt into the pop direction: proportional to the
+                            // drag-decayed horizontal velocity, so popping left
+                            // leans left (and right leans right), straightening
+                            // back up as the sideways motion dies out on the fall.
+                            rotationZ = (particle.vx * 0.06f + particle.rotation * 0.2f) * decay
                             // Fade out as it passes the bottom edge of the screen.
                             val bottomY = (containerHeightPx.takeIf { it > 0 } ?: 2000) + 120f
                             val yPos = particle.y + dy
@@ -1056,9 +1126,26 @@ private fun VideoPage(
                     progress = progress,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                // Discovery pool indicator (verification aid): how many
+                // unplayed random candidates are loaded from the 5 platforms.
+                Text(
+                    text = poolLine(unplayedCount, poolStats),
+                    color = Color.White.copy(alpha = 0.55f),
+                    style = MaterialTheme.typography.labelSmall,
+                )
             }
         }
     }
+}
+
+/** Human-readable pool summary, e.g. "pool: 42 unplayed · YT 16 · REDDIT 9 · X 8 · IG 5 · TIKTOK 4". */
+private fun poolLine(unplayedCount: Int, poolStats: Map<String, Int>): String {
+    val order = listOf("YOUTUBE", "REDDIT", "X", "INSTAGRAM", "TIKTOK")
+    val perSource = order.mapNotNull { s ->
+        poolStats[s]?.let { "${s.take(2)} $it" }
+    }
+    return "pool: $unplayedCount unplayed" +
+        (if (perSource.isNotEmpty()) " · " + perSource.joinToString(" · ") else "")
 }
 
 @Composable
@@ -1083,6 +1170,8 @@ private fun InfoPanel(
     feed: FeedController,
     pagerState: PagerState,
     items: List<FeedItem>,
+    unplayedCount: Int,
+    poolStats: Map<String, Int>,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1148,6 +1237,31 @@ private fun InfoPanel(
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.pageUrl)))
         }) {
             Text("Open original")
+        }
+
+        // Discovery pool status (verification aid): the infinite scroller is
+        // fed by random background fetching from all 5 platforms.
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text("Discovery pool", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = poolLine(unplayedCount, poolStats),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "Background worker keeps 30-100 unplayed candidates; " +
+                        "TikTok is rate-protected (max 6 per 3h).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         // Placeholder for the Phase 3 algorithm transparency panel.

@@ -2,8 +2,6 @@ package com.example.feeder.storage
 
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -91,12 +89,10 @@ class FeedStorage private constructor(
     // Candidates
     // ------------------------------------------------------------------
 
-    /** Save candidates to disk (replaces existing pool). */
+    /** Save candidates to disk (replaces existing pool). Written synchronously so concurrent append/load cycles cannot lose updates. */
     suspend fun saveCandidates(candidates: List<FeedItem>) {
         val jsonStr = json.encodeToString(StoredCandidates(candidates))
-        scope.launch {
-            candidatesFile.writeText(jsonStr)
-        }
+        candidatesFile.writeText(jsonStr)
     }
 
     /** Load candidates from disk. */
@@ -115,19 +111,35 @@ class FeedStorage private constructor(
         val existing = loadCandidates()
         val existingUrls = existing.map { it.pageUrl }.toSet()
         val newOnes = candidates.filter { it.pageUrl !in existingUrls }
-        val merged = existing + newOnes
+        var merged = existing + newOnes
+        // Keep the file bounded: once past MAX_ROWS, drop the oldest PLAYED
+        // rows first (played rows are history, not feed content).
+        if (merged.size > MAX_ROWS) {
+            val played = merged.filter { it.played }.sortedBy { it.id }
+            val toDrop = merged.size - MAX_ROWS
+            val dropIds = played.take(toDrop).map { it.id }.toSet()
+            merged = merged.filter { it.id !in dropIds }
+        }
         saveCandidates(merged)
     }
 
-    /** Mark a candidate as played (remove from unplayed pool). */
+    /**
+     * Mark a candidate as played. The row is KEPT (played = true) so an
+     * in-progress UI session list never shifts indices mid-scroll; only the
+     * unplayed count changes.
+     */
     suspend fun markPlayed(candidateId: Long) {
         val candidates = loadCandidates()
-        val updated = candidates.filter { it.id != candidateId }
+        val updated = candidates.map { if (it.id == candidateId) it.copy(played = true) else it }
         saveCandidates(updated)
     }
 
+    /** All candidate rows, played or not. */
+    suspend fun loadUnplayedCandidates(): List<FeedItem> =
+        loadCandidates().filter { !it.played }
+
     /** Count of unplayed candidates. */
-    suspend fun countUnplayed(): Int = loadCandidates().size
+    suspend fun countUnplayed(): Int = loadCandidates().count { !it.played }
 
     // ------------------------------------------------------------------
     // User Interests
@@ -135,10 +147,7 @@ class FeedStorage private constructor(
 
     /** Save user interests to disk. */
     suspend fun saveInterests(interests: List<StoredInterest>) {
-        val jsonStr = json.encodeToString(interests)
-        scope.launch {
-            interestsFile.writeText(jsonStr)
-        }
+        interestsFile.writeText(json.encodeToString(interests))
     }
 
     /** Load user interests from disk. */
@@ -173,10 +182,7 @@ class FeedStorage private constructor(
     }
 
     private suspend fun saveWatchHistory(records: List<StoredWatchHistory>) {
-        val jsonStr = json.encodeToString(StoredWatchHistoryList(records))
-        scope.launch {
-            watchHistoryFile.writeText(jsonStr)
-        }
+        watchHistoryFile.writeText(json.encodeToString(StoredWatchHistoryList(records)))
     }
 
     // ------------------------------------------------------------------
@@ -206,10 +212,7 @@ class FeedStorage private constructor(
     }
 
     private suspend fun saveEatEvents(events: List<StoredEatEvent>) {
-        val jsonStr = json.encodeToString(StoredEatEventList(events))
-        scope.launch {
-            eatEventsFile.writeText(jsonStr)
-        }
+        eatEventsFile.writeText(json.encodeToString(StoredEatEventList(events)))
     }
 
     // ------------------------------------------------------------------
@@ -218,10 +221,7 @@ class FeedStorage private constructor(
 
     /** Save the user profile (menu + stats) to disk. */
     suspend fun saveUserProfile(profile: StoredUserProfile) {
-        val jsonStr = json.encodeToString(profile)
-        scope.launch {
-            userMenuFile.writeText(jsonStr)
-        }
+        userMenuFile.writeText(json.encodeToString(profile))
     }
 
     /** Load the user profile from disk. */
@@ -235,6 +235,9 @@ class FeedStorage private constructor(
     }
 
     companion object {
+        /** Hard cap on stored candidate rows (oldest played rows are pruned). */
+        private const val MAX_ROWS = 400
+
         @Volatile private var instance: FeedStorage? = null
 
         fun getInstance(context: Context, scope: CoroutineScope): FeedStorage {

@@ -39,27 +39,26 @@ object PoolTargets {
     const val MAX_UNPLAYED = 100
 }
 
-/** TikTok cooldown: at most 5-6 links every few hours. */
+/** TikTok cooldown: at most MAX_PER_BATCH links every ~3 hours. */
 object TikTokCooldown {
-    private val lastFetch = java.util.concurrent.atomic.AtomicLong(0L)
     /** Minimum ms between TikTok discovery batches (~3 hours). */
     const val MIN_INTERVAL_MS = 3L * 60L * 60L * 1000L
     const val MAX_PER_BATCH = 6
-
-    fun canFetch(): Boolean =
-        System.currentTimeMillis() - lastFetch.get() >= MIN_INTERVAL_MS
-
-    fun markFetched() { lastFetch.set(System.currentTimeMillis()) }
 }
 
 /**
  * Tracks when each platform was last polled, enforcing strict per-platform
- * cooldowns so no platform is hit aggressively. Stored in-memory (process
- * lifetime); on process restart all cooldowns reset, which is safe
- * (conservative).
+ * cooldowns so no platform is hit aggressively — especially TikTok, where
+ * too-frequent calls produce source/API errors.
+ *
+ * Timestamps are persisted to SharedPreferences so a process restart does
+ * NOT reset them: resetting would be the unsafe direction for TikTok (the
+ * 3h guardrail would restart on every app launch and hammer the source).
  */
-class PlatformCooldowns {
-    private val lastPolled = java.util.concurrent.ConcurrentHashMap<String, Long>()
+class PlatformCooldowns(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val memory = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** Minimum ms between polls for each platform. */
     private fun minIntervalMs(source: String): Long = when (source) {
@@ -71,14 +70,24 @@ class PlatformCooldowns {
         else -> 5L * 60L * 1000L
     }
 
-    fun canPoll(source: String): Boolean {
-        val last = lastPolled[source] ?: 0L
-        return System.currentTimeMillis() - last >= minIntervalMs(source)
+    private fun lastPolled(source: String): Long {
+        memory[source]?.let { return it }
+        return prefs.getLong(key(source), 0L).also { memory[source] = it }
     }
 
+    fun canPoll(source: String): Boolean =
+        System.currentTimeMillis() - lastPolled(source) >= minIntervalMs(source)
+
     fun markPolled(source: String) {
-        lastPolled[source] = System.currentTimeMillis()
-        if (source == "TIKTOK") TikTokCooldown.markFetched()
+        val now = System.currentTimeMillis()
+        memory[source] = now
+        prefs.edit().putLong(key(source), now).apply()
+    }
+
+    private fun key(source: String) = "last_polled_$source"
+
+    companion object {
+        private const val PREFS_NAME = "discovery_cooldowns"
     }
 }
 
@@ -113,11 +122,23 @@ class DiscoveryWorker(
         context.applicationContext,
         kotlinx.coroutines.CoroutineScope(Dispatchers.IO),
     )
-    private val cooldowns = PlatformCooldowns()
+    private val cooldowns = PlatformCooldowns(context)
 
     override suspend fun doWork(): Result {
-        return withContext(Dispatchers.IO) {
-            discover()
+        // Hard guard against concurrent discovery runs (e.g. app-start
+        // one-off racing a UI-triggered one-off): without this, two workers
+        // could both pass the TikTok cooldown check before either marks it.
+        if (!RUNNING.compareAndSet(false, true)) {
+            return Result.success(
+                Data.Builder().putInt("candidates_added", 0).putString("skipped", "already running").build(),
+            )
+        }
+        return try {
+            withContext(Dispatchers.IO) {
+                discover()
+            }
+        } finally {
+            RUNNING.set(false)
         }
     }
 
@@ -179,69 +200,77 @@ class DiscoveryWorker(
      */
     private suspend fun fetchPlatform(source: String, limit: Int): Int {
         if (limit <= 0) return 0
-        if (!cooldowns.canPoll(source)) return 0
+        if (!cooldowns.canPoll(source)) {
+            android.util.Log.i(WORKER_TAG, "$source skipped (cooldown active)")
+            return 0
+        }
 
         val candidates = when (source) {
-            "YOUTUBE" -> fetchYouTube(limit)
-            "REDDIT" -> fetchReddit(limit)
-            "X" -> fetchX(limit)
-            "INSTAGRAM" -> fetchInstagram(limit)
-            "TIKTOK" -> fetchTikTok(limit)
+            "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit)
+            "REDDIT" -> PlatformFetchers.fetchReddit(limit)
+            "X" -> PlatformFetchers.fetchX(limit)
+            "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit)
+            "TIKTOK" -> PlatformFetchers.fetchTikTok(limit)
             else -> emptyList()
         }
 
         cooldowns.markPolled(source)
-        if (candidates.isNotEmpty()) {
-            storage.saveCandidates(candidates) // replaces entire pool
-        }
-        return candidates.size
-    }
+        if (candidates.isEmpty()) return 0
 
-    // ------------------------------------------------------------------
-    // Platform fetchers — Phase 2 stubs.
-    //
-    // Each returns a list of FeedItem rows with clean page URLs and metadata.
-    // The actual network fetching per platform (YouTube RSS, Reddit .json,
-    // Nitter RSS, yt-dlp flat-playlist, TikTok pages) is wired here.
-    // Stream URL resolution is deferred to just-in-time playback.
-    // ------------------------------------------------------------------
-
-    private suspend fun fetchYouTube(limit: Int): List<FeedItem> {
-        // TODO(Phase 2): Pull public channel RSS feeds and Piped/Invidious JSON
-        // search endpoints. Return short videos and 20+ minute documentaries.
-        return emptyList()
-    }
-
-    private suspend fun fetchReddit(limit: Int): List<FeedItem> {
-        // TODO(Phase 2): Fetch public .json subreddit/search endpoints for
-        // video posts, titles, and scores.
-        return emptyList()
-    }
-
-    private suspend fun fetchX(limit: Int): List<FeedItem> {
-        // TODO(Phase 2): Pull topic/creator feeds via Nitter RSS instances.
-        return emptyList()
-    }
-
-    private suspend fun fetchInstagram(limit: Int): List<FeedItem> {
-        // TODO(Phase 2): Fetch public creator Reels via yt-dlp flat-playlist.
-        return emptyList()
-    }
-
-    private suspend fun fetchTikTok(limit: Int): List<FeedItem> {
-        // TODO(Phase 2): Fetch small batches from public creator pages via
-        // unauthenticated yt-dlp, respecting strict cooldowns.
-        return emptyList()
+        // Assign stable storage ids (fetchers leave id = 0) and APPEND to the
+        // existing pool — never replace it, otherwise previously discovered
+        // candidates would be wiped on every cycle.
+        val existing = storage.loadCandidates()
+        var nextId = (existing.maxOfOrNull { it.id } ?: 0L) + 1
+        val withIds = candidates.map { it.copy(id = nextId++) }
+        storage.appendCandidates(withIds)
+        android.util.Log.i(WORKER_TAG, "$source inserted ${withIds.size} candidates")
+        return withIds.size
     }
 
     companion object {
         const val WORKER_TAG = "DiscoveryWorker"
+        private val RUNNING = java.util.concurrent.atomic.AtomicBoolean(false)
+        private const val ONE_OFF_NAME = "discovery_one_off"
+        private const val PERIODIC_NAME = "discovery_periodic"
+        private val NETWORK_CONSTRAINTS = androidx.work.Constraints.Builder()
+            .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
+            .build()
 
-        /** Enqueue a one-off discovery work request. */
+        /**
+         * Enqueue a one-off discovery run. Deduplicated by name so the UI can
+         * call this freely (e.g. when the user nears the end of the feed)
+         * without stacking duplicate workers.
+         */
         fun enqueue(context: Context) {
             androidx.work.WorkManager.getInstance(context)
-                .enqueue(
+                .enqueueUniqueWork(
+                    ONE_OFF_NAME,
+                    androidx.work.ExistingWorkPolicy.KEEP,
                     androidx.work.OneTimeWorkRequestBuilder<DiscoveryWorker>()
+                        .setConstraints(NETWORK_CONSTRAINTS)
+                        .addTag(WORKER_TAG)
+                        .build(),
+                )
+        }
+
+        /**
+         * Enqueue the periodic background discovery (every 30 min, network +
+         * battery-aware) that keeps the local pool topped up at 30-100
+         * unplayed candidates.
+         */
+        fun enqueuePeriodic(context: Context) {
+            androidx.work.WorkManager.getInstance(context)
+                .enqueueUniquePeriodicWork(
+                    PERIODIC_NAME,
+                    androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                    androidx.work.PeriodicWorkRequestBuilder<DiscoveryWorker>(
+                        30,
+                        java.util.concurrent.TimeUnit.MINUTES,
+                    )
+                        .setConstraints(NETWORK_CONSTRAINTS)
+                        .addTag(WORKER_TAG)
                         .build(),
                 )
         }
