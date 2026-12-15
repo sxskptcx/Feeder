@@ -7,6 +7,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import com.example.feeder.feed.VideoFeedScreen
+import com.example.feeder.storage.FeedStorage
 import com.example.feeder.ui.theme.FeederTheme
 
 class MainActivity : ComponentActivity() {
@@ -20,5 +21,14 @@ class MainActivity : ComponentActivity() {
                 VideoFeedScreen(windowSizeClass = windowSizeClass)
             }
         }
+    }
+
+    /**
+     * Phase 2.7.1: flush buffered candidate flags and queued durable mirrors
+     * when the app leaves the foreground, so nothing waits for the next start.
+     */
+    override fun onStop() {
+        super.onStop()
+        FeedStorage.flushOnStopIfInitialized()
     }
 }

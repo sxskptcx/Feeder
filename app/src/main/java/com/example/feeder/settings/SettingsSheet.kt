@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.storage.FeedStorage
+import com.example.feeder.storage.StoragePreview
 import com.example.feeder.storage.StorageStats
 import com.example.feeder.storage.StorageVault
 import kotlinx.coroutines.Dispatchers
@@ -192,6 +193,21 @@ fun SettingsSheet(
         }
     }
 
+    /** Restores payloads read from an imported .zip backup (Phase 2.7.1). */
+    suspend fun restoreImported(payloads: Map<String, String>) {
+        busy = "Restoring…"
+        try {
+            val result = withContext(Dispatchers.IO) { storage.restorePayloads(payloads) }
+            withContext(Dispatchers.IO) { vault.syncAll() }
+            notify("Restored ${result.restored.size} file(s). Reopening…")
+            delayForSnackbar()
+            recreateActivity()
+        } finally {
+            busy = null
+            refresh()
+        }
+    }
+
     suspend fun exportZip(uri: Uri) {
         busy = "Exporting…"
         try {
@@ -220,9 +236,18 @@ fun SettingsSheet(
                         "That folder was written by a newer Feeder version.",
                     )
                     preview.hasFeederData && pickMode == FolderMode.RESTORE ->
-                        restoreRequest = RestoreRequest(uri, preview, pickMode)
-                    preview.hasFeederData -> restoreRequest =
-                        RestoreRequest(uri, preview, FolderMode.INSPECT)
+                        restoreRequest = RestoreRequest(
+                            uri = uri,
+                            payloads = null,
+                            preview = preview,
+                            mode = pickMode,
+                        )
+                    preview.hasFeederData -> restoreRequest = RestoreRequest(
+                        uri = uri,
+                        payloads = null,
+                        preview = preview,
+                        mode = FolderMode.INSPECT,
+                    )
                     pickMode == FolderMode.SET -> adoptFolder(uri)
                     pickMode == FolderMode.COPY -> copyToFolder(uri)
                     pickMode == FolderMode.RESTORE -> notify("No Feeder data in that folder")
@@ -238,6 +263,31 @@ fun SettingsSheet(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch { exportZip(uri) }
+    }
+
+    val importPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = "Reading backup…"
+            try {
+                val imported = withContext(Dispatchers.IO) { vault.importZip(uri) }
+                if (!imported.hasData) {
+                    notify(imported.error ?: "No Feeder data in that archive")
+                    return@launch
+                }
+                val preview = StoragePreview.summarize("Imported backup", imported.payloads)
+                restoreRequest = RestoreRequest(
+                    uri = null,
+                    payloads = imported.payloads,
+                    preview = preview,
+                    mode = FolderMode.IMPORT,
+                )
+            } finally {
+                busy = null
+            }
+        }
     }
 
     fun pickFolder(mode: FolderMode) {
@@ -302,6 +352,15 @@ fun SettingsSheet(
                                 .format(Date())
                             exportPicker.launch("feeder-backup-$stamp.zip")
                         },
+                        onImport = {
+                            importPicker.launch(
+                                arrayOf(
+                                    "application/zip",
+                                    "application/x-zip-compressed",
+                                    "application/octet-stream",
+                                ),
+                            )
+                        },
                     )
                 }
                 item {
@@ -362,6 +421,9 @@ fun SettingsSheet(
                                 withContext(Dispatchers.IO) { storage.resetAll() }
                                 val uri = vault.currentUri()
                                 if (uri != null) {
+                                    // Drop debounced mirrors first: a late flush
+                                    // would write the deleted data back.
+                                    withContext(Dispatchers.IO) { vault.discardPending() }
                                     withContext(Dispatchers.IO) { vault.deleteFeederFiles(uri) }
                                 }
                                 notify("All data reset")
@@ -392,12 +454,17 @@ fun SettingsSheet(
             onDismiss = { restoreRequest = null },
             onRestore = {
                 restoreRequest = null
-                scope.launch { restoreFromFolder(request.uri) }
+                val payloads = request.payloads
+                if (payloads != null) {
+                    scope.launch { restoreImported(payloads) }
+                } else {
+                    request.uri?.let { uri -> scope.launch { restoreFromFolder(uri) } }
+                }
             },
             onMoveHereAnyway = if (request.mode == FolderMode.INSPECT) {
                 {
                     restoreRequest = null
-                    scope.launch { adoptFolder(request.uri) }
+                    request.uri?.let { uri -> scope.launch { adoptFolder(uri) } }
                 }
             } else {
                 null
@@ -424,10 +491,11 @@ fun SettingsSheet(
     }
 }
 
-private enum class FolderMode { SET, COPY, RESTORE, INSPECT }
+private enum class FolderMode { SET, COPY, RESTORE, INSPECT, IMPORT }
 
 private data class RestoreRequest(
-    val uri: Uri,
+    val uri: Uri?,
+    val payloads: Map<String, String>?,
     val preview: StorageVault.FolderPreview,
     val mode: FolderMode,
 )
@@ -478,6 +546,7 @@ private fun StorageActions(
     onCopyFolder: () -> Unit,
     onRestore: () -> Unit,
     onExport: () -> Unit,
+    onImport: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
@@ -500,6 +569,11 @@ private fun StorageActions(
             enabled = busy == null,
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Export backup (.zip)") }
+        OutlinedButton(
+            onClick = onImport,
+            enabled = busy == null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Import backup (.zip)") }
     }
 }
 
@@ -560,12 +634,18 @@ private fun RestoreDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Feeder data found") },
+        title = {
+            Text(if (request.mode == FolderMode.IMPORT) "Feeder backup found" else "Feeder data found")
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    "This folder contains another Feeder copy" +
-                        (savedAt?.let { " saved $it" } ?: "") + ":",
+                    if (request.mode == FolderMode.IMPORT) {
+                        "This backup contains:"
+                    } else {
+                        "This folder contains another Feeder copy" +
+                            (savedAt?.let { " saved $it" } ?: "") + ":"
+                    },
                 )
                 Spacer(Modifier.height(4.dp))
                 Text("• ${preview.eatCount} eats")

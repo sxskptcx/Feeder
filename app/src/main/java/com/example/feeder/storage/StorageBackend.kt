@@ -201,10 +201,18 @@ class SafStorageBackend(
     }
 
     override suspend fun write(name: String, text: String) = withContext(Dispatchers.IO) {
+        writeBytes(name, text.toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * Writes raw bytes to a Feeder-owned document. Used for rotating ZIP
+     * snapshots, which are binary and never part of the document store.
+     */
+    suspend fun writeBytes(name: String, bytes: ByteArray) = withContext(Dispatchers.IO) {
         val uri = ensureChild(name)
         try {
             resolver.openOutputStream(uri, "wt")?.use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
                 out.flush()
             } ?: throw IOException("openOutputStream returned null")
         } catch (error: Exception) {

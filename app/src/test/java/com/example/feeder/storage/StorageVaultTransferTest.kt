@@ -80,4 +80,39 @@ class StorageVaultTransferTest {
             StoragePreview.parseCandidateFlags("""{"items":[]}"""),
         )
     }
+
+    @Test
+    fun `summarize counts eats across hot log and archives`() {
+        val preview = StoragePreview.summarize(
+            label = "test",
+            payloads = mapOf(
+                StorageFiles.EAT_EVENTS to """{"items":[1,2]}""",
+                "eat_archive-2025-11.json" to """{"items":[1,2,3]}""",
+                "eat_archive-2025-10.json" to """{"items":[1]}""",
+                StorageFiles.USER_MENU to """{"menuItems":[{"topic":"a"},{"topic":"b"}]}""",
+                StorageFiles.SAVED_LINKS to """{"items":[1]}""",
+                StorageFiles.CANDIDATES to """{"items":[
+                    {"id":1,"played":true,"rejected":false},
+                    {"id":2,"played":false,"rejected":true},
+                    {"id":3}
+                ]}""",
+            ),
+        )
+        assertEquals(6, preview.eatCount)
+        assertEquals(2, preview.menuItems)
+        assertEquals(1, preview.savedLinks)
+        assertEquals(3, preview.candidates)
+        assertEquals(1, preview.played)
+        assertEquals(1, preview.rejected)
+        assertTrue(preview.canRestore)
+    }
+
+    @Test
+    fun `summarize handles empty payloads and newer schemas`() {
+        val empty = StoragePreview.summarize("empty", emptyMap())
+        assertEquals(0, empty.eatCount)
+        assertTrue(!empty.canRestore)
+        val newer = StoragePreview.summarize("newer", mapOf(StorageFiles.USER_MENU to "{}"), newerSchema = true)
+        assertTrue(!newer.canRestore)
+    }
 }

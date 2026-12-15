@@ -204,5 +204,21 @@ object StorageFiles {
         INTERESTS,
     )
 
-    fun isDataFile(name: String): Boolean = name in all
+    /**
+     * True for every document Feeder owns: the static list plus monthly eat
+     * archive shards (dynamic names recognised by [EatArchivePolicy]).
+     */
+    fun isDataFile(name: String): Boolean = name in all || EatArchivePolicy.isArchiveName(name)
+
+    /**
+     * Known documents present in a folder listing, static ones first and
+     * archive shards oldest-first. Used by preview/restore/delete so dynamic
+     * shards are never skipped.
+     */
+    fun dataFilesIn(names: List<String>): List<String> {
+        val present = names.toSet()
+        val known = all.filter { it in present }
+        val archives = names.filter { EatArchivePolicy.isArchiveName(it) }.distinct().sorted()
+        return known + archives
+    }
 }

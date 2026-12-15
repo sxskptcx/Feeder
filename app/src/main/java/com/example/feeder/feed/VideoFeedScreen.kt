@@ -571,6 +571,36 @@ fun VideoFeedScreen(
         }
     }
 
+    // Phase 2.7.1: bound session memory. Pages far behind the settled one are
+    // compacted (heavy strings dropped, stream released) while list indices and
+    // pager keys stay stable, so scrolling never jumps.
+    var prunedThrough by remember { mutableIntStateOf(0) }
+    LaunchedEffect(settledPage) {
+        val plan = FeedMemoryPolicy.plan(feedItems, settledPage, prunedThrough)
+        if (plan.prunedUrls.isEmpty() && plan.prunedThrough == prunedThrough) return@LaunchedEffect
+        plan.prunedUrls.forEach { resolvedStreams.remove(it) }
+        if (plan.items !== feedItems) feedItems = plan.items
+        prunedThrough = plan.prunedThrough
+    }
+
+    // Scrolling back into a compacted page resolves it again on demand.
+    LaunchedEffect(settledPage, settledItem?.id) {
+        val item = settledItem ?: return@LaunchedEffect
+        if (!FeedMemoryPolicy.isCompacted(item)) return@LaunchedEffect
+        if (resolvedStreams.containsKey(item.pageUrl)) return@LaunchedEffect
+        val stream = withContext(Dispatchers.IO) {
+            try {
+                repository.resolveStreamFor(item)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(FEED_TAG, "Could not re-resolve pruned page ${item.pageUrl}", error)
+                null
+            }
+        }
+        if (stream != null) resolvedStreams[item.pageUrl] = stream
+    }
+
     // WindowWidthSizeClass.Medium starts at 600dp: wide windows use the
     // 60/40 split; compact windows keep the full-screen player and overlay.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact

@@ -780,9 +780,10 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (122 JVM tests across 16 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
-     feed ordering/validation/metadata/downloader, storage candidate-pool/saved-link policy,
-     storage integrity/document-store/vault-transfer (Phase 2.7), preference engine, hidden gems,
+    (164 JVM tests across 22 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+     feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link policy,
+     storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
+     (Phase 2.7 + 2.7.1), repository storage boundary, preference engine, hidden gems,
      keyword generator, menu policy, example).
   - Emulator install/start:
       adb install -r app/build/outputs/apk/debug/app-debug.apk
@@ -800,10 +801,11 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (122 tests across 16 classes).
-  - Storage/Settings check (Phase 2.7): long-press a video (or tap ⋮) -> Settings:
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (164 tests across 22 classes).
+  - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
-      Restore from folder / Export backup (.zip) / Reset all data + stats card.
+      Restore from folder / Export backup (.zip) / Import backup (.zip) /
+      Reset all data + stats card.
       Inspect the working copy (enveloped documents + .bak slots):
         adb shell run-as com.example.feeder ls -l files/feeder_storage/
         adb shell run-as com.example.feeder cat files/feeder_storage/user_menu.json
@@ -1078,7 +1080,8 @@ Contract for the future local LLM (also in section 11.5/11.6):
 
 12.10 Verification
 
-Unit tests: 122/122 pass (./gradlew :app:testDebugUnitTest), 20 of them new:
+Unit tests: 164/164 pass (./gradlew :app:testDebugUnitTest): 122 at the 2.7
+completion (the 20 new ones listed below) plus 42 added by 2.7.1 (section 12.14):
 * StorageIntegrityTest (8): round-trip, payload tamper detection, truncation,
   legacy acceptance, newer-schema refusal, blank/missing, invalid JSON,
   stable checksum.
@@ -1117,26 +1120,29 @@ Live emulator evidence (sdk_gphone64_x86_64, API 37, 1080x2400):
 
 12.11 Limitations of this phase, and how to overcome them
 
-1. Mirror window: the durable copy lags by the debounce (~1.2 s); uninstalling
-   within that window can lose the last write. -> Flush on ON_STOP, and mirror
-   eat/menu writes synchronously (small files).
+1. [RESOLVED in 2.7.1] Mirror window: the durable copy lags by the debounce
+   (~1.2 s); uninstalling within that window could lose the last write. The
+   mirror is now flushed on ON_STOP and eat/menu writes are mirrored
+   synchronously (section 12.14).
 2. SAF grant lost on uninstall: the user must re-pick the folder. -> Inherent to
    scoped storage. All Files Access could auto-detect a fixed path but is a
    broad, Play-restricted permission; not worth it for this app.
 3. Full-file rewrites: every append re-serializes the whole candidate document
    (O(n) per write under one mutex). -> Append-only journal + periodic
    compaction, or SQLite (android.database.sqlite, no Room needed) at 5k+ rows.
-4. eat_events.json grows forever (the source of truth). At ~500k eats the
-   32 MB envelope guard becomes relevant. -> Monthly archive shards plus an
-   index; keep recent eats hot.
+   (2.7.1 batches flag writes; the document rewrite itself remains.)
+4. [PARTLY RESOLVED in 2.7.1] eat_events.json grows forever (the source of
+   truth). Monthly archive shards now keep the hot document at the current +
+   previous month and each shard bounded; total history still grows by design.
 5. Watch history is capped at 5000 and dropped rows are not aggregated. ->
    Keep lifetime counters before pruning.
 6. No encryption at rest in the durable folder. -> Optional passphrase vault
    (AES-GCM with a PBKDF2/Argon2-derived key); document the trade-off.
-7. One backup generation per document: a logically bad write propagates to the
-   vault after two generations. -> Rotating daily snapshot ZIPs in the folder.
-8. No .zip import (restore needs an unpacked folder). -> Add Import backup and
-   reuse the same per-file replace path.
+7. [RESOLVED in 2.7.1] One backup generation per document: daily rotating
+   snapshot ZIPs (7 kept) now preserve a week of the durable folder.
+8. [RESOLVED in 2.7.1] No .zip import: Settings -> Import backup (.zip) reads
+   the export format (or an enveloped folder copy) and reuses the per-file
+   replace path.
 9. Restore is per-file, not transactional. An interrupted restore can mix
    files (a pre_restore snapshot exists, but there is no commit marker). ->
    Write into a staging area, then commit a manifest atomically.
@@ -1144,9 +1150,8 @@ Live emulator evidence (sdk_gphone64_x86_64, API 37, 1080x2400):
     second process. -> Keep one process (no android:process) or add FileLock.
 11. Background mirror failures are only visible in Settings/logcat. -> Surface
     a "durable copy out of date" indicator in the feed overlay.
-12. Disk-full write failures are now caught on the feed's eat/played/quarantine
-    paths, but other callers (menu save, discovery) still rely on their own
-    try/catch. -> One storage error boundary in the repository.
+12. [RESOLVED in 2.7.1] Disk-full write failures are caught by the single
+    StorageBoundary in the repository (feed, menu, discovery callers).
 13. Schema migrations have a version field but no migration registry yet. ->
     Add migrate(name, fromSchema, payload) when schema 2 lands.
 14. The export contains metadata only (no media) - by design.
@@ -1160,7 +1165,7 @@ Live emulator evidence (sdk_gphone64_x86_64, API 37, 1080x2400):
 Storage/data:
 * Cache the parsed candidate pool in memory (invalidated by writes) instead of
   re-reading + re-parsing the JSON every pipeline loop (250 ms cadence).
-* Batch markPlayed/reject writes; today each settled page rewrites the file.
+* [DONE in 2.7.1] Batch markPlayed/reject writes (PendingCandidateFlags).
 * Normalize candidate URLs before dedupe (same video has many URL shapes).
 * feed_interests.json is a legacy placeholder - remove or implement.
 * Envelope payload double-encodes JSON (string inside JSON); JsonElement would
@@ -1179,8 +1184,9 @@ Discovery:
 * No HTTP caching/ETag for discovery responses.
 
 Feed/playback:
-* feedItems, resolvedStreams, attemptedUrls and rejectedUrls grow for the whole
-  session. Prune pages behind the current one (stable keys) to bound memory.
+* [DONE in 2.7.1] feedItems, resolvedStreams, attemptedUrls and rejectedUrls
+  grew for the whole session. Pages behind the current one are now compacted
+  with stable indices (FeedMemoryPolicy); the list itself stays append-only.
 * Curation re-sorts the entire unplayed pool every iteration; keep a scored
   index or a small priority queue.
 * Single ExoPlayer: no resume position, quality selector, subtitles, speed,
@@ -1234,7 +1240,7 @@ AI readiness:
 
 | Step | What |
 |------|------|
-| 2.7.1 | Hardening follow-ups: mirror flush on ON_STOP + synchronous critical writes; Import backup (.zip); rotating vault snapshots; storage error boundary in the repository; archive eat events by month; prune feed memory behind the pager; batch candidate writes |
+| 2.7.1 | Hardening follow-ups: mirror flush on ON_STOP + synchronous critical writes; Import backup (.zip); rotating vault snapshots; storage error boundary in the repository; archive eat events by month; prune feed memory behind the pager; batch candidate writes - **COMPLETE (section 12.14)** |
 | 2.8 | Scale the store: SQLite via android.database.sqlite (no Room) or journal + compaction behind the same document API; FTS over topics/eats; embedding table; cache parsed pool in memory |
 | 2.9 | AI groundwork: model file storage with checksums, prompt/output schema, deterministic menu diff + undo, fake-model eval harness |
 | 3 | Local LLM integration (Qwen3 0.6B via llama-android per section 11): daily menu update, niche topic extraction, discovery query generation - reading the documents in 12.4, writing only user_menu.json |
@@ -1242,4 +1248,127 @@ AI readiness:
 
 The ordering is deliberate: storage is now durable and auditable, so the LLM
 can be added without ever risking the user's data.
+
+================================================================================
+12.14 PHASE 2.7.1 IMPLEMENTATION STATE (HARDENING FOLLOW-UPS) - COMPLETE
+
+Implemented Dec 2026. All seven 2.7.1 items are done, each with pure-JVM tests
+and an on-device smoke check.
+
+12.14.1 What was done
+
+1. Mirror flush on ON_STOP + synchronous critical writes
+   * MainActivity.onStop -> FeedStorage.flushOnStopIfInitialized(): buffered
+     candidate flags and queued vault mirrors are flushed on app-owned scopes
+     that survive the Activity.
+   * eat_events.json, user_menu.json and eat archive shards are mirrored
+     SYNCHRONOUSLY (StorageVault.mirrorNow) because they cannot be rebuilt;
+     other documents keep the debounced mirror.
+   * StorageVault.flushNow()/discardPending(): reset drops queued mirrors
+     before the folder copy is deleted, so deleted data cannot be mirrored
+     back. A full sync drops older queued mirrors before writing the working
+     store (the working copy is authoritative).
+   * The daily snapshot rotation also runs on the ON_STOP flush.
+
+2. Import backup (.zip)
+   * BackupArchive.read (pure JVM): accepts both the export format (plain
+     payloads + manifest) and an enveloped copy of the durable folder.
+   * Only canonical Feeder names are imported (monthly eat archives included);
+     directories, the manifest and foreign files are skipped; path traversal
+     (zip-slip) is rejected; per-entry (32 MB) and total (64 MB) caps stop zip
+     bombs; corrupt entries are skipped, duplicates keep the last entry, and a
+     truncated archive returns what was read plus an error.
+   * Settings -> Import backup (.zip) opens the system picker, shows the same
+     preview dialog as a folder restore (eats/menu/links/videos, archives
+     included in the eat count) and restores through the existing per-file
+     replace path (pre-restore snapshot kept).
+
+3. Rotating vault snapshots
+   * VaultSnapshotPolicy: feeder-snapshot-yyyyMMdd-HHmm.zip (UTC), at most one
+     per 24 h, newest 7 kept. Only Feeder's strict name pattern is ever pruned;
+     foreign files in the user folder are never touched.
+   * The snapshot captures the DURABLE FOLDER's current documents, never the
+     working store: after a reinstall the working copy is empty while the
+     folder is the only remaining data, so an app-start snapshot can never
+     overwrite real data with emptiness.
+   * Written before a full sync and on the ON_STOP flush; also removed by
+     "Reset all data".
+
+4. Storage error boundary in the repository
+   * StorageBoundary.run: every FeedRepository storage call catches exceptions,
+     reports them once through Log.w("FeederRepository") and returns a safe
+     fallback (empty list/false/no-op). CancellationException still propagates.
+   * recordEat only updates the learned menu when the eat append succeeded, so
+     a topic can never exist without its source-of-truth event.
+
+5. Monthly eat archives
+   * EatArchivePolicy: the hot eat_events.json keeps the current + previous
+     month; older eats move to eat_archive-YYYY-MM.json (UTC months). Events
+     with an unusable timestamp stay hot - a signal is never dropped.
+   * Shard first, hot log second: a crash in between can only duplicate, and
+     reads merge by identity (videoId|pageUrl|timestamp), so nothing is lost.
+   * Archive shards are first-class Feeder documents: mirrored, exported,
+     imported, restored, counted in Settings and in the restore preview.
+   * The merged eat log and eaten URL set are cached in memory (invalidated by
+     every eat/restore/reset), so isEaten() no longer re-parses the history per
+     page.
+
+6. Feed memory pruning
+   * FeedMemoryPolicy: pages more than 24 behind the settled page are
+     compacted - description, thumbnail and resolved stream are dropped while
+     id/pageUrl/title/indices stay stable, so the pager never jumps.
+   * Incremental (each page is processed once), identity fast path, and
+     scrolling back into a compacted page re-resolves it on demand.
+
+7. Batched candidate writes
+   * PendingCandidateFlags coalesces played/rejected marks into one candidate
+     document rewrite (400 ms debounce, immediate above 64 flags, flushed on
+     read-sensitive operations and ON_STOP).
+   * Reads apply the pending flags in memory (read-your-writes), so a
+     just-rejected row is never offered again even before the write lands.
+   * Reset clears the buffer (ids restart from 1, stale flags would quarantine
+     fresh rows); restore flushes it first so the pre-restore snapshot is exact.
+
+12.14.2 Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  164/164 JVM tests across 22 classes (42 added):
+  EatArchivePolicyTest (8: month keys, cutoff, split, hostile timestamps,
+  idempotent merge, crash-between-shard-and-hot recovery on real files),
+  BackupArchiveTest (8: export round-trip, envelopes, archives, manifest/
+  traversal/unknown skips, corrupt entries, duplicates via a hand-made ZIP,
+  entry/total caps, garbage/empty archives),
+  PendingCandidateFlagsTest (7: identity fast path, in-memory flags, both flags,
+  snapshot-clears-only-flushed, duplicates),
+  VaultSnapshotPolicyTest (6: naming/parsing, strict recognition, daily cadence,
+  future timestamps, pruning, boundaries),
+  FeedMemoryPolicyTest (6: window arithmetic, incremental prune, no-op,
+  already-pruned rows, stream release, idempotent tombstones),
+  StorageBoundaryTest (4: value, fallback + reporting, nullable fallback,
+  cancellation propagation),
+  plus extended StorageDocumentStoreTest (archive shards are data files,
+  dataFilesIn filtering) and StorageVaultTransferTest (archive-aware preview).
+* Emulator (sdk_gphone64_x86_64, API 37), fresh install:
+  - feed resolved and played (playbackState=3, isPlaying=true), pool and played
+    flags persisted as envelopes with .bak slots;
+  - a seeded 2025-01 eat plus a fresh double-tap eat: the old event moved to
+    eat_archive-2025-01.json (generation 1), the hot log kept the recent + new
+    eat, and the learned menu topic persisted;
+  - ON_STOP (Home) and a force-stop/relaunch produced no FATAL logs; the pool,
+    menu and merged eat history reloaded, and a further eat on the new build
+    incremented the hot log generation.
+
+12.14.3 Remaining limitations after 2.7.1
+
+* Restore is still per-file, not transactional (12.11 item 9).
+* No encryption at rest in the durable folder (12.11 item 6).
+* Buffered candidate flags can still be lost on a hard process kill inside the
+  400 ms window; they are flushed on ON_STOP and the candidate is simply
+  re-resolved/re-rejected after a restart.
+* Snapshot rotation is triggered by ON_STOP / full sync, not a background
+  schedule; a process killed every day before ON_STOP may skip a day.
+* The candidate document is still a full-file rewrite; 2.8 (SQLite or journal +
+  compaction) is the next scalability step.
+* Import restores matching files and keeps local files absent from the backup
+  (same semantics as folder restore).
 

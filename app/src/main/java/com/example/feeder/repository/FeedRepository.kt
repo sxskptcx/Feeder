@@ -1,16 +1,14 @@
 package com.example.feeder.repository
 
+import android.util.Log
 import com.example.feeder.feed.ResolvedStream
-import com.example.feeder.feed.Source
 import com.example.feeder.feed.StreamResolver
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.preference.PreferenceEngineFactory
-import com.example.feeder.preference.SimplePreferenceEngine
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredInterest
-import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.storage.StoredUserProfile
 import com.example.feeder.storage.StoredWatchHistory
@@ -19,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
+
+private const val REPO_TAG = "FeederRepository"
 
 /**
  * Single source of truth for the feed: bridges the local storage layer with the
@@ -33,17 +33,21 @@ import kotlin.random.Random
  *     flagged played=true when first settled and excluded from future pools.
  *     Rows stay on disk so live pager indices remain stable.
  *
- * Storage is backed by DataStore (user interests) + JSON files (candidates,
- * watch history) instead of Room, since Room's annotation processor is
- * incompatible with AGP 9.5 + built-in Kotlin in this environment.
+ * Phase 2.7.1: every storage call goes through [StorageBoundary], so a full
+ * disk, revoked folder grant or corrupt document can never crash the feed -
+ * it is logged and the caller gets a safe fallback.
  */
 class FeedRepository(
     private val storage: FeedStorage,
     private val scope: CoroutineScope,
 ) {
 
-    /** Preference engine — learns exclusively from explicit eat signals. */
+    /** Preference engine - learns exclusively from explicit eat signals. */
     private var _preferenceEngine: PreferenceEngine? = null
+
+    private fun logStorageError(error: Exception) {
+        Log.w(REPO_TAG, "Storage operation failed", error)
+    }
 
     /**
      * Expose the engine so the feed UI (curation, menu, transparency panel) can query it.
@@ -51,24 +55,29 @@ class FeedRepository(
      */
     suspend fun getPreferenceEngine(): PreferenceEngine {
         return _preferenceEngine ?: run {
-            val profile = storage.loadUserProfile()
-            val events = storage.loadEatEvents()
+            val profile = StorageBoundary.run(StoredUserProfile(), ::logStorageError) {
+                storage.loadUserProfile()
+            }
+            val events = StorageBoundary.run(emptyList(), ::logStorageError) {
+                storage.loadEatEvents()
+            }
             val engine = PreferenceEngineFactory.create(profile, events)
             _preferenceEngine = engine
             engine
         }
     }
 
-    /** Load all candidate rows (played + unplayed) — used to merge new discoveries into a live session without shifting pager indices. */
+    /** Load all candidate rows (played + unplayed) - used to merge new discoveries into a live session without shifting pager indices. */
     suspend fun loadCandidates(): List<FeedItem> =
-        storage.loadCandidates()
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadCandidates() }
 
     /** Load only unplayed candidates (initial feed content on app start). */
     suspend fun loadUnplayedCandidates(): List<FeedItem> =
-        storage.loadUnplayedCandidates()
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadUnplayedCandidates() }
 
     /** Count of unplayed candidates currently in the pool. */
-    suspend fun unplayedCount(): Int = storage.countUnplayed()
+    suspend fun unplayedCount(): Int =
+        StorageBoundary.run(0, ::logStorageError) { storage.countUnplayed() }
 
     /**
      * First-run seeding: when the pool is completely empty (fresh install,
@@ -76,26 +85,27 @@ class FeedRepository(
      * something to show while the first discovery cycle runs.
      * Returns true if seeds were inserted.
      */
-    suspend fun seedTestVideosIfEmpty(): Boolean {
-        val seeds = com.example.feeder.feed.TestVideos.videos.map { tv ->
-            FeedItem(
-                id = 0L, // assigned atomically inside the storage mutex
-                pageUrl = tv.pageUrl,
-                source = tv.source.name,
-                title = tv.pageUrl,
-                creator = "Unknown",
-                durationSec = 0,
-            )
+    suspend fun seedTestVideosIfEmpty(): Boolean =
+        StorageBoundary.run(false, ::logStorageError) {
+            val seeds = com.example.feeder.feed.TestVideos.videos.map { tv ->
+                FeedItem(
+                    id = 0L, // assigned atomically inside the storage mutex
+                    pageUrl = tv.pageUrl,
+                    source = tv.source.name,
+                    title = tv.pageUrl,
+                    creator = "Unknown",
+                    durationSec = 0,
+                )
+            }
+            storage.seedIfEmpty(seeds)
         }
-        return storage.seedIfEmpty(seeds)
-    }
 
     /**
      * Insert a batch of discovered candidates (called by the discovery worker).
      * Returns the number of newly inserted items.
      */
     suspend fun insertCandidates(candidates: List<FeedItem>): Int =
-        storage.appendWithNewIds(candidates)
+        StorageBoundary.run(0, ::logStorageError) { storage.appendWithNewIds(candidates) }
 
     /**
      * Resolve + preflight-validate a candidate's stream BEFORE it enters the
@@ -108,57 +118,66 @@ class FeedRepository(
 
     /** Permanently quarantine a candidate that failed resolution or playback. */
     suspend fun rejectCandidate(candidateId: Long) {
-        storage.markRejected(candidateId)
+        StorageBoundary.run(Unit, ::logStorageError) { storage.markRejected(candidateId) }
     }
 
     /** Mark a candidate as played and record it in watch history. */
     suspend fun markPlayed(candidateId: Long, watchDurationSec: Int = 0, completed: Boolean = false) {
-        storage.markPlayed(candidateId)
+        StorageBoundary.run(Unit, ::logStorageError) {
+            storage.markPlayed(candidateId)
+        }
         scope.launch {
-            storage.appendWatchHistory(
-                StoredWatchHistory(
-                    candidateId = candidateId,
-                    watchedAt = System.currentTimeMillis(),
-                    watchDurationSec = watchDurationSec,
-                    completed = completed,
-                ),
-            )
+            StorageBoundary.run(Unit, ::logStorageError) {
+                storage.appendWatchHistory(
+                    StoredWatchHistory(
+                        candidateId = candidateId,
+                        watchedAt = System.currentTimeMillis(),
+                        watchDurationSec = watchDurationSec,
+                        completed = completed,
+                    ),
+                )
+            }
         }
     }
 
     /** Get user interests (for Phase 3 ranking). */
     suspend fun getUserInterests(): List<StoredInterest> =
-        storage.loadInterests()
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadInterests() }
 
     /** Save or update a user interest (for Phase 3 feedback buttons). */
     suspend fun saveUserInterest(interest: StoredInterest) {
-        val existing = storage.loadInterests()
-        val updated = existing.map { i ->
-            if (i.topic == interest.topic) interest else i
+        StorageBoundary.run(Unit, ::logStorageError) {
+            val existing = storage.loadInterests()
+            val updated = existing.map { i ->
+                if (i.topic == interest.topic) interest else i
+            }
+            val finalList = if (existing.none { it.topic == interest.topic }) {
+                updated + interest
+            } else {
+                updated
+            }
+            storage.saveInterests(finalList)
         }
-        val finalList = if (existing.none { it.topic == interest.topic }) {
-            updated + interest
-        } else {
-            updated
-        }
-        storage.saveInterests(finalList)
     }
 
     /** Seed default interests if none exist (first-run). */
     suspend fun seedDefaultInterests() {
-        val existing = storage.loadInterests()
-        if (existing.isNotEmpty()) return
-        val defaults = listOf(
-            StoredInterest(topic = "Technology", interestWeight = 1.0),
-            StoredInterest(topic = "Science", interestWeight = 1.0),
-            StoredInterest(topic = "Documentaries", interestWeight = 0.8),
-            StoredInterest(topic = "Short Clips", interestWeight = 0.6),
-        )
-        storage.saveInterests(defaults)
+        StorageBoundary.run(Unit, ::logStorageError) {
+            val existing = storage.loadInterests()
+            if (existing.isEmpty()) {
+                val defaults = listOf(
+                    StoredInterest(topic = "Technology", interestWeight = 1.0),
+                    StoredInterest(topic = "Science", interestWeight = 1.0),
+                    StoredInterest(topic = "Documentaries", interestWeight = 0.8),
+                    StoredInterest(topic = "Short Clips", interestWeight = 0.6),
+                )
+                storage.saveInterests(defaults)
+            }
+        }
     }
 
     // ------------------------------------------------------------------
-    // Eat Events (Phase 2.5a — Eating Interaction Foundation)
+    // Eat Events (Phase 2.5a - Eating Interaction Foundation)
     // ------------------------------------------------------------------
 
     private val FOOD_EMOJIS = listOf("🍕", "🍔", "🍩", "🍟", "🌮", "🍣", "🍦", "🍿")
@@ -168,8 +187,8 @@ class FeedRepository(
 
     /**
      * Records an "eat" (double-tap = like) for a feed item.
-     * Appends an EatEvent to eat_events.json and updates the User Menu
-     * through the preference engine (explicit eat signals only — never
+     * Appends an EatEvent to the eat log and updates the User Menu
+     * through the preference engine (explicit eat signals only - never
      * watchtime or hidden engagement metrics).
      */
     suspend fun recordEat(feedItem: FeedItem, foodEmoji: String = randomFoodEmoji()) {
@@ -182,32 +201,45 @@ class FeedRepository(
             timestamp = System.currentTimeMillis(),
             foodEmoji = foodEmoji,
         )
-        storage.appendEatEvent(event)
+        // If the source-of-truth append failed, do not update the menu: a
+        // learned topic without its eat event would be unexplainable.
+        val appended = StorageBoundary.run(false, ::logStorageError) {
+            storage.appendEatEvent(event)
+            true
+        }
+        if (!appended) return
         // Ensure the engine exists even if the first eat lands before the UI's
         // lazy load finishes, so the new topic reliably appears in the menu.
         val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
         engine.onEat(event)
         // Persist the learned menu so it survives process death/restart.
-        storage.saveUserProfile(engine.userProfile)
+        StorageBoundary.run(Unit, ::logStorageError) {
+            storage.saveUserProfile(engine.userProfile)
+        }
     }
 
-    /** Load all eat events from storage. */
-    suspend fun getEatEvents(): List<StoredEatEvent> = storage.loadEatEvents()
+    /** Load all eat events from storage (hot log + monthly archives). */
+    suspend fun getEatEvents(): List<StoredEatEvent> =
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadEatEvents() }
 
     /** Returns true if the page URL has already been eaten. */
     suspend fun isEaten(pageUrl: String): Boolean =
-        storage.eatenPageUrls().contains(pageUrl)
+        StorageBoundary.run(false, ::logStorageError) {
+            storage.eatenPageUrls().contains(pageUrl)
+        }
 
     // ------------------------------------------------------------------
-    // User Menu (Phase 2.5b — User Menu UI + 2.5c — Preference Learning)
+    // User Menu (Phase 2.5b - User Menu UI + 2.5c - Preference Learning)
     // ------------------------------------------------------------------
 
     /** Load the user profile (menu + stats). */
-    suspend fun getUserProfile(): StoredUserProfile = storage.loadUserProfile()
+    suspend fun getUserProfile(): StoredUserProfile =
+        StorageBoundary.run(StoredUserProfile(), ::logStorageError) { storage.loadUserProfile() }
 
     /** Save the user profile (menu + stats). */
-    suspend fun saveUserProfile(profile: StoredUserProfile) =
-        storage.saveUserProfile(profile)
+    suspend fun saveUserProfile(profile: StoredUserProfile) {
+        StorageBoundary.run(Unit, ::logStorageError) { storage.saveUserProfile(profile) }
+    }
 
     /**
      * Persists an explicit Menu UI edit (items, portion, frequency, global
@@ -215,12 +247,14 @@ class FeedRepository(
      * next pipeline pass. Only explicit user actions reach this method.
      */
     suspend fun updateUserMenu(profile: StoredUserProfile) {
-        withContext(Dispatchers.IO) { storage.saveUserProfile(profile) }
+        StorageBoundary.run(Unit, ::logStorageError) {
+            withContext(Dispatchers.IO) { storage.saveUserProfile(profile) }
+        }
         val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
         engine.updateProfile(profile)
     }
 
-    /** Purge played candidates (no-op — played items are removed on resolve). */
+    /** Purge played candidates (no-op - played items are removed on resolve). */
     suspend fun purgePlayed() {
         // Played items are removed from the pool when resolved.
     }
@@ -231,23 +265,27 @@ class FeedRepository(
 
     /** Persist a feed item's link on device for the future Saved section. */
     suspend fun saveLink(feedItem: FeedItem): Boolean =
-        storage.saveLink(
-            StoredSavedLink(
-                pageUrl = feedItem.pageUrl,
-                title = feedItem.title,
-                creator = feedItem.creator,
-                source = feedItem.source,
-                savedAt = System.currentTimeMillis(),
-            ),
-        )
+        StorageBoundary.run(false, ::logStorageError) {
+            storage.saveLink(
+                StoredSavedLink(
+                    pageUrl = feedItem.pageUrl,
+                    title = feedItem.title,
+                    creator = feedItem.creator,
+                    source = feedItem.source,
+                    savedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
 
     /** Remove a previously saved link. */
     suspend fun removeSavedLink(pageUrl: String): Boolean =
-        storage.removeSavedLink(pageUrl)
+        StorageBoundary.run(false, ::logStorageError) { storage.removeSavedLink(pageUrl) }
 
     /** Page URLs already saved on device. */
-    suspend fun savedPageUrls(): Set<String> = storage.savedPageUrls()
+    suspend fun savedPageUrls(): Set<String> =
+        StorageBoundary.run(emptySet(), ::logStorageError) { storage.savedPageUrls() }
 
     /** All saved links (newest first) for the future Saved section. */
-    suspend fun getSavedLinks(): List<StoredSavedLink> = storage.loadSavedLinks()
+    suspend fun getSavedLinks(): List<StoredSavedLink> =
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadSavedLinks() }
 }

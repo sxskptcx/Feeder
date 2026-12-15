@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -131,11 +132,81 @@ class StorageVault private constructor(context: Context) {
         signal.trySend(Unit)
     }
 
+    /**
+     * Mirrors [name] immediately instead of waiting for the debounce. Used for
+     * critical documents (eat log, menu) whose loss matters. Falls back to the
+     * queue when the folder is unavailable; never throws.
+     */
+    suspend fun mirrorNow(name: String, payload: String): Boolean = withContext(Dispatchers.IO) {
+        val backend = backend() ?: return@withContext false
+        flushMutex.withLock {
+            try {
+                StorageDocumentStore(backend).write(name, payload)
+                // A queued older copy of this document is now superseded; if
+                // it stayed queued the debounce would overwrite the newer one.
+                synchronized(pendingLock) { pending.remove(name) }
+                true
+            } catch (error: Exception) {
+                Log.w(VAULT_TAG, "Synchronous mirror failed for $name; queueing", error)
+                synchronized(pendingLock) { pending.putIfAbsent(name, payload) }
+                signal.trySend(Unit)
+                false
+            }
+        }
+    }
+
+    /**
+     * Flushes queued mirrors right now (app going to the background) and
+     * rotates the daily snapshot. Safe to call from an app-scoped coroutine.
+     */
+    suspend fun flushNow(): Boolean = withContext(Dispatchers.IO) {
+        flushMutex.withLock {
+            try {
+                rotateSnapshotLocked()
+            } catch (error: Exception) {
+                Log.w(VAULT_TAG, "Snapshot rotation failed", error)
+            }
+            try {
+                flushPendingLocked()
+                true
+            } catch (error: Exception) {
+                Log.w(VAULT_TAG, "Immediate flush failed", error)
+                false
+            }
+        }
+    }
+
+    /** Fire-and-forget [flushNow] on the vault's own scope. */
+    fun flushAsync() {
+        scope.launch { flushNow() }
+    }
+
+    /**
+     * Drops queued mirror writes without writing them. Used by "Reset all
+     * data": a debounced mirror landing after the folder was cleaned would
+     * resurrect deleted data. Waits for an in-flight flush first.
+     */
+    suspend fun discardPending() = withContext(Dispatchers.IO) {
+        flushMutex.withLock {
+            synchronized(pendingLock) { pending.clear() }
+        }
+    }
+
     /** Copies the current working store into the vault and clears the queue. */
     suspend fun syncAll(): SyncReport = withContext(Dispatchers.IO) {
         flushMutex.withLock {
             val backend = backend()
                 ?: return@withLock SyncReport(0, 0, "No storage folder connected")
+            // The working store is authoritative for this full sync: drop
+            // mirrors queued before it so an older payload can never land
+            // after the fresh copy. Writes enqueued during the sync stay
+            // queued and flush afterwards (they are newer).
+            synchronized(pendingLock) { pending.clear() }
+            try {
+                rotateSnapshotLocked()
+            } catch (error: Exception) {
+                Log.w(VAULT_TAG, "Snapshot rotation failed", error)
+            }
             val store = StorageDocumentStore(backend)
             val working = workingStore().readAllPayloads()
             var written = 0
@@ -148,7 +219,6 @@ class StorageVault private constructor(context: Context) {
                     return@withLock SyncReport(written, working.size - written, error.message)
                 }
             }
-            synchronized(pendingLock) { pending.clear() }
             SyncReport(written, 0, null)
         }
     }
@@ -175,6 +245,37 @@ class StorageVault private constructor(context: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * Writes at most one snapshot per day and prunes old ones (Phase 2.7.1).
+     * The snapshot captures the folder's CURRENT documents, never the working
+     * store: after a reinstall the working copy is empty while the folder is
+     * the only remaining data, and it must not be overwritten by an empty
+     * snapshot. Must be called with [flushMutex] held.
+     */
+    private suspend fun rotateSnapshotLocked(nowMs: Long = System.currentTimeMillis()): String? {
+        val backend = backend() ?: return null
+        val names = backend.list()
+        if (!VaultSnapshotPolicy.shouldSnapshot(names, nowMs)) return null
+        val store = StorageDocumentStore(backend)
+        val payloads = LinkedHashMap<String, String>()
+        for (name in StorageFiles.dataFilesIn(names)) {
+            store.read(name)?.let { payloads[name] = it.payload }
+        }
+        if (payloads.isEmpty()) return null
+        val bytes = ByteArrayOutputStream().also { out -> writeExportZip(out, payloads) }.toByteArray()
+        val snapshotName = VaultSnapshotPolicy.snapshotName(nowMs)
+        backend.writeBytes(snapshotName, bytes)
+        for (name in VaultSnapshotPolicy.prune(names + snapshotName)) {
+            try {
+                backend.delete(name)
+            } catch (error: Exception) {
+                Log.w(VAULT_TAG, "Cannot prune snapshot $name", error)
+            }
+        }
+        Log.i(VAULT_TAG, "Rotated vault snapshot $snapshotName (${payloads.size} files)")
+        return snapshotName
     }
 
     // ------------------------------------------------------------------
@@ -207,7 +308,7 @@ class StorageVault private constructor(context: Context) {
         var corrupt = mutableListOf<String>()
         var newer = false
         val payloads = LinkedHashMap<String, String>()
-        for (name in StorageFiles.all) {
+        for (name in StorageFiles.dataFilesIn(backend.list())) {
             val text = try {
                 backend.read(name)
             } catch (error: Exception) {
@@ -225,23 +326,11 @@ class StorageVault private constructor(context: Context) {
                 StorageIntegrity.Decoded.Missing -> Unit
             }
         }
-        val candidates = payloads[StorageFiles.CANDIDATES]?.let { parseCandidateFlags(it) }
-        return@withContext preview.copy(
-            files = payloads.keys.toList(),
+        return@withContext StoragePreview.summarize(
+            label = preview.label,
+            payloads = payloads,
             corruptFiles = corrupt,
             newerSchema = newer,
-            eatCount = payloads[StorageFiles.EAT_EVENTS]?.let {
-                StoragePreview.countArray(it, "items")
-            } ?: 0,
-            menuItems = payloads[StorageFiles.USER_MENU]?.let {
-                StoragePreview.countArray(it, "menuItems")
-            } ?: 0,
-            savedLinks = payloads[StorageFiles.SAVED_LINKS]?.let {
-                StoragePreview.countArray(it, "items")
-            } ?: 0,
-            candidates = candidates?.first ?: 0,
-            played = candidates?.second ?: 0,
-            rejected = candidates?.third ?: 0,
             lastSavedAt = lastSaved,
         )
     }
@@ -250,10 +339,22 @@ class StorageVault private constructor(context: Context) {
     suspend fun readFolder(uri: Uri): Map<String, String> = withContext(Dispatchers.IO) {
         val backend = SafStorageBackend(appContext, uri)
         val result = LinkedHashMap<String, String>()
-        for (name in StorageFiles.all) {
+        for (name in StorageFiles.dataFilesIn(backend.list())) {
             StorageIntegrity.payloadOrNull(backend.read(name))?.let { result[name] = it }
         }
         result
+    }
+
+    /** Reads a Feeder backup ZIP (export or a copy of the durable folder). */
+    suspend fun importZip(uri: Uri): BackupArchive.Imported = withContext(Dispatchers.IO) {
+        try {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                BackupArchive.read(input)
+            } ?: BackupArchive.Imported(error = "Cannot open the archive")
+        } catch (error: Exception) {
+            Log.w(VAULT_TAG, "Import failed", error)
+            BackupArchive.Imported(error = error.message ?: "Import failed")
+        }
     }
 
     /** Writes [payloads] into [uri] (each with envelope + backup slot). Returns the number written. */
@@ -274,12 +375,13 @@ class StorageVault private constructor(context: Context) {
             TransferReport(written, 0, null)
         }
 
-    /** Deletes only Feeder-owned files (and their backup slots) from [uri]. */
+    /** Deletes only Feeder-owned files (documents, backup slots and snapshots) from [uri]. */
     suspend fun deleteFeederFiles(uri: Uri): Int = withContext(Dispatchers.IO) {
         val backend = SafStorageBackend(appContext, uri)
         val store = StorageDocumentStore(backend)
+        val names = backend.list()
         var deleted = 0
-        for (name in StorageFiles.all) {
+        for (name in StorageFiles.dataFilesIn(names)) {
             try {
                 if (store.exists(name)) {
                     store.delete(name)
@@ -287,6 +389,14 @@ class StorageVault private constructor(context: Context) {
                 }
             } catch (error: Exception) {
                 Log.w(VAULT_TAG, "Cannot delete $name from $uri", error)
+            }
+        }
+        for (name in names.filter { VaultSnapshotPolicy.isSnapshotName(it) }) {
+            try {
+                backend.delete(name)
+                deleted++
+            } catch (error: Exception) {
+                Log.w(VAULT_TAG, "Cannot delete snapshot $name from $uri", error)
             }
         }
         deleted
@@ -315,10 +425,6 @@ class StorageVault private constructor(context: Context) {
 
     private fun workingStore(): StorageDocumentStore =
         StorageDocumentStore(FileStorageBackend(File(appContext.filesDir, WORKING_DIR)))
-
-    /** (total, played, rejected) candidate counts; null when unreadable. */
-    private fun parseCandidateFlags(payload: String): Triple<Int, Int, Int>? =
-        StoragePreview.parseCandidateFlags(payload)
 
     data class SyncReport(val written: Int, val failed: Int, val error: String?)
     data class TransferReport(val written: Int, val failed: Int, val error: String?)
@@ -400,5 +506,36 @@ internal object StoragePreview {
         Triple(items.size, played, rejected)
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * Builds the restore preview from payloads read from a folder or an
+     * imported ZIP. Eat counts include monthly archive shards so a restore
+     * preview never under-reports the user's history.
+     */
+    fun summarize(
+        label: String,
+        payloads: Map<String, String>,
+        corruptFiles: List<String> = emptyList(),
+        newerSchema: Boolean = false,
+        lastSavedAt: Long = 0L,
+    ): StorageVault.FolderPreview {
+        val candidates = payloads[StorageFiles.CANDIDATES]?.let { parseCandidateFlags(it) }
+        val eatCount = payloads.entries
+            .filter { it.key == StorageFiles.EAT_EVENTS || EatArchivePolicy.isArchiveName(it.key) }
+            .sumOf { countArray(it.value, "items") }
+        return StorageVault.FolderPreview(
+            label = label,
+            files = payloads.keys.toList(),
+            corruptFiles = corruptFiles,
+            newerSchema = newerSchema,
+            eatCount = eatCount,
+            menuItems = payloads[StorageFiles.USER_MENU]?.let { countArray(it, "menuItems") } ?: 0,
+            savedLinks = payloads[StorageFiles.SAVED_LINKS]?.let { countArray(it, "items") } ?: 0,
+            candidates = candidates?.first ?: 0,
+            played = candidates?.second ?: 0,
+            rejected = candidates?.third ?: 0,
+            lastSavedAt = lastSavedAt,
+        )
     }
 }

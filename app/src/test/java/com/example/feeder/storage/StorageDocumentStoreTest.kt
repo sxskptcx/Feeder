@@ -110,12 +110,33 @@ class StorageDocumentStoreTest {
         val store = store()
         store.write(StorageFiles.CANDIDATES, """{"items":[]}""")
         store.write(StorageFiles.USER_MENU, """{"menuItems":[]}""")
+        store.write("eat_archive-2025-11.json", """{"items":[]}""")
         file("some_other_file.json").writeText("""{"whatever":true}""")
         file("feed_candidates.json.corrupt").writeText("junk")
         val payloads = store.readAllPayloads()
         assertEquals(
-            setOf(StorageFiles.CANDIDATES, StorageFiles.USER_MENU),
+            setOf(StorageFiles.CANDIDATES, StorageFiles.USER_MENU, "eat_archive-2025-11.json"),
             payloads.keys,
+        )
+    }
+
+    @Test
+    fun `dataFilesIn lists known documents and archive shards only`() {
+        val names = listOf(
+            "user_menu.json",
+            "feeder-snapshot-20261215-2015.zip",
+            "eat_archive-2025-12.json",
+            "eat_archive-2025-11.json",
+            "foreign.json",
+            "user_menu.json.bak",
+        )
+        assertEquals(
+            listOf(
+                StorageFiles.USER_MENU,
+                "eat_archive-2025-11.json",
+                "eat_archive-2025-12.json",
+            ),
+            StorageFiles.dataFilesIn(names),
         )
     }
 }

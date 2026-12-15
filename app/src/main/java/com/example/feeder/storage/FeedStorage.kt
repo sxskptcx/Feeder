@@ -3,6 +3,11 @@ package com.example.feeder.storage
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -156,32 +161,95 @@ class FeedStorage private constructor(
      */
     private val ioMutex = Mutex()
 
+    /**
+     * App-scoped worker for deferred writes. Deliberately NOT the composition
+     * scope: a flush scheduled just before the Activity goes away must still
+     * run (Phase 2.7.1).
+     */
+    private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Coalesced played/rejected flags. A burst of page settles or failed
+     * resolutions becomes ONE candidate-document rewrite instead of one per
+     * event; reads observe the pending flags immediately.
+     */
+    private val pendingFlags = PendingCandidateFlags()
+    private val flagSignal = Channel<Unit>(Channel.CONFLATED)
+
+    /**
+     * Merged eat log + eaten URL set, cached in memory (Phase 2.7.1).
+     * Every page asks "was this eaten?"; with monthly shards that would
+     * otherwise re-read and re-parse every shard per composition. All access
+     * happens under [ioMutex]; every mutation invalidates it.
+     */
+    private var eatEventsCache: List<StoredEatEvent>? = null
+    private var eatenUrlsCache: Set<String>? = null
+
+    init {
+        writeScope.launch {
+            for (ignored in flagSignal) {
+                delay(FLAG_FLUSH_DEBOUNCE_MS)
+                try {
+                    io { flushPendingFlagsUnlocked() }
+                } catch (error: Exception) {
+                    Log.w(STORAGE_TAG, "Buffered candidate flags could not be flushed", error)
+                }
+            }
+        }
+    }
+
     private suspend fun <T> io(block: suspend () -> T): T = ioMutex.withLock { block() }
 
     private suspend fun readPayload(name: String): String? = store.read(name)?.payload
 
-    /** Writes one document and queues its durable mirror (never throws for the mirror). */
+    /**
+     * Writes one document and mirrors it to the durable folder. Eat events,
+     * menu edits and archive shards are mirrored synchronously (they are the
+     * non-rebuildable source of truth and tiny); everything else is queued
+     * and flushed after the debounce / on app stop.
+     */
     private suspend fun writePayload(name: String, payload: String) {
         store.write(name, payload)
         try {
-            vault.enqueueMirror(name, payload)
+            if (isCriticalMirror(name)) {
+                vault.mirrorNow(name, payload)
+            } else {
+                vault.enqueueMirror(name, payload)
+            }
         } catch (error: Exception) {
-            Log.w(STORAGE_TAG, "Mirror enqueue failed for $name", error)
+            Log.w(STORAGE_TAG, "Mirror failed for $name", error)
         }
+    }
+
+    private fun isCriticalMirror(name: String): Boolean =
+        name == StorageFiles.EAT_EVENTS ||
+            name == StorageFiles.USER_MENU ||
+            EatArchivePolicy.isArchiveName(name)
+
+    private fun invalidateEatCache() {
+        eatEventsCache = null
+        eatenUrlsCache = null
     }
 
     // ------------------------------------------------------------------
     // Candidates
     // ------------------------------------------------------------------
 
-    private suspend fun loadCandidatesUnlocked(): List<FeedItem> {
-        val text = readPayload(StorageFiles.CANDIDATES) ?: return emptyList()
-        return try {
-            json.decodeFromString<StoredCandidates>(text).items
-        } catch (error: Exception) {
-            Log.w(STORAGE_TAG, "Corrupt candidate payload; starting empty", error)
+    private suspend fun loadCandidatesUnlocked(applyPending: Boolean = true): List<FeedItem> {
+        val text = readPayload(StorageFiles.CANDIDATES)
+        val items = if (text == null) {
             emptyList()
+        } else {
+            try {
+                json.decodeFromString<StoredCandidates>(text).items
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt candidate payload; starting empty", error)
+                emptyList()
+            }
         }
+        // Read-your-writes: flags that are buffered but not on disk yet are
+        // applied in memory so the feed never re-offers a just-rejected row.
+        return if (applyPending) pendingFlags.applyTo(items) else items
     }
 
     private suspend fun saveCandidatesUnlocked(candidates: List<FeedItem>) {
@@ -190,6 +258,7 @@ class FeedStorage private constructor(
 
     /** Save candidates to disk (replaces existing pool). Serialized + atomic. */
     suspend fun saveCandidates(candidates: List<FeedItem>) = io {
+        flushPendingFlagsUnlocked()
         saveCandidatesUnlocked(candidates)
     }
 
@@ -238,12 +307,11 @@ class FeedStorage private constructor(
     /**
      * Mark a candidate as played. The row is KEPT (played = true) so an
      * in-progress UI session list never shifts indices mid-scroll; only the
-     * unplayed count changes.
+     * unplayed count changes. The flag is buffered and persisted in the next
+     * coalesced write (Phase 2.7.1).
      */
-    suspend fun markPlayed(candidateId: Long) = io {
-        val candidates = loadCandidatesUnlocked()
-        val updated = candidates.map { if (it.id == candidateId) it.copy(played = true) else it }
-        saveCandidatesUnlocked(updated)
+    suspend fun markPlayed(candidateId: Long) {
+        scheduleFlagFlush(pendingFlags.markPlayed(candidateId))
     }
 
     /**
@@ -251,12 +319,53 @@ class FeedStorage private constructor(
      * playback. Rejected rows are excluded from the unplayed pool forever so
      * an unavailable video can never be shown again.
      */
-    suspend fun markRejected(candidateId: Long) = io {
-        val candidates = loadCandidatesUnlocked()
-        val updated = candidates.map {
-            if (it.id == candidateId) it.copy(rejected = true) else it
+    suspend fun markRejected(candidateId: Long) {
+        scheduleFlagFlush(pendingFlags.markRejected(candidateId))
+    }
+
+    private suspend fun scheduleFlagFlush(pendingCount: Int) {
+        flagSignal.trySend(Unit)
+        // A big burst (e.g. a whole failed resolution batch) is flushed at
+        // once instead of waiting for the debounce.
+        if (pendingCount >= MAX_PENDING_FLAGS) flushPendingWrites()
+    }
+
+    /**
+     * Persists buffered played/rejected flags as one document rewrite.
+     * Called by the debounce loop, on reads that must be durable, and on
+     * app stop.
+     */
+    suspend fun flushPendingWrites() = io { flushPendingFlagsUnlocked() }
+
+    private suspend fun flushPendingFlagsUnlocked() {
+        val snapshot = pendingFlags.snapshot()
+        if (snapshot.isEmpty) return
+        val existing = loadCandidatesUnlocked(applyPending = false)
+        val updated = snapshot.applyTo(existing)
+        if (updated !== existing) {
+            saveCandidatesUnlocked(updated)
         }
-        saveCandidatesUnlocked(updated)
+        pendingFlags.clear(snapshot)
+    }
+
+    /**
+     * Best-effort flush of buffered flags and queued vault mirrors when the
+     * app goes to the background. Runs on an app-owned scope so it survives
+     * the Activity that triggered it.
+     */
+    fun flushOnStop() {
+        writeScope.launch {
+            try {
+                io { flushPendingFlagsUnlocked() }
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Could not flush candidate flags on stop", error)
+            }
+            try {
+                vault.flushNow()
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Could not flush durable mirror on stop", error)
+            }
+        }
     }
 
     /** All unplayed, non-rejected candidates (the only rows the feed may show). */
@@ -320,31 +429,80 @@ class FeedStorage private constructor(
     // Eat Events (append-only source of truth for the learned menu)
     // ------------------------------------------------------------------
 
-    /** Append an eat event to the append-only log. */
+    /**
+     * Appends an eat event to the hot log, then moves eats older than the
+     * current/previous month into immutable monthly archive shards
+     * (Phase 2.7.1). The shard is written BEFORE the hot log shrinks, so a
+     * crash in between at worst duplicates events, which [loadEatEventsUnlocked]
+     * deduplicates - never loses one.
+     */
     suspend fun appendEatEvent(event: StoredEatEvent) = io {
-        val existing = loadEatEventsUnlocked()
+        // Invalidate first: even a failed write may have changed the file.
+        invalidateEatCache()
+        val hot = loadEatDocumentUnlocked(StorageFiles.EAT_EVENTS)
         writePayload(
             StorageFiles.EAT_EVENTS,
-            json.encodeToString(StoredEatEventList(existing + listOf(event))),
+            json.encodeToString(StoredEatEventList(hot + listOf(event))),
         )
+        // Archiving is maintenance: the eat itself is already persisted, so a
+        // shard failure must not make the caller think the eat was lost.
+        try {
+            archiveOldEatsUnlocked()
+        } catch (error: Exception) {
+            Log.w(STORAGE_TAG, "Could not archive old eat events; will retry", error)
+        }
     }
 
-    private suspend fun loadEatEventsUnlocked(): List<StoredEatEvent> {
-        val text = readPayload(StorageFiles.EAT_EVENTS) ?: return emptyList()
+    private suspend fun loadEatDocumentUnlocked(name: String): List<StoredEatEvent> {
+        val text = readPayload(name) ?: return emptyList()
         return try {
             json.decodeFromString<StoredEatEventList>(text).items
         } catch (error: Exception) {
-            Log.w(STORAGE_TAG, "Corrupt eat-events payload", error)
+            Log.w(STORAGE_TAG, "Corrupt eat-events payload in $name", error)
             emptyList()
         }
     }
 
-    /** Load all eat events from disk. */
+    /** Hot log plus every archive shard, in a stable oldest-first order. */
+    private suspend fun loadEatEventsUnlocked(): List<StoredEatEvent> {
+        eatEventsCache?.let { return it }
+        var events = emptyList<StoredEatEvent>()
+        for (name in eatDocumentNamesUnlocked()) {
+            events = EatArchivePolicy.merge(events, loadEatDocumentUnlocked(name))
+        }
+        eatEventsCache = events
+        return events
+    }
+
+    private suspend fun eatDocumentNamesUnlocked(): List<String> =
+        StorageFiles.dataFilesIn(backend.list())
+            .filter { it == StorageFiles.EAT_EVENTS || EatArchivePolicy.isArchiveName(it) }
+
+    private suspend fun archiveOldEatsUnlocked(nowMs: Long = System.currentTimeMillis()) {
+        val hot = loadEatDocumentUnlocked(StorageFiles.EAT_EVENTS)
+        val cutoff = EatArchivePolicy.hotCutoffMs(nowMs)
+        val split = EatArchivePolicy.splitForArchive(hot, cutoff)
+        if (!split.hasArchive) return
+        for ((month, events) in split.archive) {
+            val name = EatArchivePolicy.archiveName(month)
+            val existing = loadEatDocumentUnlocked(name)
+            writePayload(
+                name,
+                json.encodeToString(StoredEatEventList(EatArchivePolicy.merge(existing, events))),
+            )
+        }
+        writePayload(StorageFiles.EAT_EVENTS, json.encodeToString(StoredEatEventList(split.hot)))
+    }
+
+    /** Load all eat events (hot log + monthly archives) from disk. */
     suspend fun loadEatEvents(): List<StoredEatEvent> = io { loadEatEventsUnlocked() }
 
     /** Returns the set of page URLs that have already been eaten. */
     suspend fun eatenPageUrls(): Set<String> = io {
-        loadEatEventsUnlocked().mapTo(HashSet()) { it.pageUrl }
+        eatenUrlsCache?.let { return@io it }
+        val urls = loadEatEventsUnlocked().mapTo(HashSet()) { it.pageUrl }
+        eatenUrlsCache = urls
+        urls
     }
 
     // ------------------------------------------------------------------
@@ -421,10 +579,15 @@ class FeedStorage private constructor(
     fun workingPath(): String = backend.label
 
     /** Every data file currently present, with its payload (for copy/export). */
-    suspend fun snapshotPayloads(): Map<String, String> = io { store.readAllPayloads() }
+    suspend fun snapshotPayloads(): Map<String, String> = io {
+        // Exports must include flags that are still buffered in memory.
+        flushPendingFlagsUnlocked()
+        store.readAllPayloads()
+    }
 
     /** Aggregate stats shown in the Settings sheet. */
     suspend fun storageStats(): StorageStats = io {
+        flushPendingFlagsUnlocked()
         val candidates = loadCandidatesUnlocked()
         val payloads = store.readAllPayloads()
         StorageStats(
@@ -459,6 +622,8 @@ class FeedStorage private constructor(
      * The current state is first snapshotted under a `pre_restore_` prefix.
      */
     suspend fun restorePayloads(payloads: Map<String, String>): RestoreResult = io {
+        // Persist buffered flags first so the pre-restore snapshot is exact.
+        flushPendingFlagsUnlocked()
         val snapshotAt = System.currentTimeMillis()
         val current = store.readAllPayloads()
         // Keep exactly one pre-restore snapshot to bound disk usage.
@@ -480,7 +645,7 @@ class FeedStorage private constructor(
         }
         val restored = mutableListOf<String>()
         val failed = mutableListOf<String>()
-        for (name in StorageFiles.all) {
+        for (name in payloads.keys.filter { StorageFiles.isDataFile(it) }) {
             val payload = payloads[name] ?: continue
             try {
                 store.write(name, payload)
@@ -490,20 +655,23 @@ class FeedStorage private constructor(
                 failed += name
             }
         }
+        val localNames = StorageFiles.dataFilesIn(backend.list())
+        invalidateEatCache()
         RestoreResult(
             restored = restored,
             failed = failed,
-            keptLocal = StorageFiles.all.filter { it !in payloads },
+            keptLocal = localNames.filter { it !in payloads },
             snapshotAt = snapshotAt,
         )
     }
 
     /** Deletes every Feeder data document (working store only). */
     suspend fun resetAll() = io {
-        for (name in StorageFiles.all) {
+        val names = backend.list()
+        for (name in StorageFiles.dataFilesIn(names)) {
             store.delete(name)
         }
-        backend.list()
+        names
             .filter { it.startsWith(SNAPSHOT_PREFIX) }
             .forEach { old ->
                 try {
@@ -512,6 +680,10 @@ class FeedStorage private constructor(
                     // Best effort: orphan snapshots never affect the feed.
                 }
             }
+        // Buffered flags refer to the deleted pool: applying them to the next
+        // pool (whose ids restart from 1) would wrongly quarantine fresh rows.
+        pendingFlags.clear(pendingFlags.snapshot())
+        invalidateEatCache()
     }
 
     companion object {
@@ -525,6 +697,12 @@ class FeedStorage private constructor(
         /** Watch history is derived data: keep the newest rows only. */
         const val MAX_WATCH_HISTORY: Int = 5_000
 
+        /** Coalescing window for played/rejected flag writes. */
+        private const val FLAG_FLUSH_DEBOUNCE_MS = 400L
+
+        /** Flush immediately once this many flags are buffered (big reject batches). */
+        private const val MAX_PENDING_FLAGS = 64
+
         /** Prefix for the automatic snapshot taken before a restore. */
         const val SNAPSHOT_PREFIX: String = "pre_restore_"
 
@@ -534,6 +712,11 @@ class FeedStorage private constructor(
             return instance ?: synchronized(this) {
                 instance ?: FeedStorage(context.applicationContext, scope).also { instance = it }
             }
+        }
+
+        /** Flushes buffered writes on ON_STOP when storage was ever used. */
+        fun flushOnStopIfInitialized() {
+            instance?.flushOnStop()
         }
     }
 }
@@ -572,4 +755,10 @@ data class FeedItem(
     val played: Boolean = false,
     /** True when resolution/playback failed or the source is unavailable. Never shown again. */
     val rejected: Boolean = false,
+    /**
+     * Session-only tombstone: large strings were dropped to bound memory
+     * behind the pager ([com.example.feeder.feed.FeedMemoryPolicy]). Never
+     * written to storage (defaults to false and is omitted from JSON).
+     */
+    val pruned: Boolean = false,
 )
