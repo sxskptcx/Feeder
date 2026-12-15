@@ -770,15 +770,15 @@ platforms with no popularity bias.
 | 2.7.1 | Storage hardening follow-ups (mirror flush, import, snapshots, archives, batched flags) | COMPLETE (section 12.14) |
 | 2.8 | Scalable store: append-only journals + compaction behind the document API, in-memory parsed caches, FTS over eats/menu, embedding table, configurable watch-history retention | COMPLETE (section 13) |
 | 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform ids, local metadata, hashtags), backward-compatible persistence | IMPLEMENTED - awaiting device confirmation (section 14.5) |
-| 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | NEXT (section 14.3) |
+| 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | IMPLEMENTED - awaiting device confirmation (section 14.6) |
 | 2.9 | AI groundwork: user image, prompt/output schema, model files with checksums, deterministic menu diff + undo, fake-model eval harness | PLANNED - runs through 2.9a..2.9e (section 14) |
 | 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (sections 11, 14) |
 
 Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
-2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store) and 2.9a
-(eat evidence capture) are implemented; next is 2.9a.1 (remote evidence
-enrichment), then the user image and the rest of the AI plan, then Phase 3
-(embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
+2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store), 2.9a
+(eat evidence capture) and 2.9a.1 (resolver metadata + backfill sidecar) are
+implemented; next is 2.9b (the bounded user image), then the rest of the AI
+plan, then Phase 3 (embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
 roadmap live in section 12; the 2.8 store design and data contract live in
 section 13; the AI milestones live in section 14. A first-run tutorial,
 statistics screen and the Saved section are deliberately deferred.
@@ -796,8 +796,9 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (218 JVM tests across 30 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (236 JVM tests across 31 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
+     AI eat-enrichment sidecar policy,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -818,7 +819,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (218 tests across 30 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (236 tests across 31 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -1028,7 +1029,8 @@ export ZIP contains exactly those plain payloads, not envelopes).
 
 | File | Meaning | Source of truth | Rebuildable |
 |------|---------|-----------------|-------------|
-| eat_events.json | explicit "eat" signals (double-tap) | YES - append-only | - |
+| eat_events.json | explicit "eat" signals (double-tap) + bounded evidence card | YES - append-only | - |
+| eat_enrichment.json | resolver-enriched evidence for eats (2.9a.1) | derived - never a preference signal by itself | yes - re-fetch from the page or discard |
 | user_menu.json | menu topics, weights, dials, portions | user edits + learning | from eats (loses manual edits) |
 | saved_links.json | links saved from the action sheet | YES | no |
 | feed_candidates.json | discovery pool + played/rejected flags | ephemeral | rediscovered |
@@ -1699,6 +1701,7 @@ confirmable on device.
 | File | Writer | Purpose |
 |------|--------|---------|
 | eat_events.json | user action (+ evidence captured at eat time) | explicit signals + bounded evidence |
+| eat_enrichment.json | AI subsystem (backfill) | derived resolver evidence keyed to an eat; pruned, never a source of truth |
 | user_image.json | AI subsystem | bounded, versioned, evidence-linked user image |
 | ai_revisions.json | AI subsystem | bounded undo ring for profile/menu diffs |
 | ai_models.json | AI subsystem | installed model manifests/checksums/licenses |
@@ -1786,7 +1789,7 @@ Verification
   platformId aqz-KE-bpKQ, enrichedAt ..., enrichmentSource feed-metadata},
   updated user_menu.json, and produced no FATAL, storage or repository
   warnings.
-* Awaiting the user's on-device confirmation before starting 2.9a.1.
+* The user asked to continue; 2.9a.1 is documented in 14.6.
 
 Limitations of 2.9a
 
@@ -1796,4 +1799,93 @@ Limitations of 2.9a
   video, it is the remaining context (by design).
 * No UI shows the card yet; it is inspectable in eat_events.json and will feed
   the 2.9d profile viewer.
+
+14.6 2.9a.1 IMPLEMENTATION STATE (RESOLVER METADATA + BACKFILL SIDECAR) -
+     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Goal: stop relying on title/creator alone. The metadata a resolver already
+fetched now reaches the eat evidence, and eats captured before (or without)
+resolver metadata get a best-effort backfill without ever rewriting the source
+of truth.
+
+What changed
+
+* feed/StreamResolver.kt
+  - ResolvedStream gained tags, categories, language and creatorSubscribers
+    (all defaulted, so existing constructors and tests stay valid).
+  - createResolvedStream bounds them (32 items, 16-char language) and every
+    resolver fills what it can:
+      YouTube/Invidious: keywords, genre, language, subCount
+      yt-dlp: tags, categories (covers Instagram and every fallback)
+      X/FxTwitter: lang, author followers
+      Reddit/Arctic Shift: link flair, language
+      TikTok/TikWM: music title, author follower count
+* storage/EatEvidence.kt
+  - EvidencePolicy.from(...) accepts resolver fields and records
+    enrichmentSource = "resolver-metadata" when any were contributed.
+  - EvidencePolicy.merge(base, overlay): union lists, fresher non-zero
+    numbers, non-blank strings from the overlay, longer description; the
+    result is sanitized with the same caps.
+* repository/FeedRepository.kt + feed/VideoFeedScreen.kt
+  - recordEat(item, stream, emoji) captures the validated stream metadata at
+    the exact eat moment.
+* ai/EatEnrichment.kt (new)
+  - StoredEatEnrichment/StoredEnrichmentEntry: a bounded sidecar document
+    keyed by timestamp|pageUrl (hashed only when absurdly long).
+  - EatEnrichmentPolicy: sanitize, newest-wins merge, upsert, prune against
+    live eats, overlay(event, sidecar) for AI reads, hasResolverMetadata and
+    selectBackfill rotation.
+* ai/EvidenceEnrichmentWorker.kt (new)
+  - One-off WorkManager job (network + battery not low, 30-min cooldown,
+    max 3 per run, rotating cursor, single-flight).
+  - Resolves a page through StreamResolver, writes one sidecar entry, and
+    never touches eat_events.json. A successful attempt marks the event done
+    even when the platform exposes nothing, so nothing is retried forever.
+* storage/FeedStorage.kt + StorageDocumentStore.kt
+  - eat_enrichment.json is a first-class Feeder document (mirrored, exported,
+    restored, counted), cached in memory and pruned by maintenance.
+* FeederApplication.kt enqueues the worker on app start.
+
+Bounds
+
+* Evidence card: unchanged (2.9a caps, 2,000 chars total).
+* Sidecar: 5,000 entries max, 512-char keys, evidence sanitized by the same
+  policy. Pruning with an empty live-key set is a no-op, so a corrupt read can
+  never wipe it.
+* Backfill: 3 resolves per run, 30-minute cooldown, network + battery guards.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  236/236 JVM tests across 31 classes. New coverage:
+  - EvidencePolicyTest (16 total, +3): resolver merge + source, hostile
+    resolver metadata bounds, merge semantics (union/fresher/empty).
+  - EatEnrichmentPolicyTest (15): readable and hashed keys, sanitize,
+    newest-wins merge, tie handling, upsert, prune and empty-live-key safety,
+    max entries, overlay, backfill rotation/skip/eligibility, JSON round-trip,
+    storage registration.
+* Emulator (API 37), installed over existing data:
+  - a new Reddit eat embedded duration 17, likes 551, platformId 16z6xu9 and
+    context r/interestingasfuck;
+  - the backfill worker ran once and enriched both existing thin eats into
+    eat_enrichment.json: the YouTube card gained 8 Invidious keyword tags
+    (blender, animation, 4K, ...) and refreshed view/like counts; the Reddit
+    card recorded the attempt with no tags (nothing exposed);
+  - eat_events.json was not rewritten by the backfill (mtime unchanged);
+  - no FATAL or storage warnings.
+* Awaiting the user's device confirmation before 2.9b.
+
+Limitations
+
+* Language is still often empty: Invidious and yt-dlp do not reliably expose
+  it, and no language is invented. A language hint can be added when a source
+  provides one.
+* Tags are truncated to 40 chars and 24 items, so long YouTube keywords lose
+  their tail (e.g. a long channel name).
+* Backfill resolves the full stream (including a preflight probe) to obtain
+  metadata; it is intentionally capped and cooled down.
+* The sidecar is not consumed by the UI yet; 2.9b's profile engine will read
+  events through EatEnrichmentPolicy.overlay.
+* No UI shows enrichment status; inspect eat_enrichment.json or logcat
+  EvidenceEnrichment.
 

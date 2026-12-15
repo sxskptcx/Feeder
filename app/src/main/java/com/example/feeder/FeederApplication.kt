@@ -1,6 +1,7 @@
 package com.example.feeder
 
 import android.app.Application
+import com.example.feeder.ai.EvidenceEnrichmentWorker
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.feed.StreamResolver
 
@@ -15,5 +16,8 @@ class FeederApplication : Application() {
         StreamResolver.initialize(this)
         DiscoveryWorker.enqueuePeriodic(this)
         DiscoveryWorker.enqueue(this)
+        // Best-effort backfill of evidence for eats captured before 2.9a.
+        // Cooldown, network and battery constraints are enforced by the worker.
+        EvidenceEnrichmentWorker.enqueue(this)
     }
 }

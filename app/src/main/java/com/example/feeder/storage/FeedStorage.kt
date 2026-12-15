@@ -2,6 +2,9 @@ package com.example.feeder.storage
 
 import android.content.Context
 import android.util.Log
+import com.example.feeder.ai.EatEnrichmentPolicy
+import com.example.feeder.ai.StoredEatEnrichment
+import com.example.feeder.ai.StoredEnrichmentEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -232,6 +235,7 @@ class FeedStorage private constructor(
      */
     private var eatEventsCache: List<StoredEatEvent>? = null
     private var eatenUrlsCache: Set<String>? = null
+    private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
     private var eatSearchIndex: SearchIndex? = null
     private var menuSearchIndex: SearchIndex? = null
 
@@ -705,6 +709,62 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
+    // Eat enrichment sidecar (Phase 2.9a.1)
+    // ------------------------------------------------------------------
+
+    /** Enriched evidence keyed to eat events (never a source of truth). */
+    suspend fun loadEatEnrichment(): List<StoredEnrichmentEntry> = io {
+        loadEatEnrichmentUnlocked()
+    }
+
+    private suspend fun loadEatEnrichmentUnlocked(): List<StoredEnrichmentEntry> {
+        eatEnrichmentCache?.let { return it }
+        val text = readPayload(StorageFiles.EAT_ENRICHMENT)
+        val parsed = if (text == null) {
+            emptyList()
+        } else {
+            try {
+                EatEnrichmentPolicy.merge(
+                    json.decodeFromString<StoredEatEnrichment>(text).items,
+                )
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt eat-enrichment payload; ignoring", error)
+                emptyList()
+            }
+        }
+        eatEnrichmentCache = parsed
+        return parsed
+    }
+
+    /** Inserts or replaces one sidecar entry and persists the merged document. */
+    suspend fun saveEatEnrichmentEntry(entry: StoredEnrichmentEntry) = io {
+        val updated = EatEnrichmentPolicy.upsert(loadEatEnrichmentUnlocked(), entry)
+        writePayload(
+            StorageFiles.EAT_ENRICHMENT,
+            fullJson.encodeToString(StoredEatEnrichment(items = updated)),
+        )
+        eatEnrichmentCache = updated
+    }
+
+    /** Drops sidecar entries whose eat event no longer exists. Safe to call often. */
+    suspend fun pruneEatEnrichment() = io { pruneEatEnrichmentUnlocked() }
+
+    private suspend fun pruneEatEnrichmentUnlocked() {
+        val entries = loadEatEnrichmentUnlocked()
+        if (entries.isEmpty()) return
+        val liveKeys = loadEatEventsUnlocked().mapTo(HashSet()) {
+            EatEnrichmentPolicy.eventKey(it)
+        }
+        val pruned = EatEnrichmentPolicy.prune(entries, liveKeys)
+        if (pruned == entries) return
+        writePayload(
+            StorageFiles.EAT_ENRICHMENT,
+            fullJson.encodeToString(StoredEatEnrichment(items = pruned)),
+        )
+        eatEnrichmentCache = pruned
+    }
+
+    // ------------------------------------------------------------------
     // User Menu
     // ------------------------------------------------------------------
 
@@ -903,6 +963,7 @@ class FeedStorage private constructor(
         maybeCompactCandidatesUnlocked()
         maybeCompactWatchHistoryUnlocked()
         archiveOldEatsUnlocked()
+        pruneEatEnrichmentUnlocked()
     }
 
     // ------------------------------------------------------------------
@@ -1041,6 +1102,7 @@ class FeedStorage private constructor(
         embeddingsCache = null
         eatEventsCache = null
         eatenUrlsCache = null
+        eatEnrichmentCache = null
         eatSearchIndex = null
         menuSearchIndex = null
     }

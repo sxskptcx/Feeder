@@ -1333,7 +1333,7 @@ private fun VideoPage(
         spawnEmoji(emoji, position)
         scope.launch {
             try {
-                repository.recordEat(item, foodEmoji = emoji)
+                repository.recordEat(item, stream, foodEmoji = emoji)
                 eatenUrls.add(item.pageUrl)
                 isEaten = true
             } catch (error: Exception) {

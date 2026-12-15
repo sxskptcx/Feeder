@@ -191,6 +191,7 @@ object StorageFiles {
     const val WATCH_HISTORY = "feed_watch_history.json"
     const val INTERESTS = "feed_interests.json"
     const val EAT_EVENTS = "eat_events.json"
+    const val EAT_ENRICHMENT = "eat_enrichment.json"
     const val USER_MENU = "user_menu.json"
     const val SAVED_LINKS = "saved_links.json"
     const val APP_SETTINGS = "user_settings.json"
@@ -200,6 +201,7 @@ object StorageFiles {
     val all: List<String> = listOf(
         CANDIDATES,
         EAT_EVENTS,
+        EAT_ENRICHMENT,
         USER_MENU,
         SAVED_LINKS,
         WATCH_HISTORY,

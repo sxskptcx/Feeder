@@ -79,6 +79,7 @@ object EvidencePolicy {
     const val MAX_TOTAL_CHARS: Int = 2_000
 
     const val SOURCE_FEED_METADATA: String = "feed-metadata"
+    const val SOURCE_RESOLVER_METADATA: String = "resolver-metadata"
 
     private val YT_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
     private val HASHTAG_REGEX = Regex("#([\\p{L}\\p{N}_]{1,$MAX_TAG_CHARS})")
@@ -91,23 +92,79 @@ object EvidencePolicy {
     )
 
     /**
-     * Builds the evidence card from what the feed already knows locally.
-     * Remote-only fields (real tags, language, categories, subscriber count)
-     * stay empty until 2.9a.1 enriches them.
+     * Builds the evidence card from the metadata the app already has.
+     *
+     * [tags], [categories], [language] and [creatorSubscribers] come from the
+     * validated stream extractor when available (2.9a.1); they stay empty for
+     * a metadata-only capture. The storage package deliberately does not
+     * depend on the feed package, so callers pass the primitive fields.
      */
-    fun from(item: FeedItem, nowMs: Long): EatEvidence {
+    fun from(
+        item: FeedItem,
+        nowMs: Long,
+        tags: List<String> = emptyList(),
+        categories: List<String> = emptyList(),
+        language: String = "",
+        creatorSubscribers: Long = 0,
+    ): EatEvidence {
         val identity = platformIdentity(item.pageUrl)
+        val hasResolverMetadata = tags.isNotEmpty() || categories.isNotEmpty() ||
+            language.isNotBlank() || creatorSubscribers > 0
         return sanitize(
             EatEvidence(
                 description = item.description,
-                tags = hashtags("${item.title}\n${item.description}"),
+                tags = hashtags("${item.title}\n${item.description}") + tags,
+                categories = categories,
                 durationSec = item.durationSec,
+                language = language,
                 viewCount = item.viewCount,
                 likeCount = item.likeCount,
+                creatorSubscribers = creatorSubscribers,
                 platformId = identity.id,
                 platformContext = identity.context,
                 enrichedAt = nowMs,
-                enrichmentSource = SOURCE_FEED_METADATA,
+                enrichmentSource = if (hasResolverMetadata) {
+                    SOURCE_RESOLVER_METADATA
+                } else {
+                    SOURCE_FEED_METADATA
+                },
+            ),
+        )
+    }
+
+    /**
+     * Combines an embedded card with a later enrichment card (2.9a.1).
+     *
+     * Union for lists, fresher non-zero numbers, non-blank strings preferred
+     * from [overlay], longer description wins. The result is sanitized, so the
+     * merged card obeys exactly the same bounds as a captured one.
+     */
+    fun merge(base: EatEvidence, overlay: EatEvidence): EatEvidence {
+        if (overlay == EatEvidence()) return sanitize(base)
+        if (base == EatEvidence()) return sanitize(overlay)
+        return sanitize(
+            EatEvidence(
+                description = if (overlay.description.length >= base.description.length) {
+                    overlay.description
+                } else {
+                    base.description
+                },
+                tags = base.tags + overlay.tags,
+                categories = base.categories + overlay.categories,
+                durationSec = overlay.durationSec.takeIf { it > 0 } ?: base.durationSec,
+                language = overlay.language.ifBlank { base.language },
+                viewCount = overlay.viewCount.takeIf { it > 0 } ?: base.viewCount,
+                likeCount = overlay.likeCount.takeIf { it > 0 } ?: base.likeCount,
+                creatorSubscribers = overlay.creatorSubscribers.takeIf { it > 0 }
+                    ?: base.creatorSubscribers,
+                platformId = overlay.platformId.ifBlank { base.platformId },
+                platformContext = overlay.platformContext.ifBlank { base.platformContext },
+                platformExtras = base.platformExtras + overlay.platformExtras,
+                enrichedAt = maxOf(base.enrichedAt, overlay.enrichedAt),
+                enrichmentSource = listOf(base.enrichmentSource, overlay.enrichmentSource)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString("+"),
             ),
         )
     }

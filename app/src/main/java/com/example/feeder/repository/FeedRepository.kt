@@ -234,7 +234,11 @@ class FeedRepository(
      * through the preference engine (explicit eat signals only - never
      * watchtime or hidden engagement metrics).
      */
-    suspend fun recordEat(feedItem: FeedItem, foodEmoji: String = randomFoodEmoji()) {
+    suspend fun recordEat(
+        feedItem: FeedItem,
+        stream: ResolvedStream? = null,
+        foodEmoji: String = randomFoodEmoji(),
+    ) {
         val now = System.currentTimeMillis()
         val event = StoredEatEvent(
             videoId = feedItem.pageUrl.hashCode().toString(),
@@ -244,9 +248,16 @@ class FeedRepository(
             creator = feedItem.creator,
             timestamp = now,
             foodEmoji = foodEmoji,
-            // Capture the metadata the feed already validated (2.9a). Bounded
-            // and text-only; remote-only fields stay empty until 2.9a.1.
-            evidence = EvidencePolicy.from(feedItem, now),
+            // Capture the metadata the feed already validated (2.9a) plus the
+            // richer extractor fields when the stream is available (2.9a.1).
+            evidence = EvidencePolicy.from(
+                item = feedItem,
+                nowMs = now,
+                tags = stream?.tags.orEmpty(),
+                categories = stream?.categories.orEmpty(),
+                language = stream?.language.orEmpty(),
+                creatorSubscribers = stream?.creatorSubscribers ?: 0L,
+            ),
         )
         // If the source-of-truth append failed, do not update the menu: a
         // learned topic without its eat event would be unexplainable.

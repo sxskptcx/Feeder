@@ -222,6 +222,80 @@ class EvidencePolicyTest {
     }
 
     @Test
+    fun `from merges resolver metadata and marks its source`() {
+        val evidence = EvidencePolicy.from(
+            item = item(title = "Rain World", description = ""),
+            nowMs = 7L,
+            tags = listOf("platformer", "platformer", " ", "indie"),
+            categories = listOf("Gaming"),
+            language = "en",
+            creatorSubscribers = 12_000L,
+        )
+        assertEquals(listOf("platformer", "indie"), evidence.tags)
+        assertEquals(listOf("Gaming"), evidence.categories)
+        assertEquals("en", evidence.language)
+        assertEquals(12_000L, evidence.creatorSubscribers)
+        assertEquals(EvidencePolicy.SOURCE_RESOLVER_METADATA, evidence.enrichmentSource)
+    }
+
+    @Test
+    fun `from bounds hostile resolver metadata`() {
+        val evidence = EvidencePolicy.from(
+            item = item(),
+            nowMs = 1L,
+            tags = (0 until 100).map { "tag$it" },
+            categories = (0 until 100).map { "cat$it" },
+            language = "x".repeat(100),
+            creatorSubscribers = -5L,
+        )
+        assertEquals(EvidencePolicy.MAX_TAGS, evidence.tags.size)
+        assertEquals(EvidencePolicy.MAX_CATEGORIES, evidence.categories.size)
+        assertEquals(EvidencePolicy.MAX_LANGUAGE_CHARS, evidence.language.length)
+        assertEquals(0L, evidence.creatorSubscribers)
+        assertTrue(EvidencePolicy.totalChars(evidence) <= EvidencePolicy.MAX_TOTAL_CHARS)
+    }
+
+    @Test
+    fun `merge unions lists and prefers fresher overlay values`() {
+        val base = EatEvidence(
+            description = "short",
+            tags = listOf("a"),
+            durationSec = 10,
+            viewCount = 5,
+            platformId = "id1",
+            enrichmentSource = "feed-metadata",
+            enrichedAt = 1,
+        )
+        val overlay = EatEvidence(
+            description = "a much longer description",
+            tags = listOf("a", "b"),
+            categories = listOf("Gaming"),
+            durationSec = 20,
+            language = "en",
+            viewCount = 0,
+            likeCount = 7,
+            platformContext = "r/x",
+            enrichmentSource = "resolver-metadata",
+            enrichedAt = 2,
+        )
+        val merged = EvidencePolicy.merge(base, overlay)
+        assertEquals("a much longer description", merged.description)
+        assertEquals(listOf("a", "b"), merged.tags)
+        assertEquals(listOf("Gaming"), merged.categories)
+        assertEquals(20, merged.durationSec)
+        assertEquals("en", merged.language)
+        assertEquals(5L, merged.viewCount)
+        assertEquals(7L, merged.likeCount)
+        assertEquals("id1", merged.platformId)
+        assertEquals("r/x", merged.platformContext)
+        assertEquals("feed-metadata+resolver-metadata", merged.enrichmentSource)
+        assertEquals(2L, merged.enrichedAt)
+
+        assertEquals(EvidencePolicy.sanitize(base), EvidencePolicy.merge(base, EatEvidence()))
+        assertEquals(EvidencePolicy.sanitize(overlay), EvidencePolicy.merge(EatEvidence(), overlay))
+    }
+
+    @Test
     fun `legacy eat events decode without evidence`() {
         val legacy = """
             {"videoId":"v","platform":"YOUTUBE","pageUrl":"https://youtu.be/x",

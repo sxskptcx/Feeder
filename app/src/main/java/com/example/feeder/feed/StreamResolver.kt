@@ -51,6 +51,17 @@ data class ResolvedStream(
     val likeCount: Long = 0,
     /** Caption/description text from the extractor (cleaned and bounded). */
     val description: String = "",
+    /**
+     * Extractor-provided keywords/tags (2.9a.1). Bounded later by
+     * [com.example.feeder.storage.EvidencePolicy] before persistence.
+     */
+    val tags: List<String> = emptyList(),
+    /** Extractor-provided categories/genres (2.9a.1). */
+    val categories: List<String> = emptyList(),
+    /** Language when the extractor exposes it (empty = unknown). */
+    val language: String = "",
+    /** Channel/creator subscriber count when exposed (0 = unknown). */
+    val creatorSubscribers: Long = 0,
     val httpHeaders: Map<String, String> = emptyMap(),
     /**
      * Optional audio-only URL when [streamUrl] is a video-only adaptive stream
@@ -334,6 +345,13 @@ object StreamResolver {
             httpHeaders = emptyMap(),
             viewCount = data.optLong("play_count", 0L),
             likeCount = data.optLong("digg_count", 0L),
+            categories = listOfNotNull(
+                data.optJSONObject("music_info")
+                    ?.optNonEmptyString("title")
+                    ?.takeIf { it.isNotBlank() },
+            ),
+            creatorSubscribers = data.optJSONObject("author")
+                ?.optLong("follower_count", 0L) ?: 0L,
         )
     }
 
@@ -424,6 +442,12 @@ object StreamResolver {
                         .takeIf { it > 0 }
                         ?: root.optLong("likes", 0L),
                     description = root.optNonEmptyString("description"),
+                    tags = root.optJSONArray("keywords").optStringList(),
+                    categories = listOfNotNull(
+                        root.optNonEmptyString("genre").takeIf { it.isNotBlank() },
+                    ),
+                    language = root.optNonEmptyString("language"),
+                    creatorSubscribers = root.optLong("subCount", 0L),
                 )
             } catch (error: Exception) {
                 lastError = error
@@ -614,6 +638,8 @@ object StreamResolver {
             likeCount = likeCount,
             // The tweet text is already the title; no separate description exists.
             description = "",
+            language = tweet.optNonEmptyString("lang"),
+            creatorSubscribers = author?.optLong("followers", 0L) ?: 0L,
         )
     }
 
@@ -760,6 +786,8 @@ object StreamResolver {
                 viewCount = info.viewCount?.toLongOrNull() ?: 0L,
                 likeCount = info.likeCount?.toLongOrNull() ?: 0L,
                 description = info.description.orEmpty(),
+                tags = info.tags.orEmpty(),
+                categories = info.categories.orEmpty(),
             )
         } finally {
             activeExtractions.decrementAndGet()
@@ -867,6 +895,10 @@ object StreamResolver {
                     viewCount = post.optLong("view_count", 0L),
                     likeCount = likeCount,
                     description = description,
+                    categories = listOfNotNull(
+                        post.optNonEmptyString("link_flair_text").takeIf { it.isNotBlank() },
+                    ),
+                    language = post.optNonEmptyString("language"),
                 )
             } catch (error: Exception) {
                 lastError = error
@@ -951,6 +983,10 @@ object StreamResolver {
         viewCount: Long = 0,
         likeCount: Long = 0,
         description: String = "",
+        tags: List<String> = emptyList(),
+        categories: List<String> = emptyList(),
+        language: String = "",
+        creatorSubscribers: Long = 0,
     ): ResolvedStream {
         val safeStreamUrl = streamUrl.trim()
         if (!isSafeHttpUrl(safeStreamUrl)) {
@@ -978,6 +1014,11 @@ object StreamResolver {
             viewCount = viewCount.coerceAtLeast(0),
             likeCount = likeCount.coerceAtLeast(0),
             description = VideoMetadata.cleanDescription(description),
+            tags = tags.filter { it.isNotBlank() }.distinct().take(MAX_METADATA_LIST_ITEMS),
+            categories = categories.filter { it.isNotBlank() }.distinct()
+                .take(MAX_METADATA_LIST_ITEMS),
+            language = language.trim().take(MAX_METADATA_LANGUAGE_CHARS),
+            creatorSubscribers = creatorSubscribers.coerceAtLeast(0),
             httpHeaders = safeHeaders,
             audioStreamUrl = safeAudioUrl,
         )
@@ -1039,6 +1080,20 @@ object StreamResolver {
 
     private fun JSONObject.optNonEmptyString(name: String): String =
         if (isNull(name)) "" else optString(name).trim()
+
+    /** Bounded string list from a JSON array (missing/null array -> empty). */
+    private fun JSONArray?.optStringList(
+        limit: Int = MAX_METADATA_LIST_ITEMS,
+    ): List<String> {
+        if (this == null) return emptyList()
+        val result = ArrayList<String>(minOf(length(), limit))
+        for (index in 0 until length()) {
+            if (result.size >= limit) break
+            val value = optString(index).trim()
+            if (value.isNotEmpty()) result += value
+        }
+        return result
+    }
 
     private fun parseFirstJsonObject(body: String): JSONObject {
         val trimmed = body.trim()
@@ -1233,6 +1288,10 @@ object StreamResolver {
     private const val YOUTUBE_MAX_VIDEO_BITRATE = 5_000_000L
     private const val ARCTIC_SHIFT_ATTEMPTS = 3
     private const val ARCTIC_SHIFT_RETRY_MS = 1_500L
+
+    /** Raw extractor metadata is bounded before it can reach storage. */
+    private const val MAX_METADATA_LIST_ITEMS = 32
+    private const val MAX_METADATA_LANGUAGE_CHARS = 16
 
     /**
      * Public Invidious instances used as the fast YouTube path. They are tried
