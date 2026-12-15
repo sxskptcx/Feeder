@@ -15,7 +15,7 @@ class DiscoveryParseTest {
     fun `invidious search maps video entries only`() {
         val body = """
             [
-              {"type":"video","videoId":"aqz-KE-bpKQ","title":"Big Buck Bunny","author":"Blender","lengthSeconds":596,"viewCount":9000000,"videoThumbnails":[{"quality":"medium","url":"https://i.ytimg.com/vi/aqz-KE-bpKQ/mq.jpg"}]},
+              {"type":"video","videoId":"aqz-KE-bpKQ","title":"Big Buck Bunny","author":"Blender","lengthSeconds":596,"viewCount":9000000,"description":"A giant rabbit short.","videoThumbnails":[{"quality":"medium","url":"https://i.ytimg.com/vi/aqz-KE-bpKQ/mq.jpg"}]},
               {"type":"channel","author":"SomeChannel"},
               {"type":"video","videoId":"dQw4w9WgXcQ","title":"Doc","author":"Docs","lengthSeconds":7200,"viewCount":42,"videoThumbnails":[]}
             ]
@@ -29,6 +29,7 @@ class DiscoveryParseTest {
         assertEquals("Blender", first.creator)
         assertEquals(596, first.durationSec)
         assertEquals(9_000_000L, first.viewCount)
+        assertEquals("A giant rabbit short.", first.description)
         assertTrue(first.thumbnailUrl.startsWith("https://"))
         assertEquals(7200, items[1].durationSec)
     }
@@ -51,7 +52,8 @@ class DiscoveryParseTest {
         )
         assertEquals("u/bob", post.creator)
         assertEquals(24, post.durationSec)
-        assertEquals(50234L, post.viewCount)
+        assertEquals(0L, post.viewCount)
+        assertEquals(50234L, post.likeCount)
     }
 
     @Test
@@ -74,14 +76,15 @@ class DiscoveryParseTest {
         assertEquals("https://x.com/SpaceX/status/2104595426099728734", tweet.pageUrl)
         assertEquals("@SpaceX", tweet.creator)
         assertEquals(9, tweet.durationSec) // 9516 ms -> 9 s
-        assertEquals(9000L, tweet.viewCount)
+        assertEquals(0L, tweet.viewCount)
+        assertEquals(9000L, tweet.likeCount)
     }
 
     @Test
     fun `tikwm search maps videos and rejects error codes`() {
         val ok = """
             {"code":0,"data":[
-              {"video_id":"7332342275151760642","title":"Summer","cover":"https://cdn.tikwm.com/c.jpg","play_count":80000000,"duration":30,"author":{"unique_id":"looooooooch","nickname":"Loch"}}
+              {"video_id":"7332342275151760642","title":"Summer","cover":"https://cdn.tikwm.com/c.jpg","play_count":80000000,"digg_count":1234567,"duration":30,"author":{"unique_id":"looooooooch","nickname":"Loch"}}
             ]}
         """.trimIndent()
         val items = parseTikwmSearch(ok)
@@ -92,6 +95,7 @@ class DiscoveryParseTest {
         assertEquals("@looooooooch", v.creator)
         assertEquals(30, v.durationSec)
         assertEquals(80000000L, v.viewCount)
+        assertEquals(1234567L, v.likeCount)
 
         val err = """{"code":-1,"msg":"rate limited"}"""
         assertTrue(parseTikwmSearch(err).isEmpty())
@@ -124,7 +128,7 @@ class DiscoveryParseTest {
         assertEquals("https://x.com/NASA/status/2132163081526493577", t.pageUrl)
         assertEquals("@NASA", t.creator)
         assertEquals(12, t.durationSec)
-        assertEquals(5300L, t.viewCount)
+        assertEquals(5300L, t.likeCount)
         assertEquals("Close look at the launch pad", t.title)
     }
 
@@ -211,7 +215,7 @@ class DiscoveryParseTest {
     fun `flat playlist rebuilds tiktok url from uploader_url and id`() {
         val body = """
             {"entries":[
-              {"id":"7719178386123312398","extractor":"TikTok","uploader":"nasa","uploader_url":"https://www.tiktok.com/@nasa","title":"Mars","duration":21,"view_count":900000},
+              {"id":"7719178386123312398","extractor":"TikTok","uploader":"nasa","uploader_url":"https://www.tiktok.com/@nasa","title":"Mars","duration":21,"view_count":900000,"like_count":45000,"description":"  Mars landing recap  "},
               {"webpage_url":"https://example.com/x","id":"1"}
             ]}
         """.trimIndent()
@@ -221,6 +225,8 @@ class DiscoveryParseTest {
         assertEquals("https://www.tiktok.com/@nasa/video/7719178386123312398", items[0].pageUrl)
         assertEquals(21, items[0].durationSec)
         assertEquals(900000L, items[0].viewCount)
+        assertEquals(45000L, items[0].likeCount)
+        assertEquals("Mars landing recap", items[0].description)
     }
 
     @Test

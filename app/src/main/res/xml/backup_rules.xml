@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+   Feeder backup rules (API < 31).
+
+   The app's data (eats, menu, saved links, video pool) is deliberately
+   EXCLUDED from Android cloud backup: it is user-owned local data, and the
+   durable copy is controlled by the user through the storage folder
+   (SAF) or a manual .zip export. Device-to-device transfer may still carry
+   the app's private files.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="file" path="feeder_storage" />
+    <exclude domain="sharedpref" path="feeder_storage_location.xml" />
 </full-backup-content>

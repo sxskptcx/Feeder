@@ -1,24 +1,36 @@
 package com.example.feeder.feed
 
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import android.view.LayoutInflater
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.PagerState
@@ -29,15 +41,30 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
@@ -51,6 +78,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,14 +89,22 @@ import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -90,9 +127,11 @@ import androidx.media3.ui.PlayerView
 import com.example.feeder.R
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PoolTargets
+import com.example.feeder.menu.MenuScreen
 import com.example.feeder.preference.HiddenGemPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.repository.FeedRepository
+import com.example.feeder.settings.SettingsSheet
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.CancellationException
@@ -243,6 +282,14 @@ fun VideoFeedScreen(
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolStats by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val discoveryGate = remember { AtomicLong(0L) }
+    // rememberSaveable: folding/unfolding or rotating keeps the menu open.
+    var menuOpen by rememberSaveable { mutableStateOf(false) }
+    // Phase 2.7: storage settings, opened from the long-press action sheet.
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    // Long-press action sheet target + links already saved on device.
+    var actionItem by remember { mutableStateOf<FeedItem?>(null) }
+    var savedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val openMenuThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
 
     // Phase 2.5c: preference engine, loaded lazily from the repository so the
     // UI never blocks waiting for it. Learns exclusively from explicit eat
@@ -266,8 +313,9 @@ fun VideoFeedScreen(
 
     // First-run seeding + initial discovery, then continuous background refill.
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
+        savedUrls = withContext(Dispatchers.IO) {
             repository.seedTestVideosIfEmpty()
+            repository.savedPageUrls()
         }
         if (discoveryGate.compareAndSet(0L, System.currentTimeMillis())) {
             DiscoveryWorker.enqueue(context)
@@ -418,7 +466,11 @@ fun VideoFeedScreen(
                                 withContext(Dispatchers.Main.immediate) {
                                     rejectedUrls.add(candidate.pageUrl)
                                 }
-                                repository.rejectCandidate(candidate.id)
+                                try {
+                                    repository.rejectCandidate(candidate.id)
+                                } catch (error: Exception) {
+                                    Log.w(FEED_TAG, "Could not quarantine ${candidate.pageUrl}", error)
+                                }
                             } else {
                                 // Transient outage: retry later instead of poisoning the pool.
                                 withContext(Dispatchers.Main.immediate) {
@@ -430,7 +482,7 @@ fun VideoFeedScreen(
                         withContext(Dispatchers.Main.immediate) {
                             resolvedStreams[candidate.pageUrl] = stream
                             if (feedItems.none { it.pageUrl == candidate.pageUrl }) {
-                                feedItems = feedItems + candidate
+                                feedItems = feedItems + VideoMetadata.merge(candidate, stream)
                             }
                         }
                     }
@@ -467,7 +519,13 @@ fun VideoFeedScreen(
         if (settledItem != null && settledStream != null) {
             feed.play(settledPage, settledStream)
             if (playedIds.add(settledItem.id)) {
-                withContext(Dispatchers.IO) { repository.markPlayed(settledItem.id) }
+                withContext(Dispatchers.IO) {
+                    try {
+                        repository.markPlayed(settledItem.id)
+                    } catch (error: Exception) {
+                        Log.w(FEED_TAG, "Could not mark played ${settledItem.pageUrl}", error)
+                    }
+                }
             }
         } else {
             feed.stopAndClear()
@@ -493,7 +551,13 @@ fun VideoFeedScreen(
         feed.stopAndClear()
         rejectedUrls.add(item.pageUrl)
         resolvedStreams.remove(item.pageUrl)
-        scope.launch(Dispatchers.IO) { repository.rejectCandidate(item.id) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                repository.rejectCandidate(item.id)
+            } catch (error: Exception) {
+                Log.w(FEED_TAG, "Could not quarantine ${item.pageUrl}", error)
+            }
+        }
         val index = feedItems.indexOfFirst { it.pageUrl == item.pageUrl }
         if (index >= 0) {
             val updated = feedItems.toMutableList().also { it.removeAt(index) }
@@ -510,61 +574,161 @@ fun VideoFeedScreen(
     // WindowWidthSizeClass.Medium starts at 600dp: wide windows use the
     // 60/40 split; compact windows keep the full-screen player and overlay.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-    if (feedItems.isEmpty()) {
-        // Loading-only empty state: never an error screen.
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                CircularProgressIndicator(color = Color.White)
-                Text(
-                    text = "Finding available videos…",
-                    color = Color.White.copy(alpha = 0.8f),
-                    style = MaterialTheme.typography.bodyMedium,
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            // Swipe right-to-left anywhere on the feed to slide the Menu in.
+            // Vertical drags are left to the VerticalPager and horizontal
+            // drags on the scrub bar are consumed by its Slider first.
+            .pointerInput(menuOpen, openMenuThresholdPx) {
+                if (menuOpen) return@pointerInput
+                var totalDragX = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { totalDragX = 0f },
+                    onHorizontalDrag = { _, dragAmount ->
+                        totalDragX += dragAmount
+                    },
+                    onDragEnd = {
+                        if (totalDragX <= -openMenuThresholdPx) {
+                            menuOpen = true
+                        }
+                        totalDragX = 0f
+                    },
+                    onDragCancel = { totalDragX = 0f },
                 )
+            },
+    ) {
+        if (feedItems.isEmpty()) {
+            // Loading-only empty state: never an error screen.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                    Text(
+                        text = "Finding available videos…",
+                        color = Color.White.copy(alpha = 0.8f),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             }
-        }
-    } else if (!useSplitLayout) {
-        FeedPager(
-            feed = feed,
-            pagerState = pagerState,
-            items = feedItems,
-            resolvedStreams = resolvedStreams,
-            repository = repository,
-            showOverlay = true,
-            unplayedCount = unplayedCount,
-            poolStats = poolStats,
-            eatenUrls = eatenUrls,
-            modifier = modifier.fillMaxSize(),
-        )
-    } else {
-        Row(modifier = modifier.fillMaxSize()) {
+        } else if (!useSplitLayout) {
             FeedPager(
                 feed = feed,
                 pagerState = pagerState,
                 items = feedItems,
                 resolvedStreams = resolvedStreams,
                 repository = repository,
-                showOverlay = false,
+                showOverlay = true,
                 unplayedCount = unplayedCount,
                 poolStats = poolStats,
                 eatenUrls = eatenUrls,
-                modifier = Modifier.weight(0.6f),
+                onLongPress = { actionItem = it },
+                modifier = Modifier.fillMaxSize(),
             )
-            InfoPanel(
-                feed = feed,
-                pagerState = pagerState,
-                items = feedItems,
-                resolvedStreams = resolvedStreams,
-                unplayedCount = unplayedCount,
-                poolStats = poolStats,
-                modifier = Modifier.weight(0.4f),
+        } else {
+            Row(modifier = Modifier.fillMaxSize()) {
+                FeedPager(
+                    feed = feed,
+                    pagerState = pagerState,
+                    items = feedItems,
+                    resolvedStreams = resolvedStreams,
+                    repository = repository,
+                    showOverlay = false,
+                    unplayedCount = unplayedCount,
+                    poolStats = poolStats,
+                    eatenUrls = eatenUrls,
+                    onLongPress = { actionItem = it },
+                    modifier = Modifier.weight(0.6f),
+                )
+                InfoPanel(
+                    feed = feed,
+                    pagerState = pagerState,
+                    items = feedItems,
+                    resolvedStreams = resolvedStreams,
+                    unplayedCount = unplayedCount,
+                    poolStats = poolStats,
+                    onAction = { actionItem = it },
+                    modifier = Modifier.weight(0.4f),
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = menuOpen,
+            enter = slideInHorizontally(initialOffsetX = { fullWidth -> fullWidth }),
+            exit = slideOutHorizontally(targetOffsetX = { fullWidth -> fullWidth }),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            MenuScreen(
+                repository = repository,
+                onClose = { menuOpen = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        AnimatedVisibility(
+            visible = settingsOpen,
+            enter = slideInHorizontally(initialOffsetX = { fullWidth -> fullWidth }),
+            exit = slideOutHorizontally(targetOffsetX = { fullWidth -> fullWidth }),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            SettingsSheet(
+                storage = storage,
+                onClose = { settingsOpen = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Long-press (or the ⋮ button) action sheet for the current video.
+        actionItem?.let { item ->
+            VideoActionSheet(
+                item = item,
+                isSaved = item.pageUrl in savedUrls,
+                onDismiss = { actionItem = null },
+                onOpenSettings = {
+                    actionItem = null
+                    settingsOpen = true
+                },
+                onToggleSave = {
+                    val wasSaved = item.pageUrl in savedUrls
+                    actionItem = null
+                    scope.launch {
+                        val updated = try {
+                            withContext(Dispatchers.IO) {
+                                if (wasSaved) {
+                                    repository.removeSavedLink(item.pageUrl)
+                                } else {
+                                    repository.saveLink(item)
+                                }
+                            }
+                            true
+                        } catch (error: Exception) {
+                            Log.w(FEED_TAG, "Saved-link update failed for ${item.pageUrl}", error)
+                            false
+                        }
+                        if (updated) {
+                            savedUrls = if (wasSaved) {
+                                savedUrls - item.pageUrl
+                            } else {
+                                savedUrls + item.pageUrl
+                            }
+                            toast(
+                                context,
+                                if (wasSaved) "Removed from saved" else "Saved on this device",
+                            )
+                        } else {
+                            toast(context, "Couldn't update saved links")
+                        }
+                    }
+                },
             )
         }
     }
@@ -857,6 +1021,7 @@ private fun FeedPager(
     unplayedCount: Int,
     poolStats: Map<String, Int>,
     eatenUrls: MutableSet<String>,
+    onLongPress: (FeedItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -913,7 +1078,9 @@ private fun FeedPager(
                     }
                 },
         ) { page ->
-            val item = items[page]
+            // feedItems can shrink when a runtime playback error is quarantined;
+            // the pager may still ask for the old index for one frame.
+            val item = items.getOrNull(page) ?: return@VerticalPager
             VideoPage(
                 item = item,
                 stream = resolvedStreams[item.pageUrl],
@@ -924,6 +1091,7 @@ private fun FeedPager(
                 unplayedCount = unplayedCount,
                 poolStats = poolStats,
                 eatenUrls = eatenUrls,
+                onLongPress = onLongPress,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -998,11 +1166,17 @@ private fun VideoPage(
     unplayedCount: Int,
     poolStats: Map<String, Int>,
     eatenUrls: MutableSet<String>,
+    onLongPress: (FeedItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+    val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+    val haptics = LocalHapticFeedback.current
+    // pointerInput(Unit) intentionally keeps one gesture session per page, so
+    // read the latest active state through rememberUpdatedState instead of a
+    // stale captured Boolean.
+    val currentIsActive by rememberUpdatedState(isActive)
 
     // Only the active page polls playback progress, so off-screen pages do no
     // periodic recomposition while the user scrolls.
@@ -1098,7 +1272,7 @@ private fun VideoPage(
             emojiParticles.removeIf { it.id == particle.id }
         }
         try {
-            vibrator.vibrate(40L)
+            vibrator?.vibrate(40L)
         } catch (e: Exception) {
             // Vibration permission not granted; silently skip.
         }
@@ -1106,13 +1280,34 @@ private fun VideoPage(
 
     val source = sourceFromName(item.source)
 
+    // Discovery metadata is merged with extractor metadata; prefer the fresher
+    // stream values when present and fall back to whatever discovery knew.
+    val displayTitle = stream?.title
+        ?.takeIf { it.isNotBlank() && it != "(untitled)" }
+        ?: item.title
+    val displayCreator = stream?.creator
+        ?.takeIf { it.isNotBlank() && it != "Unknown" && it != "Unknown creator" }
+        ?: item.creator
+    val displayDuration = stream?.durationSec?.takeIf { it > 0 } ?: item.durationSec
+    // Counts/description are already merged into the FeedItem when the stream
+    // is validated (VideoMetadata.merge), so read the merged row directly.
+    val displayViewCount = item.viewCount
+    val displayLikeCount = item.likeCount
+    val displayDescription = item.description
+
     /** Handles a double-tap (eat): emoji overlay at [position], haptics, persistence. */
     fun handleEat(emoji: String, position: Offset) {
         spawnEmoji(emoji, position)
         scope.launch {
-            repository.recordEat(item, foodEmoji = emoji)
-            eatenUrls.add(item.pageUrl)
-            isEaten = true
+            try {
+                repository.recordEat(item, foodEmoji = emoji)
+                eatenUrls.add(item.pageUrl)
+                isEaten = true
+            } catch (error: Exception) {
+                // Storage full/unavailable: never crash the feed for a signal
+                // that could not be persisted.
+                Log.w(FEED_TAG, "Could not record eat for ${item.pageUrl}", error)
+            }
         }
     }
 
@@ -1125,14 +1320,15 @@ private fun VideoPage(
         modifier = modifier
             // Track page height so particles can fall past the bottom edge.
             .onGloballyPositioned { containerHeightPx = it.size.height }
-            // Tap-to-pause on single tap, eat on double-tap (active page only).
-            // Stable key (Unit) so the pointer session never restarts on
-            // recomposition — that was killing tap detection on emulators.
+            // Tap-to-pause on single tap, eat on double-tap, actions on long
+            // press (active page only). Stable key (Unit) so the pointer session
+            // never restarts on recomposition; currentIsActive carries the
+            // latest active state without restarting the session.
             .pointerInput(Unit) {
-                if (isActive) {
-                    detectTapGestures(
-                        // onTap receives the exact tap Offset in this Compose version.
-                        onTap = { offset ->
+                detectTapGestures(
+                    // onTap receives the exact tap Offset in this Compose version.
+                    onTap = { offset ->
+                        if (currentIsActive) {
                             val now = System.currentTimeMillis()
                             val timeSinceLastTap = now - lastTapTime
                             lastTapTime = now
@@ -1151,14 +1347,24 @@ private fun VideoPage(
                                 pendingTapJob = scope.launch {
                                     delay(DOUBLE_TAP_WINDOW_MS)
                                     pendingTapJob = null
-                                    if (isActive) {
+                                    if (currentIsActive) {
                                         feed.player.playWhenReady = !feed.player.playWhenReady
                                     }
                                 }
                             }
-                        },
-                    )
-                }
+                        }
+                    },
+                    onLongPress = {
+                        if (currentIsActive) {
+                            // A pending single tap must not pause the video
+                            // underneath the action sheet.
+                            pendingTapJob?.cancel()
+                            pendingTapJob = null
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onLongPress(item)
+                        }
+                    },
+                )
             },
     ) {
         // Emoji particles render regardless of overlay/active state, so a
@@ -1300,20 +1506,48 @@ private fun VideoPage(
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.45f))
+                    .navigationBarsPadding()
                     .padding(16.dp),
             ) {
                 if (stream != null) {
-                    Text(
-                        text = stream.title,
-                        color = Color.White,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = displayTitle,
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { onLongPress(item) },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Video actions",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                    StatsLine(
+                        viewCount = displayViewCount,
+                        likeCount = displayLikeCount,
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.labelMedium,
                     )
                     Text(
-                        text = "${stream.creator} • ${formatDuration(stream.durationSec)}",
+                        text = "$displayCreator • ${formatDuration(displayDuration)}",
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodySmall,
+                    )
+                    ExpandableDescription(
+                        text = displayDescription,
+                        collapsedMaxLines = 2,
+                        textColor = Color.White.copy(alpha = 0.8f),
+                        accentColor = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                 } else {
                     Text(
@@ -1376,14 +1610,27 @@ private fun InfoPanel(
     resolvedStreams: Map<String, ResolvedStream>,
     unplayedCount: Int,
     poolStats: Map<String, Int>,
+    onAction: (FeedItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val page = pagerState.settledPage.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-    val item = items[page]
+    val item = items.getOrNull(page) ?: return
     val source = sourceFromName(item.source)
     val total = items.size
     val stream = resolvedStreams[item.pageUrl]
+    val displayTitle = stream?.title
+        ?.takeIf { it.isNotBlank() && it != "(untitled)" }
+        ?: item.title
+    val displayCreator = stream?.creator
+        ?.takeIf { it.isNotBlank() && it != "Unknown" && it != "Unknown creator" }
+        ?: item.creator
+    val displayDuration = stream?.durationSec?.takeIf { it > 0 } ?: item.durationSec
+    // Counts/description are already merged into the FeedItem when the stream
+    // is validated (VideoMetadata.merge), so read the merged row directly.
+    val displayViewCount = item.viewCount
+    val displayLikeCount = item.likeCount
+    val displayDescription = item.description
 
     Column(
         modifier = modifier
@@ -1413,10 +1660,23 @@ private fun InfoPanel(
                 Text("Loading video…", style = MaterialTheme.typography.titleMedium)
             }
         } else {
-            Text(stream.title, style = MaterialTheme.typography.titleMedium)
+            Text(displayTitle, style = MaterialTheme.typography.titleMedium)
+            StatsLine(
+                viewCount = displayViewCount,
+                likeCount = displayLikeCount,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium,
+            )
             Text(
-                text = "by ${stream.creator} • ${formatDuration(stream.durationSec)}",
+                text = "by $displayCreator • ${formatDuration(displayDuration)}",
                 style = MaterialTheme.typography.bodyMedium,
+            )
+            ExpandableDescription(
+                text = displayDescription,
+                collapsedMaxLines = 3,
+                textColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                accentColor = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.bodySmall,
             )
         }
 
@@ -1426,10 +1686,39 @@ private fun InfoPanel(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary,
         )
-        Button(onClick = {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.pageUrl)))
-        }) {
-            Text("Open original")
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Button(
+                onClick = {
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.pageUrl)))
+                    } catch (error: Exception) {
+                        Log.w(FEED_TAG, "No app can open ${item.pageUrl}", error)
+                        toast(context, "Couldn't open the original link")
+                    }
+                },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Open original", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = { onAction(item) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    "Actions",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
         }
 
         // Discovery pool status (verification aid): the infinite scroller is
@@ -1477,6 +1766,303 @@ private fun InfoPanel(
                 )
             }
         }
+    }
+}
+
+/** Subtle universal stats line: views and likes, whichever the platform exposes. */
+@Composable
+private fun StatsLine(
+    viewCount: Long,
+    likeCount: Long,
+    color: Color,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+) {
+    val text = VideoMetadata.statsText(viewCount, likeCount)
+    if (text.isNotBlank()) {
+        Text(
+            text = text,
+            color = color,
+            style = style,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+    }
+}
+
+/**
+ * Description preview that never covers the video: two/three lines collapsed,
+ * with a Show more / Show less control only when the text actually overflows.
+ */
+@Composable
+private fun ExpandableDescription(
+    text: String,
+    collapsedMaxLines: Int,
+    textColor: Color,
+    accentColor: Color,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+) {
+    val cleaned = remember(text) { VideoMetadata.cleanDescription(text) }
+    if (cleaned.isBlank()) return
+    var expanded by rememberSaveable(cleaned) { mutableStateOf(false) }
+    var hasOverflow by remember(cleaned) { mutableStateOf(false) }
+
+    Column(modifier = modifier) {
+        Text(
+            text = cleaned,
+            color = textColor,
+            style = style,
+            maxLines = if (expanded) Int.MAX_VALUE else collapsedMaxLines,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout ->
+                if (!expanded) hasOverflow = layout.hasVisualOverflow
+            },
+        )
+        if (hasOverflow || expanded) {
+            TextButton(
+                onClick = { expanded = !expanded },
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.heightIn(min = 28.dp),
+            ) {
+                Text(
+                    text = if (expanded) "Show less" else "Show more",
+                    color = accentColor,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Long-press sheet for one video: share, copy, save on device, or open the
+ * platform's web downloader with the link already filled in.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VideoActionSheet(
+    item: FeedItem,
+    isSaved: Boolean,
+    onDismiss: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onToggleSave: () -> Unit,
+) {
+    val context = LocalContext.current
+    val source = sourceFromName(item.source)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 24.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = item.title.ifBlank { item.pageUrl },
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOf(item.creator, source.badge)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                StatsLine(
+                    viewCount = item.viewCount,
+                    likeCount = item.likeCount,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            ActionRow(
+                title = "Share",
+                subtitle = "Send this link to another app",
+                leading = { Icon(Icons.Default.Share, contentDescription = null) },
+            ) {
+                shareLink(context, item.pageUrl)
+                onDismiss()
+            }
+            ActionRow(
+                title = "Copy link",
+                subtitle = "Copy it to the clipboard",
+                leading = { CopyLinkGlyph() },
+            ) {
+                if (!copyLink(context, item.pageUrl)) {
+                    toast(context, "Couldn't copy link")
+                }
+                onDismiss()
+            }
+            ActionRow(
+                title = if (isSaved) "Remove from saved" else "Save",
+                subtitle = if (isSaved) {
+                    "Stored on this device"
+                } else {
+                    "Keep this link on this device"
+                },
+                leading = { Icon(Icons.Default.Star, contentDescription = null) },
+            ) {
+                onToggleSave()
+            }
+            ActionRow(
+                title = "Download",
+                subtitle = "Open in a web downloader",
+                leading = { DownloadGlyph() },
+            ) {
+                openDownloader(context, item)
+                onDismiss()
+            }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            ActionRow(
+                title = "Settings",
+                subtitle = "Storage folder, backup and reset",
+                leading = { Icon(Icons.Default.Settings, contentDescription = null) },
+            ) {
+                onOpenSettings()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionRow(
+    title: String,
+    subtitle: String,
+    leading: @Composable () -> Unit,
+    onClick: () -> Unit,
+) {
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = { Text(subtitle) },
+        leadingContent = leading,
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.clickable(onClick = onClick),
+    )
+}
+
+/** Minimal copy glyph (material-icons-core has no ContentCopy). */
+@Composable
+private fun CopyLinkGlyph(modifier: Modifier = Modifier) {
+    val color = LocalContentColor.current
+    Canvas(modifier = modifier.size(24.dp)) {
+        val stroke = 1.8.dp.toPx()
+        val corner = CornerRadius(2.5.dp.toPx())
+        val width = 12.dp.toPx()
+        val height = 14.dp.toPx()
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(8.dp.toPx(), 3.dp.toPx()),
+            size = Size(width, height),
+            cornerRadius = corner,
+            style = Stroke(stroke),
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(4.dp.toPx(), 7.dp.toPx()),
+            size = Size(width, height),
+            cornerRadius = corner,
+            style = Stroke(stroke),
+        )
+    }
+}
+
+/** Minimal download glyph (arrow into a tray). */
+@Composable
+private fun DownloadGlyph(modifier: Modifier = Modifier) {
+    val color = LocalContentColor.current
+    Canvas(modifier = modifier.size(24.dp)) {
+        val stroke = 2.dp.toPx()
+        val centerX = size.width / 2f
+        val tipY = 15.dp.toPx()
+        drawLine(
+            color = color,
+            start = Offset(centerX, 3.dp.toPx()),
+            end = Offset(centerX, tipY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(centerX - 4.dp.toPx(), tipY - 4.dp.toPx()),
+            end = Offset(centerX, tipY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(centerX + 4.dp.toPx(), tipY - 4.dp.toPx()),
+            end = Offset(centerX, tipY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(4.dp.toPx(), 19.dp.toPx()),
+            end = Offset(size.width - 4.dp.toPx(), 19.dp.toPx()),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+private fun shareLink(context: Context, url: String) {
+    try {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, url)
+        }
+        context.startActivity(Intent.createChooser(send, "Share video"))
+    } catch (error: Exception) {
+        Log.w(FEED_TAG, "Share failed for $url", error)
+        toast(context, "Couldn't share this link")
+    }
+}
+
+private fun copyLink(context: Context, url: String, showConfirmation: Boolean = true): Boolean {
+    return try {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return false
+        clipboard.setPrimaryClip(ClipData.newPlainText("Video link", url))
+        // Android 13+ shows its own clipboard confirmation; avoid a double toast.
+        if (showConfirmation && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            toast(context, "Link copied")
+        }
+        true
+    } catch (error: Exception) {
+        Log.w(FEED_TAG, "Copy failed for $url", error)
+        false
+    }
+}
+
+private fun openDownloader(context: Context, item: FeedItem) {
+    val downloaderUrl = DownloaderPolicy.downloaderUrl(item.pageUrl, item.source)
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloaderUrl)))
+    } catch (error: Exception) {
+        Log.w(FEED_TAG, "No browser for downloader $downloaderUrl", error)
+        copyLink(context, item.pageUrl, showConfirmation = false)
+        toast(context, "Couldn't open downloader; link copied")
+    }
+}
+
+private fun toast(context: Context, message: String) {
+    try {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    } catch (_: Exception) {
+        // Toast can fail on a torn-down activity; never crash an action for it.
     }
 }
 

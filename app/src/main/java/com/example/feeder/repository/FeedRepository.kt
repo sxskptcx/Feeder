@@ -11,10 +11,13 @@ import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredInterest
 import com.example.feeder.storage.StoredMenuItem
+import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.storage.StoredUserProfile
 import com.example.feeder.storage.StoredWatchHistory
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
 /**
@@ -180,11 +183,12 @@ class FeedRepository(
             foodEmoji = foodEmoji,
         )
         storage.appendEatEvent(event)
-        _preferenceEngine?.let { engine ->
-            engine.onEat(event)
-            // Persist the learned menu so it survives process death/restart.
-            storage.saveUserProfile(engine.userProfile)
-        }
+        // Ensure the engine exists even if the first eat lands before the UI's
+        // lazy load finishes, so the new topic reliably appears in the menu.
+        val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
+        engine.onEat(event)
+        // Persist the learned menu so it survives process death/restart.
+        storage.saveUserProfile(engine.userProfile)
     }
 
     /** Load all eat events from storage. */
@@ -205,8 +209,45 @@ class FeedRepository(
     suspend fun saveUserProfile(profile: StoredUserProfile) =
         storage.saveUserProfile(profile)
 
+    /**
+     * Persists an explicit Menu UI edit (items, portion, frequency, global
+     * dials) and updates the live preference engine so curation reacts on the
+     * next pipeline pass. Only explicit user actions reach this method.
+     */
+    suspend fun updateUserMenu(profile: StoredUserProfile) {
+        withContext(Dispatchers.IO) { storage.saveUserProfile(profile) }
+        val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
+        engine.updateProfile(profile)
+    }
+
     /** Purge played candidates (no-op — played items are removed on resolve). */
     suspend fun purgePlayed() {
         // Played items are removed from the pool when resolved.
     }
+
+    // ------------------------------------------------------------------
+    // Saved Links (Phase 2.5e)
+    // ------------------------------------------------------------------
+
+    /** Persist a feed item's link on device for the future Saved section. */
+    suspend fun saveLink(feedItem: FeedItem): Boolean =
+        storage.saveLink(
+            StoredSavedLink(
+                pageUrl = feedItem.pageUrl,
+                title = feedItem.title,
+                creator = feedItem.creator,
+                source = feedItem.source,
+                savedAt = System.currentTimeMillis(),
+            ),
+        )
+
+    /** Remove a previously saved link. */
+    suspend fun removeSavedLink(pageUrl: String): Boolean =
+        storage.removeSavedLink(pageUrl)
+
+    /** Page URLs already saved on device. */
+    suspend fun savedPageUrls(): Set<String> = storage.savedPageUrls()
+
+    /** All saved links (newest first) for the future Saved section. */
+    suspend fun getSavedLinks(): List<StoredSavedLink> = storage.loadSavedLinks()
 }

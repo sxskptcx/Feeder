@@ -69,6 +69,19 @@ class HiddenGemPolicyTest {
     }
 
     @Test
+    fun `unknown view count is not treated as low-view`() {
+        // 0 means "platform does not expose views", not "zero views". A known
+        // topic with unknown views must not be pulled in as a hidden gem.
+        val candidates = listOf(
+            item(0, "minecraft tutorial", "Crafter"),
+        )
+        val gems = HiddenGemPolicy.selectHiddenGems(
+            candidates, listOf("minecraft"), 10, Random(1),
+        )
+        assertEquals(0, gems.size)
+    }
+
+    @Test
     fun `hiddenGemSlotCount reserves at least 1 slot`() {
         assertEquals(1, HiddenGemPolicy.hiddenGemSlotCount(1))
         assertEquals(1, HiddenGemPolicy.hiddenGemSlotCount(5))

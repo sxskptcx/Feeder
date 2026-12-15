@@ -1,0 +1,635 @@
+package com.example.feeder.settings
+
+import android.app.Activity
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.feeder.storage.FeedStorage
+import com.example.feeder.storage.StorageStats
+import com.example.feeder.storage.StorageVault
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val SETTINGS_TAG = "FeederSettings"
+
+/**
+ * Phase 2.7 - Settings overlay opened from the long-press action sheet.
+ *
+ * Only storage is configurable for now:
+ *  - the durable folder (survives uninstall, user-owned through SAF),
+ *  - move / copy / restore / export (.zip) / reset.
+ *
+ * The app-private working store is never shown as a chooser: it is an
+ * implementation detail that stays fast and always available. The folder is
+ * the durable copy the user controls.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsSheet(
+    storage: FeedStorage,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val vault = remember { storage.vault() }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var stats by remember { mutableStateOf<StorageStats?>(null) }
+    var locationLabel by remember { mutableStateOf(vault.currentLabel()) }
+    var locationAvailable by remember { mutableStateOf(vault.isConfigured() && vault.isAvailable()) }
+    var busy by remember { mutableStateOf<String?>(null) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    var restoreRequest by remember { mutableStateOf<RestoreRequest?>(null) }
+
+    // Which action the next folder pick feeds into.
+    var pickMode by remember { mutableStateOf(FolderMode.SET) }
+
+    fun notify(message: String) {
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    suspend fun refresh() {
+        stats = withContext(Dispatchers.IO) {
+            try {
+                storage.storageStats()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Stats failed", error)
+                null
+            }
+        }
+        locationLabel = vault.currentLabel()
+        locationAvailable = vault.isConfigured() && vault.isAvailable()
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    fun recreateActivity() {
+        (context as? Activity)?.recreate()
+    }
+
+    suspend fun adoptFolder(uri: Uri) {
+        busy = "Writing durable copy…"
+        try {
+            val payloads = withContext(Dispatchers.IO) { storage.snapshotPayloads() }
+            val transfer = withContext(Dispatchers.IO) { vault.writeToFolder(uri, payloads) }
+            if (transfer.failed > 0) {
+                notify("Couldn't write every file: ${transfer.error ?: "unknown error"}")
+                return
+            }
+            val oldUri = vault.currentUri()
+            val label = SafLabel.of(context, uri)
+            if (!vault.setVault(uri, label)) {
+                notify("Couldn't keep access to that folder")
+                return
+            }
+            if (oldUri != null && oldUri != uri) {
+                withContext(Dispatchers.IO) { vault.deleteFeederFiles(oldUri) }
+            }
+            notify("Storage folder set. Your data survives uninstall now.")
+        } finally {
+            busy = null
+            refresh()
+        }
+    }
+
+    suspend fun copyToFolder(uri: Uri) {
+        busy = "Copying…"
+        try {
+            val payloads = withContext(Dispatchers.IO) { storage.snapshotPayloads() }
+            val transfer = withContext(Dispatchers.IO) { vault.writeToFolder(uri, payloads) }
+            if (transfer.failed > 0) {
+                notify("Copy incomplete: ${transfer.error ?: "unknown error"}")
+            } else {
+                notify("Copied ${transfer.written} file(s) to the folder")
+            }
+        } finally {
+            busy = null
+        }
+    }
+
+    suspend fun restoreFromFolder(uri: Uri) {
+        busy = "Restoring…"
+        try {
+            val payloads = withContext(Dispatchers.IO) { vault.readFolder(uri) }
+            if (payloads.isEmpty()) {
+                notify("No readable Feeder data in that folder")
+                return
+            }
+            val result = withContext(Dispatchers.IO) { storage.restorePayloads(payloads) }
+            // Re-adopt the folder: after a reinstall the persisted grant is
+            // gone, and the restored folder is exactly where future writes
+            // should be mirrored again.
+            if (vault.currentUri() != uri) {
+                vault.setVault(uri, SafLabel.of(context, uri))
+            }
+            withContext(Dispatchers.IO) { vault.syncAll() }
+            notify(
+                "Restored ${result.restored.size} file(s). Reopening…",
+            )
+            delayForSnackbar()
+            recreateActivity()
+        } finally {
+            busy = null
+            refresh()
+        }
+    }
+
+    suspend fun exportZip(uri: Uri) {
+        busy = "Exporting…"
+        try {
+            val payloads = withContext(Dispatchers.IO) { storage.snapshotPayloads() }
+            val report = withContext(Dispatchers.IO) { vault.exportZip(uri, payloads) }
+            if (report.error != null) {
+                notify("Export failed: ${report.error}")
+            } else {
+                notify("Exported ${report.files} file(s) as a .zip")
+            }
+        } finally {
+            busy = null
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = "Checking folder…"
+            try {
+                val preview = withContext(Dispatchers.IO) { vault.previewFolder(uri) }
+                when {
+                    preview.newerSchema -> notify(
+                        "That folder was written by a newer Feeder version.",
+                    )
+                    preview.hasFeederData && pickMode == FolderMode.RESTORE ->
+                        restoreRequest = RestoreRequest(uri, preview, pickMode)
+                    preview.hasFeederData -> restoreRequest =
+                        RestoreRequest(uri, preview, FolderMode.INSPECT)
+                    pickMode == FolderMode.SET -> adoptFolder(uri)
+                    pickMode == FolderMode.COPY -> copyToFolder(uri)
+                    pickMode == FolderMode.RESTORE -> notify("No Feeder data in that folder")
+                }
+            } finally {
+                busy = null
+            }
+        }
+    }
+
+    val exportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch { exportZip(uri) }
+    }
+
+    fun pickFolder(mode: FolderMode) {
+        pickMode = mode
+        folderPicker.launch(null)
+    }
+
+    BackHandler(onBack = onClose)
+
+    Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = { Text("Settings") },
+                    navigationIcon = {
+                        IconButton(onClick = onClose) {
+                            Icon(Icons.Default.Close, contentDescription = "Close settings")
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                )
+            },
+        ) { padding ->
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .navigationBarsPadding(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 4.dp,
+                    bottom = 24.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item {
+                    Text(
+                        "Storage",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    StorageLocationCard(
+                        label = locationLabel,
+                        available = locationAvailable,
+                        configured = vault.isConfigured(),
+                    )
+                }
+                item {
+                    StorageActions(
+                        busy = busy,
+                        onChangeFolder = { pickFolder(FolderMode.SET) },
+                        onCopyFolder = { pickFolder(FolderMode.COPY) },
+                        onRestore = { pickFolder(FolderMode.RESTORE) },
+                        onExport = {
+                            val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US)
+                                .format(Date())
+                            exportPicker.launch("feeder-backup-$stamp.zip")
+                        },
+                    )
+                }
+                item {
+                    Button(
+                        onClick = { showResetConfirm = true },
+                        enabled = busy == null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Reset all data")
+                    }
+                }
+                item {
+                    Text(
+                        "The folder is your durable copy: uninstalling Feeder does not " +
+                            "delete it. After reinstalling, use Restore from folder to get " +
+                            "your menu, eats and saved links back.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Data on this device",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    StatsCard(stats)
+                }
+            }
+        }
+    }
+
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("Reset all data?") },
+            text = {
+                Text(
+                    "This permanently deletes your eats, menu, saved links, video pool" +
+                        (if (vault.isConfigured()) " and the copy in ${vault.currentLabel()}" else "") +
+                        ". This cannot be undone.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetConfirm = false
+                        scope.launch {
+                            busy = "Resetting…"
+                            try {
+                                withContext(Dispatchers.IO) { storage.resetAll() }
+                                val uri = vault.currentUri()
+                                if (uri != null) {
+                                    withContext(Dispatchers.IO) { vault.deleteFeederFiles(uri) }
+                                }
+                                notify("All data reset")
+                                delayForSnackbar()
+                                recreateActivity()
+                            } finally {
+                                busy = null
+                                refresh()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("Reset")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    restoreRequest?.let { request ->
+        RestoreDialog(
+            request = request,
+            onDismiss = { restoreRequest = null },
+            onRestore = {
+                restoreRequest = null
+                scope.launch { restoreFromFolder(request.uri) }
+            },
+            onMoveHereAnyway = if (request.mode == FolderMode.INSPECT) {
+                {
+                    restoreRequest = null
+                    scope.launch { adoptFolder(request.uri) }
+                }
+            } else {
+                null
+            },
+        )
+    }
+
+    if (busy != null) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                tonalElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(14.dp))
+                    Text(busy.orEmpty())
+                }
+            }
+        }
+    }
+}
+
+private enum class FolderMode { SET, COPY, RESTORE, INSPECT }
+
+private data class RestoreRequest(
+    val uri: Uri,
+    val preview: StorageVault.FolderPreview,
+    val mode: FolderMode,
+)
+
+@Composable
+private fun StorageLocationCard(
+    label: String,
+    available: Boolean,
+    configured: Boolean,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                "Storage folder",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = if (configured) label.ifBlank { "Selected folder" } else "This device only",
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = when {
+                    !configured -> "Durable copy off · data lives in app storage only"
+                    available -> "Durable copy active · survives uninstall"
+                    else -> "Folder unavailable · reconnect it below"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (configured && !available) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun StorageActions(
+    busy: String?,
+    onChangeFolder: () -> Unit,
+    onCopyFolder: () -> Unit,
+    onRestore: () -> Unit,
+    onExport: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = onChangeFolder,
+            enabled = busy == null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Change storage folder") }
+        OutlinedButton(
+            onClick = onCopyFolder,
+            enabled = busy == null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Copy to another folder") }
+        OutlinedButton(
+            onClick = onRestore,
+            enabled = busy == null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Restore from folder") }
+        OutlinedButton(
+            onClick = onExport,
+            enabled = busy == null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Export backup (.zip)") }
+    }
+}
+
+@Composable
+private fun StatsCard(stats: StorageStats?) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (stats == null) {
+                Text("Reading storage…", style = MaterialTheme.typography.bodySmall)
+                return@Column
+            }
+            StatRow("Videos in pool", "${stats.candidates} (${stats.unplayed} unplayed)")
+            StatRow("Played / quarantined", "${stats.played} / ${stats.rejected}")
+            StatRow("Eats", "${stats.eats}")
+            StatRow("Menu topics", "${stats.menuItems}")
+            StatRow("Saved links", "${stats.savedLinks}")
+            StatRow("Watch history", "${stats.watchHistory}")
+            StatRow(
+                "Documents",
+                "${stats.totalFiles} files · ${formatSize(stats.totalChars)}",
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.bodySmall)
+        Text(
+            value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(start = 12.dp),
+        )
+    }
+}
+
+@Composable
+private fun RestoreDialog(
+    request: RestoreRequest,
+    onDismiss: () -> Unit,
+    onRestore: () -> Unit,
+    onMoveHereAnyway: (() -> Unit)?,
+) {
+    val preview = request.preview
+    val savedAt = remember(preview.lastSavedAt) {
+        if (preview.lastSavedAt <= 0) null else SimpleDateFormat(
+            "MMM d, yyyy HH:mm",
+            Locale.getDefault(),
+        ).format(Date(preview.lastSavedAt))
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Feeder data found") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "This folder contains another Feeder copy" +
+                        (savedAt?.let { " saved $it" } ?: "") + ":",
+                )
+                Spacer(Modifier.height(4.dp))
+                Text("• ${preview.eatCount} eats")
+                Text("• ${preview.menuItems} menu topics")
+                Text("• ${preview.savedLinks} saved links")
+                Text(
+                    "• ${preview.candidates} videos " +
+                        "(${preview.played} played, ${preview.rejected} rejected)",
+                )
+                if (preview.corruptFiles.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Unreadable files will be skipped: ${preview.corruptFiles.joinToString()}",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Restoring replaces matching data on this device " +
+                        "(a safety snapshot is kept).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRestore) { Text("Restore") }
+        },
+        dismissButton = {
+            Row {
+                if (onMoveHereAnyway != null) {
+                    TextButton(onClick = onMoveHereAnyway) { Text("Overwrite folder") }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        },
+    )
+}
+
+/** Best-effort human-readable SAF folder name ("Documents/Feeder"). */
+private object SafLabel {
+    fun of(context: Context, uri: Uri): String {
+        val documentId = try {
+            android.provider.DocumentsContract.getTreeDocumentId(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val path = documentId?.substringAfter(':', missingDelimiterValue = documentId)
+            ?.trim('/')
+            .orEmpty()
+        return path.ifBlank { uri.lastPathSegment ?: uri.toString() }
+    }
+}
+
+private fun formatSize(chars: Long): String {
+    val bytes = chars // UTF-8 JSON is ASCII-dominant; close enough for a status line.
+    return when {
+        bytes >= 1_000_000 -> "%.1f MB".format(Locale.US, bytes / 1_000_000.0)
+        bytes >= 1_000 -> "%.1f KB".format(Locale.US, bytes / 1_000.0)
+        else -> "$bytes B"
+    }
+}
+
+/** Lets the snackbar become visible before the activity is recreated. */
+private suspend fun delayForSnackbar() {
+    kotlinx.coroutines.delay(900)
+}

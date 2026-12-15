@@ -51,6 +51,13 @@ sealed interface PreferenceEngine {
     /** Manually add / edit / remove a topic (user-controlled). */
     suspend fun setMenuItems(items: List<StoredMenuItem>)
 
+    /**
+     * Replace the full persisted profile after an explicit menu edit
+     * (menu items, global dials, stats). Keeps the live engine in sync with
+     * what the Menu UI saved so the next eat cannot overwrite newer settings.
+     */
+    suspend fun updateProfile(profile: StoredUserProfile)
+
     /** Total lifetime eats. */
     fun totalEats(): Int
 }
@@ -181,6 +188,10 @@ class SimplePreferenceEngine(
             menuItems = items,
             lastUpdated = System.currentTimeMillis(),
         )
+    }
+
+    override suspend fun updateProfile(profile: StoredUserProfile) {
+        currentProfile = profile
     }
 
     override fun totalEats(): Int = currentProfile.totalEats

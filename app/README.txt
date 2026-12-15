@@ -18,7 +18,7 @@ Core principles:
 * Video Playback and Caching: AndroidX Media3 (ExoPlayer)
 * Unified Stream Extractor: youtubedl-android (embedded yt-dlp for arm64-v8a with built-in YoutubeDL.updateYoutubeDL() self-updater)
 * Background Pre-Generation: AndroidX WorkManager + Kotlin Coroutines
-* Local Storage: kotlinx.serialization JSON files (candidate pool, user interests, watch history) + Jetpack DataStore available as dependency
+* Local Storage: kotlinx.serialization JSON documents with an integrity envelope (schema + generation + SHA-256) and a previous-generation backup slot, written through a StorageBackend: app-private files for the working copy, plus an optional user-chosen SAF folder for the durable copy that survives uninstall. Jetpack DataStore available as dependency
 * Serialization: kotlinx.serialization (kotlin.serialization compiler plugin applied)
 * On-Device AI Embeddings: Google LiteRT (TFLite) or ONNX Runtime Mobile running a quantized sentence-embedding model (all-MiniLM-L6-v2) completely offline (Phase 3 — planned, see Local LLM research below)
 * Local LLM (Phase 3+): Quantized small language model for daily menu updates and niche topic extraction from eaten video metadata. See section 11 for researched model recommendations.
@@ -157,11 +157,16 @@ yt-dlp (2025.11.12) remains fully functional for first install.
 
 6.1 Local Storage Layer — storage/FeedStorage.kt + storage/CandidatePoolPolicy.kt
 
+(Phase 2.7 hardened every document below: integrity envelope, backup slot, one
+global I/O mutex and the durable-folder mirror. See section 12 for the current
+storage architecture; this subsection documents the Phase 2 baseline.)
+
 Replaces Room (annotation processing incompatible with AGP 9.5 + built-in Kotlin).
 Uses kotlinx.serialization JSON files in the app filesDir:
 
 * feed_candidates.json — candidate pool. Each row stores id, pageUrl, source, title,
-  creator, durationSec, thumbnailUrl, viewCount, played flag, and rejected flag.
+  creator, durationSec, thumbnailUrl, viewCount, likeCount, description, played flag,
+  and rejected flag.
   - Rows are KEPT when played or rejected (only their flags change), so a live UI
     session list never shifts indices and quarantine persists across restarts.
   - loadUnplayedCandidates() and countUnplayed() return ONLY rows with
@@ -183,6 +188,9 @@ Uses kotlinx.serialization JSON files in the app filesDir:
 * feed_interests.json — starter interest topics (legacy Phase 3 placeholder)
 * feed_watch_history.json — watched-video history written by markPlayed()
 * user_menu.json — serialized UserProfile (menuItems, totalEats, lastUpdated)
+* saved_links.json — links saved from the long-press sheet (pageUrl, title,
+  creator, source, savedAt). Deduplicated and capped by SavedLinkPolicy; writes
+  are serialized + atomic. No Saved section UI yet.
 
 6.2 Repository Layer — repository/FeedRepository.kt
 
@@ -203,6 +211,8 @@ Single source of truth bridging storage + StreamResolver:
   racing app-start discovery cannot collide on ids
 * recordEat(feedItem, foodEmoji) — appends an EatEvent and updates the User Menu
 * getUserMenu() / saveUserMenu() — editable MenuItem list (topics + weights)
+* saveLink() / removeSavedLink() / savedPageUrls() / getSavedLinks() — on-device
+  link storage used by the long-press sheet (Saved section UI is future work)
 * seedDefaultInterests() — seeds starter topics on first run
 
 6.3 Discovery Worker — discovery/DiscoveryWorker.kt + discovery/DiscoveryPolicy.kt
@@ -340,13 +350,46 @@ explicit "eat" signals (double-tap = "I like this").
 6. Storage layer: StoredEatEvent data class, eat_events.json, eatenPageUrls() query
 7. Repository layer: recordEat(), getEatEvents(), isEaten(), randomFoodEmoji()
 
-### Phase 2.6 — User Menu UI (PENDING; labeled 2.5b in the original plan — see roadmap section 9)
-1. Menu screen (Compose): editable list of MenuItems
-2. MenuItem row: topic name + weight bar + source badge (AUTO/USER)
-3. Add custom topic: text input creates USER MenuItem
-4. Edit topic: rename or adjust weight slider
-5. Remove topic: delete from menu
-6. Reorder: drag to reorder (user controls priority)
+### Phase 2.6 — User Menu UI (IMPLEMENTED, UI-only; labeled 2.5b in the original plan)
+
+The menu is the UI shell for the future local-LLM menu behaviour: every control
+persists into StoredUserProfile so the Phase 3 model can consume it. Nothing in
+the current curation pipeline reads the new fields yet.
+
+* Entry: swipe right-to-left anywhere on the feed slides the menu in
+  (AnimatedVisibility); Back (incl. the system back gesture) or the X button
+  closes it. menuOpen is rememberSaveable so folding/unfolding keeps it open.
+* Menu screen (menu/MenuScreen.kt, Material 3): TopAppBar with item/eat counts,
+  a scrollable LazyColumn, and a full-width "Add your own item" button pinned at
+  the bottom (safe for the navigation bar inset).
+* Taste controls card (universal dials, persisted as comfortMix / formatMix):
+  - Comfort food <-> Chef's speciality: focus on preferred topics vs random picks
+  - Format: Short reels <-> Long documentaries
+  Each dial shows live percent, endpoint labels and a human-readable description.
+* MenuItem card: topic (2-line ellipsis), AUTO/USER source badge, portion row and
+  a Frequency slider (0-100%).
+  - Portion: tapping the card increases it and wraps:
+    Bite (<1 min) -> Small (1-5) -> Medium (5-20) -> Long (20-60) -> Feast (60+)
+  - Remove: trash icon deletes the item and offers a snackbar Undo (restores it
+    at its previous index).
+* Add custom topic: dialog with live character counter; validates blank,
+  >60 chars and case-insensitive duplicates without closing; creates a USER item
+  under Uncategorized until the model assigns a category.
+* Category grouping: MenuItem.category is assigned by the on-device model
+  (Phase 3). MenuPolicy.groupByCategory merges names case-insensitively (first
+  spelling wins), sorts groups alphabetically and keeps "Uncategorized" last.
+* Persistence: repository.updateUserMenu() saves user_menu.json (IO dispatcher)
+  and syncs the live PreferenceEngine, so a later eat cannot overwrite newer menu
+  edits. Saves are serialized by a Mutex and always write the newest snapshot.
+* Edge-case hardening: MenuPolicy.sanitizeProfile repairs corrupt persisted data
+  (NaN/out-of-range weights and dials, out-of-range portions, blank topics,
+  duplicate/blank ids that would crash LazyColumn keys); long topics/categories
+  ellipsize; the list is lazy and was stress-tested with 150 items / 12 groups.
+* menu/MenuPolicy.kt is pure JVM code covered by MenuPolicyTest (14 tests):
+  portion mapping/wrap, topic validation, add/remove/restore, weight and dial
+  clamping, category grouping and profile sanitizing.
+* Not in the UI yet (were listed in the original 2.5b sketch): rename and
+  drag-to-reorder. The card layout leaves room for both.
 
 ### Phase 2.5c — Preference Learning — IMPLEMENTED (SimplePreferenceEngine)
 
@@ -388,11 +431,50 @@ explicit "eat" signals (double-tap = "I like this").
 6. **Re-sort on menu edit**: Adding/removing/reweighting menu items immediately changes
    scores on the next pipeline iteration.
 
-### Phase 2.5e — Polish & Onboarding (PENDING)
-1. Food emoji animation: tap-position spawn + ballistic pop/fall (implemented, see below)
-2. Empty state: "You haven't eaten anything yet. Double-tap a video to start."
-3. First-run tutorial: explains double-tap = eat, Menu = your topics
-4. Statistics: total eats, favorite topic, eats per platform
+### Phase 2.5e — Video metadata, readable descriptions & long-press actions (IMPLEMENTED)
+
+Scope is deliberately limited to making each feed page self-explanatory and
+actionable. There is NO first-run tutorial and NO statistics screen in this
+phase.
+
+1. **Universal stats line under the title**
+   - One Material 3 line for every platform: `1.2M views · 34K likes`.
+   - Counts are compacted (999 / 1.2K / 34K / 5.6M / 1.1B) and each part is
+     omitted when the platform does not expose it (never "0 views").
+   - Discovery fills what it can (Invidious viewCount, Arctic Shift score,
+     X favorite_count, TikWM play/digg counts, yt-dlp flat entries). Stream
+     resolution refreshes it (Invidious viewCount/likes, FxTwitter views/likes,
+     TikWM, Reddit score, yt-dlp view_count/like_count).
+   - Reddit upvotes and X likes are stored as likes, not mislabeled as views.
+2. **Expandable description**
+   - Shown under the stats when the source provides one.
+   - Collapsed to 2 lines in the compact overlay and 3 lines in the split
+     InfoPanel; "Show more" / "Show less" appears only when the text actually
+     overflows (`TextLayoutResult.hasVisualOverflow`), so short captions stay
+     clean.
+   - Text is cleaned and bounded (line endings, control characters, blank-line
+     runs, 4000 chars) before display.
+3. **Long-press action sheet** (also reachable through the ⋮ button)
+   - **Share**: `ACTION_SEND` chooser with the clean page link.
+   - **Copy link**: clipboard; Android 13+ keeps the system confirmation.
+   - **Save**: writes the link plus title/creator/source/timestamp to
+     `files/feeder_storage/saved_links.json` (a Saved section is future work).
+     Tapping again removes it. Saved URLs are de-duplicated and capped at 5000.
+   - **Download**: opens the platform-appropriate web downloader in the
+     browser with the link prefilled: SaveFrom/ssYouTube for YouTube; Cobalt
+     for Reddit, X, Instagram and TikTok. If no browser can handle it, the link
+     is copied instead.
+4. **Edge cases covered**
+   - Unknown counts, singular/plural grammar, values that round into the next
+     unit, `Long.MAX_VALUE`, blank/very long descriptions, and text that does
+     not overflow.
+   - Missing browser/share target or clipboard failure never crashes: the
+     action falls back to a toast.
+   - A corrupt saved-link file reads as an empty list; writes are atomic and
+     serialized.
+   - Long press cancels the pending single-tap pause so the video does not
+     pause under the sheet; gestures read the latest active page through
+     `rememberUpdatedState`.
 
 ### Feed Flow (Before → After)
 
@@ -673,12 +755,17 @@ platforms with no popularity bias.
 | 2.5a | Eating interaction: double-tap, physics emoji, haptics, persistence | COMPLETE (section 7) |
 | 2.5b | Random discovery from all 5 platforms + truly infinite zero-error scroller | COMPLETE + REFINED (sections 6.6, 8) |
 | 2.5c | Preference learning from eats (niche phrase extraction, AUTO menu items, weights, hidden gems) | IMPLEMENTED (section 7) |
-| 2.6 | User Menu UI: editable topic list (add / rename / weight slider / remove / reorder) | PENDING — NEXT |
+| 2.6 | User Menu UI: swipe-in menu, category groups, portion tap, frequency sliders, universal dials, add/remove with undo | COMPLETE (section 7) |
 | 2.5d | Feed curation: score pool vs menu, sort desc, 10-15% non-menu hidden-gem slots, exclude eaten, re-sort on menu edit | IMPLEMENTED (section 7, 2.5c pipeline) |
-| 2.5e | Polish & onboarding: onboarding empty state, first-run tutorial, stats (total eats, favorite topic, per-platform) | PENDING |
+| 2.5e | Video metadata: universal view/like stats, expandable descriptions, long-press share/copy/save/download (no tutorial or stats screen) | IMPLEMENTED (section 7) |
+| 2.7 | Storage foundation + Settings: integrity envelopes, previous-generation backups, durable user-owned folder that survives uninstall, move/copy/restore/export(.zip)/reset, cloud-backup privacy, feed error hardening | COMPLETE (section 12) |
 | 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (section 11) |
 
-Order of work: 2.6 (Menu UI) first, then 2.5e (polish), then Phase 3 (embeddings + local LLM).
+Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions) and
+2.7 (storage foundation + settings) are implemented; next is Phase 3 (embeddings +
+local LLM). The 2.7 audit, remaining limitations and the detailed post-2.7 roadmap
+live in section 12. A first-run tutorial, statistics screen and the Saved section
+are deliberately deferred.
 Note: the user-facing milestone "phase 2.5b" (ability to play ANY random available video with an
 infinite mixed zero-error feed) is the COMPLETE+REFINED section 8 above; the Menu UI was the
 original 2.5b label inside section 7 and is now tracked as 2.6 here.
@@ -693,8 +780,10 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (56 JVM tests across 9 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
-     feed ordering/validation, storage candidate-pool policy, preference engine, hidden gems, keyword generator, example).
+    (122 JVM tests across 16 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+     feed ordering/validation/metadata/downloader, storage candidate-pool/saved-link policy,
+     storage integrity/document-store/vault-transfer (Phase 2.7), preference engine, hidden gems,
+     keyword generator, menu policy, example).
   - Emulator install/start:
       adb install -r app/build/outputs/apk/debug/app-debug.apk
       adb shell pm clear com.example.feeder
@@ -711,7 +800,32 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (56 tests across 9 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (122 tests across 16 classes).
+  - Storage/Settings check (Phase 2.7): long-press a video (or tap ⋮) -> Settings:
+      storage folder card, Change storage folder / Copy to another folder /
+      Restore from folder / Export backup (.zip) / Reset all data + stats card.
+      Inspect the working copy (enveloped documents + .bak slots):
+        adb shell run-as com.example.feeder ls -l files/feeder_storage/
+        adb shell run-as com.example.feeder cat files/feeder_storage/user_menu.json
+      Inspect the durable copy (user-chosen folder, e.g. /sdcard/Feeder):
+        adb shell ls -l /sdcard/Feeder/
+      Corrupt-recovery test (working copy falls back to .bak and self-heals):
+        adb shell "run-as com.example.feeder sh -c 'echo garbage > files/feeder_storage/feed_candidates.json'"
+        force-stop + relaunch -> pool keeps its size, next write rewrites a valid generation.
+      Uninstall-survival test: set a storage folder, adb uninstall com.example.feeder,
+        adb install app-debug.apk -> folder still exists; Settings -> Restore from folder
+        -> pick the folder -> preview shows eats/menu/links -> Restore.
+      Inspect the chosen folder (SharedPreferences):
+        adb shell run-as com.example.feeder cat shared_prefs/feeder_storage_location.xml
+  - Metadata / action sheet check: long-press a video (or tap ⋮) -> sheet shows
+    views/likes, Share, Copy link, Save and Download; save it and inspect:
+      adb shell run-as com.example.feeder cat files/feeder_storage/saved_links.json
+    A description longer than the preview shows "Show more" / "Show less".
+  - Menu UI check: install, swipe right-to-left on the feed -> menu slides in; tap a card
+    (portion wraps), drag Frequency / dial sliders, trash icon -> snackbar Undo,
+    "Add your own item" -> blank/duplicate/too-long validation. Edits land in
+    files/feeder_storage/user_menu.json:
+      adb shell run-as com.example.feeder cat files/feeder_storage/user_menu.json
 
 # ================================================================================
 11. LOCAL LLM RESEARCH (PHASE 3)
@@ -749,7 +863,7 @@ The sweet spot is a 0.5B–2B instruct model quantized to Q4_K_M.
 | Qwen3 1.7B | ~1.03 GB | ~15 tok/s | 6 GB | Workhorse for 6 GB+ phones | Apache-2.0 |
 | Phi-3.5 Mini 3.8B | ~2.2 GB | ~4 tok/s | 5 GB | Strong reasoning, needs 8 GB+ RAM | MIT |
 
-**Recommended default: Qwen3 0.6B or Qwen2.5 0.5B** — fast enough to run daily
+**Recommended default: Qwen3 0.6B, fast enough to run daily
 menu updates without thermal throttling, small enough to fit on 2 GB RAM phones,
 smart enough for niche topic extraction.
 
@@ -815,3 +929,317 @@ form an extensible pipeline:
 
 All components are pure-Kotlin/JVM-testable where possible, and Android-dependent
 code is isolated behind suspend functions and coroutine scopes for testability.
+
+# ================================================================================
+12. PHASE 2.7 IMPLEMENTATION STATE (STORAGE FOUNDATION + SETTINGS) - COMPLETE
+
+Implemented Dec 2026. This is the last foundation before the on-device LLM: the
+model will read and write the same documents, so storage must be durable,
+verifiable, user-owned and bounded, and every failure mode must be documented.
+
+12.1 Design principles
+
+* The app-private working copy is ALWAYS authoritative and always available.
+  The user-chosen durable folder (SAF) is a verified mirror, never a runtime
+  dependency: a lost permission, removed SD card or slow cloud provider can
+  never break the feed.
+* One I/O mutex per store: restore/reset/snapshot are atomic with respect to
+  discovery, playback marking and UI actions.
+* Never silently lose data: a corrupt document falls back to its previous
+  generation and the unreadable bytes are preserved as `<name>.corrupt`;
+  the old code returned an empty list and the pool/menu were gone.
+* Never downgrade: a document written by a newer app version is refused by
+  reads AND writes.
+* The user owns the durable copy: the app only ever touches the known file
+  names in StorageFiles.all - never the folder itself, never other files.
+* The AI must be able to consume everything as plain, documented JSON.
+
+12.2 New/changed files
+
+* storage/StorageIntegrity.kt - envelope format, SHA-256 checksum, schema,
+  generation, legacy detection, newer-schema refusal. Pure JVM.
+* storage/StorageBackend.kt - StorageBackend interface + FileStorageBackend
+  (fsync + rename) + SafStorageBackend (DocumentsContract over a tree URI).
+* storage/StorageDocumentStore.kt - crash-safe dual-slot read/write protocol,
+  verification after write, backup fallback, corruption quarantine, and the
+  canonical StorageFiles name list.
+* storage/StorageVault.kt - durable folder location (SharedPreferences),
+  coalesced mirror queue, full sync, folder preview, folder read/write/delete,
+  ZIP export, and the pure StoragePreview helpers.
+* storage/FeedStorage.kt - every document now goes through the document store
+  under a single ioMutex; new API: snapshotPayloads(), restorePayloads(),
+  resetAll(), storageStats(), vault(), workingPath().
+* settings/SettingsSheet.kt - the storage Settings UI.
+* feed/VideoFeedScreen.kt - Settings entry in the long-press action sheet,
+  full-height scrollable sheet, and error boundaries around eat / played /
+  quarantine writes (a full disk can no longer crash the feed).
+* res/xml/backup_rules.xml + data_extraction_rules.xml - Android cloud backup
+  of feeder_storage is excluded (see 12.9).
+
+12.3 Two stores, one truth
+
+Working store: files/feeder_storage (app-private). Every document is written
+as an envelope, with `<name>.bak` holding the previous valid generation.
+
+Durable vault: any folder the user picks with ACTION_OPEN_DOCUMENT_TREE
+(Documents, SD card, cloud provider). It holds the same envelopes - the vault
+is readable by the user, scripts and a future AI without the app.
+
+Write path: FeedStorage -> StorageDocumentStore (envelope + backup + verify)
+-> StorageVault.enqueueMirror (coalesced). The mirror flushes ~1.2 s after the
+last write burst, and a full syncAll() runs on app start, after adopting a
+folder and after a restore. Mirror failures are logged and retried; they can
+never fail the working write.
+
+12.4 On-disk format and the data contract for the AI
+
+Envelope (every document, both stores):
+  {"format":"feeder-storage","schema":1,"generation":N,"savedAt":<epochMs>,
+   "sha256":"<hex>","payload":"<the original JSON document as a string>"}
+The payload is the plain JSON the rest of the app used before 2.7 (so the
+export ZIP contains exactly those plain payloads, not envelopes).
+
+| File | Meaning | Source of truth | Rebuildable |
+|------|---------|-----------------|-------------|
+| eat_events.json | explicit "eat" signals (double-tap) | YES - append-only | - |
+| user_menu.json | menu topics, weights, dials, portions | user edits + learning | from eats (loses manual edits) |
+| saved_links.json | links saved from the action sheet | YES | no |
+| feed_candidates.json | discovery pool + played/rejected flags | ephemeral | rediscovered |
+| feed_watch_history.json | played history (capped 5000) | derived | no - NEVER used for preference |
+| feed_interests.json | legacy Phase 3 placeholder | no | yes |
+
+Contract for the future local LLM (also in section 11.5/11.6):
+* It may READ every document.
+* It may WRITE only user_menu.json, through PreferenceEngine/FeedRepository.
+* It must NEVER write eat_events.json (only the user's double-tap appends) and
+  must NEVER infer preference from watch history, watchtime, completion or
+  scroll depth. Explicit eats are the only signal.
+* Any model output is validated and clamped by MenuPolicy.sanitizeProfile
+  before it is persisted.
+
+12.5 Settings UI (long-press sheet -> Settings)
+
+* Entry: the long-press / ⋮ action sheet now has a Settings row ("Storage
+  folder, backup and reset"). The sheet expands fully and scrolls.
+* Storage folder card: current folder label, "Durable copy active · survives
+  uninstall" / "This device only" / "Folder unavailable · reconnect it below".
+* Actions: Change storage folder (move), Copy to another folder, Restore from
+  folder, Export backup (.zip), Reset all data (red, names the folder in the
+  confirmation).
+* Stats card: pool size + unplayed, played/quarantined, eats, menu topics,
+  saved links, watch history, document count/size.
+* A busy overlay blocks double-taps; every result is reported in a snackbar;
+  failures never close the sheet.
+
+12.6 Operation semantics (what is deleted, what is kept)
+
+* Change storage folder (move): writes a full verified copy to the new folder,
+  switches the location, then deletes only Feeder files from the old folder.
+  On any write failure nothing is switched and nothing is deleted.
+* Copy to another folder: writes a verified copy, keeps the current location.
+* Restore from folder: reads only valid envelopes (corrupt files are skipped
+  and reported), snapshots the current data as pre_restore_<ts>.<name>, then
+  replaces matching files. Local files absent from the folder are kept, so an
+  old/partial backup cannot erase newer data. Afterwards the folder becomes
+  the durable folder again (important after reinstall) and a sync runs.
+* Export backup (.zip): plain payload JSON files + manifest.json, written via
+  ACTION_CREATE_DOCUMENT. Useful for the user, scripts and AI training input.
+* Reset all data: confirmation dialog, then deletes all working documents,
+  pre-restore snapshots and the Feeder files in the durable folder. The folder
+  connection is kept; a fresh pool is discovered afterwards.
+
+12.7 Reinstall recovery (the uninstall-survival story)
+
+1. User sets a storage folder once (Settings -> Change storage folder).
+2. Android deletes app-private data on uninstall, but the SAF folder stays.
+3. After reinstalling, the persisted URI grant is gone (Android ties it to the
+   install), so the user opens Settings -> Restore from folder and picks the
+   same folder.
+4. The preview shows what was found (eats, menu topics, saved links, videos,
+   saved date); Restore brings it back and re-adopts the folder.
+
+12.8 Safety rules enforced in code
+
+* Only names in StorageFiles.all (+ .bak/.corrupt/pre_restore slots) are ever
+  written or deleted in a user folder.
+* Corrupt/unknown files are never imported; newer-schema folders are refused.
+* Every write is read back and checksum-verified.
+* A restore keeps a pre-restore snapshot; a move verifies before deleting.
+* Reset requires an explicit confirmation.
+
+12.9 Backup and privacy
+
+* Android cloud backup now EXCLUDES feeder_storage and the storage-location
+  preferences; device-to-device transfer still includes them. The durable
+  folder and the .zip export are the user-controlled backup paths.
+* The durable folder is plaintext JSON. Anyone with access to it can read the
+  user's topics, saved links and eaten titles. An optional passphrase vault is
+  listed in the roadmap below.
+
+12.10 Verification
+
+Unit tests: 122/122 pass (./gradlew :app:testDebugUnitTest), 20 of them new:
+* StorageIntegrityTest (8): round-trip, payload tamper detection, truncation,
+  legacy acceptance, newer-schema refusal, blank/missing, invalid JSON,
+  stable checksum.
+* StorageDocumentStoreTest (7): write/read, corrupt main -> backup fallback,
+  both corrupt -> null + .corrupt preserved, legacy upgrade, newer schema never
+  overwritten (write refused), delete removes both slots, only known data
+  files are read.
+* StorageVaultTransferTest (5): ZIP layout and exact payload contents, empty
+  archive, preview counting (wrapper/array/garbage), candidate flag counting,
+  malformed documents.
+
+Live emulator evidence (sdk_gphone64_x86_64, API 37, 1080x2400):
+* Migration: installed over existing Phase 2.6 data -> candidate pool and watch
+  history rewritten as envelopes with .bak, no FATAL logs.
+* Settings: long-press -> Settings shows folder card, four actions, red reset,
+  stats (507 videos / 480 unplayed, 23 played, 4 rejected, 1 menu topic,
+  1 saved link, 23 watch-history rows).
+* Folder pick: SAF created /sdcard/Feeder; the app mirrored 6 documents there.
+* Eat mirror: double-tap -> eat_events + user_menu updated in the folder within
+  ~2 s (generation 2 for user_menu).
+* Corruption: truncated feed_candidates.json -> app kept 486 unplayed from
+  .bak and rewrote a valid generation 10.
+* Export: /sdcard/Download/feeder-backup-20261215-2015.zip (49 KB) unzipped to
+  6 plain JSON files + manifest.json.
+* Uninstall/reinstall: adb uninstall kept 9 files in /sdcard/Feeder; fresh
+  install had a new pool (87 unplayed); Restore preview reported 1 eat, 4 menu
+  topics, 1 saved link, 515 videos (27 played, 5 rejected); after Restore the
+  stats matched and the pre_restore snapshot was on disk.
+* Cross-folder restore: restored from /sdcard/FeederCopy; the durable folder
+  switched to FeederCopy and stats returned to 1 eat / 4 topics / 1 link.
+* Copy: 6 files appeared in /sdcard/FeederCopy while the active folder stayed.
+* Corrupt vault file: preview displayed "Unreadable files will be skipped:
+  saved_links.json" and the rest stayed importable.
+* Reset: dialog named the folder; eats/menu/saved links were gone afterwards;
+  the app rebuilt and re-mirrored fresh derived data.
+
+12.11 Limitations of this phase, and how to overcome them
+
+1. Mirror window: the durable copy lags by the debounce (~1.2 s); uninstalling
+   within that window can lose the last write. -> Flush on ON_STOP, and mirror
+   eat/menu writes synchronously (small files).
+2. SAF grant lost on uninstall: the user must re-pick the folder. -> Inherent to
+   scoped storage. All Files Access could auto-detect a fixed path but is a
+   broad, Play-restricted permission; not worth it for this app.
+3. Full-file rewrites: every append re-serializes the whole candidate document
+   (O(n) per write under one mutex). -> Append-only journal + periodic
+   compaction, or SQLite (android.database.sqlite, no Room needed) at 5k+ rows.
+4. eat_events.json grows forever (the source of truth). At ~500k eats the
+   32 MB envelope guard becomes relevant. -> Monthly archive shards plus an
+   index; keep recent eats hot.
+5. Watch history is capped at 5000 and dropped rows are not aggregated. ->
+   Keep lifetime counters before pruning.
+6. No encryption at rest in the durable folder. -> Optional passphrase vault
+   (AES-GCM with a PBKDF2/Argon2-derived key); document the trade-off.
+7. One backup generation per document: a logically bad write propagates to the
+   vault after two generations. -> Rotating daily snapshot ZIPs in the folder.
+8. No .zip import (restore needs an unpacked folder). -> Add Import backup and
+   reuse the same per-file replace path.
+9. Restore is per-file, not transactional. An interrupted restore can mix
+   files (a pre_restore snapshot exists, but there is no commit marker). ->
+   Write into a staging area, then commit a manifest atomically.
+10. Single-process assumption: Mutex/singletons do not protect against a
+    second process. -> Keep one process (no android:process) or add FileLock.
+11. Background mirror failures are only visible in Settings/logcat. -> Surface
+    a "durable copy out of date" indicator in the feed overlay.
+12. Disk-full write failures are now caught on the feed's eat/played/quarantine
+    paths, but other callers (menu save, discovery) still rely on their own
+    try/catch. -> One storage error boundary in the repository.
+13. Schema migrations have a version field but no migration registry yet. ->
+    Add migrate(name, fromSchema, payload) when schema 2 lands.
+14. The export contains metadata only (no media) - by design.
+15. The app can't detect that the picked folder is app-private (it would die on
+    uninstall). -> Show a warning when the tree path contains the package name.
+16. `pre_restore_*` snapshots count against app storage until the next restore.
+    -> Prune by age/size in the periodic worker.
+
+12.12 Detailed codebase audit: what to strengthen next
+
+Storage/data:
+* Cache the parsed candidate pool in memory (invalidated by writes) instead of
+  re-reading + re-parsing the JSON every pipeline loop (250 ms cadence).
+* Batch markPlayed/reject writes; today each settled page rewrites the file.
+* Normalize candidate URLs before dedupe (same video has many URL shapes).
+* feed_interests.json is a legacy placeholder - remove or implement.
+* Envelope payload double-encodes JSON (string inside JSON); JsonElement would
+  be ~2% smaller and directly inspectable. Keep string for exact checksumming.
+* Design the embedding/index storage now (SQLite table or per-video binary
+  vectors) so Phase 3 does not invent a fragile format.
+
+Discovery:
+* Persist per-source health (success rate, last error, backoff) instead of only
+  a cooldown; use exponential backoff with jitter.
+* Use elapsedRealtime for cooldowns (wall-clock changes can stretch/shrink).
+* Duration is often unknown at discovery time, so format pacing cannot work -
+  enrich duration earlier or resolve it lazily.
+* No user-configurable source weights yet (menu formatMix/comfortMix are
+  persisted but unused by discovery).
+* No HTTP caching/ETag for discovery responses.
+
+Feed/playback:
+* feedItems, resolvedStreams, attemptedUrls and rejectedUrls grow for the whole
+  session. Prune pages behind the current one (stable keys) to bound memory.
+* Curation re-sorts the entire unplayed pool every iteration; keep a scored
+  index or a small priority queue.
+* Single ExoPlayer: no resume position, quality selector, subtitles, speed,
+  PiP or background audio.
+* No media cache (PreCacheManager is legacy/unused); a bounded ExoPlayer
+  SimpleCache would make rewatches instant and enable offline playback.
+* yt-dlp extraction is serialized; keep that, but HTTP resolvers can stay
+  parallel. Thumbnails are stored but never displayed.
+
+Curation/algorithm:
+* Substring matching has no token boundaries ("cat" matches "concatenate") -
+  match tokens/phrases.
+* N-gram extraction creates noisy topics; add a quality score, near-duplicate
+  merging and a stop-topic list.
+* weight = eatCount/totalEats shrinks as the total grows; prefer Laplace
+  smoothing or a normalized share.
+* No negative signal ("less like this"), no time decay.
+* comfortMix / formatMix are persisted but not consumed yet.
+* Hidden-gem selection is random; use the stored viewCount distribution.
+
+UI/UX:
+* Saved-links section, tutorial, stats screen and import UI are still missing.
+* Hardcoded English strings -> string resources for localization.
+* Accessibility: custom canvas glyphs need content descriptions; check
+  TalkBack, large fonts and slider semantics.
+* The action sheet now scrolls, but verify it on a small/folded screen.
+
+Security/privacy:
+* Cloud backup now excluded; device transfer and SharedPreferences remain.
+* The durable folder and exports are plaintext - warn before export.
+* No release signing configured; debug builds are debuggable (run-as).
+
+Performance/scalability:
+* One global mutex is fine at ~1200 rows; shard or move to SQLite at 10k+.
+* No macrobenchmark/scroll-jank measurement in the repo.
+
+Testing/quality:
+* No CI, no instrumented/UI tests (Compose test deps exist but are unused), no
+  Robolectric, no fuzz tests for the platform HTML/JSON parsers (those parsers
+  break silently when a platform changes its markup).
+* Manual QA steps live only in this README; move them into an automated suite.
+
+AI readiness:
+* The data contract (12.4) exists, but there is no model I/O schema, prompt
+  versioning or output validator yet - build them before the LLM.
+* Model files are large: download/verify them with the same integrity layer
+  (checksum + generation) instead of shipping in the APK.
+* Plan a thermal/battery budget for the daily menu update job.
+
+12.13 Roadmap immediately after 2.7
+
+| Step | What |
+|------|------|
+| 2.7.1 | Hardening follow-ups: mirror flush on ON_STOP + synchronous critical writes; Import backup (.zip); rotating vault snapshots; storage error boundary in the repository; archive eat events by month; prune feed memory behind the pager; batch candidate writes |
+| 2.8 | Scale the store: SQLite via android.database.sqlite (no Room) or journal + compaction behind the same document API; FTS over topics/eats; embedding table; cache parsed pool in memory |
+| 2.9 | AI groundwork: model file storage with checksums, prompt/output schema, deterministic menu diff + undo, fake-model eval harness |
+| 3 | Local LLM integration (Qwen3 0.6B via llama-android per section 11): daily menu update, niche topic extraction, discovery query generation - reading the documents in 12.4, writing only user_menu.json |
+| Polish | Saved section, first-run tutorial, stats screen, localization, accessibility pass, Compose UI tests, CI |
+
+The ordering is deliberate: storage is now durable and auditable, so the LLM
+can be added without ever risking the user's data.
+

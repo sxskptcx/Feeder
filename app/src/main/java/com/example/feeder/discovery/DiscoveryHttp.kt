@@ -1,5 +1,6 @@
 package com.example.feeder.discovery
 
+import com.example.feeder.feed.VideoMetadata
 import com.example.feeder.storage.FeedItem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -90,6 +91,8 @@ private fun feedItem(
     durationSec: Int,
     thumbnailUrl: String = "",
     viewCount: Long = 0,
+    likeCount: Long = 0,
+    description: String = "",
 ): FeedItem? {
     val safeUrl = safeHttp(pageUrl)
     if (safeUrl.isBlank()) return null
@@ -102,6 +105,8 @@ private fun feedItem(
         durationSec = durationSec.coerceAtLeast(0),
         thumbnailUrl = safeHttp(thumbnailUrl),
         viewCount = viewCount.coerceAtLeast(0),
+        likeCount = likeCount.coerceAtLeast(0),
+        description = VideoMetadata.cleanDescription(description),
         played = false,
     )
 }
@@ -140,6 +145,7 @@ internal fun parseInvidiousVideoArray(body: String): List<FeedItem> {
             durationSec = o.int("lengthSeconds"),
             thumbnailUrl = thumb,
             viewCount = o.long("viewCount"),
+            description = o.str("description"),
         )
     }
 }
@@ -182,7 +188,9 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             creator = "u/" + p.str("author").ifBlank { "unknown" },
             durationSec = duration,
             thumbnailUrl = p.str("thumbnail").takeIf { it.startsWith("http") }.orEmpty(),
-            viewCount = p.long("score"),
+            viewCount = p.long("view_count"),
+            likeCount = p.long("score").takeIf { it > 0 } ?: p.long("ups"),
+            description = VideoMetadata.cleanDescription(p.str("selftext")),
         )?.takeIf { playableUrl.isNotBlank() }
     }
 }
@@ -264,6 +272,14 @@ internal fun parseSyndicationTimeline(body: String): List<FeedItem> {
         val text = tweet.str("text").ifBlank { tweet.str("full_text") }
             .ifBlank { legacy?.str("full_text").orEmpty() }
         val thumb = video.str("media_url_https")
+        val viewCount = tweet.long("view_count").takeIf { it > 0 }
+            ?: tweet["views"]?.obj()?.long("count")
+            ?: tweet.long("views").takeIf { it > 0 }
+            ?: 0L
+        val likeCount = tweet.long("favorite_count").takeIf { it > 0 }
+            ?: tweet.long("likes").takeIf { it > 0 }
+            ?: legacy?.long("favorite_count")
+            ?: 0L
 
         feedItem(
             pageUrl = "https://x.com/$screenName/status/$id",
@@ -272,7 +288,8 @@ internal fun parseSyndicationTimeline(body: String): List<FeedItem> {
             creator = "@$screenName",
             durationSec = (durationMs / 1000).toInt(),
             thumbnailUrl = thumb,
-            viewCount = tweet.long("favorite_count"),
+            viewCount = viewCount,
+            likeCount = likeCount,
         )
     }
 }
@@ -305,6 +322,7 @@ internal fun parseTikwmSearch(body: String): List<FeedItem> {
             durationSec = v.int("duration"),
             thumbnailUrl = v.str("cover").ifBlank { v.str("origin_cover") },
             viewCount = v.long("play_count"),
+            likeCount = v.long("digg_count"),
         )
     }
 }
@@ -350,6 +368,8 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
             durationSec = e.int("duration"),
             thumbnailUrl = thumb,
             viewCount = e.long("view_count"),
+            likeCount = e.long("like_count"),
+            description = VideoMetadata.cleanDescription(e.str("description")),
         )
     }
 }

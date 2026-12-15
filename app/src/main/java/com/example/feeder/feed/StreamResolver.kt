@@ -45,6 +45,12 @@ data class ResolvedStream(
     val title: String,
     val creator: String,
     val durationSec: Int,
+    /** Public view count when the source exposes one (0 = unknown). */
+    val viewCount: Long = 0,
+    /** Public like/upvote count when the source exposes one (0 = unknown). */
+    val likeCount: Long = 0,
+    /** Caption/description text from the extractor (cleaned and bounded). */
+    val description: String = "",
     val httpHeaders: Map<String, String> = emptyMap(),
     /**
      * Optional audio-only URL when [streamUrl] is a video-only adaptive stream
@@ -326,6 +332,8 @@ object StreamResolver {
             // TikWM returns direct CDN URLs that must not carry TikTok's
             // rejected User-Agent/Cookie/Referer headers.
             httpHeaders = emptyMap(),
+            viewCount = data.optLong("play_count", 0L),
+            likeCount = data.optLong("digg_count", 0L),
         )
     }
 
@@ -411,6 +419,11 @@ object StreamResolver {
                     durationSec = duration,
                     httpHeaders = emptyMap(),
                     audioStreamUrl = selected.audioUrl,
+                    viewCount = root.optLong("viewCount", 0L),
+                    likeCount = root.optLong("likeCount", 0L)
+                        .takeIf { it > 0 }
+                        ?: root.optLong("likes", 0L),
+                    description = root.optNonEmptyString("description"),
                 )
             } catch (error: Exception) {
                 lastError = error
@@ -583,6 +596,12 @@ object StreamResolver {
             .trim()
             .ifBlank { "(untitled)" }
         val duration = video.optDouble("duration", 0.0).toInt()
+        val likeCount = tweet.optLong("likes", 0L)
+            .takeIf { it > 0 }
+            ?: tweet.optLong("like_count", 0L)
+        val viewCount = tweet.optLong("views", 0L)
+            .takeIf { it > 0 }
+            ?: tweet.optLong("view_count", 0L)
 
         return createResolvedStream(
             pageUrl = pageUrl,
@@ -591,6 +610,10 @@ object StreamResolver {
             creator = creator,
             durationSec = duration,
             httpHeaders = X_MEDIA_HEADERS,
+            viewCount = viewCount,
+            likeCount = likeCount,
+            // The tweet text is already the title; no separate description exists.
+            description = "",
         )
     }
 
@@ -734,6 +757,9 @@ object StreamResolver {
                 // Forward yt-dlp's headers so User-Agent/Referer/Cookie survive and
                 // CDNs (X, Instagram) accept ExoPlayer's requests.
                 httpHeaders = extractedHeaders,
+                viewCount = info.viewCount?.toLongOrNull() ?: 0L,
+                likeCount = info.likeCount?.toLongOrNull() ?: 0L,
+                description = info.description.orEmpty(),
             )
         } finally {
             activeExtractions.decrementAndGet()
@@ -824,6 +850,9 @@ object StreamResolver {
         val title = post.optNonEmptyString("title").ifBlank { "(untitled)" }
         val author = post.optNonEmptyString("author").ifBlank { "?" }
         val duration = video.optDouble("duration", 0.0).toInt()
+        val likeCount = post.optLong("score", 0L).takeIf { it > 0 }
+            ?: post.optLong("ups", 0L)
+        val description = post.optNonEmptyString("selftext")
 
         var lastError: Exception? = null
         for (streamUrl in urls) {
@@ -835,6 +864,9 @@ object StreamResolver {
                     creator = "u/$author",
                     durationSec = duration,
                     httpHeaders = REDDIT_MEDIA_HEADERS,
+                    viewCount = post.optLong("view_count", 0L),
+                    likeCount = likeCount,
+                    description = description,
                 )
             } catch (error: Exception) {
                 lastError = error
@@ -863,6 +895,9 @@ object StreamResolver {
         val author = findMetaContent(html, "name", "author")
             ?: findMetaContent(html, "property", "author")
             ?: "?"
+        val description = findMetaContent(html, "property", "og:description")
+            ?: findMetaContent(html, "name", "description")
+            ?: ""
 
         return createResolvedStream(
             pageUrl = "https://www.reddit.com/comments/$postId",
@@ -871,6 +906,7 @@ object StreamResolver {
             creator = "u/${author.removePrefix("u/")}",
             durationSec = 0,
             httpHeaders = REDDIT_MEDIA_HEADERS,
+            description = description,
         )
     }
 
@@ -912,6 +948,9 @@ object StreamResolver {
         durationSec: Int,
         httpHeaders: Map<String, String>,
         audioStreamUrl: String? = null,
+        viewCount: Long = 0,
+        likeCount: Long = 0,
+        description: String = "",
     ): ResolvedStream {
         val safeStreamUrl = streamUrl.trim()
         if (!isSafeHttpUrl(safeStreamUrl)) {
@@ -935,7 +974,10 @@ object StreamResolver {
             streamUrl = safeStreamUrl,
             title = title,
             creator = creator,
-            durationSec = durationSec,
+            durationSec = durationSec.coerceAtLeast(0),
+            viewCount = viewCount.coerceAtLeast(0),
+            likeCount = likeCount.coerceAtLeast(0),
+            description = VideoMetadata.cleanDescription(description),
             httpHeaders = safeHeaders,
             audioStreamUrl = safeAudioUrl,
         )

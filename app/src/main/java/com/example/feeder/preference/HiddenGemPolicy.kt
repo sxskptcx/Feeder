@@ -38,7 +38,9 @@ object HiddenGemPolicy {
         val topicSet = menuTopics.map { it.lowercase() }.toSet()
 
         val gems = allCandidates.filter { item ->
-            val isLowView = item.viewCount <= HIDDEN_GEM_MAX_VIEWS
+            // 0 means "unknown", not "zero views": otherwise every platform
+            // that hides view counts would be labelled a hidden gem.
+            val isLowView = item.viewCount in 1..HIDDEN_GEM_MAX_VIEWS
             val text = "${item.title} ${item.creator}".lowercase()
             val isUnknownTopic = topicSet.none { topic -> topic.isNotEmpty() && text.contains(topic) }
             isLowView || isUnknownTopic

@@ -1,19 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+   Feeder data extraction rules (API 31+).
+
+   Cloud backup is disabled for the app's storage: eats, menu, saved links
+   and the video pool never leave the device through Google's backup.
+   The user owns the durable copy (storage folder / .zip export).
+   Device transfer is left untouched so moving to a new phone still works.
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="file" path="feeder_storage" />
+        <exclude domain="sharedpref" path="feeder_storage_location.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="file" path="feeder_storage" />
+        <include domain="sharedpref" path="feeder_storage_location.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

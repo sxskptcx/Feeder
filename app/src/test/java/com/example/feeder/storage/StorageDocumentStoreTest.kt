@@ -1,0 +1,121 @@
+package com.example.feeder.storage
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+/**
+ * Crash/recovery behaviour of the document store, exercised on the real
+ * [FileStorageBackend] against a temp directory (no Android needed).
+ */
+class StorageDocumentStoreTest {
+
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private fun store(): StorageDocumentStore =
+        StorageDocumentStore(FileStorageBackend(temp.root))
+
+    private fun file(name: String): File = File(temp.root, name)
+
+    @Test
+    fun `write then read returns the payload`() = runBlocking {
+        val store = store()
+        store.write(StorageFiles.USER_MENU, """{"menuItems":[]}""")
+        val entry = store.read(StorageFiles.USER_MENU)
+        assertNotNull(entry)
+        assertEquals("""{"menuItems":[]}""", entry!!.payload)
+        assertEquals(1L, entry.generation)
+        assertFalse(entry.fromBackup)
+    }
+
+    @Test
+    fun `corrupt current generation falls back to the backup`() = runBlocking {
+        val store = store()
+        store.write(StorageFiles.USER_MENU, """{"generation":1}""")
+        store.write(StorageFiles.USER_MENU, """{"generation":2}""")
+        // Simulate a crash during the last write: main is truncated garbage,
+        // the backup slot still holds generation 1.
+        file(StorageFiles.USER_MENU).writeText("""{"format":"feeder-storage","schema":1,"generation":2,"sha256":"deadbeef","payload":"trunc""")
+        val entry = store.read(StorageFiles.USER_MENU)
+        assertNotNull(entry)
+        assertEquals("""{"generation":1}""", entry!!.payload)
+        assertTrue(entry.fromBackup)
+    }
+
+    @Test
+    fun `both generations corrupt returns null and preserves the bytes`() = runBlocking {
+        val store = store()
+        store.write(StorageFiles.EAT_EVENTS, """{"items":[]}""")
+        file(StorageFiles.EAT_EVENTS).writeText("garbage-main")
+        file(StorageFiles.EAT_EVENTS + StorageDocumentStore.BACKUP_SUFFIX).writeText("garbage-bak")
+        assertNull(store.read(StorageFiles.EAT_EVENTS))
+        assertTrue(file(StorageFiles.EAT_EVENTS + StorageDocumentStore.CORRUPT_SUFFIX).isFile)
+    }
+
+    @Test
+    fun `legacy file is read then upgraded on next write`() = runBlocking {
+        file(StorageFiles.INTERESTS).writeText("""[{"topic":"Vulkan"}]""")
+        val store = store()
+        assertEquals("""[{"topic":"Vulkan"}]""", store.read(StorageFiles.INTERESTS)!!.payload)
+        store.write(StorageFiles.INTERESTS, """[{"topic":"Vulkan"},{"topic":"Compose"}]""")
+        val text = file(StorageFiles.INTERESTS).readText()
+        assertTrue(text.contains(StorageIntegrity.FORMAT))
+        assertEquals(2, StorageIntegrity.payloadOrNull(text)!!.split("topic").size - 1)
+    }
+
+    @Test
+    fun `newer schema is never overwritten`() = runBlocking {
+        val newer = StorageIntegrity.encode(
+            """{"menuItems":[]}""",
+            generation = 9L,
+            schema = StorageIntegrity.SCHEMA + 1,
+        )
+        file(StorageFiles.USER_MENU).writeText(newer)
+        val store = store()
+        assertNull(store.read(StorageFiles.USER_MENU))
+        // A write from this (older) build must not downgrade the document:
+        // it is refused loudly so callers cannot think it succeeded.
+        try {
+            store.write(StorageFiles.USER_MENU, """{"menuItems":[{"topic":"x"}]}""")
+            org.junit.Assert.fail("write should have been refused")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+        assertEquals(newer, file(StorageFiles.USER_MENU).readText())
+    }
+
+    @Test
+    fun `delete removes both slots`() = runBlocking {
+        val store = store()
+        store.write(StorageFiles.SAVED_LINKS, """{"items":[]}""")
+        store.write(StorageFiles.SAVED_LINKS, """{"items":[{"pageUrl":"a"}]}""")
+        assertTrue(file(StorageFiles.SAVED_LINKS).isFile)
+        assertTrue(file(StorageFiles.SAVED_LINKS + StorageDocumentStore.BACKUP_SUFFIX).isFile)
+        store.delete(StorageFiles.SAVED_LINKS)
+        assertFalse(file(StorageFiles.SAVED_LINKS).exists())
+        assertFalse(file(StorageFiles.SAVED_LINKS + StorageDocumentStore.BACKUP_SUFFIX).exists())
+        assertNull(store.read(StorageFiles.SAVED_LINKS))
+    }
+
+    @Test
+    fun `readAllPayloads only returns known data files`() = runBlocking {
+        val store = store()
+        store.write(StorageFiles.CANDIDATES, """{"items":[]}""")
+        store.write(StorageFiles.USER_MENU, """{"menuItems":[]}""")
+        file("some_other_file.json").writeText("""{"whatever":true}""")
+        file("feed_candidates.json.corrupt").writeText("junk")
+        val payloads = store.readAllPayloads()
+        assertEquals(
+            setOf(StorageFiles.CANDIDATES, StorageFiles.USER_MENU),
+            payloads.keys,
+        )
+    }
+}
