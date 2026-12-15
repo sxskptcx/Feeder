@@ -771,14 +771,16 @@ platforms with no popularity bias.
 | 2.8 | Scalable store: append-only journals + compaction behind the document API, in-memory parsed caches, FTS over eats/menu, embedding table, configurable watch-history retention | COMPLETE (section 13) |
 | 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform ids, local metadata, hashtags), backward-compatible persistence | IMPLEMENTED - awaiting device confirmation (section 14.5) |
 | 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | IMPLEMENTED - awaiting device confirmation (section 14.6) |
+| 2.9b | Bounded user image: schema, caps/hierarchy/decay/merge policy, heuristic engine, revision log | IMPLEMENTED - awaiting device confirmation (section 14.7) |
 | 2.9 | AI groundwork: user image, prompt/output schema, model files with checksums, deterministic menu diff + undo, fake-model eval harness | PLANNED - runs through 2.9a..2.9e (section 14) |
 | 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (sections 11, 14) |
 
 Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
 2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store), 2.9a
-(eat evidence capture) and 2.9a.1 (resolver metadata + backfill sidecar) are
-implemented; next is 2.9b (the bounded user image), then the rest of the AI
-plan, then Phase 3 (embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
+(eat evidence capture), 2.9a.1 (resolver metadata + backfill sidecar) and
+2.9b (bounded user image) are implemented; next is 2.9c (AI contracts,
+prompt/output schema, fake-model eval harness), then the rest of the AI plan,
+then Phase 3 (embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
 roadmap live in section 12; the 2.8 store design and data contract live in
 section 13; the AI milestones live in section 14. A first-run tutorial,
 statistics screen and the Saved section are deliberately deferred.
@@ -796,9 +798,9 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (236 JVM tests across 31 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (260 JVM tests across 34 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
-     AI eat-enrichment sidecar policy,
+     AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -819,7 +821,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (236 tests across 31 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (260 tests across 34 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -1032,6 +1034,8 @@ export ZIP contains exactly those plain payloads, not envelopes).
 | eat_events.json | explicit "eat" signals (double-tap) + bounded evidence card | YES - append-only | - |
 | eat_enrichment.json | resolver-enriched evidence for eats (2.9a.1) | derived - never a preference signal by itself | yes - re-fetch from the page or discard |
 | user_menu.json | menu topics, weights, dials, portions | user edits + learning | from eats (loses manual edits) |
+| user_image.json | bounded, versioned AI interpretation of taste (2.9b) | derived from eats | yes - rebuilt from eats |
+| ai_revisions.json | bounded undo snapshots for AI image changes | derived | yes - discard |
 | saved_links.json | links saved from the action sheet | YES | no |
 | feed_candidates.json | discovery pool + played/rejected flags | ephemeral | rediscovered |
 | feed_watch_history.json | played history, kept per the user's retention (Phase 2.8) | derived | no - NEVER used for preference |
@@ -1696,7 +1700,7 @@ Two rules keep it safe:
 enrichment is 2.9a.1 so each milestone stays small, testable and independently
 confirmable on device.
 
-14.4 Data contract additions (planned)
+14.4 Data contract additions (user_image/ai_revisions implemented in 2.9b; ai_models still planned)
 
 | File | Writer | Purpose |
 |------|--------|---------|
@@ -1873,7 +1877,7 @@ Verification
     card recorded the attempt with no tags (nothing exposed);
   - eat_events.json was not rewritten by the backfill (mtime unchanged);
   - no FATAL or storage warnings.
-* Awaiting the user's device confirmation before 2.9b.
+* The user asked to continue; 2.9b is documented in 14.7.
 
 Limitations
 
@@ -1888,4 +1892,106 @@ Limitations
   events through EatEnrichmentPolicy.overlay.
 * No UI shows enrichment status; inspect eat_enrichment.json or logcat
   EvidenceEnrichment.
+
+14.7 2.9b IMPLEMENTATION STATE (BOUNDED USER IMAGE) -
+     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Goal: a persistent, detailed picture of taste that a small model can actually
+read without getting lost in its own length. The full image is a database;
+prompts later receive only a bounded top-K view of it.
+
+What changed
+
+* ai/UserImage.kt (new)
+  - UserImage: format/version/generation, builtFrom cursor, summary +
+    summarySource, facets, signatures, formats, length, languages, platforms,
+    suppressed, updatedAt.
+  - UserFacet: stable id, kind, label, aliases, parent, weight, confidence,
+    eats, negative, lastSeen, state, exemplars, embeddingKey.
+  - InterestSignature: sorted 2-3 facet combination ("Rain World + speedrun").
+  - LengthProfile, SuppressedFacet, ProfileCursor, FacetKind/FacetState/
+    LengthBuckets, ProfileObservation and EatObservation.
+* ai/UserImagePolicy.kt (new, pure JVM)
+  - weight = saturation(eats) * recency(lastSeen): absolute evidence strength,
+    not a share that shrinks as the profile grows; 180-day half life.
+  - applyEat: learns each facet at most once per eat, updates signatures,
+    formats, length, language and platform distributions, the eat cursor and
+    the summary.
+  - decayTo: recomputes weights/states at the present without touching counts.
+  - sanitize: repairs NaN/negative/hostile values, duplicate ids and labels,
+    clears missing/cyclic/over-deep parents, enforces caps, prunes signatures
+    whose facets vanished, normalizes distributions and dedupes suppressions.
+  - suppress/unsuppress: user vetoes; applyEat respects them (until == 0 is
+    indefinite, a positive until expires).
+  - summarize: deterministic structured anchor, <= 600 chars.
+  - bumpDistribution: EMA shares with a fixed key cap.
+* ai/HeuristicProfileEngine.kt (new)
+  - Turns one eat + optional evidence into observations: content form
+    (tutorial, documentary, let's play, review, ...), primary subject, up to
+    three secondary topics, creator and evidence tags.
+  - No model, no network, no watchtime.
+* preference/NichePhraseExtractor.kt (new)
+  - The existing n-gram extraction moved out of SimplePreferenceEngine so the
+    menu learner and the image engine share exactly one implementation.
+* ai/ProfileRevisions.kt (new)
+  - StoredProfileRevisions/ProfileRevision + RevisionLogPolicy: newest-first
+    ring of complete previous images, dedupe by id, cap 10, undo.
+* ai/StableHash.kt (new) - shared deterministic SHA-256 ids.
+* storage/StorageDocumentStore.kt + FeedStorage.kt
+  - user_image.json and ai_revisions.json are first-class Feeder documents
+    (mirrored, exported, restored, cached, invalidated on reset/restore).
+  - commitUserImage writes the image and an optional undo revision under one
+    I/O lock; undoLastUserImageRevision restores and pops the newest.
+* repository/FeedRepository.kt + feed/VideoFeedScreen.kt
+  - updateUserImageIfNeeded() replays only new eats (cursor), overlays the
+    enrichment sidecar, rebuilds from scratch if the log shrank, decays to now
+    and persists. It runs in the background at app start; a failure is logged
+    and never affects the feed.
+
+Caps and invariants
+
+| Thing | Cap |
+|-------|-----|
+| active facets | 160 total, 12 domains |
+| hierarchy | depth 4, no cycles, missing parents cleared |
+| aliases / exemplars | 6 / 3 |
+| signatures | 40 |
+| label / summary | 60 / 600 chars |
+| suppressed | 50 |
+| distribution keys | 16 |
+| revision ring | 10 complete snapshots |
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  260/260 JVM tests across 34 classes. New classes:
+  - UserImagePolicyTest (13): canonical ids, create/increment, one facet per
+    eat, aliases, suppression expiry/indefinite/unsuppress, saturation/decay,
+    hostile/duplicate/cyclic data, caps, hierarchy, distributions/length,
+    summary, JSON round-trip + storage registration.
+  - HeuristicProfileEngineTest (6): subject/form/creator/context extraction,
+    form priority, legacy no-evidence eats, creator dedupe, tag dedupe,
+    empty/hostile bounds.
+  - RevisionLogPolicyTest (5): newest-first dedupe + cap, zero/negative/blank
+    inputs, undo, field bounds, JSON round-trip.
+* Emulator (API 37), installed over existing data: after two eats the image had
+  cursor eats=2, 15 facets, 2 signatures, a structured summary ("Profile from
+  2 eats. Subjects: ... Topics: ... Creators: ...") and generation 3. The
+  creator facet for Blender has eats=1, proving the one-facet-per-eat guard.
+  No FATAL/storage/repository warnings.
+* Awaiting the user's device confirmation before 2.9c.
+
+Limitations
+
+* The heuristic labels are noisy ("your hand into body"): n-grams have no
+  semantic understanding. 2.9c/3.1 replace this with model-proposed merges and
+  hierarchy; the policy and the document stay the same.
+* The image updates when the feed starts (cursor replay), not instantly after
+  each eat. 2.9c's scheduler will own background updates.
+* ai_revisions.json is written only when a caller commits a revision; the
+  automatic heuristic rebuild does not create undo entries (replaying the eats
+  would recreate them). 2.9d will use it for explicit AI/menu actions.
+* No UI yet: the image is inspectable at
+  files/feeder_storage/user_image.json; the Settings viewer is 2.9d.
+* Embeddings are still not produced; embeddingKey stays empty until 3.0.
 

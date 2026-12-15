@@ -4,7 +4,6 @@ import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.EvidencePolicy
 import com.example.feeder.storage.StoredEatEvent
 import kotlinx.serialization.Serializable
-import java.security.MessageDigest
 
 /**
  * Sidecar metadata for eats that were captured before (or without) the
@@ -52,8 +51,6 @@ object EatEnrichmentPolicy {
     const val MAX_KEY_CHARS: Int = 512
     private const val HASHED_KEY_CHARS: Int = 32
 
-    private const val HEX = "0123456789abcdef"
-
     /**
      * Stable identity of an eat event: timestamp + page URL. Two events with
      * the same identity are the same eat (the archive merge dedupes them the
@@ -62,7 +59,7 @@ object EatEnrichmentPolicy {
     fun eventKey(event: StoredEatEvent): String {
         val raw = "${event.timestamp}|${event.pageUrl}"
         if (raw.length <= MAX_KEY_CHARS) return raw
-        return "${event.timestamp}|${sha256(raw).take(HASHED_KEY_CHARS)}"
+        return "${event.timestamp}|${StableHash.sha256(raw).take(HASHED_KEY_CHARS)}"
     }
 
     /** Cleans one entry; returns null when there is no usable identity. */
@@ -194,16 +191,4 @@ object EatEnrichmentPolicy {
             .filter { it.code >= 0x20 && it.code != 0x7F }
             .trim()
             .take(MAX_KEY_CHARS)
-
-    private fun sha256(text: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(text.toByteArray(Charsets.UTF_8))
-        return buildString(digest.size * 2) {
-            for (byte in digest) {
-                val value = byte.toInt() and 0xFF
-                append(HEX[value ushr 4])
-                append(HEX[value and 0x0F])
-            }
-        }
-    }
 }

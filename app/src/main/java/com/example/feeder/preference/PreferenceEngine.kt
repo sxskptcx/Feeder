@@ -98,7 +98,7 @@ class SimplePreferenceEngine(
     }
 
     override suspend fun onEat(event: StoredEatEvent) {
-        val keywords = extractNichePhrases(event.title, event.creator)
+        val keywords = NichePhraseExtractor.extract(event.title, event.creator)
         if (keywords.isEmpty()) {
             // Still count the eat even if we can't extract a topic.
             currentProfile = currentProfile.copy(
@@ -203,52 +203,6 @@ class SimplePreferenceEngine(
     private fun recalculateWeight(eatCount: Int, totalEats: Int): Double =
         if (totalEats <= 0) 0.0 else (eatCount.toDouble() / totalEats.toDouble()).coerceIn(0.0, 1.0)
 
-    /**
-     * Extract niche, multi-word phrases from title + creator instead of just
-     * single stop-word-filtered tokens.
-     *
-     * Examples:
-     *   "Rain World speedrun part 12"      → ["rain world speedrun", "rain world", "speedrun"]
-     *   "Modded Binding of Isaac run"     → ["modded binding of isaac", "binding of isaac", "modded"]
-     *   "How to grow a baobab tree"       → ["how to grow a baobab tree", "grow a baobab", "baobab tree"]
-     *   "Underground cloud rap mixtape"   → ["underground cloud rap", "cloud rap", "underground"]
-     *   "Documentary about Bangladesh"    → ["documentary about bangladesh", "bangladesh"]
-     *
-     * This lets the menu capture root-level preferences ("binding of isaac")
-     * instead of collapsing everything into generic buckets ("gaming").
-     */
-    private fun extractNichePhrases(title: String, creator: String): List<String> {
-        val stopWords = setOf(
-            "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
-            "of", "with", "by", "is", "are", "was", "were", "be", "been", "being",
-            "have", "has", "had", "do", "does", "did", "will", "would", "could",
-            "should", "may", "might", "must", "shall", "can", "this", "that",
-            "these", "those", "i", "you", "he", "she", "it", "we", "they",
-            "what", "which", "who", "when", "where", "why", "how", "all", "each",
-            "few", "more", "most", "other", "some", "any", "such", "no", "nor",
-            "not", "only", "own", "same", "so", "than", "too", "very", "just",
-            "part", "episode", "video", "full", "hd", "official",
-        )
-        val text = "$title $creator".lowercase()
-        val tokens = text.split(Regex("\\W+")).filter { it.isNotEmpty() }
-
-        // Build n-grams (2-4 words) first — these capture niche specificity.
-        val phrases = mutableListOf<String>()
-        for (n in 4 downTo 2) {
-            for (i in 0 until tokens.size - n + 1) {
-                val phraseTokens = tokens.subList(i, i + n)
-                if (phraseTokens.all { it.length >= 2 && it !in stopWords }) {
-                    phrases += phraseTokens.joinToString(" ")
-                }
-            }
-        }
-        // Then single meaningful tokens.
-        val singleTokens = tokens.filter { it.length >= 3 && it !in stopWords }
-
-        // Deduplicate, preferring longer/more specific phrases first.
-        val all = (phrases + singleTokens).distinct()
-        return all.take(8)
-    }
 }
 
 /**

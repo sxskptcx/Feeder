@@ -3,8 +3,13 @@ package com.example.feeder.storage
 import android.content.Context
 import android.util.Log
 import com.example.feeder.ai.EatEnrichmentPolicy
+import com.example.feeder.ai.ProfileRevision
+import com.example.feeder.ai.RevisionLogPolicy
 import com.example.feeder.ai.StoredEatEnrichment
 import com.example.feeder.ai.StoredEnrichmentEntry
+import com.example.feeder.ai.StoredProfileRevisions
+import com.example.feeder.ai.UserImage
+import com.example.feeder.ai.UserImagePolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -236,6 +241,8 @@ class FeedStorage private constructor(
     private var eatEventsCache: List<StoredEatEvent>? = null
     private var eatenUrlsCache: Set<String>? = null
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
+    private var userImageCache: UserImage? = null
+    private var profileRevisionsCache: List<ProfileRevision>? = null
     private var eatSearchIndex: SearchIndex? = null
     private var menuSearchIndex: SearchIndex? = null
 
@@ -765,6 +772,101 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
+    // User image + AI revisions (Phase 2.9b)
+    // ------------------------------------------------------------------
+
+    /** Bounded, evidence-linked picture of the user's taste. */
+    suspend fun loadUserImage(): UserImage = io { loadUserImageUnlocked() }
+
+    private suspend fun loadUserImageUnlocked(): UserImage {
+        userImageCache?.let { return it }
+        val text = readPayload(StorageFiles.USER_IMAGE)
+        val parsed = if (text == null) {
+            UserImage()
+        } else {
+            try {
+                UserImagePolicy.sanitize(json.decodeFromString<UserImage>(text))
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt user-image payload; using an empty image", error)
+                UserImage()
+            }
+        }
+        userImageCache = parsed
+        return parsed
+    }
+
+    suspend fun saveUserImage(image: UserImage) = io {
+        val sanitized = UserImagePolicy.sanitize(image)
+        writePayload(StorageFiles.USER_IMAGE, fullJson.encodeToString(sanitized))
+        userImageCache = sanitized
+    }
+
+    /** Undo snapshots, newest first, bounded by [RevisionLogPolicy.MAX_ENTRIES]. */
+    suspend fun loadProfileRevisions(): List<ProfileRevision> = io {
+        loadProfileRevisionsUnlocked()
+    }
+
+    private suspend fun loadProfileRevisionsUnlocked(): List<ProfileRevision> {
+        profileRevisionsCache?.let { return it }
+        val text = readPayload(StorageFiles.AI_REVISIONS)
+        val parsed = if (text == null) {
+            emptyList()
+        } else {
+            try {
+                json.decodeFromString<StoredProfileRevisions>(text).items
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt AI-revision payload; ignoring", error)
+                emptyList()
+            }
+        }
+        profileRevisionsCache = parsed
+        return parsed
+    }
+
+    /**
+     * Persists [image] and optionally one undo revision under the same I/O lock.
+     * A crash between the two writes keeps the new image but loses that undo
+     * entry - never the reverse.
+     */
+    suspend fun commitUserImage(
+        image: UserImage,
+        revision: ProfileRevision? = null,
+    ) = io {
+        val sanitized = UserImagePolicy.sanitize(image)
+        writePayload(StorageFiles.USER_IMAGE, fullJson.encodeToString(sanitized))
+        userImageCache = sanitized
+        if (revision != null) {
+            val updated = RevisionLogPolicy.append(
+                loadProfileRevisionsUnlocked(),
+                revision,
+            )
+            writePayload(
+                StorageFiles.AI_REVISIONS,
+                fullJson.encodeToString(StoredProfileRevisions(items = updated)),
+            )
+            profileRevisionsCache = updated
+        }
+    }
+
+    /** Restores the newest revision and removes it from the log. */
+    suspend fun undoLastUserImageRevision(): UserImage? = io {
+        val (revision, remaining) = RevisionLogPolicy.undo(
+            loadProfileRevisionsUnlocked(),
+        ) ?: return@io null
+        writePayload(
+            StorageFiles.USER_IMAGE,
+            fullJson.encodeToString(revision.previous),
+        )
+        userImageCache = revision.previous
+        writePayload(
+            StorageFiles.AI_REVISIONS,
+            fullJson.encodeToString(StoredProfileRevisions(items = remaining)),
+        )
+        profileRevisionsCache = remaining
+        revision.previous
+    }
+
+    // ------------------------------------------------------------------
     // User Menu
     // ------------------------------------------------------------------
 
@@ -1103,6 +1205,8 @@ class FeedStorage private constructor(
         eatEventsCache = null
         eatenUrlsCache = null
         eatEnrichmentCache = null
+        userImageCache = null
+        profileRevisionsCache = null
         eatSearchIndex = null
         menuSearchIndex = null
     }

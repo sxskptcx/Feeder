@@ -328,6 +328,11 @@ fun VideoFeedScreen(
             val engine = repository.getPreferenceEngine()
             preferenceEngine = engine
         }
+        // Phase 2.9b: fold any new eats into the bounded user image. Runs in
+        // the background; failures are logged by the repository, never shown.
+        scope.launch {
+            repository.updateUserImageIfNeeded()
+        }
     }
 
     // Resolver pipeline: silently pre-resolve candidates ahead of the current

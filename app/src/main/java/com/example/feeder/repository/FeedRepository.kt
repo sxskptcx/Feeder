@@ -1,6 +1,10 @@
 package com.example.feeder.repository
 
 import android.util.Log
+import com.example.feeder.ai.EatEnrichmentPolicy
+import com.example.feeder.ai.HeuristicProfileEngine
+import com.example.feeder.ai.UserImage
+import com.example.feeder.ai.UserImagePolicy
 import com.example.feeder.feed.ResolvedStream
 import com.example.feeder.feed.StreamResolver
 import com.example.feeder.preference.PreferenceEngine
@@ -311,6 +315,63 @@ class FeedRepository(
         val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
         engine.updateProfile(profile)
     }
+
+    /**
+     * Incrementally folds new eat events into user_image.json (Phase 2.9b).
+     *
+     * The merged eat log is oldest-first, so [UserImage.builtFrom] is a valid
+     * cursor: only eats not yet processed are replayed. A restored/reset log
+     * that is shorter than the cursor rebuilds from scratch. Best effort - a
+     * failure never affects the feed or the eat that caused it.
+     */
+    suspend fun updateUserImageIfNeeded() {
+        StorageBoundary.run(Unit, ::logStorageError) {
+            val events = storage.loadEatEvents()
+            var image = storage.loadUserImage()
+            if (image.builtFrom.eats > events.size) image = UserImage()
+            val start = image.builtFrom.eats.coerceIn(0, events.size)
+            if (start >= events.size) return@run
+
+            val enrichment = storage.loadEatEnrichment().associateBy { it.key }
+            val engine = HeuristicProfileEngine()
+            for (event in events.drop(start)) {
+                image = UserImagePolicy.applyEat(
+                    image = image,
+                    observation = engine.observe(
+                        event,
+                        EatEnrichmentPolicy.overlay(event, enrichment),
+                    ),
+                    nowMs = event.timestamp.coerceAtLeast(0),
+                )
+            }
+
+            val now = System.currentTimeMillis()
+            image = UserImagePolicy.decayTo(image, now)
+            image = UserImagePolicy.sanitize(image).copy(
+                generation = image.generation + 1,
+                updatedAt = now,
+                builtFrom = image.builtFrom.copy(
+                    eats = events.size,
+                    lastEatAt = maxOf(
+                        image.builtFrom.lastEatAt,
+                        events.lastOrNull()?.timestamp ?: 0L,
+                    ),
+                ),
+            )
+            image = image.copy(summary = UserImagePolicy.summarize(image))
+            storage.commitUserImage(image)
+        }
+    }
+
+    /** Restores the newest AI revision; null when there is nothing to undo. */
+    suspend fun undoLastUserImageRevision(): UserImage? =
+        StorageBoundary.run(null, ::logStorageError) {
+            storage.undoLastUserImageRevision()
+        }
+
+    /** Loads the persisted user image (2.9d reads it). */
+    suspend fun getUserImage(): UserImage =
+        StorageBoundary.run(UserImage(), ::logStorageError) { storage.loadUserImage() }
 
     /** Purge played candidates (no-op - played items are removed on resolve). */
     suspend fun purgePlayed() {

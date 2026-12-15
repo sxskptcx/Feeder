@@ -193,6 +193,8 @@ object StorageFiles {
     const val EAT_EVENTS = "eat_events.json"
     const val EAT_ENRICHMENT = "eat_enrichment.json"
     const val USER_MENU = "user_menu.json"
+    const val USER_IMAGE = "user_image.json"
+    const val AI_REVISIONS = "ai_revisions.json"
     const val SAVED_LINKS = "saved_links.json"
     const val APP_SETTINGS = "user_settings.json"
     const val EMBEDDINGS = "feed_embeddings.json"
@@ -203,6 +205,8 @@ object StorageFiles {
         EAT_EVENTS,
         EAT_ENRICHMENT,
         USER_MENU,
+        USER_IMAGE,
+        AI_REVISIONS,
         SAVED_LINKS,
         WATCH_HISTORY,
         APP_SETTINGS,
