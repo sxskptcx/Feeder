@@ -61,8 +61,11 @@ internal fun String.encodeQuery(): String = URLEncoder.encode(this, "UTF-8")
 
 private fun JsonElement.obj(): JsonObject? = runCatching { jsonObject }.getOrNull()
 private fun JsonElement.arr(): JsonArray? = runCatching { jsonArray }.getOrNull()
-private fun JsonObject.str(key: String): String =
-    this[key]?.jsonPrimitive?.content?.trim().orEmpty()
+private fun JsonObject.str(key: String): String {
+    val element = this[key]
+    if (element == null || element is kotlinx.serialization.json.JsonNull) return ""
+    return runCatching { element.jsonPrimitive.content.trim() }.getOrDefault("")
+}
 private fun JsonObject.long(key: String): Long =
     this[key]?.jsonPrimitive?.longOrNull
         ?: this[key]?.jsonPrimitive?.content?.toLongOrNull()
@@ -71,6 +74,10 @@ private fun JsonObject.int(key: String): Int =
     this[key]?.jsonPrimitive?.intOrNull
         ?: this[key]?.jsonPrimitive?.content?.toIntOrNull()
         ?: 0
+private fun JsonObject.bool(key: String): Boolean =
+    this[key]?.jsonPrimitive?.content?.equals("true", ignoreCase = true) == true
+
+private val YT_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
 
 private fun safeHttp(url: String): String =
     url.takeIf { it.startsWith("http", ignoreCase = true) && it.none { c -> c.code < 0x20 || c.code == 0x7F } }.orEmpty()
@@ -115,7 +122,12 @@ internal fun parseInvidiousVideoArray(body: String): List<FeedItem> {
         val type = o.str("type").ifBlank { "video" }
         if (type != "video" && type != "shortVideo") return@mapNotNull null
         val videoId = o.str("videoId")
-        if (videoId.isBlank()) return@mapNotNull null
+        if (!YT_VIDEO_ID_REGEX.matches(videoId)) return@mapNotNull null
+        // Live/premium/paid entries are frequently unavailable or non-playable
+        // as plain videos; skip them at discovery instead of surfacing errors.
+        if (o.bool("liveNow") || o.bool("paid") || o.bool("premium")) return@mapNotNull null
+        val title = o.str("title")
+        if (title == "[Deleted video]" || title == "[Private video]") return@mapNotNull null
         val thumb = o["videoThumbnails"]?.arr()
             ?.mapNotNull { t -> t.obj()?.str("url") }
             ?.firstOrNull { it.startsWith("http") }
@@ -123,7 +135,7 @@ internal fun parseInvidiousVideoArray(body: String): List<FeedItem> {
         feedItem(
             pageUrl = "https://www.youtube.com/watch?v=$videoId",
             source = "YOUTUBE",
-            title = o.str("title"),
+            title = title,
             creator = o.str("author"),
             durationSec = o.int("lengthSeconds"),
             thumbnailUrl = thumb,
@@ -146,22 +158,32 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
     val data = root["data"]?.arr() ?: return emptyList()
     return data.mapNotNull { el ->
         val p = el.obj() ?: return@mapNotNull null
+        // Reject posts that were removed/deleted after archiving: they resolve
+        // to missing media and were the main source of Reddit playback errors.
+        if (p.str("removed_by_category").isNotBlank()) return@mapNotNull null
+        val title = p.str("title")
+        if (title == "[removed]" || title == "[deleted]") return@mapNotNull null
         val redditVideo = p["media"]?.obj()?.get("reddit_video")?.obj()
             ?: p["secure_media"]?.obj()?.get("reddit_video")?.obj()
-        val isVideo = p.str("is_video").equals("true", ignoreCase = true)
-        if (redditVideo == null && !isVideo) return@mapNotNull null
+            ?: return@mapNotNull null
+        // is_video=true is not enough: external links/crossposts set it without
+        // reddit_video media and fail at playback. Require real playable URLs.
+        val playableUrl = sequenceOf("hls_url", "fallback_url", "dash_url")
+            .map { redditVideo.str(it) }
+            .firstOrNull { it.startsWith("http", ignoreCase = true) }
+            ?: return@mapNotNull null
         val permalink = p.str("permalink")
-        if (permalink.isBlank()) return@mapNotNull null
-        val duration = redditVideo?.int("duration") ?: 0
+        if (permalink.isBlank() || !permalink.startsWith("/r/")) return@mapNotNull null
+        val duration = redditVideo.int("duration")
         feedItem(
             pageUrl = "https://www.reddit.com$permalink",
             source = "REDDIT",
-            title = p.str("title"),
-            creator = "u/" + p.str("author"),
+            title = title,
+            creator = "u/" + p.str("author").ifBlank { "unknown" },
             durationSec = duration,
             thumbnailUrl = p.str("thumbnail").takeIf { it.startsWith("http") }.orEmpty(),
             viewCount = p.long("score"),
-        )
+        )?.takeIf { playableUrl.isNotBlank() }
     }
 }
 
@@ -177,8 +199,8 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
 // ----------------------------------------------------------------------
 
 private val NEXT_DATA_REGEX = Regex(
-    """<script id="__NEXT_DATA__" type="application/json">(.*?)</script>""",
-    RegexOption.DOT_MATCHES_ALL,
+    """<script\b[^>]*\bid\s*=\s*["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
+    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
 )
 
 internal fun parseSyndicationTimeline(body: String): List<FeedItem> {
@@ -208,26 +230,37 @@ internal fun parseSyndicationTimeline(body: String): List<FeedItem> {
     return items.mapNotNull { el ->
         val item = el.obj() ?: return@mapNotNull null
         val tweet = item["content"]?.obj()?.get("tweet")?.obj() ?: item
-        val id = tweet.str("id_str").ifBlank { tweet.str("id") }
-        if (id.isBlank()) return@mapNotNull null
+        val rawId = tweet.str("id_str").ifBlank { tweet.str("id") }
+        val entryId = item.str("entry_id").removePrefix("tweet-")
+        val id = rawId.takeIf { it.isNotBlank() && it != "0" }
+            ?: entryId.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+            ?: return@mapNotNull null
         val user = tweet["user"]?.obj() ?: tweet["legacy"]?.obj()?.get("user")?.obj()
-        val screenName = user?.str("screen_name").orEmpty()
+        val screenName = user?.str("screen_name").orEmpty().ifBlank {
+            // Older embed items omit user and carry permalink "<handle>/status/<id>".
+            tweet.str("permalink").substringBefore('/').takeIf { it.isNotBlank() && !it.contains(" ") }.orEmpty()
+        }
         if (screenName.isBlank()) return@mapNotNull null
 
         val legacy = tweet["legacy"]?.obj()
-        val media = tweet["mediaDetails"]?.arr()
-            ?: tweet["extended_entities"]?.obj()?.get("media")?.arr()
-            ?: tweet["entities"]?.obj()?.get("media")?.arr()
-            ?: legacy?.get("extended_entities")?.obj()?.get("media")?.arr()
-            ?: legacy?.get("entities")?.obj()?.get("media")?.arr()
-            ?: return@mapNotNull null
-        val video = media.firstOrNull { m ->
-            val mo = m.obj() ?: return@firstOrNull false
-            mo.str("type") == "video" || mo["video_info"] != null
-        }?.obj() ?: return@mapNotNull null
+        // Prefer non-empty media arrays: an empty mediaDetails must not hide
+        // the real video entries in extended_entities/entities.
+        val mediaLists = listOfNotNull(
+            tweet["mediaDetails"]?.arr(),
+            tweet["extended_entities"]?.obj()?.get("media")?.arr(),
+            tweet["entities"]?.obj()?.get("media")?.arr(),
+            legacy?.get("extended_entities")?.obj()?.get("media")?.arr(),
+            legacy?.get("entities")?.obj()?.get("media")?.arr(),
+        )
+        val video = mediaLists.asSequence()
+            .flatten()
+            .mapNotNull { it.obj() }
+            .firstOrNull { mo ->
+                val videoInfo = mo["video_info"] ?: mo["videoInfo"]
+                mo.str("type") == "video" || (videoInfo != null && videoInfo !is kotlinx.serialization.json.JsonNull)
+            } ?: return@mapNotNull null
 
-        val durationMs = video["video_info"]?.obj()?.long("duration_millis")
-            ?: legacy?.let { 0L } ?: 0L
+        val durationMs = (video["video_info"] ?: video["videoInfo"])?.obj()?.long("duration_millis") ?: 0L
         val text = tweet.str("text").ifBlank { tweet.str("full_text") }
             .ifBlank { legacy?.str("full_text").orEmpty() }
         val thumb = video.str("media_url_https")
@@ -323,9 +356,9 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
 
 // ----------------------------------------------------------------------
 // Instagram discovery — yt-dlp profile pages are login-gated/broken in
-// 2026, so reel URLs are discovered via DuckDuckGo lite HTML search
-// ("site:instagram.com/reel <tag>") and resolved later, one by one, through
-// the working yt-dlp single-reel path at playback time.
+// 2026, so reel URLs are discovered via web search HTML (Bing first,
+// DuckDuckGo lite/html fallback) and resolved later, one by one, through the
+// working yt-dlp single-reel path at playback time.
 // ----------------------------------------------------------------------
 
 private val REEL_URL_REGEX = Regex("""instagram\.com/reel/([A-Za-z0-9_-]+)""")

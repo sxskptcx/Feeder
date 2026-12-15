@@ -21,8 +21,11 @@ import kotlin.random.Random
  * The repository owns the candidate lifecycle:
  *  1. WorkManager inserts candidates into storage (background discovery).
  *  2. The UI reads unplayed candidates from storage.
- *  3. When a video is about to play, its stream URL is resolved via StreamResolver.
- *  4. Played candidates are removed from the pool and recorded in watch history.
+ *  3. Before an item enters the visible feed, its stream URL is resolved and
+ *     preflight-validated via StreamResolver.
+ *  4. Failed candidates are quarantined (rejected=true); played candidates are
+ *     flagged played=true when first settled and excluded from future pools.
+ *     Rows stay on disk so live pager indices remain stable.
  *
  * Storage is backed by DataStore (user interests) + JSON files (candidates,
  * watch history) instead of Room, since Room's annotation processor is
@@ -51,10 +54,9 @@ class FeedRepository(
      * Returns true if seeds were inserted.
      */
     suspend fun seedTestVideosIfEmpty(): Boolean {
-        if (storage.loadCandidates().isNotEmpty()) return false
-        val seeds = com.example.feeder.feed.TestVideos.videos.mapIndexed { index, tv ->
+        val seeds = com.example.feeder.feed.TestVideos.videos.map { tv ->
             FeedItem(
-                id = (index + 1).toLong(),
+                id = 0L, // assigned atomically inside the storage mutex
                 pageUrl = tv.pageUrl,
                 source = tv.source.name,
                 title = tv.pageUrl,
@@ -62,31 +64,28 @@ class FeedRepository(
                 durationSec = 0,
             )
         }
-        storage.appendCandidates(seeds)
-        return true
+        return storage.seedIfEmpty(seeds)
     }
 
     /**
      * Insert a batch of discovered candidates (called by the discovery worker).
      * Returns the number of newly inserted items.
      */
-    suspend fun insertCandidates(candidates: List<FeedItem>): Int {
-        val existing = storage.loadCandidates()
-        val existingUrls = existing.map { it.pageUrl }.toSet()
-        val newOnes = candidates.filter { it.pageUrl !in existingUrls }
-        if (newOnes.isEmpty()) return 0
-        storage.appendCandidates(newOnes)
-        return newOnes.size
-    }
+    suspend fun insertCandidates(candidates: List<FeedItem>): Int =
+        storage.appendWithNewIds(candidates)
 
     /**
-     * Resolve the stream URL for a candidate just-in-time, before playback.
-     * The candidate is removed from the pool after resolution.
+     * Resolve + preflight-validate a candidate's stream BEFORE it enters the
+     * visible feed. Throws on failure; the caller quarantines the candidate
+     * with [rejectCandidate] so it is never shown. Marking played happens only
+     * when the validated video is actually shown ([markPlayed]).
      */
-    suspend fun resolveStreamFor(feedItem: FeedItem): ResolvedStream {
-        val stream = StreamResolver.resolve(feedItem.pageUrl)
-        storage.markPlayed(feedItem.id)
-        return stream
+    suspend fun resolveStreamFor(feedItem: FeedItem): ResolvedStream =
+        StreamResolver.resolve(feedItem.pageUrl)
+
+    /** Permanently quarantine a candidate that failed resolution or playback. */
+    suspend fun rejectCandidate(candidateId: Long) {
+        storage.markRejected(candidateId)
     }
 
     /** Mark a candidate as played and record it in watch history. */

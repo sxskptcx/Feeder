@@ -2,6 +2,8 @@ package com.example.feeder.feed
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import android.view.LayoutInflater
@@ -86,13 +88,14 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
-import com.example.feeder.cache.PreCacheManager
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.exp
@@ -101,6 +104,7 @@ import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Streaming targets a stable 10-30 s forward buffer with a 1 s startup. */
 private const val MIN_BUFFER_MS = 10_000
@@ -112,6 +116,31 @@ private val HTTP_RESPONSE_CODE_PATTERN = Regex("""Response code:\s*(\d{3})""")
 
 /** Two taps within this window (ms) count as a double-tap → eat. */
 private const val DOUBLE_TAP_WINDOW_MS = 300L
+
+/** Number of validated, ready-to-play items kept ahead of the current page. */
+private const val PREFETCH_AHEAD = 4
+
+/** Minimum delay between WorkManager refill requests from the UI. */
+private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
+
+private const val FEED_TAG = "FeederFeed"
+
+/** Best-effort connectivity check so a transient outage never quarantines the whole pool. */
+private fun isNetworkAvailable(context: Context): Boolean {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val network = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(network) ?: return false
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    } catch (_: Exception) {
+        true
+    }
+}
+
+private fun sourceFromName(name: String): Source =
+    Source.values().firstOrNull { it.name.equals(name, ignoreCase = true) } ?: Source.YOUTUBE
 
 /** Overshooting ease-out used for the emoji "pop" (scale 0 → 1). */
 private fun easeOutBack(t: Float): Float {
@@ -161,13 +190,6 @@ private fun initializeRedirectCookieHandler() {
     }
 }
 
-/** Just-in-time resolution state of one pager page. */
-sealed interface PageState {
-    data object Loading : PageState
-    data class Ready(val stream: ResolvedStream) : PageState
-    data class Failed(val message: String) : PageState
-}
-
 /**
  * Phase 1 vertical video feed.
  *
@@ -191,113 +213,216 @@ fun VideoFeedScreen(
     val scope = rememberCoroutineScope()
     val storage = remember { FeedStorage.getInstance(context, scope) }
     val repository = remember { FeedRepository(storage, scope) }
-    val cache = remember { PreCacheManager.getInstance(context) }
 
     // Seed default user interests on first run (Phase 3 will wire the feedback buttons).
     LaunchedEffect(Unit) {
         repository.seedDefaultInterests()
     }
 
-    // Load unplayed candidates from storage. On a fresh install the pool is
-    // empty, so the Phase 1 test videos are seeded as regular pool rows and a
-    // first discovery run is enqueued; from then on the DiscoveryWorker keeps
-    // appending random candidates from all 5 platforms (infinite scroll).
-    var candidates by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
+    // Zero-error feed state:
+    //  - feedItems contains ONLY candidates whose stream passed preflight
+    //    resolution (so every visible pager page has a Ready stream).
+    //  - resolvedStreams maps pageUrl -> validated stream.
+    //  - failed candidates are quarantined in storage and never enter feedItems.
+    var feedItems by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
+    val resolvedStreams = remember { mutableStateMapOf<String, ResolvedStream>() }
+    val attemptedUrls = remember { mutableSetOf<String>() }
+    val rejectedUrls = remember { mutableSetOf<String>() }
+    val playedIds = remember { mutableSetOf<Long>() }
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolStats by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            repository.seedTestVideosIfEmpty()
-            val unplayed = repository.loadUnplayedCandidates()
-            candidates = unplayed
-            unplayedCount = unplayed.size
-            poolStats = unplayed.groupingBy { it.source }.eachCount()
-        }
+    val discoveryGate = remember { AtomicLong(0L) }
+
+    fun requestDiscoveryIfStale() {
+        val now = System.currentTimeMillis()
+        val last = discoveryGate.get()
+        if (now - last < DISCOVERY_REQUEST_GATE_MS) return
+        if (!discoveryGate.compareAndSet(last, now)) return
+        // Do not wake WorkManager while every platform is still cooling down;
+        // the 4s pool loop will call again once a cooldown expires.
+        if (!DiscoveryWorker.hasReadySource(context)) return
         DiscoveryWorker.enqueue(context)
     }
 
-    // Unified list used for both page count and pager content: storage
-    // candidates when available, otherwise Phase 1 test videos mapped to
-    // FeedItem so the pager never indexes into an empty list.
-    val feedItems = if (candidates.isNotEmpty()) candidates else testVideosAsFeedItems()
+    val pagerState = rememberPagerState(pageCount = { feedItems.size.coerceAtLeast(1) })
 
-    val pageCount = feedItems.size
-    val pagerState = rememberPagerState(pageCount = { pageCount })
-
-    // Infinite scroll: poll storage for newly discovered candidates and
-    // APPEND only (never reorder/remove) so pager indices stay stable while
-    // the user scrolls. When the settled page gets near the end of the list,
-    // enqueue another discovery run so the feed keeps growing.
+    // First-run seeding + initial discovery, then continuous background refill.
     LaunchedEffect(Unit) {
-        while (true) {
-            delay(4_000)
-            withContext(Dispatchers.IO) {
-                val unplayed = repository.loadUnplayedCandidates()
-                val known = candidates.map { it.pageUrl }.toSet()
-                val fresh = unplayed.filter { it.pageUrl !in known }
-                if (fresh.isNotEmpty()) {
-                    candidates = candidates + fresh
-                }
-                unplayedCount = unplayed.size
-                poolStats = unplayed.groupingBy { it.source }.eachCount()
-            }
-            val nearEnd = pagerState.settledPage >= candidates.size - 3
-            if (nearEnd && unplayedCount < PoolTargets.MAX_UNPLAYED) {
-                DiscoveryWorker.enqueue(context)
-            }
+        withContext(Dispatchers.IO) {
+            repository.seedTestVideosIfEmpty()
+        }
+        if (discoveryGate.compareAndSet(0L, System.currentTimeMillis())) {
+            DiscoveryWorker.enqueue(context)
         }
     }
 
-    // Phase 2: pre-fetch the next 3-5 items into cache when the user
-    // settles on a page, so swiping is instant.
-    LaunchedEffect(pagerState.settledPage) {
-        val next = if (feedItems.isNotEmpty()) {
-            val start = (pagerState.settledPage + 1).coerceAtMost(feedItems.size - 1)
-            feedItems.subList(start, (start + 5).coerceAtMost(feedItems.size))
-        } else {
-            emptyList<FeedItem>()
-        }
-        cache.prefetchNext(next, count = 5)
-    }
+    // Resolver pipeline: silently pre-resolve candidates ahead of the current
+    // page. Successes append to feedItems (randomized source-balanced order);
+    // failures are quarantined and skipped WITHOUT ever touching the UI.
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            val targetSize = pagerState.currentPage + 1 + PREFETCH_AHEAD
+            if (feedItems.size >= targetSize) {
+                delay(250)
+                continue
+            }
+            if (!isNetworkAvailable(context)) {
+                delay(1_500)
+                continue
+            }
+            val unplayed = withContext(Dispatchers.IO) {
+                repository.loadUnplayedCandidates()
+            }
+            unplayedCount = unplayed.size
+            poolStats = unplayed.groupingBy { it.source }.eachCount()
 
-    // Resolve the settled page's stream just-in-time via StreamResolver.
-    val settledPage = pagerState.settledPage
-    LaunchedEffect(settledPage) {
-        feed.pageStates[settledPage] = PageState.Loading
-        val stream: ResolvedStream? = try {
-            if (feedItems.isNotEmpty() && settledPage < feedItems.size) {
-                val candidate = feedItems[settledPage]
-                repository.resolveStreamFor(candidate)
+            // Storage is source-grouped by discovery insertion; pick from a
+            // fresh shuffled+source-interleaved order each time so newly
+            // arrived platforms join the mix immediately and consecutive
+            // pages alternate sources. Visible feedItems are never reordered.
+            val remaining = unplayed.filter {
+                it.pageUrl !in attemptedUrls && it.pageUrl !in rejectedUrls
+            }
+            val ordered = FeedOrdering.shuffleAndInterleave(remaining)
+            val lastSource = feedItems.lastOrNull()?.source
+            val lastTwoSame = feedItems.size >= 2 &&
+                feedItems[feedItems.size - 1].source == feedItems[feedItems.size - 2].source
+            val next = if (lastTwoSame && lastSource != null) {
+                ordered.firstOrNull { it.source != lastSource } ?: ordered.firstOrNull()
             } else {
-                resolveLegacy(settledPage, feed)
+                ordered.firstOrNull()
             }
-        } catch (e: Exception) {
-            feed.pageStates[settledPage] = PageState.Failed(e.message ?: "Extractor failed")
-            null
-        }
-        if (stream != null) {
-            feed.pageStates[settledPage] = PageState.Ready(stream)
+            if (next == null) {
+                if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
+                delay(800)
+                continue
+            }
+
+            attemptedUrls.add(next.pageUrl)
+            val stream: ResolvedStream? = try {
+                withContext(Dispatchers.IO) { repository.resolveStreamFor(next) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(
+                    FEED_TAG,
+                    "Skipping unavailable candidate ${next.source} ${next.pageUrl}: ${error.message}",
+                )
+                null
+            }
+            if (stream == null) {
+                if (!isNetworkAvailable(context)) {
+                    // Transient outage: retry later instead of poisoning the pool.
+                    attemptedUrls.remove(next.pageUrl)
+                    delay(1_200)
+                    continue
+                }
+                rejectedUrls.add(next.pageUrl)
+                withContext(Dispatchers.IO) { repository.rejectCandidate(next.id) }
+                continue
+            }
+
+            resolvedStreams[next.pageUrl] = stream
+            if (feedItems.none { it.pageUrl == next.pageUrl }) {
+                feedItems = feedItems + next
+            }
         }
     }
 
-    // Feed the settled page's resolved stream into the shared player.
-    val settledState = feed.pageStates[settledPage]
-    LaunchedEffect(settledPage, settledState) {
-        when (val s = settledState) {
-            is PageState.Ready -> feed.play(settledPage, s.stream)
-            is PageState.Failed -> feed.stopAndClear()
-            null, PageState.Loading -> feed.stopAndClear()
+    // Rolling discovery refill + pool stats (4s cadence, never mutates order).
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            val unplayed = withContext(Dispatchers.IO) {
+                repository.loadUnplayedCandidates()
+            }
+            unplayedCount = unplayed.size
+            poolStats = unplayed.groupingBy { it.source }.eachCount()
+            if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
+            delay(4_000)
+        }
+    }
+
+    val settledPage = pagerState.settledPage.coerceIn(
+        0,
+        (feedItems.size - 1).coerceAtLeast(0),
+    )
+    val settledItem = feedItems.getOrNull(settledPage)
+    val settledStream = settledItem?.let { resolvedStreams[it.pageUrl] }
+
+    // Feed the settled page's already-validated stream into the shared player.
+    LaunchedEffect(settledPage, settledItem?.id, settledStream?.streamUrl) {
+        if (settledItem != null && settledStream != null) {
+            feed.play(settledPage, settledStream)
+            if (playedIds.add(settledItem.id)) {
+                withContext(Dispatchers.IO) { repository.markPlayed(settledItem.id) }
+            }
+        } else {
+            feed.stopAndClear()
+        }
+    }
+
+    // Runtime playback failure (e.g. CDN URL expired between preflight and
+    // play): quarantine + silently remove the item and continue on the next
+    // validated video. No error text is ever shown to the user.
+    LaunchedEffect(feed.playbackError, settledPage, settledItem?.pageUrl) {
+        val error = feed.playbackError ?: return@LaunchedEffect
+        val item = settledItem ?: return@LaunchedEffect
+        val stream = settledStream ?: return@LaunchedEffect
+        if (!isNetworkAvailable(context)) {
+            // Connectivity dropped mid-stream: wait and retry the same item
+            // instead of quarantining a perfectly valid candidate.
+            Log.w(FEED_TAG, "Offline during playback; will retry ${item.pageUrl}")
+            while (isActive && !isNetworkAvailable(context)) delay(1_000)
+            if (isActive) feed.replay(settledPage, stream)
+            return@LaunchedEffect
+        }
+        Log.w(FEED_TAG, "Runtime playback error; skipping ${item.pageUrl}: $error")
+        feed.stopAndClear()
+        rejectedUrls.add(item.pageUrl)
+        resolvedStreams.remove(item.pageUrl)
+        scope.launch(Dispatchers.IO) { repository.rejectCandidate(item.id) }
+        val index = feedItems.indexOfFirst { it.pageUrl == item.pageUrl }
+        if (index >= 0) {
+            val updated = feedItems.toMutableList().also { it.removeAt(index) }
+            feedItems = updated
+            val target = index.coerceAtMost((updated.size - 1).coerceAtLeast(0))
+            try {
+                pagerState.scrollToPage(target)
+            } catch (_: Exception) {
+                // Pager may be leaving composition; next frame clamps itself.
+            }
         }
     }
 
     // WindowWidthSizeClass.Medium starts at 600dp: wide windows use the
     // 60/40 split; compact windows keep the full-screen player and overlay.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-    if (!useSplitLayout) {
+    if (feedItems.isEmpty()) {
+        // Loading-only empty state: never an error screen.
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CircularProgressIndicator(color = Color.White)
+                Text(
+                    text = "Finding available videos…",
+                    color = Color.White.copy(alpha = 0.8f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+    } else if (!useSplitLayout) {
         FeedPager(
             feed = feed,
             pagerState = pagerState,
             items = feedItems,
+            resolvedStreams = resolvedStreams,
             repository = repository,
             showOverlay = true,
             unplayedCount = unplayedCount,
@@ -310,6 +435,7 @@ fun VideoFeedScreen(
                 feed = feed,
                 pagerState = pagerState,
                 items = feedItems,
+                resolvedStreams = resolvedStreams,
                 repository = repository,
                 showOverlay = false,
                 unplayedCount = unplayedCount,
@@ -317,9 +443,10 @@ fun VideoFeedScreen(
                 modifier = Modifier.weight(0.6f),
             )
             InfoPanel(
-                feed,
-                pagerState,
-                feedItems,
+                feed = feed,
+                pagerState = pagerState,
+                items = feedItems,
+                resolvedStreams = resolvedStreams,
                 unplayedCount = unplayedCount,
                 poolStats = poolStats,
                 modifier = Modifier.weight(0.4f),
@@ -327,25 +454,6 @@ fun VideoFeedScreen(
         }
     }
 }
-
-/** Resolves a stream for a legacy TestVideo (Phase 1 fallback path). */
-private suspend fun resolveLegacy(page: Int, feed: FeedController): ResolvedStream {
-    val url = TestVideos.videos[page].pageUrl
-    return StreamResolver.resolve(url)
-}
-
-/** Maps Phase 1 TestVideos to FeedItem for fallback when storage pool is empty. */
-private fun testVideosAsFeedItems(): List<FeedItem> =
-    TestVideos.videos.mapIndexed { index, tv ->
-        FeedItem(
-            id = index.toLong(),
-            pageUrl = tv.pageUrl,
-            source = tv.source.name,
-            title = tv.pageUrl,
-            creator = "Unknown",
-            durationSec = 0,
-        )
-    }
 
 /** One shared ExoPlayer for the whole feed + per-page resolution state. */
 private class FeedController(context: Context) {
@@ -397,7 +505,6 @@ private class FeedController(context: Context) {
             .apply { repeatMode = Player.REPEAT_MODE_ONE }
     }
 
-    val pageStates = mutableStateMapOf<Int, PageState>()
     var isBuffering by mutableStateOf(false)
     var playbackError by mutableStateOf<String?>(null)
     var isPlaying by mutableStateOf(true)
@@ -593,6 +700,13 @@ private class FeedController(context: Context) {
         }
     }
 
+    /** Re-attempts the same validated stream after a transient outage. */
+    fun replay(page: Int, stream: ResolvedStream) {
+        currentPage = -1
+        playbackError = null
+        play(page, stream)
+    }
+
     fun stopAndClear() {
         currentPage = -1
         currentPageUrl = null
@@ -622,6 +736,7 @@ private fun FeedPager(
     feed: FeedController,
     pagerState: PagerState,
     items: List<FeedItem>,
+    resolvedStreams: Map<String, ResolvedStream>,
     repository: FeedRepository,
     showOverlay: Boolean,
     unplayedCount: Int,
@@ -685,7 +800,7 @@ private fun FeedPager(
             val item = items[page]
             VideoPage(
                 item = item,
-                state = feed.pageStates[page],
+                stream = resolvedStreams[item.pageUrl],
                 isActive = page == pagerState.settledPage,
                 feed = feed,
                 repository = repository,
@@ -758,7 +873,7 @@ private fun SeekableScrubBar(
 @Composable
 private fun VideoPage(
     item: FeedItem,
-    state: PageState?,
+    stream: ResolvedStream?,
     isActive: Boolean,
     feed: FeedController,
     repository: FeedRepository,
@@ -871,7 +986,7 @@ private fun VideoPage(
         }
     }
 
-    val source = Source.valueOf(item.source)
+    val source = sourceFromName(item.source)
 
     /** Handles a double-tap (eat): emoji overlay at [position], haptics, persistence. */
     fun handleEat(emoji: String, position: Offset) {
@@ -1002,9 +1117,16 @@ private fun VideoPage(
 
         if (!isActive) return@Box
 
-        when (state) {
-            // Subtle loading state while yt-dlp resolves the stream URL.
-            null, PageState.Loading -> {
+        if (stream == null) {
+            // Only shown transiently while the next validated item resolves.
+            CircularProgressIndicator(
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(36.dp),
+            )
+        } else {
+            if (feed.isBuffering || feed.playbackError != null) {
                 CircularProgressIndicator(
                     color = Color.White,
                     modifier = Modifier
@@ -1012,55 +1134,27 @@ private fun VideoPage(
                         .size(36.dp),
                 )
             }
-            is PageState.Failed -> {
-                Text(
-                    text = "Couldn't load this video\n${state.message}",
-                    color = Color(0xFFFF6B6B),
-                    style = MaterialTheme.typography.bodyMedium,
+            // Errors are never rendered: FeedController reports them and the
+            // screen silently quarantines + skips the item.
+            if (!feed.isPlaying && !feed.isBuffering && feed.playbackError == null) {
+                // Paused: play affordance in the center.
+                Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(16.dp),
-                )
-            }
-            is PageState.Ready -> {
-                if (feed.isBuffering && feed.playbackError == null) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(36.dp),
-                    )
-                }
-                feed.playbackError?.let { message ->
-                    Text(
-                        text = message,
-                        color = Color(0xFFFF6B6B),
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(16.dp),
-                    )
-                }
-                if (!feed.isPlaying && feed.playbackError == null) {
-                    // Paused: play affordance in the center.
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(72.dp)
-                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Canvas(modifier = Modifier.size(36.dp)) {
-                            drawPath(
-                                Path().apply {
-                                    moveTo(size.width * 0.25f, size.height * 0.15f)
-                                    lineTo(size.width * 0.25f, size.height * 0.85f)
-                                    lineTo(size.width * 0.9f, size.height * 0.5f)
-                                    close()
-                                },
-                                Color.White,
-                            )
-                        }
+                        .size(72.dp)
+                        .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(modifier = Modifier.size(36.dp)) {
+                        drawPath(
+                            Path().apply {
+                                moveTo(size.width * 0.25f, size.height * 0.15f)
+                                lineTo(size.width * 0.25f, size.height * 0.85f)
+                                lineTo(size.width * 0.9f, size.height * 0.5f)
+                                close()
+                            },
+                            Color.White,
+                        )
                     }
                 }
             }
@@ -1089,37 +1183,27 @@ private fun VideoPage(
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(16.dp),
             ) {
-                when (val s = state) {
-                    is PageState.Ready -> {
-                        Text(
-                            text = s.stream.title,
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${s.stream.creator} • ${formatDuration(s.stream.durationSec)}",
-                            color = Color.White.copy(alpha = 0.8f),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    is PageState.Failed -> {
-                        Text(
-                            text = "Resolution failed — ${s.message}",
-                            color = Color(0xFFFF6B6B),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                    else -> {
-                        Text(
-                            text = item.pageUrl,
-                            color = Color.White.copy(alpha = 0.8f),
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                if (stream != null) {
+                    Text(
+                        text = stream.title,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${stream.creator} • ${formatDuration(stream.durationSec)}",
+                        color = Color.White.copy(alpha = 0.8f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    Text(
+                        text = item.pageUrl,
+                        color = Color.White.copy(alpha = 0.8f),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 SeekableScrubBar(
                     feed = feed,
@@ -1170,16 +1254,17 @@ private fun InfoPanel(
     feed: FeedController,
     pagerState: PagerState,
     items: List<FeedItem>,
+    resolvedStreams: Map<String, ResolvedStream>,
     unplayedCount: Int,
     poolStats: Map<String, Int>,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val page = pagerState.settledPage
+    val page = pagerState.settledPage.coerceIn(0, (items.size - 1).coerceAtLeast(0))
     val item = items[page]
-    val source = Source.valueOf(item.source)
+    val source = sourceFromName(item.source)
     val total = items.size
-    val state = feed.pageStates[page]
+    val stream = resolvedStreams[item.pageUrl]
 
     Column(
         modifier = modifier
@@ -1200,31 +1285,20 @@ private fun InfoPanel(
             )
         }
 
-        when (val s = state) {
-            null, PageState.Loading -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                    Text("Resolving stream…", style = MaterialTheme.typography.titleMedium)
-                }
+        if (stream == null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                Text("Loading video…", style = MaterialTheme.typography.titleMedium)
             }
-            is PageState.Failed -> {
-                Text(
-                    text = "Couldn't resolve this post",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                Text(s.message, style = MaterialTheme.typography.bodySmall)
-            }
-            is PageState.Ready -> {
-                Text(s.stream.title, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = "by ${s.stream.creator} • ${formatDuration(s.stream.durationSec)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
+        } else {
+            Text(stream.title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "by ${stream.creator} • ${formatDuration(stream.durationSec)}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
 
         Text("Original link", style = MaterialTheme.typography.labelMedium)
@@ -1256,8 +1330,10 @@ private fun InfoPanel(
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    text = "Background worker keeps 30-100 unplayed candidates; " +
-                        "TikTok is rate-protected (max 6 per 3h).",
+                    text = "Rolling infinite buffer: workers refill automatically below " +
+                        "${PoolTargets.LOW_WATER_MARK} unplayed; unavailable videos are " +
+                        "preflight-checked and skipped silently. TikTok is rate-protected " +
+                        "(max 6 per 3h).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

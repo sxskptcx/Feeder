@@ -2,6 +2,8 @@ package com.example.feeder.storage
 
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -85,18 +87,32 @@ class FeedStorage private constructor(
     private val eatEventsFile: File get() = File(storageDir, EAT_EVENTS_FILE)
     private val userMenuFile: File get() = File(storageDir, USER_MENU_FILE)
 
+    /**
+     * Serializes every candidate-file read-modify-write. Discovery (worker
+     * thread), markPlayed/reject (UI coroutine) can otherwise interleave and
+     * silently lose appended rows or resurrect rejected items.
+     */
+    private val candidatesMutex = Mutex()
+
     // ------------------------------------------------------------------
     // Candidates
     // ------------------------------------------------------------------
 
-    /** Save candidates to disk (replaces existing pool). Written synchronously so concurrent append/load cycles cannot lose updates. */
-    suspend fun saveCandidates(candidates: List<FeedItem>) {
-        val jsonStr = json.encodeToString(StoredCandidates(candidates))
-        candidatesFile.writeText(jsonStr)
+    private fun writeAtomic(file: File, text: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(file)) {
+            file.writeText(text)
+            tmp.delete()
+        }
     }
 
-    /** Load candidates from disk. */
-    suspend fun loadCandidates(): List<FeedItem> {
+    private suspend fun saveCandidatesUnlocked(candidates: List<FeedItem>) {
+        val jsonStr = json.encodeToString(StoredCandidates(candidates))
+        writeAtomic(candidatesFile, jsonStr)
+    }
+
+    private suspend fun loadCandidatesUnlocked(): List<FeedItem> {
         return try {
             val text = candidatesFile.readText()
             val stored = json.decodeFromString<StoredCandidates>(text)
@@ -106,21 +122,54 @@ class FeedStorage private constructor(
         }
     }
 
+    /** Save candidates to disk (replaces existing pool). Serialized + atomic. */
+    suspend fun saveCandidates(candidates: List<FeedItem>) {
+        candidatesMutex.withLock { saveCandidatesUnlocked(candidates) }
+    }
+
+    /** Load candidates from disk. */
+    suspend fun loadCandidates(): List<FeedItem> =
+        candidatesMutex.withLock { loadCandidatesUnlocked() }
+
     /** Append candidates to the existing pool (deduplicated by pageUrl). */
     suspend fun appendCandidates(candidates: List<FeedItem>) {
-        val existing = loadCandidates()
-        val existingUrls = existing.map { it.pageUrl }.toSet()
-        val newOnes = candidates.filter { it.pageUrl !in existingUrls }
-        var merged = existing + newOnes
-        // Keep the file bounded: once past MAX_ROWS, drop the oldest PLAYED
-        // rows first (played rows are history, not feed content).
-        if (merged.size > MAX_ROWS) {
-            val played = merged.filter { it.played }.sortedBy { it.id }
-            val toDrop = merged.size - MAX_ROWS
-            val dropIds = played.take(toDrop).map { it.id }.toSet()
-            merged = merged.filter { it.id !in dropIds }
+        candidatesMutex.withLock {
+            val existing = loadCandidatesUnlocked()
+            saveCandidatesUnlocked(CandidatePoolPolicy.mergeAndPrune(existing, candidates))
         }
-        saveCandidates(merged)
+    }
+
+    /**
+     * Atomically seeds the pool only if it is still empty. Needed for first-run
+     * test seeds racing an app-start discovery worker: check + write happen
+     * under the same mutex so seed ids can never collide with discovered ids.
+     */
+    suspend fun seedIfEmpty(seeds: List<FeedItem>): Boolean {
+        if (seeds.isEmpty()) return false
+        return candidatesMutex.withLock {
+            val existing = loadCandidatesUnlocked()
+            if (existing.isNotEmpty()) return@withLock false
+            val withIds = CandidatePoolPolicy.assignNewIds(emptyList(), seeds)
+            saveCandidatesUnlocked(withIds)
+            withIds.isNotEmpty()
+        }
+    }
+
+    /**
+     * Atomically assigns fresh ids to discovered candidates (id == 0 from
+     * fetchers), deduplicates against the existing pool, and appends them.
+     * Returns the number of rows actually inserted. Safe for concurrent
+     * platform fetches from the discovery worker.
+     */
+    suspend fun appendWithNewIds(candidates: List<FeedItem>): Int {
+        if (candidates.isEmpty()) return 0
+        return candidatesMutex.withLock {
+            val existing = loadCandidatesUnlocked()
+            val withIds = CandidatePoolPolicy.assignNewIds(existing, candidates)
+            if (withIds.isEmpty()) return@withLock 0
+            saveCandidatesUnlocked(CandidatePoolPolicy.mergeAndPrune(existing, withIds))
+            withIds.size
+        }
     }
 
     /**
@@ -129,17 +178,39 @@ class FeedStorage private constructor(
      * unplayed count changes.
      */
     suspend fun markPlayed(candidateId: Long) {
-        val candidates = loadCandidates()
-        val updated = candidates.map { if (it.id == candidateId) it.copy(played = true) else it }
-        saveCandidates(updated)
+        candidatesMutex.withLock {
+            val candidates = loadCandidatesUnlocked()
+            val updated = candidates.map { if (it.id == candidateId) it.copy(played = true) else it }
+            saveCandidatesUnlocked(updated)
+        }
     }
 
-    /** All candidate rows, played or not. */
-    suspend fun loadUnplayedCandidates(): List<FeedItem> =
-        loadCandidates().filter { !it.played }
+    /**
+     * Quarantines a candidate whose page/stream failed preflight resolution or
+     * playback. Rejected rows are excluded from the unplayed pool forever so
+     * an unavailable video can never be shown again.
+     */
+    suspend fun markRejected(candidateId: Long) {
+        candidatesMutex.withLock {
+            val candidates = loadCandidatesUnlocked()
+            val updated = candidates.map {
+                if (it.id == candidateId) it.copy(rejected = true) else it
+            }
+            saveCandidatesUnlocked(updated)
+        }
+    }
 
-    /** Count of unplayed candidates. */
-    suspend fun countUnplayed(): Int = loadCandidates().count { !it.played }
+    /** All unplayed, non-rejected candidates (the only rows the feed may show). */
+    suspend fun loadUnplayedCandidates(): List<FeedItem> =
+        candidatesMutex.withLock {
+            loadCandidatesUnlocked().filter { !it.played && !it.rejected }
+        }
+
+    /** Count of playable unplayed candidates (excludes rejected rows). */
+    suspend fun countUnplayed(): Int =
+        candidatesMutex.withLock {
+            loadCandidatesUnlocked().count { !it.played && !it.rejected }
+        }
 
     // ------------------------------------------------------------------
     // User Interests
@@ -235,8 +306,12 @@ class FeedStorage private constructor(
     }
 
     companion object {
-        /** Hard cap on stored candidate rows (oldest played rows are pruned). */
-        private const val MAX_ROWS = 400
+        /**
+         * Hard cap on stored candidate rows (see [CandidatePoolPolicy]).
+         * Rejected rows are pruned first, then oldest played rows. High-water
+         * target is 500 unplayed, leaving headroom for session history.
+         */
+        const val MAX_ROWS: Int = CandidatePoolPolicy.MAX_ROWS
 
         @Volatile private var instance: FeedStorage? = null
 
@@ -272,4 +347,6 @@ data class FeedItem(
     val thumbnailUrl: String = "",
     val viewCount: Long = 0,
     val played: Boolean = false,
+    /** True when resolution/playback failed or the source is unavailable. Never shown again. */
+    val rejected: Boolean = false,
 )

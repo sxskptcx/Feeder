@@ -809,13 +809,15 @@ object StreamResolver {
                 "Arctic Shift post $postId has no media.reddit_video",
             )
 
-        // hls_url (m3u8, includes audio) first, progressive mp4 as fallback.
-        val hlsUrl = video.optNonEmptyString("hls_url")
-        val fallbackUrl = video.optNonEmptyString("fallback_url")
-        val streamUrl = hlsUrl.ifBlank { fallbackUrl }
-        if (streamUrl.isBlank()) {
+        // Prefer HLS (includes audio), then progressive mp4, then DASH. Probe
+        // each URL so a dead/removed variant falls through before ExoPlayer.
+        val urls = listOf("hls_url", "fallback_url", "dash_url")
+            .map { video.optNonEmptyString(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (urls.isEmpty()) {
             throw IOException(
-                "Arctic Shift post $postId has no media.reddit_video.hls_url/fallback_url",
+                "Arctic Shift post $postId has no media.reddit_video stream URLs",
             )
         }
 
@@ -823,13 +825,24 @@ object StreamResolver {
         val author = post.optNonEmptyString("author").ifBlank { "?" }
         val duration = video.optDouble("duration", 0.0).toInt()
 
-        return createResolvedStream(
-            pageUrl = "https://www.reddit.com/comments/$postId",
-            streamUrl = streamUrl,
-            title = title,
-            creator = "u/$author",
-            durationSec = duration,
-            httpHeaders = REDDIT_MEDIA_HEADERS,
+        var lastError: Exception? = null
+        for (streamUrl in urls) {
+            try {
+                return createResolvedStream(
+                    pageUrl = "https://www.reddit.com/comments/$postId",
+                    streamUrl = streamUrl,
+                    title = title,
+                    creator = "u/$author",
+                    durationSec = duration,
+                    httpHeaders = REDDIT_MEDIA_HEADERS,
+                )
+            } catch (error: Exception) {
+                lastError = error
+            }
+        }
+        throw IOException(
+            "Arctic Shift post $postId has no playable reddit_video stream",
+            lastError,
         )
     }
 
@@ -868,9 +881,10 @@ object StreamResolver {
             "DASH_1080.mp4", "DASH_720.mp4", "DASH_480.mp4",
             "DASH_360.mp4", "DASH_240.mp4",
         )
+        var lastError: Exception? = null
         for (file in candidates) {
             val url = "https://v.redd.it/$videoId/$file"
-            if (httpProbe(url)) {
+            try {
                 return createResolvedStream(
                     pageUrl = "https://v.redd.it/$videoId",
                     streamUrl = url,
@@ -879,9 +893,11 @@ object StreamResolver {
                     durationSec = 0,
                     httpHeaders = REDDIT_MEDIA_HEADERS,
                 )
+            } catch (error: Exception) {
+                lastError = error
             }
         }
-        throw IOException("v.redd.it/$videoId: no playable stream found")
+        throw IOException("v.redd.it/$videoId: no playable stream found", lastError)
     }
 
     // ------------------------------------------------------------------
@@ -906,23 +922,57 @@ object StreamResolver {
                 throw IOException("Extractor returned an invalid audio URL for $pageUrl")
             }
         }
+        val safeHeaders = sanitizeHttpHeaders(httpHeaders)
+        // Preflight every resolved stream URL before it can reach ExoPlayer.
+        // A dead/expired/HTML error URL throws here so the caller can fall
+        // through to another mirror or quarantine the candidate silently.
+        probeStream(safeStreamUrl, safeHeaders, "video")
+        if (safeAudioUrl != null) {
+            probeStream(safeAudioUrl, safeHeaders, "audio")
+        }
         return ResolvedStream(
             pageUrl = pageUrl,
             streamUrl = safeStreamUrl,
             title = title,
             creator = creator,
             durationSec = durationSec,
-            httpHeaders = sanitizeHttpHeaders(httpHeaders),
+            httpHeaders = safeHeaders,
             audioStreamUrl = safeAudioUrl,
         )
     }
 
-    private fun isSafeHttpUrl(url: String): Boolean =
-        url.isNotBlank() &&
-            url.startsWith("http", ignoreCase = true) &&
-            url.none { character ->
-                character.code < 0x20 || character.code == 0x7F
+    /**
+     * Lightweight HTTP preflight: GET with Range 0-0, follow redirects, verify
+     * a 200/206 media response (not a 403/404/5xx or HTML error page).
+     */
+    private fun probeStream(
+        url: String,
+        headers: Map<String, String>,
+        label: String,
+    ) {
+        val conn = openConnection(
+            url = url,
+            accept = "*/*",
+            connectTimeoutMs = 6_000,
+            readTimeoutMs = 8_000,
+            headers = headers,
+        )
+        conn.setRequestProperty("Range", "bytes=0-0")
+        try {
+            val code = conn.responseCode
+            val contentType = conn.contentType
+            if (!StreamValidation.isPlayableProbeResponse(code, contentType, url)) {
+                throw IOException(
+                    "$label preflight failed: HTTP $code (${contentType ?: "no content-type"}) " +
+                        "for ${url.take(140)}",
+                )
             }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun isSafeHttpUrl(url: String): Boolean = StreamValidation.isSafeHttpUrl(url)
 
     private fun sanitizeHttpHeaders(headers: Map<String, String>): Map<String, String> {
         val sanitized = linkedMapOf<String, String>()
@@ -985,31 +1035,25 @@ object StreamResolver {
         }
     }
 
-    private fun httpProbe(url: String): Boolean = try {
-        val conn = openConnection(url, accept = "*/*")
-        conn.setRequestProperty("Range", "bytes=0-0")
-        val code = conn.responseCode
-        conn.disconnect()
-        code == 200 || code == 206
-    } catch (_: Exception) {
-        false
-    }
-
     private fun openConnection(
         url: String,
         accept: String,
         connectTimeoutMs: Int = 15_000,
         readTimeoutMs: Int = 15_000,
-    ): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
+        headers: Map<String, String> = emptyMap(),
+    ): HttpURLConnection {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             instanceFollowRedirects = true
-            REDDIT_MEDIA_HEADERS.forEach { (name, value) ->
-                setRequestProperty(name, value)
-            }
-            setRequestProperty("Accept", accept)
         }
+        conn.setRequestProperty("User-Agent", DEFAULT_HTTP_UA)
+        conn.setRequestProperty("Accept", accept)
+        // Per-call headers (Reddit media headers, yt-dlp headers, ...) must
+        // only apply to the request they were resolved for — never globally.
+        headers.forEach { (name, value) -> conn.setRequestProperty(name, value) }
+        return conn
+    }
 
     private fun findMetaContent(
         html: String,
@@ -1125,6 +1169,9 @@ object StreamResolver {
     }
 
     private const val RESOLVER_TAG = "StreamResolver"
+    private const val DEFAULT_HTTP_UA =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
     private const val YTDLP_CACHE_DIR = "yt-dlp-cache"
     private const val UPDATE_PREFS = "stream_resolver"
     private const val KEY_LAST_UPDATE_ATTEMPT = "ytdlp_last_update_attempt_ms"

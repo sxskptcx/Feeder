@@ -129,6 +129,69 @@ class DiscoveryParseTest {
     }
 
     @Test
+    fun `syndication real embed shape uses id_str and extended entities video`() {
+        val tweetJson = """
+            {"props":{"pageProps":{"timeline":{"entries":[
+              {"type":"tweet","entry_id":"tweet-2132551060375933140","content":{"tweet":{
+                "id":0,"id_str":"2132551060375933140","full_text":"Launch replay",
+                "favorite_count":12593,"user":{"screen_name":"SpaceX"},
+                "entities":{"media":[{"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg"}]},
+                "extended_entities":{"media":[
+                  {"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","video_info":{"duration_millis":9516}}
+                ]}
+              }}},
+              {"type":"tweet","entry_id":"tweet-999","content":{"tweet":{
+                "id":0,"id_str":"0","permalink":"NASA/status/999","full_text":"No user object",
+                "extended_entities":{"media":[
+                  {"type":"video","media_url_https":"https://pbs.twimg.com/v2.jpg"}
+                ]}
+              }}}
+            ]}}}}
+        """.trimIndent()
+        val html = """<html><body><script id="__NEXT_DATA__" type="application/json">$tweetJson</script></body></html>"""
+        val items = parseSyndicationTimeline(html)
+        assertEquals(2, items.size)
+        assertEquals("https://x.com/SpaceX/status/2132551060375933140", items[0].pageUrl)
+        assertEquals("https://x.com/NASA/status/999", items[1].pageUrl)
+    }
+
+    @Test
+    fun `arctic shift treats explicit null fields as absent not removed`() {
+        val body = """
+            {"data":[
+              {"permalink":"/r/a/comments/ok/live/","title":"Has null removal","author":"bob",
+               "score":5,"removed_by_category":null,"is_video":true,
+               "media":{"reddit_video":{"duration":8,"fallback_url":"https://v.redd.it/y/CMAF_720.mp4"}}},
+              {"permalink":"/r/a/comments/nullmedia/","title":"Null media","author":"amy",
+               "score":9,"removed_by_category":null,"is_video":true,"media":null}
+            ]}
+        """.trimIndent()
+        val items = parseArcticShiftPosts(body)
+        assertEquals(1, items.size)
+        assertEquals("Has null removal", items[0].title)
+    }
+
+    @Test
+    fun `syndication tolerates reordered script attributes and empty mediaDetails`() {
+        val tweetJson = """
+            {"props":{"pageProps":{"timeline":{"entries":[
+              {"type":"tweet","entry_id":"tweet-123","content":{"tweet":{
+                "id":0,"id_str":"0","full_text":"Fallback media","permalink":"NASA/status/123",
+                "mediaDetails":[],
+                "extended_entities":{"media":[
+                  {"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","video_info":{"duration_millis":5000}}
+                ]}
+              }}}
+            ]}}}}
+        """.trimIndent()
+        val html = """<html><body><script type="application/json" id='__NEXT_DATA__'>$tweetJson</script></body></html>"""
+        val items = parseSyndicationTimeline(html)
+        assertEquals(1, items.size)
+        assertEquals("https://x.com/NASA/status/123", items[0].pageUrl)
+        assertEquals(5, items[0].durationSec)
+    }
+
+    @Test
     fun `duckduckgo lite reel links are extracted`() {
         val html = """
             <a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.instagram.com%2Freel%2FDfrnryxvGcK%2F">reel</a>
@@ -176,5 +239,44 @@ class DiscoveryParseTest {
         assertEquals(15, items[0].durationSec)
         assertEquals("TIKTOK", items[1].source)
         assertEquals("https://www.tiktok.com/@someone/video/123", items[1].pageUrl)
+    }
+
+    @Test
+    fun `arctic shift requires real playable reddit video media`() {
+        val body = """
+            {"data":[
+              {"permalink":"/r/a/comments/ok/fallback/","title":"Fallback only","author":"bob","score":5,"is_video":true,
+               "media":{"reddit_video":{"duration":12,"fallback_url":"https://v.redd.it/x/CMAF_720.mp4"}}},
+              {"permalink":"/r/a/comments/no_video_media/","title":"Flag only","author":"amy","score":99,"is_video":true,"media":null},
+              {"permalink":"/r/a/comments/no_urls/","title":"Empty rv","author":"ann","score":10,"is_video":true,
+               "media":{"reddit_video":{"duration":0}}},
+              {"permalink":"/r/a/comments/removed/","title":"Removed","author":"rem","score":3,"is_video":true,
+               "removed_by_category":"moderator","media":{"reddit_video":{"hls_url":"https://v.redd.it/r/HLSPlaylist.m3u8"}}},
+              {"permalink":"/r/a/comments/deleted/","title":"[removed]","author":"del","score":3,"is_video":true,
+               "media":{"reddit_video":{"hls_url":"https://v.redd.it/d/HLSPlaylist.m3u8"}}},
+              {"permalink":"not-a-reddit-permalink","title":"Bad link","author":"x","score":3,"is_video":true,
+               "media":{"reddit_video":{"hls_url":"https://v.redd.it/b/HLSPlaylist.m3u8"}}}
+            ]}
+        """.trimIndent()
+        val items = parseArcticShiftPosts(body)
+        assertEquals(1, items.size)
+        assertEquals("Fallback only", items[0].title)
+        assertEquals(12, items[0].durationSec)
+    }
+
+    @Test
+    fun `invidious skips live premium paid and malformed entries`() {
+        val body = """
+            [
+              {"type":"video","videoId":"aqz-KE-bpKQ","title":"Good","author":"A","lengthSeconds":60},
+              {"type":"video","videoId":"dQw4w9WgXcQ","title":"Live","author":"B","liveNow":true},
+              {"type":"video","videoId":"aaaaaaaaaaa","title":"Paid","author":"C","paid":true},
+              {"type":"video","videoId":"bbbbbbbbbbb","title":"Premium","author":"D","premium":true},
+              {"type":"video","videoId":"not11chars","title":"Bad id","author":"E"}
+            ]
+        """.trimIndent()
+        val items = parseInvidiousVideoArray(body)
+        assertEquals(1, items.size)
+        assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", items[0].pageUrl)
     }
 }

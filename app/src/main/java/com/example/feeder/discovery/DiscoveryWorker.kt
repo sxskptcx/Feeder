@@ -8,6 +8,7 @@ import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 
 /**
@@ -33,10 +34,15 @@ object SourceWeights {
     )
 }
 
-/** Target pool size: keep 30 to 100 unplayed candidates in storage. */
+/**
+ * Rolling discovery buffer targets (unbounded feed, not a fixed 100-video cap).
+ * The UI asks for a refill below LOW_WATER_MARK; each run adds up to
+ * BATCH_SIZE, capped at HIGH_WATER_MARK buffered unplayed rows.
+ */
 object PoolTargets {
-    const val MIN_UNPLAYED = 30
-    const val MAX_UNPLAYED = 100
+    const val LOW_WATER_MARK = DiscoveryPolicy.LOW_WATER_MARK
+    const val HIGH_WATER_MARK = DiscoveryPolicy.HIGH_WATER_MARK
+    const val BATCH_SIZE = DiscoveryPolicy.BATCH_SIZE
 }
 
 /** TikTok cooldown: at most MAX_PER_BATCH links every ~3 hours. */
@@ -105,13 +111,13 @@ data class DiscoveryResult(
 }
 
 /**
- * WorkManager worker that runs in the background to maintain a local pool of
- * 30-100 unplayed candidate video links in storage.
+ * WorkManager worker that runs in the background to maintain a rolling local
+ * pool of unplayed candidates (low-water 120 / high-water 500, batch <= 120).
  *
- * Uses weighted source alternation with strict per-platform cooldowns so no
+ * Uses weighted source allocation with strict per-platform cooldowns so no
  * platform is polled aggressively. Platform-specific fetching delegates to
- * platform fetchers (stubbed below); each fetcher returns clean page URLs +
- * metadata which are inserted into storage as FeedItem rows.
+ * PlatformFetchers; each fetcher returns clean page URLs + metadata which are
+ * atomically appended to storage as FeedItem rows with fresh ids.
  */
 class DiscoveryWorker(
     context: Context,
@@ -145,20 +151,39 @@ class DiscoveryWorker(
     private suspend fun discover(): Result {
         try {
             val unplayed = storage.countUnplayed()
-            val needed = PoolTargets.MAX_UNPLAYED - unplayed
+            val needed = DiscoveryPolicy.batchSizeFor(unplayed)
             if (needed <= 0) {
-                return Result.success(Data.Builder().putInt("candidates_added", 0).build())
+                return Result.success(
+                    Data.Builder()
+                        .putInt("candidates_added", 0)
+                        .putString("skipped", "buffer full above high-water mark")
+                        .build(),
+                )
             }
 
-            // Allocate the needed slots across platforms by weight.
+            // Allocate this run's batch slots across platforms by weight.
             val allocation = allocateSlots(needed)
-            val result = DiscoveryResult(
-                youtube = fetchPlatform("YOUTUBE", allocation["YOUTUBE"] ?: 0),
-                reddit = fetchPlatform("REDDIT", allocation["REDDIT"] ?: 0),
-                x = fetchPlatform("X", allocation["X"] ?: 0),
-                instagram = fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0),
-                tiktok = fetchPlatform("TIKTOK", allocation["TIKTOK"] ?: 0),
+            android.util.Log.i(
+                WORKER_TAG,
+                "discovery run: unplayed=$unplayed batch=$needed allocation=$allocation",
             )
+            // Fetch every platform concurrently (network I/O overlaps) and
+            // insert each complete batch atomically. Weights still determine
+            // how many candidates each source contributes per run.
+            val result = kotlinx.coroutines.coroutineScope {
+                val yt = async { fetchPlatform("YOUTUBE", allocation["YOUTUBE"] ?: 0) }
+                val reddit = async { fetchPlatform("REDDIT", allocation["REDDIT"] ?: 0) }
+                val x = async { fetchPlatform("X", allocation["X"] ?: 0) }
+                val ig = async { fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0) }
+                val tt = async { fetchPlatform("TIKTOK", allocation["TIKTOK"] ?: 0) }
+                DiscoveryResult(
+                    youtube = yt.await(),
+                    reddit = reddit.await(),
+                    x = x.await(),
+                    instagram = ig.await(),
+                    tiktok = tt.await(),
+                )
+            }
 
             return Result.success(
                 Data.Builder().putInt("candidates_added", result.total).build(),
@@ -175,24 +200,8 @@ class DiscoveryWorker(
      * weights, rounded to integers. Remainder goes to the highest-weight
      * platforms first.
      */
-    private fun allocateSlots(totalNeeded: Int): Map<String, Int> {
-        val totalWeight = SourceWeights.all.values.sum()
-        val raw = mutableMapOf<String, Int>()
-        for ((source, weight) in SourceWeights.all) {
-            raw[source] = (totalNeeded * weight / totalWeight).coerceAtLeast(0)
-        }
-        var allocated = raw.values.sum()
-        val remainder = totalNeeded - allocated
-        if (remainder > 0) {
-            val sorted = SourceWeights.all.entries.sortedByDescending { it.value }
-            for (index in 0 until remainder) {
-                val (source, _) = sorted[index]
-                val current = raw[source] ?: 0
-                raw[source] = current + 1
-            }
-        }
-        return raw
-    }
+    private fun allocateSlots(totalNeeded: Int): Map<String, Int> =
+        DiscoveryPolicy.allocateSlots(totalNeeded, SourceWeights.all)
 
     /**
      * Fetches up to [limit] candidates for [source], respecting cooldowns.
@@ -217,15 +226,11 @@ class DiscoveryWorker(
         cooldowns.markPolled(source)
         if (candidates.isEmpty()) return 0
 
-        // Assign stable storage ids (fetchers leave id = 0) and APPEND to the
-        // existing pool — never replace it, otherwise previously discovered
-        // candidates would be wiped on every cycle.
-        val existing = storage.loadCandidates()
-        var nextId = (existing.maxOfOrNull { it.id } ?: 0L) + 1
-        val withIds = candidates.map { it.copy(id = nextId++) }
-        storage.appendCandidates(withIds)
-        android.util.Log.i(WORKER_TAG, "$source inserted ${withIds.size} candidates")
-        return withIds.size
+        // Atomically assigns ids + appends to the existing pool — never
+        // replaces it, and safe if platforms are fetched concurrently.
+        val inserted = storage.appendWithNewIds(candidates)
+        android.util.Log.i(WORKER_TAG, "$source inserted $inserted candidates (fetched ${candidates.size})")
+        return inserted
     }
 
     companion object {
@@ -237,6 +242,17 @@ class DiscoveryWorker(
             .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
             .setRequiresBatteryNotLow(true)
             .build()
+
+        /**
+         * True when at least one platform's cooldown has elapsed. The UI uses
+         * this before enqueueing an on-demand refill so a drained pool does
+         * not churn WorkManager every few seconds while every source is still
+         * cooling down.
+         */
+        fun hasReadySource(context: Context): Boolean {
+            val cooldowns = PlatformCooldowns(context)
+            return SourceWeights.all.keys.any { cooldowns.canPoll(it) }
+        }
 
         /**
          * Enqueue a one-off discovery run. Deduplicated by name so the UI can
@@ -257,8 +273,7 @@ class DiscoveryWorker(
 
         /**
          * Enqueue the periodic background discovery (every 30 min, network +
-         * battery-aware) that keeps the local pool topped up at 30-100
-         * unplayed candidates.
+         * battery-aware) that keeps the rolling candidate pool topped up.
          */
         fun enqueuePeriodic(context: Context) {
             androidx.work.WorkManager.getInstance(context)
