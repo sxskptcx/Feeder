@@ -98,6 +98,19 @@ data class StoredUserProfile(
     val formatMix: Double = 0.4,
 )
 
+/**
+ * App-wide preferences that are not part of the learned menu (Phase 2.8).
+ * Kept as its own JSON document so the AI can read the user's retention choice
+ * without touching user_menu.json, which is the only document the model writes.
+ */
+@Serializable
+data class StoredAppSettings(
+    val schema: Int = 1,
+    /** One of [WatchHistoryRetention.storageValue]. */
+    val watchHistoryRetention: String = WatchHistoryRetention.MONTH.storageValue,
+    val updatedAt: Long = 0,
+)
+
 /** Snapshot of everything the storage layer knows, shown in Settings. */
 data class StorageStats(
     val totalFiles: Int = 0,
@@ -110,6 +123,10 @@ data class StorageStats(
     val menuItems: Int = 0,
     val savedLinks: Int = 0,
     val watchHistory: Int = 0,
+    val watchHistoryRetention: String = WatchHistoryRetention.MONTH.storageValue,
+    /** Operations waiting in the append-only journals. */
+    val journalEntries: Int = 0,
+    val journalChars: Long = 0,
     val vaultLabel: String? = null,
     val vaultAvailable: Boolean = false,
 )
@@ -147,6 +164,11 @@ class FeedStorage private constructor(
 
     private val appContext = context.applicationContext
     private val json = Json { ignoreUnknownKeys = true }
+    /** Documents whose header/default fields must be spelled out on disk. */
+    private val fullJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val backend = FileStorageBackend(
         File(appContext.filesDir, StorageVault.WORKING_DIR).apply { mkdirs() },
     )
@@ -177,6 +199,26 @@ class FeedStorage private constructor(
     private val flagSignal = Channel<Unit>(Channel.CONFLATED)
 
     /**
+     * Phase 2.8 - append-only journals. Writes land here as small operations;
+     * [maybeCompactCandidatesUnlocked] / [maybeCompactWatchHistoryUnlocked]
+     * fold them into the base document when [JournalPolicy] says so. The base
+     * documents stay the plain, AI-readable JSON contract.
+     */
+    private val candidateJournal = DocumentJournal(backend, StorageFiles.CANDIDATES)
+    private val watchJournal = DocumentJournal(backend, StorageFiles.WATCH_HISTORY)
+
+    /**
+     * Parsed-document caches (Phase 2.8). The feed re-reads the unplayed pool
+     * every 250 ms; without these every loop re-parsed the whole JSON. All
+     * access happens under [ioMutex] and every mutation invalidates exactly the
+     * affected cache.
+     */
+    private var candidatesCache: List<FeedItem>? = null
+    private var watchHistoryCache: List<StoredWatchHistory>? = null
+    private var appSettingsCache: StoredAppSettings? = null
+    private var embeddingsCache: List<StoredEmbedding>? = null
+
+    /**
      * Merged eat log + eaten URL set, cached in memory (Phase 2.7.1).
      * Every page asks "was this eaten?"; with monthly shards that would
      * otherwise re-read and re-parse every shard per composition. All access
@@ -184,6 +226,8 @@ class FeedStorage private constructor(
      */
     private var eatEventsCache: List<StoredEatEvent>? = null
     private var eatenUrlsCache: Set<String>? = null
+    private var eatSearchIndex: SearchIndex? = null
+    private var menuSearchIndex: SearchIndex? = null
 
     init {
         writeScope.launch {
@@ -229,6 +273,7 @@ class FeedStorage private constructor(
     private fun invalidateEatCache() {
         eatEventsCache = null
         eatenUrlsCache = null
+        eatSearchIndex = null
     }
 
     // ------------------------------------------------------------------
@@ -236,8 +281,19 @@ class FeedStorage private constructor(
     // ------------------------------------------------------------------
 
     private suspend fun loadCandidatesUnlocked(applyPending: Boolean = true): List<FeedItem> {
+        // Phase 2.8: parsed pool cached in memory. The feed reads it every
+        // 250 ms; re-reading and re-parsing the whole JSON each time was the
+        // main scaling cost. Every mutation invalidates this cache.
+        val rows = candidatesCache ?: loadCandidatesFromDiskUnlocked().also { candidatesCache = it }
+        // Read-your-writes: flags that are buffered but not on disk yet are
+        // applied in memory so the feed never re-offers a just-rejected row.
+        return if (applyPending) pendingFlags.applyTo(rows) else rows
+    }
+
+    /** Base document + every journal operation, in order. */
+    private suspend fun loadCandidatesFromDiskUnlocked(): List<FeedItem> {
         val text = readPayload(StorageFiles.CANDIDATES)
-        val items = if (text == null) {
+        val base = if (text == null) {
             emptyList()
         } else {
             try {
@@ -247,13 +303,19 @@ class FeedStorage private constructor(
                 emptyList()
             }
         }
-        // Read-your-writes: flags that are buffered but not on disk yet are
-        // applied in memory so the feed never re-offers a just-rejected row.
-        return if (applyPending) pendingFlags.applyTo(items) else items
+        val journal = candidateJournal.read()
+        if (journal.invalidLines > 0) {
+            Log.w(STORAGE_TAG, "Skipped ${journal.invalidLines} invalid candidate journal line(s)")
+        }
+        if (journal.entries.isEmpty()) return base
+        return CandidateJournalCodec.replay(base, journal.entries)
     }
 
     private suspend fun saveCandidatesUnlocked(candidates: List<FeedItem>) {
         writePayload(StorageFiles.CANDIDATES, json.encodeToString(StoredCandidates(candidates)))
+        // Base first, journal second: a crash in between replays idempotently.
+        candidateJournal.clear()
+        candidatesCache = candidates
     }
 
     /** Save candidates to disk (replaces existing pool). Serialized + atomic. */
@@ -262,13 +324,17 @@ class FeedStorage private constructor(
         saveCandidatesUnlocked(candidates)
     }
 
-    /** Load candidates from disk. */
+    /** Load candidates from disk (played/rejected included). */
     suspend fun loadCandidates(): List<FeedItem> = io { loadCandidatesUnlocked() }
 
     /** Append candidates to the existing pool (deduplicated by pageUrl). */
     suspend fun appendCandidates(candidates: List<FeedItem>) = io {
         val existing = loadCandidatesUnlocked()
-        saveCandidatesUnlocked(CandidatePoolPolicy.mergeAndPrune(existing, candidates))
+        val withIds = CandidatePoolPolicy.assignNewIds(existing, candidates)
+        if (withIds.isEmpty()) return@io
+        candidateJournal.append(withIds.map(CandidateJournalCodec::put))
+        candidatesCache = existing + withIds
+        maybeCompactCandidatesUnlocked()
     }
 
     /**
@@ -289,9 +355,9 @@ class FeedStorage private constructor(
 
     /**
      * Atomically assigns fresh ids to discovered candidates (id == 0 from
-     * fetchers), deduplicates against the existing pool, and appends them.
-     * Returns the number of rows actually inserted. Safe for concurrent
-     * platform fetches from the discovery worker.
+     * fetchers), deduplicates against the existing pool, and appends them to
+     * the journal. Returns the number of rows actually inserted. Safe for
+     * concurrent platform fetches from the discovery worker.
      */
     suspend fun appendWithNewIds(candidates: List<FeedItem>): Int {
         if (candidates.isEmpty()) return 0
@@ -299,7 +365,9 @@ class FeedStorage private constructor(
             val existing = loadCandidatesUnlocked()
             val withIds = CandidatePoolPolicy.assignNewIds(existing, candidates)
             if (withIds.isEmpty()) return@io 0
-            saveCandidatesUnlocked(CandidatePoolPolicy.mergeAndPrune(existing, withIds))
+            candidateJournal.append(withIds.map(CandidateJournalCodec::put))
+            candidatesCache = existing + withIds
+            maybeCompactCandidatesUnlocked()
             withIds.size
         }
     }
@@ -308,7 +376,7 @@ class FeedStorage private constructor(
      * Mark a candidate as played. The row is KEPT (played = true) so an
      * in-progress UI session list never shifts indices mid-scroll; only the
      * unplayed count changes. The flag is buffered and persisted in the next
-     * coalesced write (Phase 2.7.1).
+     * coalesced journal batch (Phase 2.7.1 / 2.8).
      */
     suspend fun markPlayed(candidateId: Long) {
         scheduleFlagFlush(pendingFlags.markPlayed(candidateId))
@@ -331,7 +399,7 @@ class FeedStorage private constructor(
     }
 
     /**
-     * Persists buffered played/rejected flags as one document rewrite.
+     * Persists buffered played/rejected flags as one journal batch.
      * Called by the debounce loop, on reads that must be durable, and on
      * app stop.
      */
@@ -340,12 +408,47 @@ class FeedStorage private constructor(
     private suspend fun flushPendingFlagsUnlocked() {
         val snapshot = pendingFlags.snapshot()
         if (snapshot.isEmpty) return
-        val existing = loadCandidatesUnlocked(applyPending = false)
-        val updated = snapshot.applyTo(existing)
-        if (updated !== existing) {
-            saveCandidatesUnlocked(updated)
-        }
+        val now = System.currentTimeMillis()
+        val entry = CandidateJournalCodec.flags(
+            played = snapshot.played,
+            rejected = snapshot.rejected,
+            at = now,
+        )
+        if (entry != null) candidateJournal.append(entry)
+        // Only clear after the journal append succeeded; a disk-full failure
+        // keeps the flags pending for the next attempt.
         pendingFlags.clear(snapshot)
+        val current = loadCandidatesUnlocked(applyPending = false)
+        candidatesCache = snapshot.applyTo(current, at = now)
+        maybeCompactCandidatesUnlocked()
+    }
+
+    /**
+     * Folds the candidate journal into the base document when it grew enough
+     * (or when [force] requests it, e.g. before an export/stop), applying the
+     * user's watch-history retention and the rejected-cache bound.
+     */
+    private suspend fun maybeCompactCandidatesUnlocked(force: Boolean = false) {
+        val journal = candidateJournal.read()
+        val merged = loadCandidatesUnlocked(applyPending = false)
+        val retention = WatchHistoryRetention.fromStorage(
+            loadAppSettingsUnlocked().watchHistoryRetention,
+        )
+        val pruned = CandidatePoolPolicy.mergeAndPrune(
+            existing = merged,
+            incoming = emptyList(),
+            playedCutoffMs = WatchHistoryPolicy.cutoffMs(retention, System.currentTimeMillis()),
+            rejectedKeep = REJECTED_KEEP,
+        )
+        val journalNeedsWrite = journal.bytes > 0 && (
+            force || JournalPolicy.shouldCompact(
+                entries = maxOf(journal.entries.size, 1),
+                journalBytes = journal.bytes,
+                baseChars = readPayload(StorageFiles.CANDIDATES)?.length ?: 0,
+            )
+        )
+        if (!journalNeedsWrite && pruned.size == merged.size) return
+        saveCandidatesUnlocked(pruned)
     }
 
     /**
@@ -356,9 +459,15 @@ class FeedStorage private constructor(
     fun flushOnStop() {
         writeScope.launch {
             try {
-                io { flushPendingFlagsUnlocked() }
+                io {
+                    flushPendingFlagsUnlocked()
+                    applyWatchHistoryRetentionUnlocked()
+                    maybeCompactCandidatesUnlocked(force = true)
+                    maybeCompactWatchHistoryUnlocked(force = true)
+                    archiveOldEatsUnlocked()
+                }
             } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Could not flush candidate flags on stop", error)
+                Log.w(STORAGE_TAG, "Could not flush storage journals on stop", error)
             }
             try {
                 vault.flushNow()
@@ -402,28 +511,112 @@ class FeedStorage private constructor(
     // Watch History
     // ------------------------------------------------------------------
 
-    /** Append a watch history record (bounded: oldest rows are dropped). */
+    /**
+     * Appends a watch-history record. The journal makes this O(new bytes);
+     * the user's retention is applied immediately afterwards.
+     *
+     * Watch history is a playback record only - it is never fed to the
+     * preference engine (explicit eats are the only signal).
+     */
     suspend fun appendWatchHistory(record: StoredWatchHistory) = io {
-        val existing = loadWatchHistoryUnlocked()
-        val updated = (existing + listOf(record)).takeLast(MAX_WATCH_HISTORY)
-        writePayload(
-            StorageFiles.WATCH_HISTORY,
-            json.encodeToString(StoredWatchHistoryList(updated)),
-        )
+        if (currentRetentionUnlocked() == WatchHistoryRetention.NONE) {
+            // The user asked to keep nothing: make sure old rows disappear too.
+            applyWatchHistoryRetentionUnlocked()
+            return@io
+        }
+        watchJournal.append(json.encodeToString(record))
+        watchHistoryCache = null
+        applyWatchHistoryRetentionUnlocked()
+        maybeCompactWatchHistoryUnlocked()
+    }
+
+    private suspend fun currentRetentionUnlocked(): WatchHistoryRetention =
+        WatchHistoryRetention.fromStorage(loadAppSettingsUnlocked().watchHistoryRetention)
+
+    /** Base document + journal entries, deduplicated oldest-first. */
+    private suspend fun loadWatchHistoryFromDiskUnlocked(): List<StoredWatchHistory> {
+        val text = readPayload(StorageFiles.WATCH_HISTORY)
+        val base = if (text == null) {
+            emptyList()
+        } else {
+            try {
+                json.decodeFromString<StoredWatchHistoryList>(text).items
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt watch-history payload", error)
+                emptyList()
+            }
+        }
+        val journal = watchJournal.read()
+        if (journal.entries.isEmpty()) return base
+        val appended = journal.entries.mapNotNull { raw ->
+            try {
+                json.decodeFromString<StoredWatchHistory>(raw)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return WatchHistoryPolicy.merge(base, appended)
     }
 
     private suspend fun loadWatchHistoryUnlocked(): List<StoredWatchHistory> {
-        val text = readPayload(StorageFiles.WATCH_HISTORY) ?: return emptyList()
-        return try {
-            json.decodeFromString<StoredWatchHistoryList>(text).items
-        } catch (error: Exception) {
-            Log.w(STORAGE_TAG, "Corrupt watch-history payload", error)
-            emptyList()
-        }
+        watchHistoryCache?.let { return it }
+        val pruned = WatchHistoryPolicy.prune(
+            records = loadWatchHistoryFromDiskUnlocked(),
+            retention = currentRetentionUnlocked(),
+            nowMs = System.currentTimeMillis(),
+        )
+        watchHistoryCache = pruned
+        return pruned
     }
 
-    /** Load watch history from disk. */
+    /** Load watch history (already filtered by the user's retention). */
     suspend fun loadWatchHistory(): List<StoredWatchHistory> = io { loadWatchHistoryUnlocked() }
+
+    /**
+     * Rewrites the base document when the retention removed something (or
+     * when [forceWrite] is set). Used on app start/stop and after the setting
+     * changes, so expired rows actually leave the disk instead of only being
+     * filtered at read time.
+     */
+    private suspend fun applyWatchHistoryRetentionUnlocked(forceWrite: Boolean = false) {
+        val retention = currentRetentionUnlocked()
+        val merged = loadWatchHistoryFromDiskUnlocked()
+        val pruned = WatchHistoryPolicy.prune(merged, retention, System.currentTimeMillis())
+        val journal = watchJournal.read()
+        val mustWrite = forceWrite ||
+            pruned.size != merged.size ||
+            (retention == WatchHistoryRetention.NONE && journal.entries.isNotEmpty())
+        watchHistoryCache = pruned
+        if (!mustWrite) return
+        writePayload(StorageFiles.WATCH_HISTORY, json.encodeToString(StoredWatchHistoryList(pruned)))
+        watchJournal.clear()
+    }
+
+    private suspend fun maybeCompactWatchHistoryUnlocked(force: Boolean = false) {
+        val journal = watchJournal.read()
+        val shouldWrite = journal.bytes > 0 &&
+            (force || JournalPolicy.shouldCompact(
+                entries = maxOf(journal.entries.size, 1),
+                journalBytes = journal.bytes,
+                baseChars = readPayload(StorageFiles.WATCH_HISTORY)?.length ?: 0,
+            ))
+        if (!shouldWrite) return
+        val pruned = WatchHistoryPolicy.prune(
+            records = loadWatchHistoryFromDiskUnlocked(),
+            retention = currentRetentionUnlocked(),
+            nowMs = System.currentTimeMillis(),
+        )
+        writePayload(StorageFiles.WATCH_HISTORY, json.encodeToString(StoredWatchHistoryList(pruned)))
+        watchJournal.clear()
+        watchHistoryCache = pruned
+    }
+
+    /** Deletes every watch-history record now (kept eats are untouched). */
+    suspend fun clearWatchHistory() = io {
+        writePayload(StorageFiles.WATCH_HISTORY, json.encodeToString(StoredWatchHistoryList(emptyList())))
+        watchJournal.clear()
+        watchHistoryCache = emptyList()
+    }
 
     // ------------------------------------------------------------------
     // Eat Events (append-only source of truth for the learned menu)
@@ -512,12 +705,15 @@ class FeedStorage private constructor(
     /** Save the user profile (menu + stats) to disk. */
     suspend fun saveUserProfile(profile: StoredUserProfile) = io {
         writePayload(StorageFiles.USER_MENU, json.encodeToString(profile))
+        menuSearchIndex = null
     }
 
     /** Load the user profile from disk. */
-    suspend fun loadUserProfile(): StoredUserProfile = io {
-        val text = readPayload(StorageFiles.USER_MENU) ?: return@io StoredUserProfile()
-        try {
+    suspend fun loadUserProfile(): StoredUserProfile = io { loadUserProfileUnlocked() }
+
+    private suspend fun loadUserProfileUnlocked(): StoredUserProfile {
+        val text = readPayload(StorageFiles.USER_MENU) ?: return StoredUserProfile()
+        return try {
             json.decodeFromString(text)
         } catch (error: Exception) {
             Log.w(STORAGE_TAG, "Corrupt user-menu payload", error)
@@ -569,6 +765,141 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
+    // App settings (Phase 2.8)
+    // ------------------------------------------------------------------
+
+    /** Current app-wide preferences (watch-history retention, future knobs). */
+    suspend fun loadAppSettings(): StoredAppSettings = io { loadAppSettingsUnlocked() }
+
+    private suspend fun loadAppSettingsUnlocked(): StoredAppSettings {
+        appSettingsCache?.let { return it }
+        val text = readPayload(StorageFiles.APP_SETTINGS)
+        val parsed = if (text == null) {
+            StoredAppSettings()
+        } else {
+            try {
+                json.decodeFromString<StoredAppSettings>(text)
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt app-settings payload; using defaults", error)
+                StoredAppSettings()
+            }
+        }
+        val sanitized = parsed.copy(
+            watchHistoryRetention = WatchHistoryRetention
+                .fromStorage(parsed.watchHistoryRetention).storageValue,
+        )
+        appSettingsCache = sanitized
+        return sanitized
+    }
+
+    /**
+     * Persists a settings change and applies it immediately: watch history and
+     * played candidate rows are pruned with the new retention, and the
+     * candidate journal is folded so the effect is on disk right away.
+     */
+    suspend fun saveAppSettings(settings: StoredAppSettings) = io {
+        val sanitized = settings.copy(
+            watchHistoryRetention = WatchHistoryRetention
+                .fromStorage(settings.watchHistoryRetention).storageValue,
+            updatedAt = System.currentTimeMillis(),
+        )
+        writePayload(StorageFiles.APP_SETTINGS, fullJson.encodeToString(sanitized))
+        appSettingsCache = sanitized
+        watchHistoryCache = null
+        applyWatchHistoryRetentionUnlocked(forceWrite = true)
+        maybeCompactCandidatesUnlocked(force = true)
+    }
+
+    // ------------------------------------------------------------------
+    // Full-text search (Phase 2.8) over the AI-facing documents
+    // ------------------------------------------------------------------
+
+    /** Prefix-AND search over the merged eat log (hot document + monthly shards). */
+    suspend fun searchEatEvents(query: String, limit: Int = 50): List<SearchIndex.SearchHit> = io {
+        val events = loadEatEventsUnlocked()
+        val index = eatSearchIndex ?: SearchIndex().also { idx ->
+            for (event in events) {
+                idx.add(
+                    id = EatArchivePolicy.eventKey(event),
+                    kind = "eat",
+                    text = "${event.title} ${event.creator} ${event.platform} ${event.pageUrl}",
+                )
+            }
+            eatSearchIndex = idx
+        }
+        index.search(query, limit)
+    }
+
+    /** Prefix-AND search over the user's menu topics and categories. */
+    suspend fun searchMenu(query: String, limit: Int = 50): List<SearchIndex.SearchHit> = io {
+        val profile = loadUserProfileUnlocked()
+        val index = menuSearchIndex ?: SearchIndex().also { idx ->
+            for (item in profile.menuItems) {
+                idx.add(item.id, "menu", "${item.topic} ${item.category} ${item.source}")
+            }
+            menuSearchIndex = idx
+        }
+        index.search(query, limit)
+    }
+
+    // ------------------------------------------------------------------
+    // Embedding table (Phase 2.8 groundwork for the local model)
+    // ------------------------------------------------------------------
+
+    suspend fun loadEmbeddings(): List<StoredEmbedding> = io { loadEmbeddingsUnlocked() }
+
+    private suspend fun loadEmbeddingsUnlocked(): List<StoredEmbedding> {
+        embeddingsCache?.let { return it }
+        val text = readPayload(StorageFiles.EMBEDDINGS)
+        val items = if (text == null) {
+            emptyList()
+        } else {
+            try {
+                fullJson.decodeFromString<StoredEmbeddingDocument>(text).items
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt embedding payload; starting empty", error)
+                emptyList()
+            }
+        }
+        embeddingsCache = items
+        return items
+    }
+
+    /** Inserts or replaces one vector; returns the new table size. */
+    suspend fun saveEmbedding(embedding: StoredEmbedding): Int = io {
+        val updated = EmbeddingTable.upsert(loadEmbeddingsUnlocked(), embedding)
+        val document = StoredEmbeddingDocument(
+            model = embedding.model,
+            dim = embedding.dim,
+            items = updated,
+        )
+        writePayload(StorageFiles.EMBEDDINGS, fullJson.encodeToString(document))
+        embeddingsCache = updated
+        updated.size
+    }
+
+    suspend fun findEmbedding(key: String): StoredEmbedding? = io {
+        EmbeddingTable.find(loadEmbeddingsUnlocked(), key)
+    }
+
+    // ------------------------------------------------------------------
+    // Maintenance (Phase 2.8)
+    // ------------------------------------------------------------------
+
+    /**
+     * Cheap housekeeping run at app start and on stop: persist pending flags,
+     * apply retention, fold journals and archive old eats. Safe to call often;
+     * every step is a no-op when nothing changed.
+     */
+    suspend fun runMaintenance() = io {
+        flushPendingFlagsUnlocked()
+        applyWatchHistoryRetentionUnlocked()
+        maybeCompactCandidatesUnlocked()
+        maybeCompactWatchHistoryUnlocked()
+        archiveOldEatsUnlocked()
+    }
+
+    // ------------------------------------------------------------------
     // Phase 2.7 - durable storage control (Settings sheet)
     // ------------------------------------------------------------------
 
@@ -580,8 +911,12 @@ class FeedStorage private constructor(
 
     /** Every data file currently present, with its payload (for copy/export). */
     suspend fun snapshotPayloads(): Map<String, String> = io {
-        // Exports must include flags that are still buffered in memory.
+        // Exports must include flags that are still buffered in memory and
+        // every operation still sitting in a journal: fold both first.
         flushPendingFlagsUnlocked()
+        maybeCompactCandidatesUnlocked(force = true)
+        maybeCompactWatchHistoryUnlocked(force = true)
+        archiveOldEatsUnlocked()
         store.readAllPayloads()
     }
 
@@ -590,6 +925,9 @@ class FeedStorage private constructor(
         flushPendingFlagsUnlocked()
         val candidates = loadCandidatesUnlocked()
         val payloads = store.readAllPayloads()
+        val settings = loadAppSettingsUnlocked()
+        val candidateJournalSnapshot = candidateJournal.read()
+        val watchJournalSnapshot = watchJournal.read()
         StorageStats(
             totalFiles = payloads.size,
             totalChars = payloads.values.sumOf { it.length.toLong() },
@@ -598,21 +936,15 @@ class FeedStorage private constructor(
             played = candidates.count { it.played },
             rejected = candidates.count { it.rejected },
             eats = loadEatEventsUnlocked().size,
-            menuItems = loadUserProfileStats().menuItems.size,
+            menuItems = loadUserProfileUnlocked().menuItems.size,
             savedLinks = loadSavedLinksUnlocked().size,
             watchHistory = loadWatchHistoryUnlocked().size,
+            watchHistoryRetention = settings.watchHistoryRetention,
+            journalEntries = candidateJournalSnapshot.entries.size + watchJournalSnapshot.entries.size,
+            journalChars = candidateJournalSnapshot.bytes + watchJournalSnapshot.bytes,
             vaultLabel = vault.currentLabel().ifBlank { null },
             vaultAvailable = vault.isAvailable(),
         )
-    }
-
-    private suspend fun loadUserProfileStats(): StoredUserProfile {
-        val text = readPayload(StorageFiles.USER_MENU) ?: return StoredUserProfile()
-        return try {
-            json.decodeFromString(text)
-        } catch (_: Exception) {
-            StoredUserProfile()
-        }
     }
 
     /**
@@ -622,8 +954,12 @@ class FeedStorage private constructor(
      * The current state is first snapshotted under a `pre_restore_` prefix.
      */
     suspend fun restorePayloads(payloads: Map<String, String>): RestoreResult = io {
-        // Persist buffered flags first so the pre-restore snapshot is exact.
+        // Persist buffered flags and fold journals first, so the pre-restore
+        // snapshot is exact and no stale journal operation can replay onto the
+        // restored documents.
         flushPendingFlagsUnlocked()
+        maybeCompactCandidatesUnlocked(force = true)
+        maybeCompactWatchHistoryUnlocked(force = true)
         val snapshotAt = System.currentTimeMillis()
         val current = store.readAllPayloads()
         // Keep exactly one pre-restore snapshot to bound disk usage.
@@ -655,8 +991,12 @@ class FeedStorage private constructor(
                 failed += name
             }
         }
+        // Restored documents replace the old state; journals are empty after
+        // the compaction above, but clear them defensively.
+        candidateJournal.clear()
+        watchJournal.clear()
         val localNames = StorageFiles.dataFilesIn(backend.list())
-        invalidateEatCache()
+        invalidateAllCaches()
         RestoreResult(
             restored = restored,
             failed = failed,
@@ -680,22 +1020,33 @@ class FeedStorage private constructor(
                     // Best effort: orphan snapshots never affect the feed.
                 }
             }
+        candidateJournal.clear()
+        watchJournal.clear()
         // Buffered flags refer to the deleted pool: applying them to the next
         // pool (whose ids restart from 1) would wrongly quarantine fresh rows.
         pendingFlags.clear(pendingFlags.snapshot())
-        invalidateEatCache()
+        invalidateAllCaches()
+    }
+
+    private fun invalidateAllCaches() {
+        candidatesCache = null
+        watchHistoryCache = null
+        appSettingsCache = null
+        embeddingsCache = null
+        eatEventsCache = null
+        eatenUrlsCache = null
+        eatSearchIndex = null
+        menuSearchIndex = null
     }
 
     companion object {
         /**
-         * Hard cap on stored candidate rows (see [CandidatePoolPolicy]).
-         * Rejected rows are pruned first, then oldest played rows. High-water
-         * target is 500 unplayed, leaving headroom for session history.
+         * How many quarantined (rejected) rows are remembered. This is a
+         * dead-link cache, not feed content: the oldest entries are dropped
+         * first and a forgotten URL is simply retried and re-rejected if it is
+         * ever discovered again. Unplayed candidates are never capped.
          */
-        const val MAX_ROWS: Int = CandidatePoolPolicy.MAX_ROWS
-
-        /** Watch history is derived data: keep the newest rows only. */
-        const val MAX_WATCH_HISTORY: Int = 5_000
+        const val REJECTED_KEEP: Int = 20_000
 
         /** Coalescing window for played/rejected flag writes. */
         private const val FLAG_FLUSH_DEBOUNCE_MS = 400L
@@ -753,6 +1104,8 @@ data class FeedItem(
     /** Caption/description text when available (already cleaned and bounded). */
     val description: String = "",
     val played: Boolean = false,
+    /** When the row was marked played (epoch ms; 0 for legacy rows). */
+    val playedAt: Long = 0,
     /** True when resolution/playback failed or the source is unavailable. Never shown again. */
     val rejected: Boolean = false,
     /**

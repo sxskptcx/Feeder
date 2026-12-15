@@ -41,9 +41,11 @@ class PendingCandidateFlags {
     /**
      * Returns [items] with pending flags applied. Returns the SAME list
      * instance when nothing changed, so callers do not allocate on hot paths.
+     * Newly played rows get [at] as their playedAt timestamp (for retention).
      */
     @Synchronized
-    fun applyTo(items: List<FeedItem>): List<FeedItem> = snapshot().applyTo(items)
+    fun applyTo(items: List<FeedItem>, at: Long = System.currentTimeMillis()): List<FeedItem> =
+        snapshot().applyTo(items, at)
 
     /** A point-in-time view handed to the flush; clears exactly this set on success. */
     data class Snapshot(
@@ -54,7 +56,7 @@ class PendingCandidateFlags {
         val size: Int get() = played.size + rejected.size
 
         /** Applies exactly this snapshot (new marks that arrive later are untouched). */
-        fun applyTo(items: List<FeedItem>): List<FeedItem> {
+        fun applyTo(items: List<FeedItem>, at: Long = System.currentTimeMillis()): List<FeedItem> {
             if (isEmpty) return items
             val playedIds = played.toHashSet()
             val rejectedIds = rejected.toHashSet()
@@ -62,9 +64,14 @@ class PendingCandidateFlags {
             val updated = items.map { item ->
                 val isPlayed = item.played || item.id in playedIds
                 val isRejected = item.rejected || item.id in rejectedIds
-                if (isPlayed != item.played || isRejected != item.rejected) {
+                // Stamp only a row this snapshot newly turned played: legacy
+                // played rows without a timestamp must stay "oldest" so a
+                // finite retention can reclaim them.
+                val newlyPlayed = !item.played && isPlayed
+                val playedAt = if (newlyPlayed && item.playedAt <= 0L) at else item.playedAt
+                if (isPlayed != item.played || isRejected != item.rejected || playedAt != item.playedAt) {
                     changed = true
-                    item.copy(played = isPlayed, rejected = isRejected)
+                    item.copy(played = isPlayed, rejected = isRejected, playedAt = playedAt)
                 } else {
                     item
                 }

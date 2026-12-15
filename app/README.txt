@@ -177,9 +177,10 @@ Uses kotlinx.serialization JSON files in the app filesDir:
   - CandidatePoolPolicy (pure JVM policy, unit-tested):
       * assignNewIds(existing, incoming) assigns fresh sequential ids, dedupes by
         pageUrl (existing wins), resets flags on incoming rows.
-      * mergeAndPrune bounds the file at MAX_ROWS=1200. Above the cap it drops the
-        oldest REJECTED rows first, then the oldest PLAYED rows, and only as a
-        defensive last resort the oldest remaining rows. Kept-row order is preserved.
+      * mergeAndPrune no longer caps feed content (Phase 2.8, section 13): unplayed
+        rows are never dropped; played rows are reclaimed by the watch-history
+        retention and the oldest rejected quarantine rows above a cache bound.
+        Kept-row order is preserved.
       * seedIfEmpty seeds first-run test videos atomically under the same mutex.
       * appendWithNewIds is the atomic append path used by concurrent discovery
         fetchers (returns count of actually inserted rows).
@@ -191,6 +192,10 @@ Uses kotlinx.serialization JSON files in the app filesDir:
 * saved_links.json — links saved from the long-press sheet (pageUrl, title,
   creator, source, savedAt). Deduplicated and capped by SavedLinkPolicy; writes
   are serialized + atomic. No Saved section UI yet.
+* Phase 2.8 adds user_settings.json (watch-history retention) and
+  feed_embeddings.json (derived Phase 3 vectors), plus internal append-only
+  journals that are folded into the base documents before any export. See
+  section 13.
 
 6.2 Repository Layer — repository/FeedRepository.kt
 
@@ -459,7 +464,8 @@ phase.
    - **Copy link**: clipboard; Android 13+ keeps the system confirmation.
    - **Save**: writes the link plus title/creator/source/timestamp to
      `files/feeder_storage/saved_links.json` (a Saved section is future work).
-     Tapping again removes it. Saved URLs are de-duplicated and capped at 5000.
+     Tapping again removes it. Saved URLs are de-duplicated (no product cap in
+     Phase 2.8; the document-size guard is the practical bound).
    - **Download**: opens the platform-appropriate web downloader in the
      browser with the link prefilled: SaveFrom/ssYouTube for YouTube; Cobalt
      for Reddit, X, Instagram and TikTok. If no browser can handle it, the link
@@ -577,7 +583,8 @@ Old pipeline (Phase 2.5b first cut):
 * feed/StreamValidation.kt — pure preflight response rules: accept 200/206 only; reject
   HTML/JSON/XML/text-plain error pages (HLS text/plain allowed); safe HTTP URL checks.
 * storage/CandidatePoolPolicy.kt — pure atomic-merge/id-assignment/pruning rules
-  (MAX_ROWS=1200, rejected-then-played pruning, never drops feed content in practice).
+  (Phase 2.8: no feed-content cap; retention-based played pruning and a bounded
+  rejected cache, section 13).
 * discovery/DiscoverySources.kt — expanded randomness pools: 121 YouTube queries,
   5 Invidious instances, 74 video-heavy Reddit subs, 90 X accounts, 62 Instagram tags,
   71 TikTok creators.
@@ -626,8 +633,9 @@ Old pipeline (Phase 2.5b first cut):
   away from the tail's source when possible; soft cap is 2 consecutive same-source items.
 * Rolling buffer: UI requests refill below 120 unplayed; worker fetches up to
   min(120, 500 - unplayed). There is no maximum session/feed length — the feed keeps
-  appending validated items as long as refills succeed. Disk storage stays bounded at
-  1200 rows by pruning oldest rejected then oldest played history.
+  appending validated items as long as refills succeed. Disk storage is no longer
+  capped at 1200 rows (Phase 2.8): unplayed content is kept, played rows follow
+  the watch-history retention and the rejected quarantine is a bounded cache.
 * After restart, only !played && !rejected rows load; rejected candidates never return.
 
 8.5 Zero-error lifecycle (non-negotiable behavior)
@@ -759,13 +767,16 @@ platforms with no popularity bias.
 | 2.5d | Feed curation: score pool vs menu, sort desc, 10-15% non-menu hidden-gem slots, exclude eaten, re-sort on menu edit | IMPLEMENTED (section 7, 2.5c pipeline) |
 | 2.5e | Video metadata: universal view/like stats, expandable descriptions, long-press share/copy/save/download (no tutorial or stats screen) | IMPLEMENTED (section 7) |
 | 2.7 | Storage foundation + Settings: integrity envelopes, previous-generation backups, durable user-owned folder that survives uninstall, move/copy/restore/export(.zip)/reset, cloud-backup privacy, feed error hardening | COMPLETE (section 12) |
+| 2.7.1 | Storage hardening follow-ups (mirror flush, import, snapshots, archives, batched flags) | COMPLETE (section 12.14) |
+| 2.8 | Scalable store: append-only journals + compaction behind the document API, in-memory parsed caches, FTS over eats/menu, embedding table, configurable watch-history retention | COMPLETE (section 13) |
 | 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (section 11) |
 
-Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions) and
-2.7 (storage foundation + settings) are implemented; next is Phase 3 (embeddings +
-local LLM). The 2.7 audit, remaining limitations and the detailed post-2.7 roadmap
-live in section 12. A first-run tutorial, statistics screen and the Saved section
-are deliberately deferred.
+Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
+2.7/2.7.1 (storage foundation + hardening) and 2.8 (scalable store) are
+implemented; next is 2.9 (AI groundwork) then Phase 3 (embeddings + local LLM).
+The 2.7 audit, remaining limitations and the detailed roadmap live in section
+12; the 2.8 store design and data contract live in section 13. A first-run
+tutorial, statistics screen and the Saved section are deliberately deferred.
 Note: the user-facing milestone "phase 2.5b" (ability to play ANY random available video with an
 infinite mixed zero-error feed) is the COMPLETE+REFINED section 8 above; the Menu UI was the
 original 2.5b label inside section 7 and is now tracked as 2.6 here.
@@ -780,10 +791,11 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (164 JVM tests across 22 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (205 JVM tests across 29 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link policy,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
-     (Phase 2.7 + 2.7.1), repository storage boundary, preference engine, hidden gems,
+     (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
+     repository storage boundary, preference engine, hidden gems,
      keyword generator, menu policy, example).
   - Emulator install/start:
       adb install -r app/build/outputs/apk/debug/app-debug.apk
@@ -801,7 +813,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (164 tests across 22 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (205 tests across 29 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -819,6 +831,14 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
         -> pick the folder -> preview shows eats/menu/links -> Restore.
       Inspect the chosen folder (SharedPreferences):
         adb shell run-as com.example.feeder cat shared_prefs/feeder_storage_location.xml
+  - Phase 2.8 scalable-store check:
+      adb shell run-as com.example.feeder ls -l files/feeder_storage/
+      (base *.json + .bak; *.journal holds only not-yet-compacted operations)
+      adb shell run-as com.example.feeder cat files/feeder_storage/feed_candidates.json.journal
+      adb shell run-as com.example.feeder cat files/feeder_storage/user_settings.json
+      Settings -> Watch history: switch none / 1 week / 30 days / 1 year / forever;
+      the stats card and the document above update immediately. Press Home (ON_STOP)
+      and re-check: the journals are folded into the base documents.
   - Metadata / action sheet check: long-press a video (or tap ⋮) -> sheet shows
     views/likes, Share, Copy link, Save and Download; save it and inspect:
       adb shell run-as com.example.feeder cat files/feeder_storage/saved_links.json
@@ -1007,15 +1027,24 @@ export ZIP contains exactly those plain payloads, not envelopes).
 | user_menu.json | menu topics, weights, dials, portions | user edits + learning | from eats (loses manual edits) |
 | saved_links.json | links saved from the action sheet | YES | no |
 | feed_candidates.json | discovery pool + played/rejected flags | ephemeral | rediscovered |
-| feed_watch_history.json | played history (capped 5000) | derived | no - NEVER used for preference |
+| feed_watch_history.json | played history, kept per the user's retention (Phase 2.8) | derived | no - NEVER used for preference |
+| user_settings.json | app preferences (watch-history retention, future knobs) | user (Settings) | yes - defaults |
+| feed_embeddings.json | derived vector table for Phase 3 semantic ranking | derived | yes - recomputed from eats/menu |
 | feed_interests.json | legacy Phase 3 placeholder | no | yes |
+
+Phase 2.8 also keeps two internal append-only journals
+(`feed_candidates.json.journal`, `feed_watch_history.json.journal`). They are
+NOT Feeder data documents: they are folded into the base documents before any
+mirror, export or backup, and are never written to the durable folder. The
+base documents above remain the complete, readable contract.
 
 Contract for the future local LLM (also in section 11.5/11.6):
 * It may READ every document.
 * It may WRITE only user_menu.json, through PreferenceEngine/FeedRepository.
-* It must NEVER write eat_events.json (only the user's double-tap appends) and
-  must NEVER infer preference from watch history, watchtime, completion or
-  scroll depth. Explicit eats are the only signal.
+* It must NEVER write eat_events.json (only the user's double-tap appends),
+  user_settings.json (user-owned) and must NEVER infer preference from watch
+  history, watchtime, completion or scroll depth. Explicit eats are the only
+  signal.
 * Any model output is validated and clamped by MenuPolicy.sanitizeProfile
   before it is persisted.
 
@@ -1080,8 +1109,10 @@ Contract for the future local LLM (also in section 11.5/11.6):
 
 12.10 Verification
 
-Unit tests: 164/164 pass (./gradlew :app:testDebugUnitTest): 122 at the 2.7
-completion (the 20 new ones listed below) plus 42 added by 2.7.1 (section 12.14):
+Unit tests at the 2.7.1 completion: 164/164 pass (./gradlew :app:testDebugUnitTest):
+122 at the 2.7 completion (the 20 new ones listed below) plus 42 added by 2.7.1
+(section 12.14). Phase 2.8 raised the total to 205/205 across 29 classes
+(section 13):
 * StorageIntegrityTest (8): round-trip, payload tamper detection, truncation,
   legacy acceptance, newer-schema refusal, blank/missing, invalid JSON,
   stable checksum.
@@ -1127,15 +1158,15 @@ Live emulator evidence (sdk_gphone64_x86_64, API 37, 1080x2400):
 2. SAF grant lost on uninstall: the user must re-pick the folder. -> Inherent to
    scoped storage. All Files Access could auto-detect a fixed path but is a
    broad, Play-restricted permission; not worth it for this app.
-3. Full-file rewrites: every append re-serializes the whole candidate document
-   (O(n) per write under one mutex). -> Append-only journal + periodic
-   compaction, or SQLite (android.database.sqlite, no Room needed) at 5k+ rows.
-   (2.7.1 batches flag writes; the document rewrite itself remains.)
+3. [ADDRESSED in 2.8] Full-file rewrites: appends now go to an append-only
+   journal and the base document is rewritten only on compaction (section 13),
+   so the per-write cost is O(new bytes) instead of O(document).
 4. [PARTLY RESOLVED in 2.7.1] eat_events.json grows forever (the source of
    truth). Monthly archive shards now keep the hot document at the current +
    previous month and each shard bounded; total history still grows by design.
-5. Watch history is capped at 5000 and dropped rows are not aggregated. ->
-   Keep lifetime counters before pruning.
+5. [ADDRESSED in 2.8] Watch history is no longer capped at 5000: the user
+   chooses none / 1 week / 30 days / 1 year / forever and can clear it anytime.
+   Lifetime counters are still not aggregated.
 6. No encryption at rest in the durable folder. -> Optional passphrase vault
    (AES-GCM with a PBKDF2/Argon2-derived key); document the trade-off.
 7. [RESOLVED in 2.7.1] One backup generation per document: daily rotating
@@ -1220,7 +1251,10 @@ Security/privacy:
 * No release signing configured; debug builds are debuggable (run-as).
 
 Performance/scalability:
-* One global mutex is fine at ~1200 rows; shard or move to SQLite at 10k+.
+* [ADDRESSED in 2.8] The single mutex now guards small journal appends and
+  cached reads instead of whole-document rewrites; it is kept for
+  snapshot/restore atomicity. Move to SQLite only if multi-process access or
+  indexed queries beyond [SearchIndex] are needed.
 * No macrobenchmark/scroll-jank measurement in the repo.
 
 Testing/quality:
@@ -1241,7 +1275,7 @@ AI readiness:
 | Step | What |
 |------|------|
 | 2.7.1 | Hardening follow-ups: mirror flush on ON_STOP + synchronous critical writes; Import backup (.zip); rotating vault snapshots; storage error boundary in the repository; archive eat events by month; prune feed memory behind the pager; batch candidate writes - **COMPLETE (section 12.14)** |
-| 2.8 | Scale the store: SQLite via android.database.sqlite (no Room) or journal + compaction behind the same document API; FTS over topics/eats; embedding table; cache parsed pool in memory |
+| 2.8 | Scale the store: SQLite via android.database.sqlite (no Room) or journal + compaction behind the same document API; FTS over topics/eats; embedding table; cache parsed pool in memory - **COMPLETE (section 13)** |
 | 2.9 | AI groundwork: model file storage with checksums, prompt/output schema, deterministic menu diff + undo, fake-model eval harness |
 | 3 | Local LLM integration (Qwen3 0.6B via llama-android per section 11): daily menu update, niche topic extraction, discovery query generation - reading the documents in 12.4, writing only user_menu.json |
 | Polish | Saved section, first-run tutorial, stats screen, localization, accessibility pass, Compose UI tests, CI |
@@ -1332,7 +1366,7 @@ and an on-device smoke check.
 12.14.2 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  164/164 JVM tests across 22 classes (42 added):
+  164/164 JVM tests across 22 classes at 2.7.1 (205/205 across 29 after 2.8):
   EatArchivePolicyTest (8: month keys, cutoff, split, hostile timestamps,
   idempotent merge, crash-between-shard-and-hot recovery on real files),
   BackupArchiveTest (8: export round-trip, envelopes, archives, manifest/
@@ -1367,8 +1401,232 @@ and an on-device smoke check.
   re-resolved/re-rejected after a restart.
 * Snapshot rotation is triggered by ON_STOP / full sync, not a background
   schedule; a process killed every day before ON_STOP may skip a day.
-* The candidate document is still a full-file rewrite; 2.8 (SQLite or journal +
-  compaction) is the next scalability step.
+* The candidate document is still a full-file rewrite at compaction time;
+  2.8 (journal + compaction) moved the rewrite off the per-write path and the
+  remaining cost is documented in section 13.
 * Import restores matching files and keeps local files absent from the backup
   (same semantics as folder restore).
+
+================================================================================
+13. PHASE 2.8 IMPLEMENTATION STATE (SCALABLE STORE) - COMPLETE
+
+Implemented Dec 2026. Goal: storage that keeps costing the same for years of
+use - tens of thousands of videos, thousands of eats and menu topics - without
+growing into gigabytes in days, while staying plain, documented JSON that a
+local AI can read and write.
+
+13.1 Design decision: journal + compaction, not SQLite
+
+The roadmap allowed either "SQLite via android.database.sqlite (no Room)" or
+"journal + compaction behind the same document API". This phase implements the
+second option:
+
+* The base documents stay exactly the plain JSON described in section 12.4, so
+  the durable folder, exports and the future LLM keep one simple contract.
+* No Room/annotation processing (already incompatible with this toolchain) and
+  no second source of truth next to the JSON files.
+* The recovery rules are pure Kotlin/JVM and fully unit-tested on the real file
+  backend; SQLite would need Robolectric or an emulator for every test.
+* A SQLite index can still be added later behind the same document API without
+  changing any caller or the on-folder format.
+
+13.2 What was built (files)
+
+* storage/JournalPolicy.kt - compaction thresholds (pure policy).
+* storage/DocumentJournal.kt - append-only, checksummed per-line journal.
+* storage/CandidateJournal.kt - candidate operation format + idempotent replay.
+* storage/WatchHistoryPolicy.kt - retention enum and pure pruning/merge rules.
+* storage/SearchIndex.kt - in-memory prefix-AND full-text index.
+* storage/EmbeddingTable.kt - vector codec, table operations and document shape.
+* storage/StorageBackend.kt - StorageBackend.append (true append + fsync on the
+  app-private file backend; read-modify-write fallback elsewhere).
+* storage/StorageDocumentStore.kt - StorageFiles gains user_settings.json and
+  feed_embeddings.json.
+* storage/FeedStorage.kt - journal integration, parsed-document caches,
+  settings, search, embeddings and maintenance.
+* repository/FeedRepository.kt - storage-boundary wrappers for the new APIs.
+* settings/SettingsSheet.kt - watch-history retention card and journal stats.
+* feed/VideoFeedScreen.kt + discovery/DiscoveryWorker.kt - run maintenance at
+  app start and during background discovery.
+
+13.3 Journal protocol (why a crash cannot lose data)
+
+Each journal line is self-checking:
+
+  {"sha256":"<hex of payload>","payload":"<operation JSON>"}
+
+* A write appends only the new line(s) and fsyncs. The base document is not
+  re-serialized.
+* A torn last line (crash mid-append) fails the checksum and is ignored; every
+  earlier line survives.
+* A corrupt line in the middle is skipped and counted; later valid lines still
+  replay.
+* Replay is idempotent: candidate `put` operations replace by id in place and
+  flag batches only set booleans, so replaying after a crash is harmless.
+* Compaction writes the merged base document first, then truncates the
+  journal. A crash in between replays the same operations again (no loss, no
+  duplicate rows).
+* Compaction runs after 512 operations or 512 KB (at least 64 KB, or half the
+  base document size), so the amortized cost per write stays low at any size.
+* Journals are internal working-store files. They are NOT Feeder data
+  documents: they are never mirrored to the durable folder, exported or
+  restored. Every snapshot/export/backup/maintenance call folds them first.
+* Only derived documents are journaled (the candidate pool and watch
+  history). Eat events, the menu, saved links and settings are still written
+  and mirrored directly, so no user-owned source of truth ever lives only in a
+  journal.
+
+13.4 Candidate pool: no more product cap
+
+CandidatePoolPolicy no longer has the old 1200-row cap:
+
+* Unplayed candidates are NEVER dropped - the feed has no hard content limit.
+* Played rows are reclaimed by the watch-history retention (13.5); with
+  "forever" they are kept forever, by the user's choice.
+* The rejected quarantine is a dead-link cache bounded at 20,000 newest rows
+  (FeedStorage.REJECTED_KEEP). A forgotten URL is simply retried and
+  re-rejected if it is ever discovered again.
+* FeedItem gained playedAt (epoch ms) so played rows can be aged; legacy rows
+  without a timestamp are treated as oldest when a finite retention applies.
+* Discovery appends and flag flushes now write journal lines instead of
+  rewriting the entire pool.
+
+13.5 Watch history: user-controlled retention
+
+Watch history is a playback record only - the algorithm never learns from it
+(explicit eats are the only signal, section 1). The user chooses in
+Settings -> Watch history:
+
+| Value | Meaning |
+|-------|---------|
+| NONE | nothing is stored; existing records are deleted |
+| WEEK | records older than 7 days are deleted |
+| MONTH | records older than 30 days are deleted (default) |
+| YEAR | records older than 365 days are deleted |
+| FOREVER | nothing is deleted automatically; "Clear now" still works |
+
+* Stored in user_settings.json (StoredAppSettings.watchHistoryRetention), a
+  separate document from the learned menu. The AI may read it, but it is
+  user-owned and the model never writes it.
+* Applied on every append, on app start/stop maintenance, and immediately when
+  the setting changes (Settings rewrites the history document right away).
+* The Settings card explains the choice and shows how many records are kept;
+  "Clear now" deletes them at once.
+* On upgrade from 2.7, old rows beyond the default 30 days are pruned by the
+  first maintenance run. Choose FOREVER first if that history matters.
+* Played candidate rows follow the same retention, so a very old watched video
+  can be discovered and shown again after its history expired. That is the
+  documented trade-off of not keeping history; with FOREVER it does not happen.
+* Watch history is written through the same journal, so a burst of plays is not
+  a burst of document rewrites.
+
+13.6 Full-text search over eats and menu topics
+
+SearchIndex is an in-memory inverted index rebuilt from the source documents
+whenever they change (no persisted copy that could go stale):
+
+* case/punctuation-insensitive unicode tokenization, small English stop list;
+* every query token is a prefix (`document` matches `documentary`);
+* all tokens must match (AND);
+* ranking: term frequency with a 1.5x exact-token boost, ties by id.
+
+Exposed as FeedStorage/FeedRepository searchEatEvents(query, limit) and
+searchMenu(query, limit). The same tokenizer is available to the Phase 3 model
+for prompt normalization. Example: searchEatEvents("rain speed") returns the
+eaten "Rain World speedrun" rows.
+
+13.7 Embedding table (Phase 3 groundwork, not populated yet)
+
+feed_embeddings.json is a Feeder document with this shape:
+
+  {"format":"feeder-embeddings","version":1,"model":"...","dim":384,
+   "items":[{"key":"<video or topic id>","kind":"video","model":"...",
+             "dim":384,"vector":"<base64>","updatedAt":<epochMs>}]}
+
+* vector is base64 of little-endian float32 values (EmbeddingTable.encodeVector
+  / decodeVector). A 384-dim vector is ~2 KB of text instead of ~8 KB of
+  decimal JSON, and still fits inside the checksummed text envelope and SAF.
+* cosine(a, b) returns 0 for empty, mismatched, zero or non-finite vectors.
+* upsert replaces by key; prune can keep referenced keys and/or the newest N
+  rows (both opt-in - the table is unbounded by default, matching 2.8).
+* Nothing populates it yet: the model work in 2.9/3 will write vectors for
+  eaten videos and menu topics; they are derived data and can always be
+  recomputed from eats + menu.
+
+13.8 Parsed-document caches
+
+FeedStorage now keeps the parsed candidate pool, watch history, app settings,
+embeddings, merged eat log, eaten URL set and both search indexes in memory.
+All access is under the single I/O mutex and every mutation invalidates exactly
+the affected cache. The feed's 250 ms pipeline loop therefore reads a list, not
+a JSON file, and a just-written row is visible immediately.
+
+13.9 Data contract update
+
+New documents: user_settings.json (user-owned preferences) and
+feed_embeddings.json (derived vectors). Internal journals:
+feed_candidates.json.journal and feed_watch_history.json.journal. The AI rules
+from 12.4 still hold: read everything, write only user_menu.json, never infer
+preference from watch history. The full table is in section 12.4.
+
+13.10 Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  205/205 JVM tests across 29 classes, 0 failures/errors/skipped (41 more than
+  the 164 of 2.7.1). New test classes:
+  - JournalPolicyTest (5): empty, entry limit, batching, proportional floor,
+    minimum threshold.
+  - DocumentJournalTest (5): ordered read, torn tail, corrupted middle line,
+    clear, empty append.
+  - CandidateJournalTest (5): put replay, in-place replace, flag batching +
+    playedAt, unknown ids/malformed entries, empty batch encoding.
+  - JournaledPoolProtocolTest (1): base + journal + crash between compaction
+    write and truncation.
+  - WatchHistoryPolicyTest (7): none, week boundary, month/year, forever
+    dedupe, idempotent merge, clock skew/hostile timestamps, stored-value
+    parsing.
+  - SearchIndexTest (8): tokenizer, unicode, prefix AND, exact boost, replace,
+    remove, empty query, deterministic ties.
+  - EmbeddingTableTest (7): float round-trip, malformed/dimension rejection,
+    cosine edge cases, upsert order, find, key and size pruning.
+  - CandidatePoolPolicyTest was rewritten for the uncapped pool (6 cases).
+* Emulator (sdk_gphone64_x86_64, API 37), fresh install:
+  - discovery inserted 46 YouTube candidates; the base pool had 56 rows
+    (54 unplayed) with a candidate journal holding a rejected flag and a watch
+    history journal holding the first play - no FATAL logs;
+  - injected retention NONE -> relaunch pruned watch history to an empty
+    payload and dropped the journal;
+  - retention MONTH -> the next play appended one journal record;
+  - Settings -> Watch history -> "1 year" updated the stats to "1 · 1 year" and
+    wrote generation 3 of user_settings.json (payload YEAR);
+  - Home (ON_STOP) folded both journals into their base documents
+    (watch history generation 2 with the kept record; candidate journal gone),
+    proving the compaction protocol on device.
+
+13.11 Remaining limitations after 2.8
+
+* Compaction still rewrites the whole base document; it is now amortized over
+  hundreds of operations instead of every write.
+* The parsed pool is cached entirely in memory. At hundreds of thousands of
+  rows this becomes the next limit; a compact in-memory row plus lazy payload
+  reads (or SQLite) is the follow-up.
+* The journal is not mirrored to the durable folder by itself. Any export,
+  restore, snapshot or full sync folds it first; a hard kill followed by
+  uninstall before ON_STOP can lose the last few journal operations (the base
+  documents are intact).
+* SearchIndex is in-memory only (rebuilt on demand); there is no SQLite FTS
+  module yet. It is linear in vocabulary size per query and fine for thousands
+  of eats.
+* Preference scoring is still O(menu items x unplayed candidates) per feed
+  pass. The new SearchIndex is the natural base for an indexed matcher when
+  menus reach tens of thousands of topics.
+* Embeddings are stored but not produced or consumed yet (2.9/3).
+* Watch history retention follows the user's choice, but played rows that were
+  pruned can be rediscovered later (documented above).
+* The integrity envelope keeps a defensive 32 MB per-document ceiling. With
+  compacted played/rejected rows that is on the order of 200k candidates;
+  beyond it a SQLite store (or splitting documents) becomes necessary.
+* The next step (2.9) is AI groundwork: model file storage with checksums,
+  prompt/output schema, deterministic menu diff + undo, and a fake-model eval
+  harness.
 

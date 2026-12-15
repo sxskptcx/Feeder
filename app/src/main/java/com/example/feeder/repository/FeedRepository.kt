@@ -7,7 +7,10 @@ import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.preference.PreferenceEngineFactory
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
+import com.example.feeder.storage.SearchIndex
+import com.example.feeder.storage.StoredAppSettings
 import com.example.feeder.storage.StoredEatEvent
+import com.example.feeder.storage.StoredEmbedding
 import com.example.feeder.storage.StoredInterest
 import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.storage.StoredUserProfile
@@ -139,6 +142,45 @@ class FeedRepository(
             }
         }
     }
+
+    /**
+     * Phase 2.8 housekeeping: applies the user's watch-history retention,
+     * folds storage journals and archives old eats. Called once at app start;
+     * every step is a no-op when nothing changed.
+     */
+    suspend fun runStorageMaintenance() {
+        StorageBoundary.run(Unit, ::logStorageError) { storage.runMaintenance() }
+    }
+
+    /** App-wide preferences (currently the watch-history retention). */
+    suspend fun getAppSettings(): StoredAppSettings =
+        StorageBoundary.run(StoredAppSettings(), ::logStorageError) { storage.loadAppSettings() }
+
+    /** Persists a settings change and applies its retention immediately. */
+    suspend fun saveAppSettings(settings: StoredAppSettings) {
+        StorageBoundary.run(Unit, ::logStorageError) { storage.saveAppSettings(settings) }
+    }
+
+    /** The local playback record, already filtered by the user's retention. */
+    suspend fun getWatchHistory(): List<StoredWatchHistory> =
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadWatchHistory() }
+
+    /** Deletes every watch-history record now (eats are untouched). */
+    suspend fun clearWatchHistory() {
+        StorageBoundary.run(Unit, ::logStorageError) { storage.clearWatchHistory() }
+    }
+
+    /** Prefix-AND full-text search over the merged eat log. */
+    suspend fun searchEats(query: String, limit: Int = 50): List<SearchIndex.SearchHit> =
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.searchEatEvents(query, limit) }
+
+    /** Prefix-AND full-text search over the user's menu topics. */
+    suspend fun searchMenu(query: String, limit: Int = 50): List<SearchIndex.SearchHit> =
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.searchMenu(query, limit) }
+
+    /** Reads a vector from the Phase 3 embedding table (null when absent). */
+    suspend fun findEmbedding(key: String): StoredEmbedding? =
+        StorageBoundary.run(null, ::logStorageError) { storage.findEmbedding(key) }
 
     /** Get user interests (for Phase 3 ranking). */
     suspend fun getUserInterests(): List<StoredInterest> =

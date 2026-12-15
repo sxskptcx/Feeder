@@ -82,6 +82,16 @@ class PendingCandidateFlagsTest {
     }
 
     @Test
+    fun `played flags get a retention timestamp and keep an existing one`() {
+        val flags = PendingCandidateFlags()
+        flags.markPlayed(1)
+        val fresh = flags.applyTo(listOf(item(1)), at = 1234L).single()
+        assertEquals(1234L, fresh.playedAt)
+        val existing = flags.applyTo(listOf(item(1).copy(playedAt = 99L)), at = 1234L).single()
+        assertEquals(99L, existing.playedAt)
+    }
+
+    @Test
     fun `duplicate marks do not grow the buffer`() {
         val flags = PendingCandidateFlags()
         repeat(5) { flags.markPlayed(9) }

@@ -30,6 +30,16 @@ interface StorageBackend {
     /** Replaces the whole document. Implementations make it as durable as possible. */
     suspend fun write(name: String, text: String)
 
+    /**
+     * Appends [text] to the document, creating it when missing. The default is
+     * a read-modify-write so every backend works; [FileStorageBackend]
+     * overrides it with a real append + fsync, which is what the Phase 2.8
+     * journals need for O(new bytes) writes.
+     */
+    suspend fun append(name: String, text: String) {
+        write(name, (read(name) ?: "") + text)
+    }
+
     suspend fun delete(name: String)
 
     suspend fun exists(name: String): Boolean
@@ -88,6 +98,20 @@ class FileStorageBackend(private val root: File) : StorageBackend {
     override suspend fun delete(name: String) = withContext(Dispatchers.IO) {
         file(name).delete()
         Unit
+    }
+
+    override suspend fun append(name: String, text: String) = withContext(Dispatchers.IO) {
+        root.mkdirs()
+        val target = file(name)
+        try {
+            FileOutputStream(target, true).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+        } catch (error: Exception) {
+            throw IOException("Cannot append ${target.name}", error)
+        }
     }
 
     override suspend fun exists(name: String): Boolean = withContext(Dispatchers.IO) {

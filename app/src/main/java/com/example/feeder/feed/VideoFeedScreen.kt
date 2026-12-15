@@ -314,6 +314,9 @@ fun VideoFeedScreen(
     // First-run seeding + initial discovery, then continuous background refill.
     LaunchedEffect(Unit) {
         savedUrls = withContext(Dispatchers.IO) {
+            // Phase 2.8: apply retention, fold journals and archive eats once
+            // per start before the pool is read.
+            repository.runStorageMaintenance()
             repository.seedTestVideosIfEmpty()
             repository.savedPageUrls()
         }

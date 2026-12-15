@@ -193,6 +193,8 @@ object StorageFiles {
     const val EAT_EVENTS = "eat_events.json"
     const val USER_MENU = "user_menu.json"
     const val SAVED_LINKS = "saved_links.json"
+    const val APP_SETTINGS = "user_settings.json"
+    const val EMBEDDINGS = "feed_embeddings.json"
 
     /** Every logical document, in a stable display order. */
     val all: List<String> = listOf(
@@ -201,6 +203,8 @@ object StorageFiles {
         USER_MENU,
         SAVED_LINKS,
         WATCH_HISTORY,
+        APP_SETTINGS,
+        EMBEDDINGS,
         INTERESTS,
     )
 

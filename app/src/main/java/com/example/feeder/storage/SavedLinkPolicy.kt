@@ -6,8 +6,11 @@ package com.example.feeder.storage
  */
 internal object SavedLinkPolicy {
 
-    /** Defensive cap for a user-controlled list (newest entries win). */
-    const val MAX_SAVED_LINKS = 5_000
+    /**
+     * No product cap: saved links are user data and must not silently
+     * disappear. The document-size guard is the only practical bound.
+     */
+    const val MAX_SAVED_LINKS = Int.MAX_VALUE
 
     /**
      * Adds [incoming] as the newest entry. A URL is stored at most once: saving

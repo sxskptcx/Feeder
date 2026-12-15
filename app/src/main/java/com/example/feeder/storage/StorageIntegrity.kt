@@ -45,8 +45,10 @@ object StorageIntegrity {
 
     /**
      * Defensive bound: a corrupted length header must never make the app
-     * allocate/parse gigabytes. Real documents are far below this (the
-     * candidate pool is capped at 1200 rows).
+     * allocate/parse gigabytes. Real documents stay far below this - played and
+     * rejected candidate rows are compacted to identity + flags (Phase 2.8),
+     * eat logs are monthly shards and embeddings are derived/prunable - so the
+     * bound is a corruption guard, not a feed-content limit.
      */
     const val MAX_PAYLOAD_CHARS = 32 * 1024 * 1024
 

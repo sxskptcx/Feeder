@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -61,6 +63,8 @@ import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoragePreview
 import com.example.feeder.storage.StorageStats
 import com.example.feeder.storage.StorageVault
+import com.example.feeder.storage.StoredAppSettings
+import com.example.feeder.storage.WatchHistoryRetention
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -94,6 +98,7 @@ fun SettingsSheet(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var stats by remember { mutableStateOf<StorageStats?>(null) }
+    var appSettings by remember { mutableStateOf<StoredAppSettings?>(null) }
     var locationLabel by remember { mutableStateOf(vault.currentLabel()) }
     var locationAvailable by remember { mutableStateOf(vault.isConfigured() && vault.isAvailable()) }
     var busy by remember { mutableStateOf<String?>(null) }
@@ -113,6 +118,14 @@ fun SettingsSheet(
                 storage.storageStats()
             } catch (error: Exception) {
                 Log.w(SETTINGS_TAG, "Stats failed", error)
+                null
+            }
+        }
+        appSettings = withContext(Dispatchers.IO) {
+            try {
+                storage.loadAppSettings()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Settings failed", error)
                 null
             }
         }
@@ -396,6 +409,47 @@ fun SettingsSheet(
                 item {
                     StatsCard(stats)
                 }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Watch history",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    WatchHistoryCard(
+                        settings = appSettings,
+                        recordCount = stats?.watchHistory ?: 0,
+                        busy = busy,
+                        onSelect = { retention ->
+                            scope.launch {
+                                busy = "Saving…"
+                                try {
+                                    val updated = (appSettings ?: StoredAppSettings())
+                                        .copy(watchHistoryRetention = retention.storageValue)
+                                    withContext(Dispatchers.IO) { storage.saveAppSettings(updated) }
+                                    notify("Watch history: ${retention.label}")
+                                } finally {
+                                    busy = null
+                                    refresh()
+                                }
+                            }
+                        },
+                        onClear = {
+                            scope.launch {
+                                busy = "Clearing…"
+                                try {
+                                    withContext(Dispatchers.IO) { storage.clearWatchHistory() }
+                                    notify("Watch history cleared")
+                                } finally {
+                                    busy = null
+                                    refresh()
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -578,6 +632,67 @@ private fun StorageActions(
 }
 
 @Composable
+private fun WatchHistoryCard(
+    settings: StoredAppSettings?,
+    recordCount: Int,
+    busy: String?,
+    onSelect: (WatchHistoryRetention) -> Unit,
+    onClear: () -> Unit,
+) {
+    val current = WatchHistoryRetention.fromStorage(settings?.watchHistoryRetention)
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                "A local playback record only. The algorithm never learns from it - " +
+                    "your eats are the only preference signal.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            for (option in WatchHistoryRetention.entries) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = busy == null) { onSelect(option) },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = option == current,
+                        onClick = { onSelect(option) },
+                        enabled = busy == null,
+                    )
+                    Column(modifier = Modifier.padding(start = 4.dp)) {
+                        Text(option.label, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            option.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "$recordCount record(s) kept",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton(
+                    onClick = onClear,
+                    enabled = busy == null && recordCount > 0,
+                ) { Text("Clear now") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun StatsCard(stats: StorageStats?) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -596,7 +711,15 @@ private fun StatsCard(stats: StorageStats?) {
             StatRow("Eats", "${stats.eats}")
             StatRow("Menu topics", "${stats.menuItems}")
             StatRow("Saved links", "${stats.savedLinks}")
-            StatRow("Watch history", "${stats.watchHistory}")
+            StatRow(
+                "Watch history",
+                "${stats.watchHistory} · " +
+                    WatchHistoryRetention.fromStorage(stats.watchHistoryRetention).label,
+            )
+            StatRow(
+                "Pending journal",
+                "${stats.journalEntries} ops · ${formatSize(stats.journalChars)}",
+            )
             StatRow(
                 "Documents",
                 "${stats.totalFiles} files · ${formatSize(stats.totalChars)}",

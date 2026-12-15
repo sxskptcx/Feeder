@@ -11,6 +11,7 @@ class CandidatePoolPolicyTest {
         id: Long,
         url: String = "https://example.com/$id",
         played: Boolean = false,
+        playedAt: Long = 0,
         rejected: Boolean = false,
     ) = FeedItem(
         id = id,
@@ -20,6 +21,7 @@ class CandidatePoolPolicyTest {
         creator = "creator",
         durationSec = 10,
         played = played,
+        playedAt = playedAt,
         rejected = rejected,
     )
 
@@ -41,7 +43,7 @@ class CandidatePoolPolicyTest {
             listOf("https://example.com/c", "https://example.com/d"),
             assigned.map { it.pageUrl },
         )
-        assertTrue(assigned.none { it.played || it.rejected })
+        assertTrue(assigned.none { it.played || it.rejected || it.playedAt != 0L })
     }
 
     @Test
@@ -52,37 +54,56 @@ class CandidatePoolPolicyTest {
             item(4, "https://example.com/c"),
             item(5, "https://example.com/c"),
         )
-        val merged = CandidatePoolPolicy.mergeAndPrune(existing, incoming, maxRows = 100)
+        val merged = CandidatePoolPolicy.mergeAndPrune(existing, incoming)
         assertEquals(listOf(1L, 2L, 4L), merged.map { it.id })
-        assertEquals(1200, CandidatePoolPolicy.MAX_ROWS)
     }
 
     @Test
-    fun `pruning drops oldest rejected first then oldest played and keeps unplayed`() {
+    fun `played rows older than the cutoff are dropped with legacy rows`() {
         val rows = listOf(
-            item(1, played = true),
+            item(1, played = true, playedAt = 100),
+            item(2, played = true, playedAt = 500),
+            item(3, played = true), // legacy row, no timestamp
+            item(4),
+            item(5, rejected = true),
+        )
+        val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList(), playedCutoffMs = 400)
+        assertEquals(listOf(2L, 4L, 5L), pruned.map { it.id })
+    }
+
+    @Test
+    fun `rejected cache keeps the newest rows only`() {
+        val rows = listOf(
+            item(1, rejected = true),
             item(2, rejected = true),
-            item(3, played = true),
+            item(3, rejected = true),
             item(4, rejected = true),
             item(5),
-            item(6),
-            item(7),
-            item(8, played = true),
-            item(9),
-            item(10),
         )
-        // Need to drop 3: both rejected rows (2, 4) then oldest played (1).
-        val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList(), maxRows = 7)
-        assertEquals(listOf(3L, 5L, 6L, 7L, 8L, 9L, 10L), pruned.map { it.id })
-        assertFalse(pruned.any { it.rejected })
-        assertEquals(5, pruned.count { !it.played })
+        val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList(), rejectedKeep = 2)
+        assertEquals(listOf(3L, 4L, 5L), pruned.map { it.id })
+        assertEquals(2, pruned.count { it.rejected })
     }
 
     @Test
-    fun `hard cap is honoured even when every row is unplayed`() {
+    fun `unplayed content is never capped`() {
         val rows = (1L..10L).map { item(it) }
-        val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList(), maxRows = 4)
-        assertEquals(4, pruned.size)
-        assertEquals(listOf(7L, 8L, 9L, 10L), pruned.map { it.id })
+        val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList(), rejectedKeep = 0)
+        assertEquals(10, pruned.size)
+        assertEquals(rows.map { it.id }, pruned.map { it.id })
+        assertFalse(pruned.any { it.played || it.rejected })
+    }
+
+    @Test
+    fun `played and rejected rows are compacted but unplayed metadata is kept`() {
+        val rows = listOf(
+            item(1, played = true, playedAt = 1),
+            item(2, rejected = true),
+            item(3),
+        )
+        val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList())
+        assertEquals(listOf("", "", "item 3"), pruned.map { it.title })
+        assertEquals(listOf(1L, 2L, 3L), pruned.map { it.id })
+        assertEquals("https://example.com/1", pruned.first().pageUrl)
     }
 }

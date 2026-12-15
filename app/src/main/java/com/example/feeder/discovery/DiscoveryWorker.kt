@@ -150,6 +150,13 @@ class DiscoveryWorker(
 
     private suspend fun discover(): Result {
         try {
+            // Phase 2.8: apply retention, fold journals and archive eats even
+            // when the UI never opened (background-only days).
+            try {
+                storage.runMaintenance()
+            } catch (error: Exception) {
+                android.util.Log.w(WORKER_TAG, "Storage maintenance failed", error)
+            }
             val unplayed = storage.countUnplayed()
             val needed = DiscoveryPolicy.batchSizeFor(unplayed)
             if (needed <= 0) {
