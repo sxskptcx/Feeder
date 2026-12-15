@@ -769,14 +769,19 @@ platforms with no popularity bias.
 | 2.7 | Storage foundation + Settings: integrity envelopes, previous-generation backups, durable user-owned folder that survives uninstall, move/copy/restore/export(.zip)/reset, cloud-backup privacy, feed error hardening | COMPLETE (section 12) |
 | 2.7.1 | Storage hardening follow-ups (mirror flush, import, snapshots, archives, batched flags) | COMPLETE (section 12.14) |
 | 2.8 | Scalable store: append-only journals + compaction behind the document API, in-memory parsed caches, FTS over eats/menu, embedding table, configurable watch-history retention | COMPLETE (section 13) |
-| 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (section 11) |
+| 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform ids, local metadata, hashtags), backward-compatible persistence | IMPLEMENTED - awaiting device confirmation (section 14.5) |
+| 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | NEXT (section 14.3) |
+| 2.9 | AI groundwork: user image, prompt/output schema, model files with checksums, deterministic menu diff + undo, fake-model eval harness | PLANNED - runs through 2.9a..2.9e (section 14) |
+| 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (sections 11, 14) |
 
 Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
-2.7/2.7.1 (storage foundation + hardening) and 2.8 (scalable store) are
-implemented; next is 2.9 (AI groundwork) then Phase 3 (embeddings + local LLM).
-The 2.7 audit, remaining limitations and the detailed roadmap live in section
-12; the 2.8 store design and data contract live in section 13. A first-run
-tutorial, statistics screen and the Saved section are deliberately deferred.
+2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store) and 2.9a
+(eat evidence capture) are implemented; next is 2.9a.1 (remote evidence
+enrichment), then the user image and the rest of the AI plan, then Phase 3
+(embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
+roadmap live in section 12; the 2.8 store design and data contract live in
+section 13; the AI milestones live in section 14. A first-run tutorial,
+statistics screen and the Saved section are deliberately deferred.
 Note: the user-facing milestone "phase 2.5b" (ability to play ANY random available video with an
 infinite mixed zero-error feed) is the COMPLETE+REFINED section 8 above; the Menu UI was the
 original 2.5b label inside section 7 and is now tracked as 2.6 here.
@@ -791,8 +796,8 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (205 JVM tests across 29 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
-     feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link policy,
+    (218 JVM tests across 30 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+     feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -813,7 +818,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (205 tests across 29 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (218 tests across 30 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -1629,4 +1634,166 @@ preference from watch history. The full table is in section 12.4.
 * The next step (2.9) is AI groundwork: model file storage with checksums,
   prompt/output schema, deterministic menu diff + undo, and a fake-model eval
   harness.
+
+# ================================================================================
+14. AI IMPLEMENTATION PLAN (PHASES 2.9 -> 3.x)
+
+Decided Dec 2026. The AI is a local subsystem, not a cloud feature: it learns
+EXCLUSIVELY from explicit signals (double-tap eat, explicit "less like this",
+user menu edits) and never from watchtime, completion, scroll depth or skips.
+The full architecture and risk analysis live in the planning document; this
+section is the milestone contract kept with the code.
+
+14.1 Approved decisions
+
+* Evidence is embedded in StoredEatEvent (not a separate document), so the
+  monthly eat archive shards, export, restore and the durable folder carry it.
+* AUTO menu changes are applied automatically with a snackbar "Review / Undo";
+  a setting can switch to review-first.
+* Profile facets are user-editable: hide, delete and "not interested".
+* Default LLM: Qwen3 0.6B Q4_K_M; Qwen3 1.7B is opt-in on 6 GB+ devices.
+* Embeddings: LiteRT (Google AI Edge / TFLite) is the primary runtime because it
+  is Android-first, Google-maintained and has GPU/NPU delegates; ONNX Runtime
+  Mobile stays swappable behind the Embedder interface if a model needs it.
+
+14.2 Architecture in one line
+
+  evidence -> profile engines (heuristic / embedding / LLM) -> user image
+  -> menu proposal + curation + discovery queries
+
+Two rules keep it safe:
+
+* Model proposes, policy disposes. The LLM does language understanding; pure
+  Kotlin policy owns caps, dedupe, hierarchy, weights and validation.
+* Profile is a database, prompt is a view. user_image.json may hold hundreds of
+  facets; each prompt receives only a task-relevant top-K projection inside a
+  token budget, with the summary always first.
+
+14.3 Milestones (one at a time; each needs device confirmation)
+
+| ID | Scope |
+|----|-------|
+| 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform id/context, duration, counts, hashtags, cleaned description), backward-compatible persistence, unit-tested bounds |
+| 2.9a.1 | Remote evidence enrichment: real tags, language, categories and creator data from Invidious/yt-dlp/Reddit/X/TikTok; best-effort backfill for old eats |
+| 2.9b | User image: UserImage schema, UserImagePolicy caps/hierarchy/decay/merge, HeuristicProfileEngine from existing n-grams, bounded revision log |
+| 2.9c | AI contracts: AiRuntime/ProfileEngine interfaces, FakeAiRuntime, prompt registry + token budgets, JSON output validator, eval fixtures |
+| 2.9d | Profile viewer in Settings (read/edit/hide/delete), menu suggestion review + undo |
+| 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix |
+| 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete |
+| 3.0b | Embedding runtime + vector backfill into feed_embeddings.json |
+| 3.0c | Semantic profile aggregation + indexed candidate matching |
+| 3.0d | Preference-aware discovery queries with first-run fallback |
+| 3.1a | llama.cpp runtime + Qwen3 0.6B integration |
+| 3.1b | LLM profile update, menu proposal, category assignment |
+| 3.1c | Scheduler hardening: thermal/battery budget, checkpoint/resume, no duplicate work |
+| 3.2 | Tuning, expanded evals, model comparison, documented defaults |
+| 4.x | Other AI tasks (search, summaries, saved-link categorization, Q&A) reuse the same subsystem |
+
+2.9a deliberately stops at metadata the app already has locally at eat time
+(the FeedItem is already merged with resolved-stream metadata). Network
+enrichment is 2.9a.1 so each milestone stays small, testable and independently
+confirmable on device.
+
+14.4 Data contract additions (planned)
+
+| File | Writer | Purpose |
+|------|--------|---------|
+| eat_events.json | user action (+ evidence captured at eat time) | explicit signals + bounded evidence |
+| user_image.json | AI subsystem | bounded, versioned, evidence-linked user image |
+| ai_revisions.json | AI subsystem | bounded undo ring for profile/menu diffs |
+| ai_models.json | AI subsystem | installed model manifests/checksums/licenses |
+| feed_embeddings.json | AI subsystem | derived vectors (already designed in 13.7) |
+
+The AI may write user_image.json, feed_embeddings.json and (through the
+repository) user_menu.json. It may never write eat_events.json,
+user_settings.json, saved_links.json or watch history, and it may never read
+watch history as a preference signal.
+
+14.5 2.9a IMPLEMENTATION STATE (EVIDENCE CAPTURE) - IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Scope: local evidence capture only. Remote enrichment (real tags, language,
+categories, subscriber counts and a backfill for old eats) is 2.9a.1.
+
+What changed
+
+* storage/EatEvidence.kt (new)
+  - EatEvidence: a @Serializable, text-only card (description, tags,
+    categories, duration, language, view/like counts, creator subscribers,
+    platform id/context, bounded extras, enrichedAt, enrichmentSource).
+  - EvidencePolicy: pure JVM rules.
+      * from(FeedItem, nowMs) captures what the feed already validated at eat
+        time (the FeedItem is merged with resolved-stream metadata), derives
+        the platform identity from the page URL and extracts hashtags from
+        title + description.
+      * sanitize(EatEvidence) cleans and bounds every field, enforces the
+        total budget and is idempotent.
+      * hashtags(text) is unicode-aware, case-insensitively deduplicated and
+        capped.
+      * platformIdentity(pageUrl) never throws; it returns id + context.
+      * totalChars(EatEvidence) is the value the budget caps.
+* storage/FeedStorage.kt
+  - StoredEatEvent gained `evidence: EatEvidence? = null`. Legacy events
+    decode unchanged; older app versions ignore the field
+    (ignoreUnknownKeys). The monthly archive, export, import, restore and
+    durable-folder mirror need no changes because the card travels inside the
+    event.
+* repository/FeedRepository.kt
+  - recordEat() reads the clock once and uses it for both the event timestamp
+    and the evidence card, built from the already-merged FeedItem.
+
+Bounds (EvidencePolicy)
+
+| Field | Cap |
+|-------|-----|
+| description | 600 chars |
+| tags | 24 items x 40 chars |
+| categories | 8 items x 40 chars |
+| language | 16 chars |
+| platform id / context | 80 / 80 chars |
+| extras | 8 entries x 24-char key / 120-char value |
+| enrichment source | 40 chars |
+| whole card | 2,000 chars |
+
+When the total budget is exceeded, extras are dropped first, then the tail of
+categories, then tags, and only then is the description truncated. Truncation
+never splits a UTF-16 surrogate pair. Control characters are removed, CRLF is
+normalized and blank-line runs collapse.
+
+Platform identity
+
+| Platform | id | context |
+|----------|----|---------|
+| YouTube | 11-char video id (watch, youtu.be, shorts, embed, live) | - |
+| Reddit | post id | r/<subreddit> (or host for /comments/ URLs) |
+| X | tweet id | @handle |
+| Instagram | reel/post shortcode | - |
+| TikTok | video id | @creator |
+| anything else | - | host |
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest -> 218/218 JVM tests across 30 classes
+  (13 new EvidencePolicyTest cases: local capture; all five platform parsers;
+  malformed/blank/URI-hostile URLs; unicode, deduplicated and capped hashtags;
+  control-character cleanup; per-field bounds; total-budget priority;
+  idempotence; hostile negative numbers; surrogate-pair truncation; legacy
+  events decode without evidence; unknown future fields are ignored; JSON
+  round-trip).
+* ./gradlew :app:assembleDebug -> BUILD SUCCESSFUL.
+* Emulator (API 37), installed over existing data and launched: a double-tap
+  on Big Buck Bunny wrote generation 1 of eat_events.json with evidence
+  {durationSec 635, viewCount 23699956, likeCount 110992,
+  platformId aqz-KE-bpKQ, enrichedAt ..., enrichmentSource feed-metadata},
+  updated user_menu.json, and produced no FATAL, storage or repository
+  warnings.
+* Awaiting the user's on-device confirmation before starting 2.9a.1.
+
+Limitations of 2.9a
+
+* Only metadata available locally is captured. Tags are hashtags, while
+  language, categories and creator subscriber counts stay empty until 2.9a.1.
+* The card is captured once, at eat time. If the platform later deletes the
+  video, it is the remaining context (by design).
+* No UI shows the card yet; it is inspectable in eat_events.json and will feed
+  the 2.9d profile viewer.
 

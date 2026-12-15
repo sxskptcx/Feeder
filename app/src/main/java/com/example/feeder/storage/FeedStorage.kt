@@ -44,6 +44,12 @@ data class StoredEatEvent(
     val creator: String,
     val timestamp: Long,
     val foodEmoji: String,
+    /**
+     * Bounded metadata snapshot captured at eat time (Phase 2.9a).
+     * Null for legacy events and for events written before enrichment existed;
+     * the AI must treat it as optional evidence, never as a required field.
+     */
+    val evidence: EatEvidence? = null,
 )
 
 /** One link the user saved from the feed, stored on-device for a future Saved section. */
