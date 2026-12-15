@@ -7,6 +7,7 @@ Core principles:
 * Zero central servers or paid APIs: Everything runs locally on the user's phone so the project scales globally as open-source software with zero infrastructure costs.
 * Zero user logins required: Users must NOT be forced to create burner accounts or run headless browsers in the background.
 * Transparent, user-controlled algorithm: Replace platform engagement traps with a local, on-device recommendation engine that mixes short clips, full documentaries, and low-view "hidden gems" based on explicit user interests.
+* **EXPLICIT EAT SIGNALS ONLY — NEVER WATCHTIME**: The algorithm learns EXCLUSIVELY from explicit double-tap "eat" signals ("I like this"). It MUST NEVER infer preference from watchtime, completion rate, scroll depth, play count, or any other hidden engagement metric. Watch time is not a vote. The model (current or future local LLM) is forbidden from deciding what the user likes based on watchtimes or other hidden schemes — this is a non-negotiable core principle.
 * Hardware target: Optimized for mid-to-high-tier Android phones (low RAM/CPU footprint, deferrable background work) and designed first for the Samsung Galaxy Z Fold 6 inner screen using adaptive layouts.
 
 # ================================================================================
@@ -19,7 +20,8 @@ Core principles:
 * Background Pre-Generation: AndroidX WorkManager + Kotlin Coroutines
 * Local Storage: kotlinx.serialization JSON files (candidate pool, user interests, watch history) + Jetpack DataStore available as dependency
 * Serialization: kotlinx.serialization (kotlin.serialization compiler plugin applied)
-* On-Device AI Embeddings: Google LiteRT (TFLite) or ONNX Runtime Mobile running a quantized sentence-embedding model (all-MiniLM-L6-v2) completely offline (Phase 3)
+* On-Device AI Embeddings: Google LiteRT (TFLite) or ONNX Runtime Mobile running a quantized sentence-embedding model (all-MiniLM-L6-v2) completely offline (Phase 3 — planned, see Local LLM research below)
+* Local LLM (Phase 3+): Quantized small language model for daily menu updates and niche topic extraction from eaten video metadata. See section 11 for researched model recommendations.
 
 # ================================================================================
 3. SYSTEM ARCHITECTURE AND DATA PIPELINE
@@ -256,11 +258,19 @@ feedItems is the live session list over the validated rolling pool (refined 2.5b
   locally-rejected URLs, computes a fresh shuffled + source-interleaved order
   (FeedOrdering.shuffleAndInterleave: shuffle within source, weighted draw by remaining
   count, soft cap of 2 consecutive same-source items; avoids extending a same-source run
-  from the session tail), then resolves + preflights the chosen candidate via StreamResolver.
+  from the session tail), then resolves + preflights up to RESOLVE_CONCURRENCY(3)
+  candidates IN PARALLEL and appends each one the moment its stream is validated.
+  - Why parallel: one candidate can take 3-12 s (Invidious/yt-dlp/Arctic Shift), so a
+    serial pipeline left the pager with a single page for 10-30 s after a cold start —
+    swipes literally had nowhere to go. Parallel resolution + append-on-first-success
+    fills the window in roughly one resolution time and keeps the feed scrollable.
+    yt-dlp itself stays serialized by StreamResolver's extractionMutex; the parallelism
+    helps the HTTP resolvers (Invidious, Reddit, X, Instagram), which dominate.
   - Success: store stream and append candidate to feedItems. Visible items are never
     reordered or removed.
   - Failure: mark rejected=true in storage, add to rejectedUrls, and silently skip; the
-    candidate never touches UI state.
+    candidate never touches UI state. If an entire batch fails (e.g. offline) the loop
+    backs off 800 ms instead of spinning.
 * Offline resilience: isNetworkAvailable() requires INTERNET + VALIDATED capabilities
   (ACCESS_NETWORK_STATE in manifest). While offline the pipeline waits/retries without
   quarantining candidates; in-flight resolution exceptions while offline re-queue the
@@ -338,19 +348,45 @@ explicit "eat" signals (double-tap = "I like this").
 5. Remove topic: delete from menu
 6. Reorder: drag to reorder (user controls priority)
 
-### Phase 2.5c — Preference Learning (No ML) — PARTIALLY IMPLEMENTED
-1. Keyword extraction from eaten video titles/creators (simple tokenization, stop-word filter)
-2. Topic grouping: matching keywords increment existing MenuItem, new keywords create AUTO MenuItem
-3. Weight calculation: weight = eatCount / totalEats (computed in updateUserMenuFromEat)
-4. Auto MenuItem creation: new topic created on first eat (threshold = 1 eat)
-5. Persistence: user_menu.json via FeedStorage.saveUserProfile()/loadUserProfile()
+### Phase 2.5c — Preference Learning — IMPLEMENTED (SimplePreferenceEngine)
 
-### Phase 2.5d — Feed Curation (PENDING)
-1. Score candidates: sum of weights of matching MenuItems between video metadata and user menu
-2. Sort descending by score; ties broken by recency
-3. Discovery mix: ~10–15% of slots filled with non-menu content (for hidden gems)
-4. Exclude eaten videos: already-eaten items drop to the bottom or are hidden
-5. Re-sort on Menu edit: adding/removing/reweighting immediately re-sorts queue
+1. **Niche phrase extraction**: Instead of simple stop-word-filtered tokens,
+   extracts 2–4 word n-grams first (capturing root-level specificity), then
+   single meaningful tokens. Example outputs:
+      - "Rain World speedrun part 12" → ["rain world speedrun", "rain world", "speedrun"]
+      - "Modded Binding of Isaac run" → ["modded binding of isaac", "binding of isaac", "modded"]
+      - "How to grow a baobab tree" → ["how to grow a baobab tree", "grow a baobab", "baobab tree"]
+      - "Underground cloud rap mixtape" → ["underground cloud rap", "cloud rap", "underground"]
+      - "Documentary about Bangladesh" → ["documentary about bangladesh", "bangladesh"]
+2. **Topic grouping**: Matching phrases increment existing AUTO MenuItems; new phrases
+   create new AUTO MenuItems. Secondary phrases (up to 3) are also recorded as weaker
+   associations (0.5× weight).
+3. **Weight calculation**: weight = eatCount / totalEats (recalculated after every eat).
+4. **Auto MenuItem creation**: New topic created on first eat (threshold = 1 eat).
+5. **Persistence**: user_menu.json via FeedStorage.saveUserProfile()/loadUserProfile().
+6. **Scoring**: `scoreCandidate(item)` returns the sum of weights of matching MenuItems
+   between video metadata (title + creator) and the user menu. Niche multi-word matches
+   get a 1.5× specificity bonus over single-word matches.
+7. **Explicit signals only**: onEat() receives only the StoredEatEvent (title, creator,
+   platform, timestamp). Watchtime is never passed or consulted.
+
+### Phase 2.5d — Feed Curation (IMPLEMENTED in 2.5c pipeline)
+
+1. **Score candidates**: Every unplayed candidate is scored against the user's menu via
+   `PreferenceEngine.scoreCandidate()`.
+2. **Bucket ordering**: Menu-matched candidates first (highest score), then hidden gems,
+   then everything else. Each bucket shuffled internally so order within a bucket is
+   never predictable.
+3. **Hidden-gem slots**: ~10–15% of discovery slots reserved for low-view (<1000 views)
+   or unknown-topic content via `HiddenGemPolicy` — the algorithm never fully converges
+   on the user's existing menu.
+4. **Exclude eaten videos**: Already-eaten page URLs are filtered out of the candidate
+   pool before scoring.
+5. **Source-interleaving**: The curated list still passes through
+   `FeedOrdering.shuffleAndInterleave()` so no platform dominates consecutive pages
+   (soft cap of 2 same-source items).
+6. **Re-sort on menu edit**: Adding/removing/reweighting menu items immediately changes
+   scores on the next pipeline iteration.
 
 ### Phase 2.5e — Polish & Onboarding (PENDING)
 1. Food emoji animation: tap-position spawn + ballistic pop/fall (implemented, see below)
@@ -360,13 +396,13 @@ explicit "eat" signals (double-tap = "I like this").
 
 ### Feed Flow (Before → After)
 
-| Before | After (2.5a) | After (2.5b — section 8) |
-|--------|--------------|--------------------------|
-| 5 hardcoded TestVideos | Same test videos, but now eatable | Test videos become first-run seeds only; the feed is an infinite rolling pool over randomly discovered videos from all 5 platforms |
-| Random order | Same order (curation lands in 2.5d) | Randomized source-balanced order (shuffled within source + weighted interleave, soft cap 2 same-source in a row); curation (2.5d) re-sorts against the menu later |
-| No preference memory | Every eat stored in eat_events.json + user_menu.json | Same |
-| Watchtime ignored | Watchtime ignored (by design) | Same |
-| Errors shown as overlay | Error overlay existed | Zero-error pipeline: unavailable streams are preflight-rejected/quarantined silently and never shown |
+| Before | After (2.5a) | After (2.5c) |
+|--------|--------------|--------------|
+| 5 hardcoded TestVideos | Same test videos, but now eatable | Test videos become first-run seeds only; infinite rolling pool over randomly discovered videos from all 5 platforms |
+| Random order | Same order (curation lands later) | Preference-aware curation: menu-matched first, ~10–15% hidden gems, source-interleaved |
+| No preference memory | Every eat stored in eat_events.json + user_menu.json | Niche phrase topics + weights = eatCount/totalEats, persisted to user_menu.json |
+| Watchtime ignored | Watchtime ignored (by design) | Watchtime NEVER used — explicit eat signals only |
+| Errors shown as overlay | Error overlay existed | Zero-error pipeline: unavailable streams preflight-rejected/quarantined silently |
 
 ### What "eating" does right now (2.5a)
 - Double-tap any video in the feed → a random food emoji particle spawns EXACTLY at the tap position, pops into the air in a random direction, then falls past the bottom of the screen and fades out over ~2s
@@ -382,7 +418,7 @@ explicit "eat" signals (double-tap = "I like this").
 - Food-only emoji pool (45 food emojis: 🍕🍔🍩🍟🌮🍣🍦🍿🍎…🍜) — random pick per eat
 - "🍽️ Eaten" badge appears at top-right of the eaten video
 - The eat is saved to eat_events.json
-- A topic is auto-extracted from the video title/creator and saved to user_menu.json as an AUTO MenuItem
+- A niche topic phrase is auto-extracted from the video title/creator and saved to user_menu.json as an AUTO MenuItem (e.g. "rain world", "modded binding of isaac", "underground cloud rap", "documentaries about bangladesh", "baobab gardening")
 - Weight = eatCount / totalEats is calculated for that topic
 - Re-opening the app preserves all eats and menu items (JSON persistence)
 - Double-tap detection (300ms window) via `detectTapGestures` with stable `pointerInput(Unit)` key — reliable on emulators where `pointerInput(isActive)` kept restarting the pointer session on every recomposition.
@@ -599,6 +635,34 @@ Live emulator (Medium_Phone API 37, x86_64) — verified Dec 2026:
 * Real device arm64 hardware playback performance is expected to be smoother than x86_64 software
   rendering on the emulator.
 
+8.9 Random Keyword Generator (replaces hardcoded keyword search) — IMPLEMENTED (2.5c)
+
+The old discovery used hardcoded keyword pools (DiscoverySources.YOUTUBE_QUERIES,
+REDDIT_SUBREDDITS, X_ACCOUNTS, INSTAGRAM_TAGS, TIKTOK_USERS) which biased toward
+the same popular content every run (mrbeast, top pop songs, ...). Phase 2.5c
+replaces these with `DiscoveryKeywordGenerator` — a spontaneous random keyword
+generator that combines neutral word banks (adjectives, nouns, topics, actions)
+into effectively infinite unique search terms:
+
+* YouTube: 2 random generated queries + 1 curated query per run, each with random
+  duration/date/sort/page filters → surfaces anything from 30s shorts to
+  multi-hour documentaries, including low-view and old uploads.
+* Reddit: 2 random generated community hints + 2 curated subreddits per run,
+  paired with random archive time windows (recent 30d / deep 2018->30d archive).
+* X: 1 random generated account hint + 2 curated accounts per run.
+* Instagram: 1 random generated tag + 1 curated tag per run.
+* TikTok: 1 random generated creator hint + 1 curated creator per run.
+
+The curated lists are kept only as a small static supplement for the very first
+discovery run. No platform is ever limited to its hardcoded list. The random
+generator runs in `discovery/DiscoveryKeywordGenerator.kt` and is called by
+`discovery/PlatformFetchers.kt`.
+
+On first run (no preferences yet), the user meets a fully random algorithm that
+shows them all the possibilities of what they can watch — shorts, documentaries,
+lets-plays, vlogs, old archive clips, obscure low-view uploads — from all 5
+platforms with no popularity bias.
+
 # ================================================================================
 9. ROADMAP (CURRENT STATE)
 
@@ -608,16 +672,16 @@ Live emulator (Medium_Phone API 37, x86_64) — verified Dec 2026:
 | 2 | Storage + repository + discovery-worker skeleton + pre-cache + scrub bar | COMPLETE (section 6) |
 | 2.5a | Eating interaction: double-tap, physics emoji, haptics, persistence | COMPLETE (section 7) |
 | 2.5b | Random discovery from all 5 platforms + truly infinite zero-error scroller | COMPLETE + REFINED (sections 6.6, 8) |
-| 2.5c | Preference learning from eats (keyword extraction, AUTO menu items, weights) | PARTIALLY IMPLEMENTED (section 7) |
+| 2.5c | Preference learning from eats (niche phrase extraction, AUTO menu items, weights, hidden gems) | IMPLEMENTED (section 7) |
 | 2.6 | User Menu UI: editable topic list (add / rename / weight slider / remove / reorder) | PENDING — NEXT |
-| 2.5d | Feed curation: score pool vs menu, sort desc, 10-15% non-menu hidden-gem slots, exclude eaten, re-sort on menu edit | PENDING (now unblocked — the validated random pool exists) |
+| 2.5d | Feed curation: score pool vs menu, sort desc, 10-15% non-menu hidden-gem slots, exclude eaten, re-sort on menu edit | IMPLEMENTED (section 7, 2.5c pipeline) |
 | 2.5e | Polish & onboarding: onboarding empty state, first-run tutorial, stats (total eats, favorite topic, per-platform) | PENDING |
-| 3 | On-device embeddings ranking (all-MiniLM-L6-v2) | SUPERSEDED by the eating system (section 7) |
+| 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (section 11) |
 
-Order of work: 2.6 (Menu UI) first, then 2.5d (curation on top of the validated random pool),
-then 2.5e (polish). Note: the user-facing milestone "phase 2.5b" (ability to play ANY random
-available video with an infinite mixed zero-error feed) is the COMPLETE+REFINED section 8 above;
-the Menu UI was the original 2.5b label inside section 7 and is now tracked as 2.6 here.
+Order of work: 2.6 (Menu UI) first, then 2.5e (polish), then Phase 3 (embeddings + local LLM).
+Note: the user-facing milestone "phase 2.5b" (ability to play ANY random available video with an
+infinite mixed zero-error feed) is the COMPLETE+REFINED section 8 above; the Menu UI was the
+original 2.5b label inside section 7 and is now tracked as 2.6 here.
 
 # ================================================================================
 10. BUILD NOTES
@@ -629,8 +693,8 @@ the Menu UI was the original 2.5b label inside section 7 and is now tracked as 2
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (40 JVM tests across 6 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
-     feed ordering/validation, storage candidate-pool policy, example).
+    (56 JVM tests across 9 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+     feed ordering/validation, storage candidate-pool policy, preference engine, hidden gems, keyword generator, example).
   - Emulator install/start:
       adb install -r app/build/outputs/apk/debug/app-debug.apk
       adb shell pm clear com.example.feeder
@@ -647,3 +711,107 @@ the Menu UI was the original 2.5b label inside section 7 and is now tracked as 2
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (56 tests across 9 classes).
+
+# ================================================================================
+11. LOCAL LLM RESEARCH (PHASE 3)
+
+Goal: A smart on-device model that can daily update the user's menu based on what
+they eat, understand niche topics at the root level (not just "gaming" but
+"rain world playthrough", "modded binding of isaac", "underground cloud rap",
+"documentaries about bangladesh", "baobab gardening"), and generate spontaneous
+discovery queries — all completely offline, zero backend.
+
+## 11.1 Why a local LLM (and why not the simplest model)
+
+The user does NOT want "the lowest tier shit model." The model needs to be smart
+enough to:
+* Read eaten video titles/creators and extract the root-level niche topic
+  (e.g. distinguish "minecraft" generic from "rain world playthrough" or
+  "modded binding of isaac").
+* Generate diverse, spontaneous discovery queries so the first-run feed shows
+  the full spectrum of what's available, not just popular content.
+* Run a daily menu update that reviews recent eats and refines topic weights,
+  merge similar topics, and suggest new ones — based ONLY on explicit eat
+  signals, never watchtime.
+
+A 0.1–0.3B model is too dumb for this. A 7B+ model is too heavy for a phone.
+The sweet spot is a 0.5B–2B instruct model quantized to Q4_K_M.
+
+## 11.2 Recommended models (researched Dec 2026, all Apache-2.0 or MIT unless noted)
+
+| Model | Size (Q4_K_M) | Speed | RAM | Best for | License |
+|-------|--------------|-------|-----|----------|---------|
+| Qwen2.5 0.5B | ~400 MB | Ultra-fast | 2 GB | Basic tasks, discovery query generation | Apache-2.0 |
+| Qwen3 0.6B | ~0.38 GB | ~19 tok/s | 2 GB | Fast instruction following | Apache-2.0 |
+| Llama 3.2 1B | ~0.77 GB | ~19 tok/s | 3 GB | General assistant | Llama 3.2 |
+| Gemma 3 1B | ~0.77 GB | ~18 tok/s | 2 GB | Lightweight, short coherent responses | Gemma |
+| Qwen3 1.7B | ~1.03 GB | ~15 tok/s | 6 GB | Workhorse for 6 GB+ phones | Apache-2.0 |
+| Phi-3.5 Mini 3.8B | ~2.2 GB | ~4 tok/s | 5 GB | Strong reasoning, needs 8 GB+ RAM | MIT |
+
+**Recommended default: Qwen3 0.6B or Qwen2.5 0.5B** — fast enough to run daily
+menu updates without thermal throttling, small enough to fit on 2 GB RAM phones,
+smart enough for niche topic extraction.
+
+## 11.3 Recommended inference engines
+
+| Engine | Format | GPU | Notes |
+|--------|--------|-----|-------|
+| llama.cpp (via `llama-android` AAR) | GGUF | CPU/NEON (free), Vulkan (Pro) | Clean Kotlin coroutine API, chat + embeddings, no NDK needed |
+| LiteRT-LM (Google AI Edge) | .litertlm | CPU/GPU | Successor to MediaPipe LLM Inference (now maintenance mode), officially supported by Google |
+| ExecuTorch (PyTorch Mobile) | .pte | CPU/GPU | Meta's runtime, good for Llama models |
+
+**Recommended: llama-android AAR** (`dev.ffmpegkit-maintained:llama-android`) — one Gradle line, no NDK, supports GGUF models and embeddings. Models are downloaded separately (not bundled in APK — too large).
+
+## 11.4 Embedding model (for Phase 3 semantic ranking)
+
+| Model | Size | Use |
+|-------|------|-----|
+| all-MiniLM-L6-v2 | ~80 MB | Sentence embeddings, cosine similarity vs user interests |
+| bge-small-en-v1.5 | ~35 MB | Alternative, slightly better retrieval quality |
+
+TFLite or ONNX Runtime Mobile, completely offline.
+
+## 11.5 How the LLM fits into the preference engine
+
+`PreferenceEngine` is an interface — Phase 3 adds `LLMPreferenceEngine` behind it:
+
+1. **Daily menu update** (background, batch job with cooldown to avoid thermal throttling):
+   The LLM reads the last N eat events (titles + creators only — never watchtime)
+   and outputs: refined topic names, merged similar topics, weight adjustments,
+   and new topic suggestions. The user's menu is updated transparently.
+
+2. **Niche topic extraction**:
+   The LLM receives an eaten video's title + creator and returns the root-level
+   topic (e.g. "rain world playthrough" not just "gaming"). Falls back to
+   `SimplePreferenceEngine` n-gram extraction if the LLM is unavailable.
+
+3. **Discovery query generation**:
+   The LLM generates spontaneous search queries based on the user's current menu
+   plus adjacent topics — replacing the `DiscoveryKeywordGenerator` with smarter,
+   preference-aware queries when the user has a menu, falling back to pure
+   randomness on first run.
+
+## 11.6 Core principle: LLM never decides from watchtime
+
+The local LLM (like every other part of the algorithm) is FORBIDDEN from
+inferring preference from watchtime, completion rate, scroll depth, or any other
+hidden engagement metric. It receives only explicit eat events (double-tap =
+"I like this"). This is non-negotiable and documented as a core constraint in
+section 1.
+
+## 11.7 Scalability plan
+
+The `PreferenceEngine` interface + `HiddenGemPolicy` + `DiscoveryKeywordGenerator`
+form an extensible pipeline:
+
+1. **Today**: SimplePreferenceEngine (n-gram extraction) + random keyword generator
+   + hidden-gem reservation. Zero ML, zero model download.
+2. **Phase 3**: Add EmbeddingPreferenceEngine (all-MiniLM-L6-v2 cosine similarity)
+   for semantic scoring. Add LLMPreferenceEngine for daily menu updates.
+3. **Future**: The interface can accept additional backends (e.g. a fine-tuned
+   LoRA adapter for the user's specific taste) without changing the feed UI,
+   discovery worker, or repository.
+
+All components are pure-Kotlin/JVM-testable where possible, and Android-dependent
+code is isolated behind suspend functions and coroutine scopes for testability.

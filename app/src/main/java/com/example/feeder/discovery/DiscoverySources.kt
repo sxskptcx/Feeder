@@ -1,7 +1,10 @@
 package com.example.feeder.discovery
 
+import com.example.feeder.preference.DiscoveryKeywordGenerator
+import kotlin.random.Random
+
 /**
- * Curated "randomness pools" for discovery.
+ * Discovery randomness pools for the 5 platforms.
  *
  * At first the user has no preferences, so discovery must be able to surface
  * ANY available video — shorts, long documentaries, lets-plays, vlogs, clips,
@@ -9,7 +12,14 @@ package com.example.feeder.discovery
  * random entries from these pools per run, so repeated cycles cover wildly
  * different sources, topics, dates and formats.
  *
- * Keep these lists public-account / public-endpoint friendly: no login, no
+ * Phase 2.5c change: hardcoded keyword pools are deprecated in favor of
+ * [DiscoveryKeywordGenerator], which produces effectively infinite unique,
+ * spontaneous search terms. The curated lists below are kept only as a small
+ * static supplement so the very first discovery run has something to work
+ * with before the random generator takes over. No platform is ever limited
+ * to its hardcoded list.
+ *
+ * Keep all lists public-account / public-endpoint friendly: no login, no
  * API keys.
  */
 object DiscoverySources {
@@ -154,4 +164,28 @@ object DiscoverySources {
         "adventure", "hiking", "camping", "fishing", "gardening", "fitness",
         "yoga", "running", "cycling", "skate", "surf", "snowboard",
     )
+
+    // ------------------------------------------------------------------
+    // Phase 2.5c: Random keyword generation (replaces hardcoded pools)
+    // ------------------------------------------------------------------
+
+    /** Returns [count] random YouTube search queries, generated on the fly. */
+    fun randomYouTubeQueries(count: Int, random: Random = Random.Default): List<String> =
+        DiscoveryKeywordGenerator.randomQueries(count, random)
+
+    /** Returns [count] random Reddit community hints. */
+    fun randomRedditSubreddits(count: Int, random: Random = Random.Default): List<String> =
+        DiscoveryKeywordGenerator.randomCommunityHints(count, random)
+
+    /** Returns [count] random X account hints. */
+    fun randomXAccounts(count: Int, random: Random = Random.Default): List<String> =
+        DiscoveryKeywordGenerator.randomAccountHints(count, random)
+
+    /** Returns [count] random Instagram tag hints. */
+    fun randomInstagramTags(count: Int, random: Random = Random.Default): List<String> =
+        DiscoveryKeywordGenerator.randomTags(count, random)
+
+    /** Returns [count] random TikTok creator hints. */
+    fun randomTikTokUsers(count: Int, random: Random = Random.Default): List<String> =
+        DiscoveryKeywordGenerator.randomCommunityHints(count, random)
 }

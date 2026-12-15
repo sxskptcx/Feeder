@@ -2,6 +2,7 @@ package com.example.feeder.discovery
 
 import android.util.Log
 import com.example.feeder.feed.StreamResolver
+import com.example.feeder.preference.HiddenGemPolicy
 import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.delay
 import kotlin.random.Random
@@ -47,9 +48,12 @@ object PlatformFetchers {
         if (limit <= 0) return emptyList()
         return try {
             val all = linkedMapOf<String, FeedItem>()
-            // 2-3 independent queries per run broaden topics and break the
-            // "only top/popular results for one query" bias.
-            val queries = DiscoverySources.YOUTUBE_QUERIES.shuffled(Random).take(3)
+            // Phase 2.5c: primary discovery uses spontaneously generated random
+            // queries (no hardcoded popularity bias). Curated YOUTUBE_QUERIES
+            // supplement so the first run isn't purely abstract.
+            val randomQueries = DiscoverySources.randomYouTubeQueries(2, Random)
+            val curatedQueries = DiscoverySources.YOUTUBE_QUERIES.shuffled(Random).take(1)
+            val queries = (randomQueries + curatedQueries).distinct()
             var lastError: Exception? = null
             for (query in queries) {
                 if (all.size >= limit) break
@@ -98,7 +102,7 @@ object PlatformFetchers {
             all.values.shuffled(Random).take(limit).also {
                 Log.i(
                     TAG,
-                    "YouTube discovered ${it.size} candidates (asked $limit, queries=${queries.size})",
+                    "YouTube discovered ${it.size} candidates (asked $limit, queries=$queries)",
                 )
             }
         } catch (e: Exception) {
@@ -115,12 +119,16 @@ object PlatformFetchers {
     suspend fun fetchReddit(limit: Int): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
+            // Phase 2.5c: primary discovery uses spontaneously generated random
+            // community hints; curated REDDIT_SUBREDDITS supplement.
+            val randomSubs = DiscoverySources.randomRedditSubreddits(2, Random)
+            val curatedSubs = DiscoverySources.REDDIT_SUBREDDITS.shuffled(Random).take(2)
+            val subs = (randomSubs + curatedSubs).distinct()
             // Random video-heavy subreddits; try up to four per run for
             // variety and to survive an empty/timeout window on one sub.
             // Arctic Shift rejects `query=` without author/subreddit and only
             // supports sort_type=default|created_utc, so use created_utc with
             // a RANDOM archive time window (not just the newest/popular posts).
-            val subs = DiscoverySources.REDDIT_SUBREDDITS.shuffled(Random).take(4)
             val all = linkedMapOf<String, FeedItem>()
             val nowSec = System.currentTimeMillis() / 1000L
             // Arctic Shift intermittently answers 422 ("Timeout. Maybe slow
@@ -182,11 +190,15 @@ object PlatformFetchers {
     suspend fun fetchX(limit: Int): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
+            // Phase 2.5c: primary discovery uses spontaneously generated random
+            // account hints; curated X_ACCOUNTS supplement.
+            val randomAccounts = DiscoverySources.randomXAccounts(1, Random)
+            val curatedAccounts = DiscoverySources.X_ACCOUNTS.shuffled(Random).take(2)
+            val accounts = (randomAccounts + curatedAccounts).distinct()
             // One embed-widget request per account (the cdn JSON variant is
             // empty/dead in 2026 and doubling requests just triggers 429s).
             // Three accounts sequentially with a short gap stays under the
             // per-IP burst limit; stop as soon as we have enough videos.
-            val accounts = DiscoverySources.X_ACCOUNTS.shuffled(Random).take(3)
             val all = linkedMapOf<String, FeedItem>()
             for (account in accounts) {
                 if (all.size >= limit) break
@@ -231,7 +243,11 @@ object PlatformFetchers {
     suspend fun fetchInstagram(limit: Int): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
-            val tags = DiscoverySources.INSTAGRAM_TAGS.shuffled(Random).take(2)
+            // Phase 2.5c: primary discovery uses spontaneously generated random
+            // tags; curated INSTAGRAM_TAGS supplement.
+            val randomTags = DiscoverySources.randomInstagramTags(1, Random)
+            val curatedTags = DiscoverySources.INSTAGRAM_TAGS.shuffled(Random).take(1)
+            val tags = (randomTags + curatedTags).distinct()
             val all = linkedMapOf<String, FeedItem>()
             for (tag in tags) {
                 if (all.size >= limit) break
@@ -300,7 +316,11 @@ object PlatformFetchers {
         if (limit <= 0) return emptyList()
         val count = limit.coerceAtMost(TikTokCooldown.MAX_PER_BATCH)
         return try {
-            val users = DiscoverySources.TIKTOK_USERS.shuffled(Random).take(1 + Random.nextInt(2))
+            // Phase 2.5c: primary discovery uses spontaneously generated random
+            // creator hints; curated TIKTOK_USERS supplement.
+            val randomUsers = DiscoverySources.randomTikTokUsers(1, Random)
+            val curatedUsers = DiscoverySources.TIKTOK_USERS.shuffled(Random).take(1)
+            val users = (randomUsers + curatedUsers).distinct()
             val all = mutableListOf<FeedItem>()
             for (user in users) {
                 try {

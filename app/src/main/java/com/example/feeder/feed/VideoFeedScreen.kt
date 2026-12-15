@@ -90,10 +90,13 @@ import androidx.media3.ui.PlayerView
 import com.example.feeder.R
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PoolTargets
+import com.example.feeder.preference.HiddenGemPolicy
+import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,6 +122,13 @@ private const val DOUBLE_TAP_WINDOW_MS = 300L
 
 /** Number of validated, ready-to-play items kept ahead of the current page. */
 private const val PREFETCH_AHEAD = 4
+
+/**
+ * How many candidates resolve in parallel to fill the prefetch window.
+ * Resolution can take 3-12 s per candidate (Invidious/yt-dlp/Reddit), so a
+ * serial pipeline leaves the pager with a single page after a cold start.
+ */
+private const val RESOLVE_CONCURRENCY = 3
 
 /** Minimum delay between WorkManager refill requests from the UI. */
 private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
@@ -228,10 +238,18 @@ fun VideoFeedScreen(
     val resolvedStreams = remember { mutableStateMapOf<String, ResolvedStream>() }
     val attemptedUrls = remember { mutableSetOf<String>() }
     val rejectedUrls = remember { mutableSetOf<String>() }
+    val eatenUrls = remember { mutableSetOf<String>() }
     val playedIds = remember { mutableSetOf<Long>() }
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolStats by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val discoveryGate = remember { AtomicLong(0L) }
+
+    // Phase 2.5c: preference engine, loaded lazily from the repository so the
+    // UI never blocks waiting for it. Learns exclusively from explicit eat
+    // signals — never watchtime or hidden engagement metrics.
+    var preferenceEngine by remember {
+        mutableStateOf<PreferenceEngine?>(null)
+    }
 
     fun requestDiscoveryIfStale() {
         val now = System.currentTimeMillis()
@@ -253,6 +271,11 @@ fun VideoFeedScreen(
         }
         if (discoveryGate.compareAndSet(0L, System.currentTimeMillis())) {
             DiscoveryWorker.enqueue(context)
+        }
+        // Load the preference engine (learned from eat events) once it exists.
+        scope.launch {
+            val engine = repository.getPreferenceEngine()
+            preferenceEngine = engine
         }
     }
 
@@ -276,56 +299,146 @@ fun VideoFeedScreen(
             unplayedCount = unplayed.size
             poolStats = unplayed.groupingBy { it.source }.eachCount()
 
-            // Storage is source-grouped by discovery insertion; pick from a
-            // fresh shuffled+source-interleaved order each time so newly
-            // arrived platforms join the mix immediately and consecutive
-            // pages alternate sources. Visible feedItems are never reordered.
+            // Phase 2.5c: preference-aware curation.
+            //   1. Filter out already-attempted, rejected, and eaten URLs.
+            //   2. Score each candidate against the user's menu (0.0 = no match).
+            //   3. Reserve hidden-gem slots (low-view / unknown-topic content)
+            //      so the algorithm never traps the user in their own taste.
+            //   4. Sort by score desc; hidden gems and unmatched candidates
+            //      keep ~10–15% of slots via randomness.
+            //   5. Keep source-interleaving so no platform dominates the queue.
             val remaining = unplayed.filter {
-                it.pageUrl !in attemptedUrls && it.pageUrl !in rejectedUrls
+                it.pageUrl !in attemptedUrls &&
+                    it.pageUrl !in rejectedUrls &&
+                    it.pageUrl !in eatenUrls
             }
-            val ordered = FeedOrdering.shuffleAndInterleave(remaining)
-            val lastSource = feedItems.lastOrNull()?.source
-            val lastTwoSame = feedItems.size >= 2 &&
-                feedItems[feedItems.size - 1].source == feedItems[feedItems.size - 2].source
-            val next = if (lastTwoSame && lastSource != null) {
-                ordered.firstOrNull { it.source != lastSource } ?: ordered.firstOrNull()
-            } else {
-                ordered.firstOrNull()
-            }
-            if (next == null) {
+            if (remaining.isEmpty()) {
                 if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
                 delay(800)
                 continue
             }
 
-            attemptedUrls.add(next.pageUrl)
-            val stream: ResolvedStream? = try {
-                withContext(Dispatchers.IO) { repository.resolveStreamFor(next) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(
-                    FEED_TAG,
-                    "Skipping unavailable candidate ${next.source} ${next.pageUrl}: ${error.message}",
-                )
-                null
+            val engine = preferenceEngine
+            val menuTopics = engine?.menuTopics()?.map { it.topic } ?: emptyList()
+
+            // Score every remaining candidate against the menu, and tag which
+            // ones qualify as hidden gems.
+            val scored = remaining.map { item ->
+                val score = engine?.scoreCandidate(item) ?: 0.0
+                val isHiddenGem =
+                    HiddenGemPolicy.selectHiddenGems(listOf(item), menuTopics, 1, Random).isNotEmpty()
+                Triple(item, score, isHiddenGem)
             }
-            if (stream == null) {
-                if (!isNetworkAvailable(context)) {
-                    // Transient outage: retry later instead of poisoning the pool.
-                    attemptedUrls.remove(next.pageUrl)
-                    delay(1_200)
-                    continue
+
+            // Three buckets: menu-matched (highest score first), hidden gems,
+            // and everything else. Each bucket is shuffled internally so order
+            // within a bucket is never predictable.
+            val menuMatched = scored.filter { it.second > 0.0 }.sortedByDescending { it.second }
+            val hiddenGems = scored.filter { it.second == 0.0 && it.third }.shuffled(Random)
+            val rest = scored.filter { it.second == 0.0 && !it.third }.shuffled(Random)
+
+            // Interleave buckets at roughly an 88:12 menu:gem ratio so hidden
+            // gems always appear but never dominate the feed.
+            val curated = mutableListOf<Triple<FeedItem, Double, Boolean>>()
+            var mi = 0
+            var hg = 0
+            var r = 0
+            val totalSlots = menuMatched.size + hiddenGems.size + rest.size
+            while (curated.size < totalSlots) {
+                // Pick the next bucket: ~7/8 menu matches, 1/8 hidden gems,
+                // falling back to whichever bucket still has items.
+                val drawFrom = when {
+                    mi < menuMatched.size && curated.size % 8 != 7 -> "menu"
+                    hg < hiddenGems.size -> "gem"
+                    mi < menuMatched.size -> "menu"
+                    else -> "rest"
                 }
-                rejectedUrls.add(next.pageUrl)
-                withContext(Dispatchers.IO) { repository.rejectCandidate(next.id) }
+                when (drawFrom) {
+                    "menu" -> { curated += menuMatched[mi]; mi++ }
+                    "gem" -> { curated += hiddenGems[hg]; hg++ }
+                    "rest" -> { curated += rest[r]; r++ }
+                }
+            }
+
+            // Convert back to FeedItem list, preserving curation order, then
+            // apply source-interleaving so consecutive pages don't bunch by
+            // platform. Visible feedItems are never reordered.
+            val orderedItems = curated.map { it.first }
+            val ordered = FeedOrdering.shuffleAndInterleave(orderedItems)
+            val lastSource = feedItems.lastOrNull()?.source
+            val lastTwoSame = feedItems.size >= 2 &&
+                feedItems[feedItems.size - 1].source == feedItems[feedItems.size - 2].source
+            val preferred = if (lastTwoSame && lastSource != null) {
+                val firstDifferent = ordered.indexOfFirst { it.source != lastSource }
+                if (firstDifferent > 0) {
+                    listOf(ordered[firstDifferent]) +
+                        ordered.filterIndexed { index, _ -> index != firstDifferent }
+                } else {
+                    ordered
+                }
+            } else {
+                ordered
+            }
+            val need = targetSize - feedItems.size
+            val batch = preferred.take(need.coerceIn(1, RESOLVE_CONCURRENCY))
+            if (batch.isEmpty()) {
+                if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
+                delay(800)
                 continue
             }
 
-            resolvedStreams[next.pageUrl] = stream
-            if (feedItems.none { it.pageUrl == next.pageUrl }) {
-                feedItems = feedItems + next
+            // Resolve the batch CONCURRENTLY and append each candidate as soon
+            // as its stream is ready. Serial resolution made cold start (and
+            // the end of the prefetch window) feel frozen: a single slow
+            // Invidious/Reddit candidate takes 3-12 s, so the pager held only
+            // one page and swipes did nothing until it finished. Appending on
+            // first success keeps the feed scrollable.
+            batch.forEach { attemptedUrls.add(it.pageUrl) }
+            val sizeBeforeBatch = feedItems.size
+            Log.d(
+                FEED_TAG,
+                "resolving ${batch.size} candidate(s) (window ${feedItems.size}/$targetSize, pool ${remaining.size})",
+            )
+            coroutineScope {
+                batch.forEach { candidate ->
+                    launch(Dispatchers.IO) {
+                        val stream: ResolvedStream? = try {
+                            repository.resolveStreamFor(candidate)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w(
+                                FEED_TAG,
+                                "Skipping unavailable candidate ${candidate.source} ${candidate.pageUrl}: ${error.message}",
+                            )
+                            null
+                        }
+                        if (stream == null) {
+                            if (isNetworkAvailable(context)) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    rejectedUrls.add(candidate.pageUrl)
+                                }
+                                repository.rejectCandidate(candidate.id)
+                            } else {
+                                // Transient outage: retry later instead of poisoning the pool.
+                                withContext(Dispatchers.Main.immediate) {
+                                    attemptedUrls.remove(candidate.pageUrl)
+                                }
+                            }
+                            return@launch
+                        }
+                        withContext(Dispatchers.Main.immediate) {
+                            resolvedStreams[candidate.pageUrl] = stream
+                            if (feedItems.none { it.pageUrl == candidate.pageUrl }) {
+                                feedItems = feedItems + candidate
+                            }
+                        }
+                    }
+                }
             }
+            // Every candidate in the batch failed: pause briefly so an outage
+            // cannot spin this loop (and the resolvers) at full speed.
+            if (feedItems.size == sizeBeforeBatch) delay(800)
         }
     }
 
@@ -427,6 +540,7 @@ fun VideoFeedScreen(
             showOverlay = true,
             unplayedCount = unplayedCount,
             poolStats = poolStats,
+            eatenUrls = eatenUrls,
             modifier = modifier.fillMaxSize(),
         )
     } else {
@@ -440,6 +554,7 @@ fun VideoFeedScreen(
                 showOverlay = false,
                 unplayedCount = unplayedCount,
                 poolStats = poolStats,
+                eatenUrls = eatenUrls,
                 modifier = Modifier.weight(0.6f),
             )
             InfoPanel(
@@ -741,6 +856,7 @@ private fun FeedPager(
     showOverlay: Boolean,
     unplayedCount: Int,
     poolStats: Map<String, Int>,
+    eatenUrls: MutableSet<String>,
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -807,6 +923,7 @@ private fun FeedPager(
                 showOverlay = showOverlay,
                 unplayedCount = unplayedCount,
                 poolStats = poolStats,
+                eatenUrls = eatenUrls,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -880,6 +997,7 @@ private fun VideoPage(
     showOverlay: Boolean,
     unplayedCount: Int,
     poolStats: Map<String, Int>,
+    eatenUrls: MutableSet<String>,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -993,6 +1111,7 @@ private fun VideoPage(
         spawnEmoji(emoji, position)
         scope.launch {
             repository.recordEat(item, foodEmoji = emoji)
+            eatenUrls.add(item.pageUrl)
             isEaten = true
         }
     }

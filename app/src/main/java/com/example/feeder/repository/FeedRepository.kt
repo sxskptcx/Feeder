@@ -3,6 +3,9 @@ package com.example.feeder.repository
 import com.example.feeder.feed.ResolvedStream
 import com.example.feeder.feed.Source
 import com.example.feeder.feed.StreamResolver
+import com.example.feeder.preference.PreferenceEngine
+import com.example.feeder.preference.PreferenceEngineFactory
+import com.example.feeder.preference.SimplePreferenceEngine
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoredEatEvent
@@ -35,6 +38,23 @@ class FeedRepository(
     private val storage: FeedStorage,
     private val scope: CoroutineScope,
 ) {
+
+    /** Preference engine — learns exclusively from explicit eat signals. */
+    private var _preferenceEngine: PreferenceEngine? = null
+
+    /**
+     * Expose the engine so the feed UI (curation, menu, transparency panel) can query it.
+     * Loaded lazily on first access from persisted profile + eat events.
+     */
+    suspend fun getPreferenceEngine(): PreferenceEngine {
+        return _preferenceEngine ?: run {
+            val profile = storage.loadUserProfile()
+            val events = storage.loadEatEvents()
+            val engine = PreferenceEngineFactory.create(profile, events)
+            _preferenceEngine = engine
+            engine
+        }
+    }
 
     /** Load all candidate rows (played + unplayed) — used to merge new discoveries into a live session without shifting pager indices. */
     suspend fun loadCandidates(): List<FeedItem> =
@@ -145,7 +165,9 @@ class FeedRepository(
 
     /**
      * Records an "eat" (double-tap = like) for a feed item.
-     * Appends an EatEvent to eat_events.json and updates the User Menu.
+     * Appends an EatEvent to eat_events.json and updates the User Menu
+     * through the preference engine (explicit eat signals only — never
+     * watchtime or hidden engagement metrics).
      */
     suspend fun recordEat(feedItem: FeedItem, foodEmoji: String = randomFoodEmoji()) {
         val event = StoredEatEvent(
@@ -158,7 +180,11 @@ class FeedRepository(
             foodEmoji = foodEmoji,
         )
         storage.appendEatEvent(event)
-        updateUserMenuFromEat(event)
+        _preferenceEngine?.let { engine ->
+            engine.onEat(event)
+            // Persist the learned menu so it survives process death/restart.
+            storage.saveUserProfile(engine.userProfile)
+        }
     }
 
     /** Load all eat events from storage. */
@@ -178,72 +204,6 @@ class FeedRepository(
     /** Save the user profile (menu + stats). */
     suspend fun saveUserProfile(profile: StoredUserProfile) =
         storage.saveUserProfile(profile)
-
-    /**
-     * Updates the User Menu after an eat event: keyword extraction from the
-     * eaten video's title/creator, topic grouping, and weight recalculation.
-     * No ML — pure string matching.
-     */
-    private suspend fun updateUserMenuFromEat(event: StoredEatEvent) {
-        val profile = storage.loadUserProfile()
-        val keywords = extractKeywords(event.title, event.creator)
-
-        // Find or create a MenuItem for the most relevant keyword.
-        val primaryTopic = keywords.firstOrNull() ?: "General"
-        val existingIndex = profile.menuItems.indexOfFirst { it.topic.equals(primaryTopic, ignoreCase = true) }
-
-        val updatedMenuItems = if (existingIndex >= 0) {
-            // Increment eatCount and weight for existing topic.
-            val existing = profile.menuItems[existingIndex]
-            val updated = existing.copy(
-                eatCount = existing.eatCount + 1,
-                lastEaten = event.timestamp,
-                weight = (existing.eatCount + 1).toDouble() / (profile.totalEats + 1),
-            )
-            profile.menuItems.toMutableList().apply { set(existingIndex, updated) }
-        } else {
-            // Auto-create a new AUTO MenuItem when a topic reaches eat threshold.
-            val newItem = StoredMenuItem(
-                id = java.util.UUID.randomUUID().toString(),
-                topic = primaryTopic,
-                weight = 1.0 / (profile.totalEats + 1),
-                source = "AUTO",
-                eatCount = 1,
-                lastEaten = event.timestamp,
-            )
-            profile.menuItems + newItem
-        }
-
-        val updatedProfile = profile.copy(
-            menuItems = updatedMenuItems,
-            totalEats = profile.totalEats + 1,
-            lastUpdated = event.timestamp,
-        )
-        storage.saveUserProfile(updatedProfile)
-    }
-
-    /**
-     * Simple tokenization: splits title + creator into lowercase words,
-     * filters out stop words and short tokens, returns distinct keywords.
-     */
-    private fun extractKeywords(title: String, creator: String): List<String> {
-        val stopWords = setOf(
-            "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
-            "of", "with", "by", "is", "are", "was", "were", "be", "been", "being",
-            "have", "has", "had", "do", "does", "did", "will", "would", "could",
-            "should", "may", "might", "must", "shall", "can", "this", "that",
-            "these", "those", "i", "you", "he", "she", "it", "we", "they",
-            "what", "which", "who", "when", "where", "why", "how", "all", "each",
-            "few", "more", "most", "other", "some", "any", "such", "no", "nor",
-            "not", "only", "own", "same", "so", "than", "too", "very", "just",
-        )
-        val text = "$title $creator".lowercase()
-        val tokens = text.split(Regex("\\W+")).filter { it.isNotEmpty() }
-        return tokens
-            .filter { it.length >= 3 && it !in stopWords }
-            .distinct()
-            .take(5)
-    }
 
     /** Purge played candidates (no-op — played items are removed on resolve). */
     suspend fun purgePlayed() {
