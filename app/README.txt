@@ -772,15 +772,17 @@ platforms with no popularity bias.
 | 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform ids, local metadata, hashtags), backward-compatible persistence | IMPLEMENTED - awaiting device confirmation (section 14.5) |
 | 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | IMPLEMENTED - awaiting device confirmation (section 14.6) |
 | 2.9b | Bounded user image: schema, caps/hierarchy/decay/merge policy, heuristic engine, revision log | IMPLEMENTED - awaiting device confirmation (section 14.7) |
+| 2.9c | AI contracts: task registry, prompt views + token budgets, strict JSON output validator, fake runtime, eval harness | IMPLEMENTED - awaiting device confirmation (section 14.8) |
 | 2.9 | AI groundwork: user image, prompt/output schema, model files with checksums, deterministic menu diff + undo, fake-model eval harness | PLANNED - runs through 2.9a..2.9e (section 14) |
 | 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (sections 11, 14) |
 
 Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
 2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store), 2.9a
 (eat evidence capture), 2.9a.1 (resolver metadata + backfill sidecar) and
-2.9b (bounded user image) are implemented; next is 2.9c (AI contracts,
-prompt/output schema, fake-model eval harness), then the rest of the AI plan,
-then Phase 3 (embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
+2.9b (bounded user image) and 2.9c (AI contracts, prompt budget, output
+validator, fake-model eval harness) are implemented; next is 2.9d (profile
+viewer + menu suggestion review/undo), then the rest of the AI plan, then
+Phase 3 (embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
 roadmap live in section 12; the 2.8 store design and data contract live in
 section 13; the AI milestones live in section 14. A first-run tutorial,
 statistics screen and the Saved section are deliberately deferred.
@@ -798,9 +800,10 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (260 JVM tests across 34 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (294 JVM tests across 40 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
+     AI contracts/prompt-budget/output-validator/eval harness,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -821,7 +824,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (260 tests across 34 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (294 tests across 40 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -1979,7 +1982,7 @@ Verification
   2 eats. Subjects: ... Topics: ... Creators: ...") and generation 3. The
   creator facet for Blender has eats=1, proving the one-facet-per-eat guard.
   No FATAL/storage/repository warnings.
-* Awaiting the user's device confirmation before 2.9c.
+* The user asked to continue; 2.9c is documented in 14.8.
 
 Limitations
 
@@ -1994,4 +1997,82 @@ Limitations
 * No UI yet: the image is inspectable at
   files/feeder_storage/user_image.json; the Settings viewer is 2.9d.
 * Embeddings are still not produced; embeddingKey stays empty until 3.0.
+
+14.8 2.9c IMPLEMENTATION STATE (AI CONTRACTS, PROMPTS, VALIDATOR, EVAL) -
+     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Goal: freeze the model boundary before any model exists. The model is
+untrusted, prompts are versioned and bounded, outputs are typed and validated,
+and a fake runtime lets the whole contract run on the JVM.
+
+What changed
+
+* ai/AiContracts.kt (new)
+  - PromptId(name, version): every result is attributable to a prompt version.
+  - AiTask registry: profile_update, menu_proposal, categorize_topics,
+    generate_queries, each with a max output token limit.
+  - AiRequest/AiResponse; TextGenerator and Embedder are separate interfaces
+    (a text model is not required for embeddings and vice versa).
+* ai/AiOutput.kt (new)
+  - Typed outputs: ProfileUpdateOutput (summary/facets/merges),
+    MenuProposalOutput (add/merge/recategorize/set_weight),
+    CategorizationOutput, QuerySuggestionsOutput; ValidationResult
+    Accepted/Rejected.
+* ai/JsonOutputParser.kt (new)
+  - Finds the first balanced JSON object in raw text while respecting strings
+    and escapes; 64k response cap; strict parse; never evaluates text.
+* ai/ModelOutputValidator.kt (new)
+  - Per-task schema, task envelope check, stale baseGeneration rejection,
+    unknown-op rejection, duplicate-target rejection, merge-cycle rejection,
+    finite ranges and hard caps: 32 profile facets, 16 merges, 30 menu ops,
+    100 assignments, 12 queries, 600-char summary, 60-char labels, 40-char
+    categories, 80-char queries.
+  - Every string is bounded; unknown fields are ignored (forward compatible);
+    a rejection applies nothing.
+* ai/PromptBudget.kt (new)
+  - Priority-ordered sections, 4-chars/token estimate, required-section
+    truncation, surrogate-safe truncation, hard character budget.
+* ai/PromptRegistry.kt (new)
+  - Versioned system prompt + exact output schema per task; per-task char
+    budgets (10k profile, 8k menu, 4k categorize, 3.2k queries).
+* ai/PromptViewBuilder.kt (new)
+  - Task-specific projections of the image: summary first, top facets,
+    signatures, formats/length/languages, bounded evidence, menu ids/dials,
+    categorization topics/categories, query seeds/suppressions.
+  - No watch history is representable in PromptContext.
+* ai/FakeAiRuntime.kt (new)
+  - Scripted per-task responses, recorded requests, deterministic hash
+    embeddings; no model, no network.
+* ai/EvalHarness.kt (new)
+  - Builds the real image from eats, renders real prompts, runs scripted model
+    output through the real validator, and checks expected facets/menu topics,
+    prompt budgets and summary-first ordering. Two default fixtures (niche
+    gaming; documentary/music).
+  - __GENERATION__ templating keeps fixtures independent of the eat count.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  294/294 JVM tests across 40 classes. New classes:
+  - JsonOutputParserTest (5)
+  - PromptBudgetTest (5)
+  - ModelOutputValidatorTest (10)
+  - PromptViewBuilderTest (7)
+  - FakeAiRuntimeTest (3)
+  - EvalHarnessTest (4)
+* Emulator (API 37): installed and launched, no FATAL/storage/repository
+  warnings. There is no user-visible change yet (2.9d adds the viewer).
+* Awaiting the user's device confirmation before 2.9d.
+
+Limitations
+
+* No model is bundled or downloaded; the runtime is the fake only.
+* Model outputs are validated but not applied to the image/menu yet; the apply
+  policies and review UI are 2.9d/3.1.
+* Token counts are chars/4 estimates; the real tokenizer arrives with the
+  model.
+* The eval harness checks contract invariants, not model quality; quality
+  evals need the real model (3.2).
+* Prompt version 1 is intentionally minimal; every schema change must bump the
+  PromptId version.
 
