@@ -52,12 +52,19 @@ sealed class AiTask(
     )
 
     companion object {
-        val all: List<AiTask> = listOf(
-            ProfileUpdate,
-            MenuProposal,
-            CategorizeTopics,
-            GenerateQueries,
-        )
+        /**
+         * Recomputed on every access on purpose. A stored `val` can be
+         * initialized while the data objects are still mid-initialization
+         * (circular class init) and then permanently contain nulls; a getter
+         * always observes the finished objects.
+         */
+        val all: List<AiTask>
+            get() = listOf(
+                ProfileUpdate,
+                MenuProposal,
+                CategorizeTopics,
+                GenerateQueries,
+            )
 
         fun fromId(id: String): AiTask? = all.firstOrNull { it.id == id }
     }

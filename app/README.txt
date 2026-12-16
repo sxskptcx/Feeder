@@ -21,7 +21,7 @@ Core principles:
 * Local Storage: kotlinx.serialization JSON documents with an integrity envelope (schema + generation + SHA-256) and a previous-generation backup slot, written through a StorageBackend: app-private files for the working copy, plus an optional user-chosen SAF folder for the durable copy that survives uninstall. Jetpack DataStore available as dependency
 * Serialization: kotlinx.serialization (kotlin.serialization compiler plugin applied)
 * On-Device AI Embeddings: ONNX Runtime for Android 1.22 running the pinned quantized all-MiniLM-L6-v2 int8 ONNX model completely offline (Phase 3.0b - implemented, see section 14.12)
-* Local LLM (Phase 3+): Quantized small language model for daily menu updates and niche topic extraction from eaten video metadata. See section 11 for researched model recommendations.
+* Local LLM (Phase 3+): Qwen3 0.6B Q4_K_M GGUF running on llama.cpp through the Llamatik AAR (3.1a - implemented, section 14.15) for daily menu updates and niche topic extraction from eaten video metadata. See section 11 for the model research.
 
 # ================================================================================
 3. SYSTEM ARCHITECTURE AND DATA PIPELINE
@@ -810,12 +810,13 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (482 JVM tests across 52 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (507 JVM tests across 54 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
      AI profile-viewer/menu-proposal policy, AI model-store policy/downloader,
      AI embedding tokenizer/vector-math/backfill policy,
+     AI Qwen3 prompt rendering and text-generation sampling/context/cleanup policy,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -836,7 +837,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (482 tests across 52 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (507 tests across 54 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -900,6 +901,16 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
     Delete the model -> the card says to install it and Update now is disabled.
     A corrupt model file logs "Embedding backfill failed" and never crashes:
       adb logcat -s FeederEmbedding
+  - Text model check (3.1a): long-press -> Settings -> AI models -> Download
+    Qwen3 0.6B, then in the language-model card tap Run test (first run loads the
+    model). Flip Thinking and run again; tap Cancel during a long run; tap
+    Unload; press Home and reopen Settings (the card must say "not loaded").
+    Watch the runtime:
+      adb logcat -s FeederTextGen
+    Missing-file edge case (the card must report it, never crash):
+      adb shell run-as com.example.feeder mv files/models/Qwen3-0.6B-Q4_K_M.gguf files/models/Qwen3-0.6B-Q4_K_M.gguf.bak
+      (run the test, then restore it)
+      adb shell run-as com.example.feeder mv files/models/Qwen3-0.6B-Q4_K_M.gguf.bak files/models/Qwen3-0.6B-Q4_K_M.gguf
 
 # ================================================================================
 11. LOCAL LLM RESEARCH (PHASE 3)
@@ -945,11 +956,11 @@ smart enough for niche topic extraction.
 
 | Engine | Format | GPU | Notes |
 |--------|--------|-----|-------|
-| llama.cpp (via `llama-android` AAR) | GGUF | CPU/NEON (free), Vulkan (Pro) | Clean Kotlin coroutine API, chat + embeddings, no NDK needed |
+| llama.cpp via Llamatik AAR | GGUF | CPU/NEON (free), GPU backend unused | Kotlin API with chat templates, JSON schema and streaming; ships arm64-v8a and x86_64; no NDK |
 | LiteRT-LM (Google AI Edge) | .litertlm | CPU/GPU | Successor to MediaPipe LLM Inference (now maintenance mode), officially supported by Google |
 | ExecuTorch (PyTorch Mobile) | .pte | CPU/GPU | Meta's runtime, good for Llama models |
 
-**Recommended: llama-android AAR** (`dev.ffmpegkit-maintained:llama-android`) — one Gradle line, no NDK, supports GGUF models and embeddings. Models are downloaded separately (not bundled in APK — too large).
+**Chosen in 3.1a: Llamatik `com.llamatik:core` 2.2.2** (MIT) — one Gradle line, no NDK, GGUF support and an x86_64 build for the emulator. It is pinned deliberately: 2.0-2.2 use Kotlin 2.3 metadata that this project's Kotlin 2.2 compiler reads, while 2.3+ needs Kotlin 2.4. The earlier `llama-android` AAR pick was verified NOT to exist on Maven Central in Dec 2026. Models are downloaded separately (not bundled in APK - too large); see section 14.15.
 
 ## 11.4 Embedding model (for Phase 3 semantic ranking)
 
@@ -1333,7 +1344,7 @@ AI readiness:
 | 2.7.1 | Hardening follow-ups: mirror flush on ON_STOP + synchronous critical writes; Import backup (.zip); rotating vault snapshots; storage error boundary in the repository; archive eat events by month; prune feed memory behind the pager; batch candidate writes - **COMPLETE (section 12.14)** |
 | 2.8 | Scale the store: SQLite via android.database.sqlite (no Room) or journal + compaction behind the same document API; FTS over topics/eats; embedding table; cache parsed pool in memory - **COMPLETE (section 13)** |
 | 2.9 | AI groundwork: model file storage with checksums, prompt/output schema, deterministic menu diff + undo, fake-model eval harness |
-| 3 | Local LLM integration (Qwen3 0.6B via llama-android per section 11): daily menu update, niche topic extraction, discovery query generation - reading the documents in 12.4, writing only user_menu.json |
+| 3 | Local LLM integration (Qwen3 0.6B via llama.cpp/Llamatik per sections 11 and 14.15): daily menu update, niche topic extraction, discovery query generation - reading the documents in 12.4, writing only user_menu.json |
 | Polish | Saved section, first-run tutorial, stats screen, localization, accessibility pass, Compose UI tests, CI |
 
 The ordering is deliberate: storage is now durable and auditable, so the LLM
@@ -1736,7 +1747,7 @@ Two rules keep it safe:
 | 3.0b | Embedding runtime + vector backfill into feed_embeddings.json | IMPLEMENTED - DEVICE VERIFIED (section 14.12) |
 | 3.0c | Semantic profile aggregation + indexed candidate matching | IMPLEMENTED - DEVICE CONFIRMED (section 14.13) |
 | 3.0d | Preference-aware discovery queries with first-run fallback | IMPLEMENTED - DEVICE CONFIRMED (section 14.14) |
-| 3.1a | llama.cpp runtime + Qwen3 0.6B integration |
+| 3.1a | llama.cpp runtime + Qwen3 0.6B integration - IMPLEMENTED, DEVICE VERIFIED (section 14.15) |
 | 3.1b | LLM profile update, menu proposal, category assignment |
 | 3.1c | Scheduler hardening: thermal/battery budget, checkpoint/resume, no duplicate work |
 | 3.2 | Tuning, expanded evals, model comparison, documented defaults |
@@ -2410,7 +2421,7 @@ Verification
 Limitations
 
 * No model runtime yet: 3.0a stores and verifies bytes only; llama.cpp/LiteRT
-  loading is 3.0b/3.1a.
+  loading is 3.1a (section 14.15).
 * Downloads run in the Settings coroutine, not a resumable WorkManager job: an
   app kill loses the partial file (it is deleted) and restarts from zero.
 * No HTTP resume, mirror fallback or bandwidth cap; the catalog has one URL per
@@ -2734,7 +2745,8 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped):
+  482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
+  507/507 across 54 classes after 3.1a (section 14.15):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2774,3 +2786,124 @@ Limitations
   only contribute text seeds.
 * Curated matching is a token heuristic, not semantic: "rain world" matches
   r/rainworld by name, but a synonym ("platformer") would not.
+
+================================================================================
+14.15 3.1a IMPLEMENTATION STATE (llama.cpp RUNTIME + QWEN3 0.6B INTEGRATION) -
+      IMPLEMENTED, DEVICE VERIFIED (awaiting the user's confirmation)
+
+Goal: run the already-pinned Qwen3 0.6B Q4_K_M GGUF behind the 2.9c
+TextGenerator contract, fully offline, and prove it on device. Applying model
+output to the profile or menu is 3.1b, not this milestone.
+
+Decisions (asked to the user, Dec 2026)
+
+* Runtime: Llamatik `com.llamatik:core` 2.2.2 (MIT, Kotlin Multiplatform
+  wrapper around llama.cpp). Pinned deliberately: 2.0-2.2 are built with
+  Kotlin 2.3 metadata, which this project's Kotlin 2.2 compiler reads; 2.3+
+  needs Kotlin 2.4. The AAR ships arm64-v8a and x86_64 (emulator), among others.
+  The earlier README pick `dev.ffmpegkit-maintained:llama-android` does not
+  exist on Maven Central (verified Dec 2026); section 11.3 is corrected.
+* Context: 4096 tokens with an f16 KV cache, 4 threads (also clamped to the
+  core count), mmap on, flash attention off, prompt batch 256.
+* Thinking: per task. All four structured AiTasks run non-thinking (the prompt
+  prefills the closing reasoning token); the Settings smoke test can switch it
+  on to inspect the reasoning.
+* Scope: runtime + Settings smoke test. No product task consumes the output
+  yet.
+
+What changed
+
+* gradle/libs.versions.toml + app/build.gradle.kts - com.llamatik:core 2.2.2.
+* ai/Qwen3Prompt.kt (new, pure JVM) - deterministic ChatML rendering with the
+  Qwen3 thinking / non-thinking assistant prefix, neutralization of reserved
+  turn tokens (a video title can never close a turn early) and surrogate-safe
+  head truncation.
+* ai/TextGenerationPolicy.kt (new, pure JVM) - per-task thinking decision,
+  sampler parameters with hostile-value repair, thread clamp, context and
+  character budgets, token estimate and output cleanup (turn tokens and
+  reasoning blocks).
+* ai/LlamaEngine.kt (new) - the seam over the native runtime plus
+  LlamatikEngine, the only production implementation.
+* ai/TextGenerationService.kt (new) - app-scoped coordinator: model-store
+  lifecycle (reload when the file changes, unload when it disappears),
+  single-flight Mutex, a cancel that bypasses the mutex, ON_STOP unload, and
+  LlamaTextGenerator implementing TextGenerator.
+* settings/TextModelCard.kt (new) + SettingsSheet.kt - status line, test
+  prompt, thinking switch, Run / Cancel / Unload, cleaned reply with
+  tokens/second. Controls stay visible when the status snapshot is stale (for
+  example after a background download), because the service re-checks the
+  file at generation time.
+* MainActivity.onStop - unload the model and its KV cache when backgrounded.
+* ai/AiContracts.kt - AiTask.all is now a getter. A stored val could capture
+  nulls when it was the first member touched during class initialization
+  (circular class init), which the new tests exposed; the getter always
+  observes the finished data objects.
+
+Bounds and invariants
+
+| Thing | Bound |
+|-------|-------|
+| context | 4096 tokens (f16 KV) |
+| threads | 1..4, also capped by cores |
+| output | the AiTask cap (256-768), or 96..256 for the smoke test |
+| prompt | context - output - 8 safety tokens, truncated head-first |
+| concurrent generations | 1 (mutex) |
+| inputs | prompts only; no watchtime type exists on this path |
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped):
+  - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
+    control-token injection, unknown role, multi-turn order, user truncation,
+    zero budget, surrogate safety, idempotent sanitize, hostile caps.
+  - TextGenerationPolicyTest (14): no thinking for structured tasks,
+    temperature repair (NaN / Infinity / out of range), output-token clamp,
+    thinking only moves top-p, thread clamp, prompt-budget floors, char
+    budget, token estimate, control-token cut, reasoning-block removal
+    (complete / dangling / absent), thinking mode keeps reasoning, multi-block
+    strip, fit bounds, determinism.
+* Emulator (sdk_gphone64_x86_64, API 37, 4 GB RAM):
+  - Qwen3 0.6B downloaded through Settings -> AI models (396.7 MB, checksum
+    verified on download); the card showed "loaded · 4096 context · 4 threads".
+  - Non-thinking smoke prompt -> "ready" (2 tokens, 1.0 s, 43 prompt tokens).
+  - Thinking mode -> 113 estimated tokens in 5.2 s (about 22 tok/s), with the
+    reasoning rendered first.
+  - Cancel 1 s into a run -> "(empty reply)" tagged "cancelled", no crash.
+  - Model file renamed away while loaded -> "The language model is not
+    installed", the runtime unloaded, no crash; the file was restored after.
+  - Home (ON_STOP) then reopening Settings -> the card says "not loaded",
+    proving the background unload. No FATAL logs in any scenario.
+
+How to confirm it yourself
+
+1. Long-press a video (or tap the three-dot button) -> Settings -> AI models ->
+   Download Qwen3 0.6B (396.7 MB, checksum-verified).
+2. Scroll to the language-model card, keep the default prompt, tap Run test.
+   Expected: the first run loads the model (a few seconds), then the reply
+   appears with a tokens/second line.
+3. Flip Thinking on and run again: the reply now contains the reasoning first.
+4. Start a run and tap Cancel: the result is tagged "cancelled" and the app
+   keeps running.
+5. Press Home, reopen the app and Settings: the card says "not loaded" because
+   the model was unloaded in the background.
+6. Optional missing-file check (must report, never crash), then restore:
+   adb shell run-as com.example.feeder mv files/models/Qwen3-0.6B-Q4_K_M.gguf files/models/Qwen3-0.6B-Q4_K_M.gguf.bak
+   adb shell run-as com.example.feeder mv files/models/Qwen3-0.6B-Q4_K_M.gguf.bak files/models/Qwen3-0.6B-Q4_K_M.gguf
+
+Limitations
+
+* No product task consumes generation yet: 3.1b wires profile update, menu
+  proposal and categorization through the model.
+* The runtime is a third-party wrapper: its bundled engines grow the APK, and
+  Llamatik upgrades must respect the Kotlin metadata rule above.
+* CPU only (no GPU/NPU backend); phone throughput is roughly 15-25 tok/s for
+  this model, and the emulator is slower.
+* Prompt and output token counts are characters/4 estimates until the runtime
+  exposes a real tokenizer.
+* The model stays loaded across sheet closes by design; it is freed on
+  Unload, ON_STOP or process death.
+* KV precision is f16: q8_0 KV would halve the memory but the wrapper does not
+  expose the cache type.
+* The 4096-token context fits the current prompt budgets; a much larger menu
+  view would be truncated (the policy keeps the head and the assistant turn).

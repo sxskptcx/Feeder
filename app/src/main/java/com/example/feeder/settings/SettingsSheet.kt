@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.MenuProposalOutput
 import com.example.feeder.ai.MenuProposalPolicy
 import com.example.feeder.ai.EmbeddingService
+import com.example.feeder.ai.TextGenerationService
 import com.example.feeder.ai.InstallAction
 import com.example.feeder.ai.InstallPlan
 import com.example.feeder.ai.ModelCatalogEntry
@@ -140,6 +141,13 @@ fun SettingsSheet(
     var embeddingStatus by remember { mutableStateOf<EmbeddingService.Status?>(null) }
     var embeddingRunning by remember { mutableStateOf(false) }
     val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
+    // Phase 3.1a: llama.cpp / Qwen3 smoke test.
+    var textStatus by remember { mutableStateOf<TextGenerationService.Status?>(null) }
+    var textRunning by remember { mutableStateOf(false) }
+    var textPrompt by remember { mutableStateOf("Reply with exactly one word: ready") }
+    var textThinking by remember { mutableStateOf(false) }
+    var textResult by remember { mutableStateOf<TextGenerationService.Result?>(null) }
+    val textService = remember { TextGenerationService.getInstance(context, storage) }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -194,6 +202,14 @@ fun SettingsSheet(
                 embeddingService.status()
             } catch (error: Exception) {
                 Log.w(SETTINGS_TAG, "Embedding status failed", error)
+                null
+            }
+        }
+        textStatus = withContext(Dispatchers.IO) {
+            try {
+                textService.status()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Text model status failed", error)
                 null
             }
         }
@@ -745,6 +761,52 @@ fun SettingsSheet(
                                     busy = null
                                     refresh()
                                 }
+                            }
+                        },
+                    )
+                }
+                item {
+                    TextModelCard(
+                        status = textStatus,
+                        enabled = busy == null && downloadingModelId == null,
+                        running = textRunning,
+                        prompt = textPrompt,
+                        thinking = textThinking,
+                        result = textResult,
+                        onPromptChange = { textPrompt = it },
+                        onThinkingChange = { textThinking = it },
+                        onRun = {
+                            scope.launch {
+                                textRunning = true
+                                textResult = null
+                                try {
+                                    textResult = withContext(Dispatchers.IO) {
+                                        textService.generateFreeform(
+                                            system = "You are a concise assistant running on a phone.",
+                                            user = textPrompt,
+                                            thinking = textThinking,
+                                        )
+                                    }
+                                } finally {
+                                    textRunning = false
+                                    textStatus = withContext(Dispatchers.IO) {
+                                        runCatching { textService.status() }.getOrNull()
+                                    }
+                                }
+                            }
+                        },
+                        onCancel = {
+                            scope.launch {
+                                withContext(Dispatchers.Default) { textService.cancel() }
+                            }
+                        },
+                        onUnload = {
+                            scope.launch {
+                                withContext(Dispatchers.Default) { textService.unload() }
+                                textStatus = withContext(Dispatchers.IO) {
+                                    runCatching { textService.status() }.getOrNull()
+                                }
+                                notify("Language model unloaded")
                             }
                         },
                     )

@@ -82,6 +82,8 @@ dependencies {
     implementation(libs.androidx.media3.datasource)
     // Phase 3.0b: on-device embedding inference (all-MiniLM-L6-v2 int8 ONNX)
     implementation(libs.onnxruntime.android)
+    // Phase 3.1a: llama.cpp runtime (Llamatik, MIT) for Qwen3 0.6B text generation
+    implementation(libs.llamatik.core)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
