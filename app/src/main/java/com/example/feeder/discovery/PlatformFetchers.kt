@@ -17,9 +17,12 @@ import kotlin.random.Random
  * All fetchers are best-effort: any network/parse failure returns an empty
  * list and is logged, never thrown — discovery must never crash the app.
  *
- * Randomness: with no user preferences yet, each run picks random entries
- * from [DiscoverySources] pools so the feed can show ANY video — shorts,
- * documentaries, lets-plays, vlogs — from each platform.
+ * Randomness: each run asks [DiscoveryQueryPolicy] for its hints. With no
+ * user preferences yet that is the same random mix from [DiscoverySources]
+ * pools, so the feed can show ANY video — shorts, documentaries, lets-plays,
+ * vlogs. Once eats exist (Phase 3.0d), most hints come from the user's menu,
+ * profile facets and eaten titles, while one exploration slot per platform
+ * keeps the feed from converging.
  *
  * Endpoint notes (verified Dec 2026, no login / no API keys anywhere):
  *  - YouTube:   Invidious /api/v1/search (random query x random duration
@@ -44,16 +47,17 @@ object PlatformFetchers {
     // YouTube
     // ------------------------------------------------------------------
 
-    suspend fun fetchYouTube(limit: Int): List<FeedItem> {
+    suspend fun fetchYouTube(
+        limit: Int,
+        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+    ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
             val all = linkedMapOf<String, FeedItem>()
-            // Phase 2.5c: primary discovery uses spontaneously generated random
-            // queries (no hardcoded popularity bias). Curated YOUTUBE_QUERIES
-            // supplement so the first run isn't purely abstract.
-            val randomQueries = DiscoverySources.randomYouTubeQueries(2, Random)
-            val curatedQueries = DiscoverySources.YOUTUBE_QUERIES.shuffled(Random).take(1)
-            val queries = (randomQueries + curatedQueries).distinct()
+            // Phase 3.0d: preference-aware once the user has eaten something;
+            // the first run (empty taste) stays fully random, and one slot is
+            // always reserved for exploration.
+            val queries = DiscoveryQueryPolicy.youtubeQueries(taste, 3, Random)
             var lastError: Exception? = null
             for (query in queries) {
                 if (all.size >= limit) break
@@ -116,14 +120,15 @@ object PlatformFetchers {
     // Random video-heavy subreddit, or a random full-text query.
     // ------------------------------------------------------------------
 
-    suspend fun fetchReddit(limit: Int): List<FeedItem> {
+    suspend fun fetchReddit(
+        limit: Int,
+        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+    ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
-            // Phase 2.5c: primary discovery uses spontaneously generated random
-            // community hints; curated REDDIT_SUBREDDITS supplement.
-            val randomSubs = DiscoverySources.randomRedditSubreddits(2, Random)
-            val curatedSubs = DiscoverySources.REDDIT_SUBREDDITS.shuffled(Random).take(2)
-            val subs = (randomSubs + curatedSubs).distinct()
+            // Phase 3.0d: eaten subreddits first, then curated matches, with
+            // at least one exploratory community per run.
+            val subs = DiscoveryQueryPolicy.redditCommunities(taste, 4, Random)
             // Random video-heavy subreddits; try up to four per run for
             // variety and to survive an empty/timeout window on one sub.
             // Arctic Shift rejects `query=` without author/subreddit and only
@@ -187,14 +192,15 @@ object PlatformFetchers {
     // best-effort and guarded by the 15-min platform cooldown.
     // ------------------------------------------------------------------
 
-    suspend fun fetchX(limit: Int): List<FeedItem> {
+    suspend fun fetchX(
+        limit: Int,
+        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+    ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
-            // Phase 2.5c: primary discovery uses spontaneously generated random
-            // account hints; curated X_ACCOUNTS supplement.
-            val randomAccounts = DiscoverySources.randomXAccounts(1, Random)
-            val curatedAccounts = DiscoverySources.X_ACCOUNTS.shuffled(Random).take(2)
-            val accounts = (randomAccounts + curatedAccounts).distinct()
+            // Phase 3.0d: eaten handles first, then curated matches, with at
+            // least one exploratory account per run.
+            val accounts = DiscoveryQueryPolicy.xAccounts(taste, 3, Random)
             // One embed-widget request per account (the cdn JSON variant is
             // empty/dead in 2026 and doubling requests just triggers 429s).
             // Three accounts sequentially with a short gap stays under the
@@ -240,14 +246,14 @@ object PlatformFetchers {
     // platform cooldown.
     // ------------------------------------------------------------------
 
-    suspend fun fetchInstagram(limit: Int): List<FeedItem> {
+    suspend fun fetchInstagram(
+        limit: Int,
+        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+    ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
-            // Phase 2.5c: primary discovery uses spontaneously generated random
-            // tags; curated INSTAGRAM_TAGS supplement.
-            val randomTags = DiscoverySources.randomInstagramTags(1, Random)
-            val curatedTags = DiscoverySources.INSTAGRAM_TAGS.shuffled(Random).take(1)
-            val tags = (randomTags + curatedTags).distinct()
+            // Phase 3.0d: topic phrases when available, one random tag always.
+            val tags = DiscoveryQueryPolicy.instagramTags(taste, 2, Random)
             val all = linkedMapOf<String, FeedItem>()
             for (tag in tags) {
                 if (all.size >= limit) break
@@ -312,15 +318,16 @@ object PlatformFetchers {
     // (TikTokCooldown) and never more than MAX_PER_BATCH items.
     // ------------------------------------------------------------------
 
-    suspend fun fetchTikTok(limit: Int): List<FeedItem> {
+    suspend fun fetchTikTok(
+        limit: Int,
+        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+    ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         val count = limit.coerceAtMost(TikTokCooldown.MAX_PER_BATCH)
         return try {
-            // Phase 2.5c: primary discovery uses spontaneously generated random
-            // creator hints; curated TIKTOK_USERS supplement.
-            val randomUsers = DiscoverySources.randomTikTokUsers(1, Random)
-            val curatedUsers = DiscoverySources.TIKTOK_USERS.shuffled(Random).take(1)
-            val users = (randomUsers + curatedUsers).distinct()
+            // Phase 3.0d: eaten creators first, then curated matches, plus one
+            // exploratory creator per run.
+            val users = DiscoveryQueryPolicy.tiktokCreators(taste, 2, Random)
             val all = mutableListOf<FeedItem>()
             for (user in users) {
                 try {

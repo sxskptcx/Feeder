@@ -170,19 +170,23 @@ class DiscoveryWorker(
 
             // Allocate this run's batch slots across platforms by weight.
             val allocation = allocateSlots(needed)
+            // Phase 3.0d: one immutable snapshot of explicit preferences for
+            // this run. Empty on first run, so discovery stays fully random.
+            val taste = loadTaste()
             android.util.Log.i(
                 WORKER_TAG,
-                "discovery run: unplayed=$unplayed batch=$needed allocation=$allocation",
+                "discovery run: unplayed=$unplayed batch=$needed allocation=$allocation " +
+                    "taste[${taste.summary()}]",
             )
             // Fetch every platform concurrently (network I/O overlaps) and
             // insert each complete batch atomically. Weights still determine
             // how many candidates each source contributes per run.
             val result = kotlinx.coroutines.coroutineScope {
-                val yt = async { fetchPlatform("YOUTUBE", allocation["YOUTUBE"] ?: 0) }
-                val reddit = async { fetchPlatform("REDDIT", allocation["REDDIT"] ?: 0) }
-                val x = async { fetchPlatform("X", allocation["X"] ?: 0) }
-                val ig = async { fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0) }
-                val tt = async { fetchPlatform("TIKTOK", allocation["TIKTOK"] ?: 0) }
+                val yt = async { fetchPlatform("YOUTUBE", allocation["YOUTUBE"] ?: 0, taste) }
+                val reddit = async { fetchPlatform("REDDIT", allocation["REDDIT"] ?: 0, taste) }
+                val x = async { fetchPlatform("X", allocation["X"] ?: 0, taste) }
+                val ig = async { fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0, taste) }
+                val tt = async { fetchPlatform("TIKTOK", allocation["TIKTOK"] ?: 0, taste) }
                 DiscoveryResult(
                     youtube = yt.await(),
                     reddit = reddit.await(),
@@ -211,10 +215,30 @@ class DiscoveryWorker(
         DiscoveryPolicy.allocateSlots(totalNeeded, SourceWeights.all)
 
     /**
+     * Reads the explicit preference snapshot for this run: menu, user image
+     * and eat log. Never throws - discovery must keep working with an empty
+     * (fully random) taste.
+     */
+    private suspend fun loadTaste(): DiscoveryTaste = try {
+        DiscoveryTaste.from(
+            profile = storage.loadUserProfile(),
+            image = storage.loadUserImage(),
+            eats = storage.loadEatEvents(),
+        )
+    } catch (error: Exception) {
+        android.util.Log.w(WORKER_TAG, "Taste profile unavailable; discovery stays random", error)
+        DiscoveryTaste.EMPTY
+    }
+
+    /**
      * Fetches up to [limit] candidates for [source], respecting cooldowns.
      * Returns the number actually inserted into storage.
      */
-    private suspend fun fetchPlatform(source: String, limit: Int): Int {
+    private suspend fun fetchPlatform(
+        source: String,
+        limit: Int,
+        taste: DiscoveryTaste,
+    ): Int {
         if (limit <= 0) return 0
         if (!cooldowns.canPoll(source)) {
             android.util.Log.i(WORKER_TAG, "$source skipped (cooldown active)")
@@ -222,11 +246,11 @@ class DiscoveryWorker(
         }
 
         val candidates = when (source) {
-            "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit)
-            "REDDIT" -> PlatformFetchers.fetchReddit(limit)
-            "X" -> PlatformFetchers.fetchX(limit)
-            "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit)
-            "TIKTOK" -> PlatformFetchers.fetchTikTok(limit)
+            "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste)
+            "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste)
+            "X" -> PlatformFetchers.fetchX(limit, taste)
+            "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste)
+            "TIKTOK" -> PlatformFetchers.fetchTikTok(limit, taste)
             else -> emptyList()
         }
 

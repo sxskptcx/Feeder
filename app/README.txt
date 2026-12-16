@@ -753,6 +753,11 @@ shows them all the possibilities of what they can watch — shorts, documentarie
 lets-plays, vlogs, old archive clips, obscure low-view uploads — from all 5
 platforms with no popularity bias.
 
+Phase 3.0d makes this preference-aware: once explicit signals exist, most hints
+come from the menu, active profile facets and eaten titles (plus real platform
+identities from eat evidence), while at least one exploration slot per platform
+stays random. With no signals the behaviour is unchanged. See section 14.14.
+
 # ================================================================================
 9. ROADMAP (CURRENT STATE)
 
@@ -781,10 +786,12 @@ Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
 (eat evidence capture), 2.9a.1 (resolver metadata + backfill sidecar) and
 2.9b (bounded user image), 2.9c (AI contracts, prompt budget, output validator,
 fake-model eval harness), 2.9d (profile viewer + menu suggestion review/undo),
-2.9e (composite curation score + explainable breakdown) and 3.0a (model store:
-catalog, checksum download, version rules, delete) are implemented, and 3.0b
-(the ONNX embedding runtime + vector backfill) runs on the pinned MiniLM model;
-next is the rest of the AI plan (3.0c semantic matching, then the local LLM). The 2.7 audit,
+2.9e (composite curation score + explainable breakdown), 3.0a (model store:
+catalog, checksum download, version rules, delete), 3.0b (the ONNX embedding
+runtime + vector backfill on the pinned MiniLM model), 3.0c (semantic profile
+aggregation + indexed candidate matching) and 3.0d (preference-aware discovery
+queries with first-run fallback) are implemented; next is the local LLM (3.1).
+The 2.7 audit,
 remaining limitations and the detailed roadmap live in section 12; the 2.8
 store design and data contract live in section 13; the AI milestones live in
 section 14. A first-run tutorial, statistics screen and the Saved section are
@@ -803,7 +810,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (457 JVM tests across 51 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (482 JVM tests across 52 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -829,7 +836,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (457 tests across 51 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (482 tests across 52 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -1728,7 +1735,7 @@ Two rules keep it safe:
 | 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete | IMPLEMENTED - DEVICE CONFIRMED (section 14.11) |
 | 3.0b | Embedding runtime + vector backfill into feed_embeddings.json | IMPLEMENTED - DEVICE VERIFIED (section 14.12) |
 | 3.0c | Semantic profile aggregation + indexed candidate matching | IMPLEMENTED - DEVICE CONFIRMED (section 14.13) |
-| 3.0d | Preference-aware discovery queries with first-run fallback |
+| 3.0d | Preference-aware discovery queries with first-run fallback | IMPLEMENTED - DEVICE CONFIRMED (section 14.14) |
 | 3.1a | llama.cpp runtime + Qwen3 0.6B integration |
 | 3.1b | LLM profile update, menu proposal, category assignment |
 | 3.1c | Scheduler hardening: thermal/battery budget, checkpoint/resume, no duplicate work |
@@ -2651,3 +2658,119 @@ Limitations
   ("modded Isaac" vs "Isaac speedrun" look alike).
 * feed_embeddings.json grows with menu topics + facets (bounded) and the newest
   5,000 eats; candidate vectors deliberately never touch it.
+
+================================================================================
+14.14 3.0d IMPLEMENTATION STATE (PREFERENCE-AWARE DISCOVERY QUERIES WITH
+      FIRST-RUN FALLBACK) - IMPLEMENTED, DEVICE CONFIRMED
+
+Goal: discovery should follow what the user explicitly likes without ever
+losing the ability to surface something new - or leaking a hidden engagement
+metric into the algorithm.
+
+Decisions (asked to the user, Dec 2026)
+
+* Preference seeds: menu topics + ACTIVE user-image facets + recent eat titles.
+* Explore/exploit split: preference-first with an exploration floor - about
+  two thirds of each platform's hints come from the profile, and at least one
+  hint per platform stays random. This is the epsilon principle of section 1
+  applied to discovery (typical recsys practice: keep a 10-20% exploration
+  budget, never converge fully).
+* Source mapping: evidence first (the real r/subreddit, @handle or @creator the
+  platform supplied in the eat evidence), then a match against the curated
+  pools, then random. A source name is never invented from a topic.
+
+What changed
+
+* discovery/DiscoveryQueryPolicy.kt (new, pure JVM)
+  - DiscoveryTaste: an immutable snapshot of weighted text seeds plus the
+    evidence-derived subreddit / account / creator identities. It has no field
+    for watchtime, completion, scroll depth or play count.
+  - DiscoveryTaste.from(profile, image, eats): menu items (weight floor 0.05,
+    NaN/Infinity repaired), ACTIVE facets only, 2-3 facet signatures, the 24
+    newest eat titles (0.25 weight), and platform contexts from evidence.
+    Suppressed (hidden / "not for me") labels are excluded everywhere -
+    including eat titles that contain them as a whole phrase. Seeds are
+    deduped case-insensitively, sorted by weight and capped at 32.
+  - Platform identities are deduped case-insensitively (newest spelling wins)
+    and capped at 8 each; malformed contexts ("r/", "@", URLs, spaces,
+    40-char garbage) are rejected.
+  - youtubeQueries / redditCommunities / xAccounts / instagramTags /
+    tiktokCreators: weighted draw without replacement from the seeds, then
+    the exploration floor (max(1, count/3) hints), then a top-up from the
+    generated + curated union. An empty taste therefore reproduces the old
+    fully-random behaviour; a short seed list still fills the batch.
+  - Topic -> curated match is token-boundary aware with a stop-word list
+    (exact token weights 3, substring 1; best score group only, at most 2).
+  - Every hint is cleaned (control chars, whitespace, 80-char cap), deduped
+    and never blank; a surrogate pair is never split.
+* discovery/PlatformFetchers.kt
+  - Every fetcher takes `taste: DiscoveryTaste = DiscoveryTaste.EMPTY` and asks
+    the policy for its full hint list. The per-fetcher random+curated
+    composition moved into the policy.
+* discovery/DiscoveryWorker.kt
+  - Builds the taste once per run from storage (menu, user image, merged eat
+    log) and logs it: "taste[seeds=N subs=N accounts=N creators=N]".
+  - A storage failure logs a warning and falls back to an empty taste, so
+    discovery keeps working with pure randomness.
+
+Bounds and invariants
+
+| Thing | Bound |
+|-------|-------|
+| text seeds | 32 per run |
+| evidence identities | 8 per platform |
+| eat-title seeds | 24 newest |
+| hint length | 80 chars |
+| exploration floor | max(1, count/3) per platform |
+| hints per run | YouTube 3, Reddit 4, X 3, Instagram 2, TikTok 2 |
+
+* The only inputs are eats (double-tap), the menu (learned from eats or edited
+  by the user), the user image (derived from eats) and eat evidence. Watch
+  history is not read.
+* The local LLM can later replace the policy's output through the existing
+  AiTask.GenerateQueries contract (prompt generate-queries v1); the
+  first-run fallback and the exploration floor stay the same.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped):
+  - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
+    non-positive counts, 50-seed batch-size property, menu topic -> YouTube
+    query, one seed never duplicated in a batch, higher weight drawn more often,
+    single hint prefers the profile, case-insensitive dedupe, blank topics,
+    newest eat titles only, seed cap, signature combination, suppressed facet
+    and matching eat title excluded, dormant facet excluded, evidence ->
+    platform hints, handle dedupe, malformed contexts, no cross-platform
+    leakage, eaten subreddit used by Reddit, eaten creator used by TikTok,
+    curated topic match, hostile text cleanup, non-finite/negative weights,
+    determinism by seed.
+* Emulator (sdk_gphone64_x86_64, API 37), fresh install (pm clear):
+  - First run, no eats: "taste[seeds=0 subs=0 accounts=0 creators=0]" and pure
+    random hints (YouTube queries=[cars, learning broadcast, slow path]).
+  - Double-tapped a playing Reddit video in the real UI: eat_events.json
+    generation 1 with evidence r/nextfuckinglevel, user_menu.json learned four
+    topics.
+  - Force-stop, deleted discovery_cooldowns.xml, relaunched: the next run
+    logged "taste[seeds=5 subs=1 accounts=0 creators=0]", YouTube
+    queries=[best, unknownvellichor, space exploration] (2 profile + 1
+    exploration), Reddit subs=r/nextfuckinglevel,r/mealtimevideos,
+    r/FellingGoneWild,r/eye (eaten subreddit first), Instagram tags=shots,snow
+    (1 profile + 1 random). No FATAL or storage warnings.
+
+Limitations
+
+* Seeds are the raw heuristic labels ("best", "one", "unknownvellichor"): until
+  the local LLM cleans the profile, short n-grams add noise to discovery.
+* Facet and eat-title seeds have no platform-specific form: they steer the
+  free-text platforms (YouTube, Instagram) directly and Reddit/X/TikTok only
+  through curated-name matches; without a match those platforms fall back to
+  random.
+* One snapshot is taken per worker run; an eat made while discovery runs is
+  used by the next run.
+* The exploration floor is a fixed 1/3 of the hints; it is not user-tunable
+  yet (the Comfort food dial controls curation, not discovery).
+* Evidence contexts come from the eat card; legacy eats without evidence can
+  only contribute text seeds.
+* Curated matching is a token heuristic, not semantic: "rain world" matches
+  r/rainworld by name, but a synonym ("platformer") would not.
