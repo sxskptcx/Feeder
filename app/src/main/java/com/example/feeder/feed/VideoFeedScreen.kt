@@ -54,6 +54,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
@@ -128,7 +129,9 @@ import com.example.feeder.R
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.menu.MenuScreen
-import com.example.feeder.preference.HiddenGemPolicy
+import com.example.feeder.preference.CurationBreakdown
+import com.example.feeder.preference.CurationContext
+import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.settings.SettingsSheet
@@ -275,6 +278,9 @@ fun VideoFeedScreen(
     //  - failed candidates are quarantined in storage and never enter feedItems.
     var feedItems by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
     val resolvedStreams = remember { mutableStateMapOf<String, ResolvedStream>() }
+    // Phase 2.9e: the breakdown that decided each page's position, kept for
+    // the explainability panel (session-only, like resolvedStreams).
+    val curationBreakdowns = remember { mutableStateMapOf<String, CurationBreakdown>() }
     val attemptedUrls = remember { mutableSetOf<String>() }
     val rejectedUrls = remember { mutableSetOf<String>() }
     val eatenUrls = remember { mutableSetOf<String>() }
@@ -355,14 +361,15 @@ fun VideoFeedScreen(
             unplayedCount = unplayed.size
             poolStats = unplayed.groupingBy { it.source }.eachCount()
 
-            // Phase 2.5c: preference-aware curation.
+            // Phase 2.9e: composite, explainable curation.
             //   1. Filter out already-attempted, rejected, and eaten URLs.
-            //   2. Score each candidate against the user's menu (0.0 = no match).
-            //   3. Reserve hidden-gem slots (low-view / unknown-topic content)
-            //      so the algorithm never traps the user in their own taste.
-            //   4. Sort by score desc; hidden gems and unmatched candidates
-            //      keep ~10–15% of slots via randomness.
-            //   5. Keep source-interleaving so no platform dominates the queue.
+            //   2. Score every candidate: menu topic match + hidden-gem boost
+            //      + format fit (formatMix) + one exploration draw, weighted by
+            //      comfortMix. Explicit signals only - never watchtime.
+            //   3. Order by that score while keeping source diversity and
+            //      format pacing (no more than 3 short clips in a row).
+            // The breakdown travels with the page so the InfoPanel can explain
+            // exactly why it was served.
             val remaining = unplayed.filter {
                 it.pageUrl !in attemptedUrls &&
                     it.pageUrl !in rejectedUrls &&
@@ -375,65 +382,25 @@ fun VideoFeedScreen(
             }
 
             val engine = preferenceEngine
-            val menuTopics = engine?.menuTopics()?.map { it.topic } ?: emptyList()
+            val curationContext = CurationContext.of(engine?.userProfile)
+            val curated = CurationPolicy.curate(remaining, curationContext, Random)
 
-            // Score every remaining candidate against the menu, and tag which
-            // ones qualify as hidden gems.
-            val scored = remaining.map { item ->
-                val score = engine?.scoreCandidate(item) ?: 0.0
-                val isHiddenGem =
-                    HiddenGemPolicy.selectHiddenGems(listOf(item), menuTopics, 1, Random).isNotEmpty()
-                Triple(item, score, isHiddenGem)
-            }
-
-            // Three buckets: menu-matched (highest score first), hidden gems,
-            // and everything else. Each bucket is shuffled internally so order
-            // within a bucket is never predictable.
-            val menuMatched = scored.filter { it.second > 0.0 }.sortedByDescending { it.second }
-            val hiddenGems = scored.filter { it.second == 0.0 && it.third }.shuffled(Random)
-            val rest = scored.filter { it.second == 0.0 && !it.third }.shuffled(Random)
-
-            // Interleave buckets at roughly an 88:12 menu:gem ratio so hidden
-            // gems always appear but never dominate the feed.
-            val curated = mutableListOf<Triple<FeedItem, Double, Boolean>>()
-            var mi = 0
-            var hg = 0
-            var r = 0
-            val totalSlots = menuMatched.size + hiddenGems.size + rest.size
-            while (curated.size < totalSlots) {
-                // Pick the next bucket: ~7/8 menu matches, 1/8 hidden gems,
-                // falling back to whichever bucket still has items.
-                val drawFrom = when {
-                    mi < menuMatched.size && curated.size % 8 != 7 -> "menu"
-                    hg < hiddenGems.size -> "gem"
-                    mi < menuMatched.size -> "menu"
-                    else -> "rest"
-                }
-                when (drawFrom) {
-                    "menu" -> { curated += menuMatched[mi]; mi++ }
-                    "gem" -> { curated += hiddenGems[hg]; hg++ }
-                    "rest" -> { curated += rest[r]; r++ }
-                }
-            }
-
-            // Convert back to FeedItem list, preserving curation order, then
-            // apply source-interleaving so consecutive pages don't bunch by
-            // platform. Visible feedItems are never reordered.
-            val orderedItems = curated.map { it.first }
-            val ordered = FeedOrdering.shuffleAndInterleave(orderedItems)
+            // Rotate the first batch away from a same-source session tail so
+            // the next appended page never extends a run to three.
+            // Visible feedItems are never reordered.
             val lastSource = feedItems.lastOrNull()?.source
             val lastTwoSame = feedItems.size >= 2 &&
                 feedItems[feedItems.size - 1].source == feedItems[feedItems.size - 2].source
             val preferred = if (lastTwoSame && lastSource != null) {
-                val firstDifferent = ordered.indexOfFirst { it.source != lastSource }
+                val firstDifferent = curated.indexOfFirst { it.item.source != lastSource }
                 if (firstDifferent > 0) {
-                    listOf(ordered[firstDifferent]) +
-                        ordered.filterIndexed { index, _ -> index != firstDifferent }
+                    listOf(curated[firstDifferent]) +
+                        curated.filterIndexed { index, _ -> index != firstDifferent }
                 } else {
-                    ordered
+                    curated
                 }
             } else {
-                ordered
+                curated
             }
             val need = targetSize - feedItems.size
             val batch = preferred.take(need.coerceIn(1, RESOLVE_CONCURRENCY))
@@ -449,14 +416,18 @@ fun VideoFeedScreen(
             // Invidious/Reddit candidate takes 3-12 s, so the pager held only
             // one page and swipes did nothing until it finished. Appending on
             // first success keeps the feed scrollable.
-            batch.forEach { attemptedUrls.add(it.pageUrl) }
+            batch.forEach { scored ->
+                attemptedUrls.add(scored.item.pageUrl)
+                curationBreakdowns[scored.item.pageUrl] = scored.breakdown
+            }
             val sizeBeforeBatch = feedItems.size
             Log.d(
                 FEED_TAG,
                 "resolving ${batch.size} candidate(s) (window ${feedItems.size}/$targetSize, pool ${remaining.size})",
             )
             coroutineScope {
-                batch.forEach { candidate ->
+                batch.forEach { scored ->
+                    val candidate = scored.item
                     launch(Dispatchers.IO) {
                         val stream: ResolvedStream? = try {
                             repository.resolveStreamFor(candidate)
@@ -586,7 +557,10 @@ fun VideoFeedScreen(
     LaunchedEffect(settledPage) {
         val plan = FeedMemoryPolicy.plan(feedItems, settledPage, prunedThrough)
         if (plan.prunedUrls.isEmpty() && plan.prunedThrough == prunedThrough) return@LaunchedEffect
-        plan.prunedUrls.forEach { resolvedStreams.remove(it) }
+        plan.prunedUrls.forEach {
+            resolvedStreams.remove(it)
+            curationBreakdowns.remove(it)
+        }
         if (plan.items !== feedItems) feedItems = plan.items
         prunedThrough = plan.prunedThrough
     }
@@ -663,6 +637,7 @@ fun VideoFeedScreen(
                 pagerState = pagerState,
                 items = feedItems,
                 resolvedStreams = resolvedStreams,
+                breakdowns = curationBreakdowns,
                 repository = repository,
                 showOverlay = true,
                 unplayedCount = unplayedCount,
@@ -678,6 +653,7 @@ fun VideoFeedScreen(
                     pagerState = pagerState,
                     items = feedItems,
                     resolvedStreams = resolvedStreams,
+                    breakdowns = curationBreakdowns,
                     repository = repository,
                     showOverlay = false,
                     unplayedCount = unplayedCount,
@@ -691,6 +667,7 @@ fun VideoFeedScreen(
                     pagerState = pagerState,
                     items = feedItems,
                     resolvedStreams = resolvedStreams,
+                    breakdowns = curationBreakdowns,
                     unplayedCount = unplayedCount,
                     poolStats = poolStats,
                     onAction = { actionItem = it },
@@ -1055,6 +1032,7 @@ private fun FeedPager(
     pagerState: PagerState,
     items: List<FeedItem>,
     resolvedStreams: Map<String, ResolvedStream>,
+    breakdowns: Map<String, CurationBreakdown>,
     repository: FeedRepository,
     showOverlay: Boolean,
     unplayedCount: Int,
@@ -1123,6 +1101,7 @@ private fun FeedPager(
             VideoPage(
                 item = item,
                 stream = resolvedStreams[item.pageUrl],
+                breakdown = breakdowns[item.pageUrl],
                 isActive = page == pagerState.settledPage,
                 feed = feed,
                 repository = repository,
@@ -1198,6 +1177,7 @@ private fun SeekableScrubBar(
 private fun VideoPage(
     item: FeedItem,
     stream: ResolvedStream?,
+    breakdown: CurationBreakdown?,
     isActive: Boolean,
     feed: FeedController,
     repository: FeedRepository,
@@ -1580,6 +1560,17 @@ private fun VideoPage(
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    // Phase 2.9e: compact explanation, only when it says
+                    // something (a first-run random pick needs no badge).
+                    if (breakdown != null &&
+                        (breakdown.topicMatch > 0.0 || breakdown.hiddenGem > 0.0)
+                    ) {
+                        Text(
+                            text = breakdown.compactLine(),
+                            color = Color.White.copy(alpha = 0.7f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
                     ExpandableDescription(
                         text = displayDescription,
                         collapsedMaxLines = 2,
@@ -1647,6 +1638,7 @@ private fun InfoPanel(
     pagerState: PagerState,
     items: List<FeedItem>,
     resolvedStreams: Map<String, ResolvedStream>,
+    breakdowns: Map<String, CurationBreakdown>,
     unplayedCount: Int,
     poolStats: Map<String, Int>,
     onAction: (FeedItem) -> Unit,
@@ -1787,21 +1779,51 @@ private fun InfoPanel(
             }
         }
 
-        // Placeholder for the Phase 3 algorithm transparency panel.
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface,
-            ),
+        // Phase 2.9e: explainable match breakdown for the current page.
+        // The numbers come from the breakdown that actually ordered this page
+        // (including its exploration draw), not a fresh recomputation.
+        CurationBreakdownCard(breakdowns[item.pageUrl])
+    }
+}
+
+/**
+ * Algorithm transparency card: the actual composite-score components that
+ * ordered the current page. Explicit signals only (menu, dials, public
+ * metadata) - nothing here exposes a hidden engagement metric.
+ */
+@Composable
+private fun CurationBreakdownCard(breakdown: CurationBreakdown?) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Algorithm panel (Phase 3)", style = MaterialTheme.typography.titleSmall)
+            Text("Why this video", style = MaterialTheme.typography.titleSmall)
+            if (breakdown == null) {
                 Text(
-                    text = "Match breakdown, hidden-gem boost, mood dial and " +
-                        "\"more/less like this\" buttons land here in Phase 3.",
+                    text = "Re-resolving this page; its match breakdown is not in memory.",
                     style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                return@Column
+            }
+            LinearProgressIndicator(
+                progress = { breakdown.score.toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = "Curation score ${breakdown.scorePercent()} / 100 · ${breakdown.compactLine()}",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            breakdown.reasons().forEach { reason ->
+                Text(
+                    text = "• $reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

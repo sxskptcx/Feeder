@@ -273,6 +273,44 @@ class MenuProposalPolicyTest {
         assertEquals(3, MenuProposalPolicy.portionForLength(-10.0))
     }
 
+    @Test
+    fun `undo restores menu items but keeps dials edited after apply`() {
+        val previous = profile(item("1", "old topic"))
+        val editedAfterApply = previous.copy(
+            menuItems = previous.menuItems + item("2", "applied topic"),
+            comfortMix = 0.1,
+            formatMix = 1.0,
+            totalEats = 9,
+        )
+        val undone = MenuProposalPolicy.undo(editedAfterApply, previous, nowMs = 42)
+        assertEquals(listOf("old topic"), undone.menuItems.map { it.topic })
+        // The user's later dial/total edits survive the menu undo.
+        assertEquals(0.1, undone.comfortMix, 1e-9)
+        assertEquals(1.0, undone.formatMix, 1e-9)
+        assertEquals(9, undone.totalEats)
+        assertEquals(42, undone.lastUpdated)
+    }
+
+    @Test
+    fun `undo sanitizes hostile previous items and empty menus`() {
+        val current = profile(item("1", "current"))
+            .copy(formatMix = 0.9, comfortMix = Double.NaN)
+        val hostilePrevious = StoredUserProfile(
+            menuItems = listOf(item("", " "), item("dup", "a"), item("dup", "b")),
+            comfortMix = Double.NaN,
+            formatMix = Double.NaN,
+        )
+        val undone = MenuProposalPolicy.undo(current, hostilePrevious, nowMs = -5)
+        assertEquals(0.9, undone.formatMix, 1e-9) // current dial kept and sanitized
+        assertTrue(undone.comfortMix in 0.0..1.0)
+        // Blank topics are renamed and duplicate ids repaired, never dropped.
+        assertEquals(3, undone.menuItems.size)
+        assertEquals(3, undone.menuItems.map { it.id }.toSet().size)
+        assertEquals(0, undone.lastUpdated) // negative clock clamped
+        val empty = MenuProposalPolicy.undo(current, StoredUserProfile(), nowMs = 1)
+        assertTrue(empty.menuItems.isEmpty())
+    }
+
     private fun facet(
         id: String,
         label: String,

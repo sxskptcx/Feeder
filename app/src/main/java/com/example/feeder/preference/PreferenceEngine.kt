@@ -4,7 +4,6 @@ import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
-import kotlin.math.roundToInt
 
 /**
  * The user's evolving taste profile — what they like, learned exclusively from
@@ -161,22 +160,10 @@ class SimplePreferenceEngine(
         )
     }
 
-    override fun scoreCandidate(item: FeedItem): Double {
-        if (currentProfile.menuItems.isEmpty()) return 0.0
-        val text = "${item.title} ${item.creator}".lowercase()
-        var score = 0.0
-        for (menuItem in currentProfile.menuItems) {
-            val topicLower = menuItem.topic.lowercase()
-            if (topicLower.isNotEmpty() && text.contains(topicLower)) {
-                // Niche exact-phrase matches score much higher than generic
-                // single-word matches — a "rain world playthrough" eat should
-                // outweigh a generic "gaming" eat.
-                val specificityBonus = if (topicLower.contains(" ")) 1.5 else 1.0
-                score += menuItem.weight * specificityBonus
-            }
-        }
-        return score.coerceIn(0.0, 1.0)
-    }
+    override fun scoreCandidate(item: FeedItem): Double =
+        // Shared with the curator (2.9e): token-boundary matching with a 1.5x
+        // specificity bonus for multi-word niche phrases, capped to 0..1.
+        MenuMatcher.score("${item.title} ${item.creator}", currentProfile.menuItems)
 
     override fun menuTopics(): List<MenuTopic> =
         currentProfile.menuItems

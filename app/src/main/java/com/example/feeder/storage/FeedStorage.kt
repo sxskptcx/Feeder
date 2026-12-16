@@ -3,8 +3,10 @@ package com.example.feeder.storage
 import android.content.Context
 import android.util.Log
 import com.example.feeder.ai.EatEnrichmentPolicy
+import com.example.feeder.ai.ModelStorePolicy
 import com.example.feeder.ai.ProfileRevision
 import com.example.feeder.ai.RevisionLogPolicy
+import com.example.feeder.ai.StoredAiModels
 import com.example.feeder.ai.StoredEatEnrichment
 import com.example.feeder.ai.StoredEnrichmentEntry
 import com.example.feeder.ai.StoredProfileRevisions
@@ -243,6 +245,7 @@ class FeedStorage private constructor(
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
     private var userImageCache: UserImage? = null
     private var profileRevisionsCache: List<ProfileRevision>? = null
+    private var aiModelsCache: StoredAiModels? = null
     private var eatSearchIndex: SearchIndex? = null
     private var menuSearchIndex: SearchIndex? = null
 
@@ -867,6 +870,41 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
+    // AI model manifest (Phase 3.0a)
+    // ------------------------------------------------------------------
+
+    /**
+     * Installed-model manifest. The bytes live in files/models and are NOT
+     * part of this document: it only records id, version, file name, size,
+     * checksum, license and when it was installed. Reads are sanitized, so a
+     * hand-edited or restored manifest can never point outside the folder.
+     */
+    suspend fun loadAiModels(): StoredAiModels = io { loadAiModelsUnlocked() }
+
+    private suspend fun loadAiModelsUnlocked(): StoredAiModels {
+        aiModelsCache?.let { return it }
+        val text = readPayload(StorageFiles.AI_MODELS)
+        val parsed = if (text == null) {
+            StoredAiModels()
+        } else {
+            try {
+                ModelStorePolicy.sanitizeManifest(json.decodeFromString<StoredAiModels>(text))
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt AI-model manifest; using an empty list", error)
+                StoredAiModels()
+            }
+        }
+        aiModelsCache = parsed
+        return parsed
+    }
+
+    suspend fun saveAiModels(models: StoredAiModels) = io {
+        val sanitized = ModelStorePolicy.sanitizeManifest(models)
+        writePayload(StorageFiles.AI_MODELS, fullJson.encodeToString(sanitized))
+        aiModelsCache = sanitized
+    }
+
+    // ------------------------------------------------------------------
     // User Menu
     // ------------------------------------------------------------------
 
@@ -1207,6 +1245,7 @@ class FeedStorage private constructor(
         eatEnrichmentCache = null
         userImageCache = null
         profileRevisionsCache = null
+        aiModelsCache = null
         eatSearchIndex = null
         menuSearchIndex = null
     }

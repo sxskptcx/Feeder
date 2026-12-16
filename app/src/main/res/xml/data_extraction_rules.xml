@@ -9,6 +9,9 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="feeder_storage" />
+        <!-- Model bytes are large and re-downloadable; only the manifest
+             (inside feeder_storage) is backed up. -->
+        <exclude domain="file" path="models" />
         <exclude domain="sharedpref" path="feeder_storage_location.xml" />
     </cloud-backup>
     <device-transfer>

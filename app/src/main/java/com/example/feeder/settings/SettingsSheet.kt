@@ -67,7 +67,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.MenuProposalOutput
 import com.example.feeder.ai.MenuProposalPolicy
+import com.example.feeder.ai.InstallAction
+import com.example.feeder.ai.InstallPlan
+import com.example.feeder.ai.ModelCatalogEntry
+import com.example.feeder.ai.ModelStore
+import com.example.feeder.ai.ModelStorePolicy
 import com.example.feeder.ai.UserImage
+import com.example.feeder.ai.VerifyResult
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoragePreview
@@ -121,6 +127,14 @@ fun SettingsSheet(
     var viewerOpen by remember { mutableStateOf(false) }
     var suggestionProposal by remember { mutableStateOf<MenuProposalOutput?>(null) }
     var suggestionPlan by remember { mutableStateOf<MenuProposalPolicy.MenuPlan?>(null) }
+    // Phase 3.0a: model store (catalog, download progress, delete/verify).
+    var modelStates by remember { mutableStateOf<List<ModelStore.State>?>(null) }
+    var downloadingModelId by remember { mutableStateOf<String?>(null) }
+    var modelProgress by remember { mutableStateOf(0f) }
+    var modelProgressLabel by remember { mutableStateOf("") }
+    var pendingModelInstall by remember { mutableStateOf<PendingModelInstall?>(null) }
+    var pendingModelDelete by remember { mutableStateOf<ModelStore.State?>(null) }
+    val modelStore = remember { ModelStore(context, storage) }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -162,6 +176,14 @@ fun SettingsSheet(
                 0
             }
         }
+        modelStates = withContext(Dispatchers.IO) {
+            try {
+                modelStore.states()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Model store failed", error)
+                null
+            }
+        }
         locationLabel = vault.currentLabel()
         locationAvailable = vault.isConfigured() && vault.isAvailable()
     }
@@ -170,6 +192,105 @@ fun SettingsSheet(
 
     fun recreateActivity() {
         (context as? Activity)?.recreate()
+    }
+
+    /**
+     * Downloads one model. The version rules live in ModelStorePolicy: a
+     * downgrade or a changed same-version file comes back as
+     * NeedsConfirmation and is only retried after the dialog below.
+     */
+    fun startModelInstall(
+        entry: ModelCatalogEntry,
+        allowDowngrade: Boolean = false,
+        force: Boolean = false,
+    ) {
+        if (downloadingModelId != null) return
+        downloadingModelId = entry.id
+        modelProgress = 0f
+        modelProgressLabel = "Starting…"
+        scope.launch {
+            try {
+                val outcome = modelStore.install(
+                    entry = entry,
+                    allowDowngrade = allowDowngrade,
+                    force = force,
+                ) { read, total ->
+                    modelProgress = if (total > 0) {
+                        (read.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    modelProgressLabel = buildString {
+                        append(ModelStorePolicy.formatBytes(read))
+                        if (total > 0) append(" / ").append(ModelStorePolicy.formatBytes(total))
+                    }
+                }
+                when (outcome) {
+                    is ModelStore.InstallOutcome.Installed -> notify(
+                        if (outcome.previousVersion != null) {
+                            "${entry.displayName} updated from v${outcome.previousVersion}"
+                        } else {
+                            "${entry.displayName} installed"
+                        },
+                    )
+
+                    ModelStore.InstallOutcome.UpToDate ->
+                        notify("${entry.displayName} is already installed")
+
+                    is ModelStore.InstallOutcome.NeedsConfirmation ->
+                        pendingModelInstall = PendingModelInstall(entry, outcome.plan)
+
+                    is ModelStore.InstallOutcome.Failed ->
+                        notify("Model download failed: ${outcome.message}")
+                }
+            } finally {
+                downloadingModelId = null
+                modelProgress = 0f
+                modelProgressLabel = ""
+                try {
+                    refresh()
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                    // Settings closed while downloading; nothing left to refresh.
+                }
+            }
+        }
+    }
+
+    fun deleteModel(state: ModelStore.State) {
+        scope.launch {
+            busy = "Deleting model…"
+            try {
+                val id = state.installed?.id ?: state.id
+                val removed = withContext(Dispatchers.IO) { modelStore.delete(id) }
+                notify(if (removed) "Model deleted" else "Nothing to delete")
+            } finally {
+                busy = null
+                refresh()
+            }
+        }
+    }
+
+    fun verifyModel(state: ModelStore.State) {
+        scope.launch {
+            busy = "Verifying model…"
+            try {
+                val result = withContext(Dispatchers.IO) { modelStore.verify(state.id) }
+                notify(
+                    when (result) {
+                        VerifyResult.Ok -> "Checksum OK"
+                        VerifyResult.Missing -> "The model file is missing"
+                        is VerifyResult.SizeMismatch ->
+                            "Wrong size: ${ModelStorePolicy.formatBytes(result.actual)}"
+                        is VerifyResult.ChecksumMismatch ->
+                            "Checksum mismatch - delete and download it again"
+                        is VerifyResult.Failed -> "Could not verify: ${result.message}"
+                    },
+                )
+            } finally {
+                busy = null
+                refresh()
+            }
+        }
     }
 
     suspend fun adoptFolder(uri: Uri) {
@@ -561,6 +682,28 @@ fun SettingsSheet(
                         },
                     )
                 }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "AI models",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    ModelStoreCard(
+                        states = modelStates,
+                        downloadingId = downloadingModelId,
+                        progress = modelProgress,
+                        progressLabel = modelProgressLabel,
+                        enabled = busy == null,
+                        onDownload = { state ->
+                            state.entry?.let { startModelInstall(it) }
+                        },
+                        onDelete = { state -> pendingModelDelete = state },
+                        onVerify = { state -> verifyModel(state) },
+                    )
+                }
             }
         }
     }
@@ -596,6 +739,9 @@ fun SettingsSheet(
                             busy = "Resetting…"
                             try {
                                 withContext(Dispatchers.IO) { storage.resetAll() }
+                                // Model bytes are device-local and outside the
+                                // document store; a full reset removes them too.
+                                withContext(Dispatchers.IO) { modelStore.clearAllFiles() }
                                 val uri = vault.currentUri()
                                 if (uri != null) {
                                     // Drop debounced mirrors first: a late flush
@@ -679,7 +825,7 @@ fun SettingsSheet(
                             )
                             if (result == SnackbarResult.ActionPerformed) {
                                 withContext(Dispatchers.IO) {
-                                    repository.updateUserMenu(applied.previous)
+                                    repository.undoMenuProposal(applied.previous)
                                 }
                                 notify("Menu changes undone")
                             }
@@ -688,6 +834,69 @@ fun SettingsSheet(
                         }
                     }
                 }
+            },
+        )
+    }
+
+    // Phase 3.0a: a downgrade or a changed same-version file needs an explicit yes.
+    pendingModelInstall?.let { request ->
+        val plan = request.plan
+        AlertDialog(
+            onDismissRequest = { pendingModelInstall = null },
+            title = {
+                Text(
+                    when (plan.action) {
+                        InstallAction.BLOCKED -> "Install an older model?"
+                        InstallAction.CONFLICT -> "Replace the model file?"
+                        else -> "Install model?"
+                    },
+                )
+            },
+            text = {
+                Text(
+                    plan.reason + "\n\n" +
+                        "The download is checked against the checksum pinned in the app " +
+                        "before it replaces anything.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingModelInstall = null
+                        startModelInstall(
+                            entry = request.entry,
+                            allowDowngrade = plan.action == InstallAction.BLOCKED,
+                            force = plan.action == InstallAction.CONFLICT,
+                        )
+                    },
+                ) { Text("Continue") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingModelInstall = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    pendingModelDelete?.let { state ->
+        AlertDialog(
+            onDismissRequest = { pendingModelDelete = null },
+            title = { Text("Delete ${state.displayName}?") },
+            text = {
+                Text(
+                    "The model file and its entry are removed from this device. " +
+                        "You can download it again later.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingModelDelete = null
+                        deleteModel(state)
+                    },
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingModelDelete = null }) { Text("Cancel") }
             },
         )
     }
@@ -718,6 +927,12 @@ private data class RestoreRequest(
     val payloads: Map<String, String>?,
     val preview: StorageVault.FolderPreview,
     val mode: FolderMode,
+)
+
+/** A model install the version rules asked the user to confirm. */
+private data class PendingModelInstall(
+    val entry: ModelCatalogEntry,
+    val plan: InstallPlan,
 )
 
 @Composable

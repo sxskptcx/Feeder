@@ -287,10 +287,14 @@ class FeedRepository(
         // Ensure the engine exists even if the first eat lands before the UI's
         // lazy load finishes, so the new topic reliably appears in the menu.
         val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
-        engine.onEat(event)
-        // Persist the learned menu so it survives process death/restart.
-        StorageBoundary.run(Unit, ::logStorageError) {
-            storage.saveUserProfile(engine.userProfile)
+        // Serialize with menu edits: otherwise an eat could persist the engine's
+        // old profile right after the Menu UI saved a newer one (dial/topic loss).
+        menuEditMutex.withLock {
+            engine.onEat(event)
+            // Persist the learned menu so it survives process death/restart.
+            StorageBoundary.run(Unit, ::logStorageError) {
+                storage.saveUserProfile(engine.userProfile)
+            }
         }
     }
 
@@ -501,6 +505,17 @@ class FeedRepository(
         StorageBoundary.run<StoredUserProfile?>(null, ::logStorageError) {
             storage.loadUserProfile()
         }
+
+    /**
+     * Undoes a menu proposal without reverting unrelated edits: only the menu
+     * items are restored from [previous]; dials and totals stay as they are now.
+     */
+    suspend fun undoMenuProposal(previous: StoredUserProfile) {
+        menuEditMutex.withLock {
+            val current = loadMenuOrNull() ?: return@withLock
+            saveMenu(MenuProposalPolicy.undo(current, previous))
+        }
+    }
 
     private fun menuUnavailablePlan(): MenuProposalPolicy.MenuPlan =
         MenuProposalPolicy.MenuPlan(

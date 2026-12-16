@@ -280,6 +280,23 @@ object MenuProposalPolicy {
     }
 
     /**
+     * Undo restores ONLY the menu items the plan changed. Dials, eat totals and
+     * anything else the user edited after Apply are kept from [current] -
+     * restoring the whole [MenuPlan.previous] profile would silently revert
+     * them (a format-dial move was lost this way).
+     */
+    fun undo(
+        current: StoredUserProfile,
+        previous: StoredUserProfile,
+        nowMs: Long = System.currentTimeMillis(),
+    ): StoredUserProfile = MenuPolicy.sanitizeProfile(
+        current.copy(
+            menuItems = previous.menuItems,
+            lastUpdated = nowMs.coerceAtLeast(0),
+        ),
+    )
+
+    /**
      * Deterministic local proposal from the taste profile (2.9d).
      *
      * Until the LLM runs on device, this makes the review/undo path real and

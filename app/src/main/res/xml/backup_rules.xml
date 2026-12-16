@@ -9,5 +9,8 @@
 -->
 <full-backup-content>
     <exclude domain="file" path="feeder_storage" />
+    <!-- Model bytes are large and re-downloadable; the manifest in
+         feeder_storage is what gets backed up. -->
+    <exclude domain="file" path="models" />
     <exclude domain="sharedpref" path="feeder_storage_location.xml" />
 </full-backup-content>

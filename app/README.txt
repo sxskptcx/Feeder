@@ -780,9 +780,10 @@ Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
 2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store), 2.9a
 (eat evidence capture), 2.9a.1 (resolver metadata + backfill sidecar) and
 2.9b (bounded user image), 2.9c (AI contracts, prompt budget, output validator,
-fake-model eval harness) and 2.9d (profile viewer + menu suggestion
-review/undo) are implemented; next is 2.9e (composite curation score), then
-the rest of the AI plan, then Phase 3 (embeddings + local LLM). The 2.7 audit,
+fake-model eval harness), 2.9d (profile viewer + menu suggestion review/undo),
+2.9e (composite curation score + explainable breakdown) and 3.0a (model store:
+catalog, checksum download, version rules, delete) are implemented;
+next is the rest of the AI plan, then Phase 3 (embeddings + local LLM). The 2.7 audit,
 remaining limitations and the detailed roadmap live in section 12; the 2.8
 store design and data contract live in section 13; the AI milestones live in
 section 14. A first-run tutorial, statistics screen and the Saved section are
@@ -801,11 +802,11 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (317 JVM tests across 42 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (389 JVM tests across 46 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
-     AI profile-viewer/menu-proposal policy,
+     AI profile-viewer/menu-proposal policy, AI model-store policy/downloader,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -826,7 +827,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (317 tests across 42 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (389 tests across 46 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -867,6 +868,18 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
     Inspect the documents:
       adb shell run-as com.example.feeder cat files/feeder_storage/user_image.json
       adb shell run-as com.example.feeder cat files/feeder_storage/ai_revisions.json
+  - Model store check (3.0a): long-press -> Settings -> scroll to AI models ->
+    Download (progress bar; the file is checksum-verified before it is installed)
+    -> Verify ("Checksum OK") -> Delete (confirmation) -> Download again.
+    Inspect the bytes and the manifest:
+      adb shell run-as com.example.feeder ls -l files/models/
+      adb shell run-as com.example.feeder cat files/feeder_storage/ai_models.json
+    Corruption test (Verify must report a checksum mismatch, never "OK"):
+      adb shell "run-as com.example.feeder sh -c 'printf X | dd of=files/models/all-MiniLM-L6-v2-qint8.onnx bs=1 seek=100 conv=notrunc'"
+    Missing-file test (delete the bytes only; the UI must offer Download again):
+      adb shell run-as com.example.feeder rm files/models/all-MiniLM-L6-v2-qint8.onnx
+    Model bytes are excluded from cloud backup and device transfer; only the
+    manifest in feeder_storage travels with a backup.
 
 # ================================================================================
 11. LOCAL LLM RESEARCH (PHASE 3)
@@ -1257,7 +1270,8 @@ Curation/algorithm:
 * weight = eatCount/totalEats shrinks as the total grows; prefer Laplace
   smoothing or a normalized share.
 * No negative signal ("less like this"), no time decay.
-* comfortMix / formatMix are persisted but not consumed yet.
+* [DONE in 2.9e] comfortMix / formatMix now drive the composite curation score
+  (CurationPolicy: topic, hidden-gem, format-fit and exploration weights).
 * Hidden-gem selection is random; use the stored viewCount distribution.
 
 UI/UX:
@@ -1695,8 +1709,8 @@ Two rules keep it safe:
 | 2.9b | User image: UserImage schema, UserImagePolicy caps/hierarchy/decay/merge, HeuristicProfileEngine from existing n-grams, bounded revision log |
 | 2.9c | AI contracts: AiRuntime/ProfileEngine interfaces, FakeAiRuntime, prompt registry + token budgets, JSON output validator, eval fixtures |
 | 2.9d | Profile viewer in Settings (read/edit/hide/delete), menu suggestion review + undo | IMPLEMENTED - awaiting device confirmation (section 14.9) |
-| 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix |
-| 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete |
+| 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix | IMPLEMENTED - awaiting device confirmation (section 14.10) |
+| 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete | IMPLEMENTED - awaiting device confirmation (section 14.11) |
 | 3.0b | Embedding runtime + vector backfill into feed_embeddings.json |
 | 3.0c | Semantic profile aggregation + indexed candidate matching |
 | 3.0d | Preference-aware discovery queries with first-run fallback |
@@ -1711,7 +1725,7 @@ Two rules keep it safe:
 enrichment is 2.9a.1 so each milestone stays small, testable and independently
 confirmable on device.
 
-14.4 Data contract additions (user_image/ai_revisions implemented in 2.9b; ai_models still planned)
+14.4 Data contract additions (user_image/ai_revisions implemented in 2.9b; ai_models implemented in 3.0a)
 
 | File | Writer | Purpose |
 |------|--------|---------|
@@ -1719,7 +1733,7 @@ confirmable on device.
 | eat_enrichment.json | AI subsystem (backfill) | derived resolver evidence keyed to an eat; pruned, never a source of truth |
 | user_image.json | AI subsystem | bounded, versioned, evidence-linked user image |
 | ai_revisions.json | AI subsystem | bounded undo ring for profile/menu diffs |
-| ai_models.json | AI subsystem | installed model manifests/checksums/licenses |
+| ai_models.json | AI subsystem | installed model manifests/checksums/licenses (the bytes live in files/models) |
 | feed_embeddings.json | AI subsystem | derived vectors (already designed in 13.7) |
 
 The AI may write user_image.json, feed_embeddings.json and (through the
@@ -2176,3 +2190,204 @@ Limitations
 * The viewer reads the image when it opens; eats made while it is open appear
   after reopening.
 * ai_revisions.json keeps at most 10 images, so Undo covers the last 10 edits.
+
+14.10 2.9e IMPLEMENTATION STATE (COMPOSITE CURATION SCORE + EXPLAINABLE BREAKDOWN) -
+     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Goal: replace the fixed bucket ordering (menu > gems > rest) with the
+transparent composite score from section 3, Step 2, and actually consume the two
+user dials instead of only persisting them.
+
+What changed
+
+* preference/MenuMatcher.kt (new, pure JVM)
+  - One shared topic matcher for the menu learner and the curator.
+  - Token-boundary aware: "cat" matches "cat video" but no longer
+    "concatenate" / "category" (a limitation listed in 12.12).
+  - Multi-word niche phrases keep the 1.5x specificity bonus; each menu item
+    counts once per video; blank topics are skipped; hostile weights
+    (NaN/negative/Infinity) can never poison the score.
+* preference/CurationPolicy.kt (new, pure JVM)
+  - CurationContext: the ONLY curator inputs - menu items, comfortMix and
+    formatMix. Watchtime/completion/scroll depth are unrepresentable.
+  - CurationBreakdown: topicMatch + matched topics, hiddenGem closeness,
+    formatFit, exploration draw, composite score, both dials, duration and
+    view count - everything the UI needs to explain a served page.
+  - Score = weighted mean of TopicMatch, HiddenGemBoost, FormatPacingFit and
+    Exploration. comfortMix moves weight from exploration/gems to topics
+    (chef: topic 0.20 ... comfort: topic 0.75); formatMix moves the duration
+    target log-interpolated between 30 s and 30 min AND scales the format
+    weight by distance from the middle (0.10 balanced, 0.40 at either end),
+    so moving the dial visibly changes what is served.
+  - HiddenGemBoost = low-view closeness x (0.5 + 0.5 x TopicMatch): a 420-view
+    gem is boosted most when relevant, but relevance is not required (0 views
+    means "unknown", never "zero views").
+  - FormatPacingFit: log-distance between duration and the dial target,
+    neutral (0.5) when the platform hides the duration.
+  - curate(): orders by score, then enforces at most 2 consecutive items from
+    one platform and a dial-dependent cap on runs: at most 3 short clips
+    (<60 s) in a row by default, tightening to strict alternation at "mostly
+    long documentaries"; symmetric for long videos at "mostly short reels".
+    Every item returned once.
+  - reasons()/compactLine(): the exact breakdown that ordered the page,
+    including its exploration draw - never a fresh recomputation.
+* feed/VideoFeedScreen.kt
+  - The curation block now builds a CurationContext from the live profile and
+    calls CurationPolicy.curate(); the per-page breakdown is kept in a session
+    map (pruned with feed memory) and the batch append path is unchanged.
+  - InfoPanel: the "Algorithm panel (Phase 3)" placeholder is now a real
+    "Why this video" card (score bar, match %, gem boost, format fit vs target,
+    exploration draw, dials). Compact overlay shows a one-line chip only when
+    there is a match or a gem.
+* preference/PreferenceEngine.kt
+  - SimplePreferenceEngine.scoreCandidate delegates to MenuMatcher, so the menu
+    learner and the curator cannot drift apart.
+
+Follow-up fixes after the first device check (the dial "did nothing")
+
+* Lost update fixed: menu-suggestion Undo wrote back the WHOLE previous profile
+  (SettingsSheet called repository.updateUserMenu(applied.previous)), silently
+  reverting dial/weight edits made after Apply. Undo now goes through
+  repository.undoMenuProposal -> MenuProposalPolicy.undo, which restores only
+  the menu items and keeps everything else as it is now.
+* Eat/menu race fixed: recordEat now updates the engine and persists the menu
+  under the same menuEditMutex as Menu UI saves, so an eat can no longer write
+  an older profile over a newer one (or vice versa).
+* The format dial is now a real control, not a tie-breaker: its weight grows
+  with distance from the middle (see above) and the pacing caps follow it.
+* Evidence: the user_menu backup showed generation 5 written with an OLDER
+  lastUpdated than generation 4 (the undo), and no dials on disk at all. After
+  the reproduction the dial persisted (generation 7, formatMix 1.0). On the
+  emulator with formatMix=1.0, six settled pages were all long-form
+  (1804 s, 1938 s, 1429 s, 479 s, 574 s, 1705 s) instead of mixed shorts.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  355/355 JVM tests across 44 classes (38 new). New classes:
+  - MenuMatcherTest (9): token boundaries, later standalone occurrence,
+    multi-word phrases, empty/blank inputs, case-insensitivity, specificity
+    bonus, hostile weights, repeated topics, score cap.
+  - CurationPolicyTest (27): empty menu, matched-topic reporting, phrase vs
+    single word, false-positive boundaries, comfort weight shift (both
+    directions), format dial preference, dial-dependent weights across 50
+    seeds, pacing cap boundaries, alternating long/short pools, unknown/hostile
+    durations, monotonic bounded target, gem boundaries
+    (0/1/1000/3000/5000/Long.MAX), gem boost vs popular item, unknown views not
+    a gem, hostile score bounds + explanation, dial sanitizing, percent bounds,
+    curate uniqueness, seed determinism, short-run breaking, source-run bounds
+    across 20 seeds, strong match first, dial-dependent order, empty/single
+    inputs, explanation never blank.
+  - MenuProposalPolicyTest (+2): undo restores items but keeps later dial/total
+    edits; undo sanitizes hostile previous items, duplicates and negative clocks.
+* Device/emulator confirmation is pending: the user reviews each milestone
+  before the next one starts.
+
+Limitations
+
+* Duration is often unknown at discovery time (12.12), so format pacing only
+  acts on rows that already carry a duration; unknown rows are neutral.
+* Portions per menu item (Bite..Feast) are still not consumed by the score;
+  formatMix is the only duration control in 2.9e.
+* "More like this / Less like this" buttons and a Mood Dial inside the info
+  panel remain future work (the menu dials are the only mood input here).
+* The pipeline re-scores the whole unplayed pool on every pass (already the
+  case before 2.9e); an indexed scorer is the documented 12.12 follow-up.
+* The dial's effect is statistical, not instant: already-visible pages never
+  reorder, so a change shows up on the next appended pages.
+
+14.11 3.0a IMPLEMENTATION STATE (MODEL STORE) - IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Goal: own the model bytes before any runtime exists: a pinned catalog, an
+installed manifest, checksum-verified downloads, explicit version/downgrade
+rules and deletion - all local, no backend and no model bundled in the APK.
+
+What changed
+
+* ai/ModelCatalog.kt (new)
+  - ModelKind (text / embedding) and ModelCatalogEntry (id, name, kind,
+    version, file name, exact size, SHA-256, HTTPS URL, license, RAM hint).
+  - Two real entries: Qwen3 0.6B Q4_K_M (396,705,472 bytes) and
+    all-MiniLM-L6-v2 int8 ONNX (23,026,053 bytes). Checksums and sizes come
+    from the publishers' LFS metadata (SHA-256), pinned in the app: the
+    checksum is the trust anchor and never travels with the bytes.
+* ai/ModelManifest.kt (new)
+  - StoredAiModels/InstalledModel persisted as ai_models.json, plus the pure
+    ModelStorePolicy: SHA-256 normalization, path-safe file names, catalog
+    validation, the version matrix, status mapping and defensive manifest
+    sanitizing (dedupe by id, caps, control-character cleanup).
+  - Version rules: not installed -> INSTALL; newer catalog -> UPGRADE;
+    same version + same checksum -> UP_TO_DATE (REPAIR when the file is
+    missing); same version + other checksum -> CONFLICT unless forced;
+    older catalog -> BLOCKED unless the user explicitly allows a downgrade.
+* ai/ModelDownload.kt (new)
+  - ModelFileDownloader: manual redirects (max 5), 15 s connect / 30 s read,
+    Accept-Encoding identity so the checksummed bytes are the served bytes,
+    Content-Length agreement, hard size ceiling, streaming SHA-256, progress
+    throttling, cancellation checks, fsync and an atomic replace.
+  - Two-phase PendingDownload (commit/discard): the manifest is saved BEFORE
+    the old file is replaced, so a failed manifest write can never destroy a
+    working model.
+  - verifyFile() re-hashes an installed file (OK / missing / size / checksum).
+* ai/ModelStore.kt (new)
+  - Android coordinator over files/models + FeedStorage: states() joins the
+    catalog with the manifest and the real files, install() enforces the plan,
+    delete() removes the manifest row first and then the bytes, verify()
+    re-hashes. One mutex serializes installs/deletes.
+* storage/StorageDocumentStore.kt + FeedStorage.kt
+  - ai_models.json is a first-class Feeder document (mirrored, exported,
+    restored, cached). Model BYTES live in files/models and are deliberately
+    not Feeder documents.
+* settings/ModelStoreCard.kt + SettingsSheet.kt
+  - AI models card with kind/version/size/license, status, download progress,
+    Download/Update/Download again/Reinstall/Downgrade, Verify and Delete.
+    Downgrade and same-version replacement require an explicit dialog.
+* res/xml/backup_rules.xml + data_extraction_rules.xml
+  - files/models is excluded from cloud backup and device transfer; only the
+    manifest travels. After a restore the model shows as missing and can be
+    downloaded again.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  389/389 JVM tests across 46 classes (34 new, 0 failures/errors/skipped):
+  - ModelStorePolicyTest (19): checksum normalization/hostile values, file-name
+    traversal/reserved suffixes, every invalid catalog field, the complete
+    install/upgrade/up-to-date/repair/conflict/downgrade matrix (including
+    missing files and explicit overrides), status mapping, manifest sanitizing
+    (duplicates by version, hostile rows, caps, ordering), upsert/remove,
+    JSON round-trip + storage registration, byte formatting boundaries.
+  - ModelDownloaderTest (15): real local HTTP server - verified download and
+    commit, discard, atomic replace, checksum mismatch keeping the old file,
+    announced-size mismatch, truncated body, overrun body, 404/500, redirect,
+    redirect loop, cancellation cleanup, chunked responses, empty body,
+    invalid inputs, verifyFile.
+* Emulator (sdk_gphone64_x86_64, API 37), installed over existing data:
+  - downloaded all-MiniLM-L6-v2 (23 MB) from the catalog with a live progress
+    bar; files/models held exactly 23,026,053 bytes and ai_models.json recorded
+    the pinned checksum and license;
+  - Verify reported "Checksum OK"; flipping one byte made it report
+    "Checksum mismatch - delete and download it again";
+  - deleting only the bytes made the row show "File missing from this device.
+    Download it again."; Download again repaired it;
+  - Delete asked for confirmation, then removed both the file and the manifest
+    row (models: []);
+  - an injected manifest with v2 (catalog v1) showed "Installed v2 is newer
+    than the catalog (v1)" and Downgrade...; the confirmation dialog explained
+    it, and Continue downloaded v1 (checksum-verified) and replaced the file;
+  - Reset all data removed the device-local model bytes too (files/models
+    empty, ai_models.json gone);
+  - no FATAL, storage or repository warnings.
+
+Limitations
+
+* No model runtime yet: 3.0a stores and verifies bytes only; llama.cpp/LiteRT
+  loading is 3.0b/3.1a.
+* Downloads run in the Settings coroutine, not a resumable WorkManager job: an
+  app kill loses the partial file (it is deleted) and restarts from zero.
+* No HTTP resume, mirror fallback or bandwidth cap; the catalog has one URL per
+  model.
+* The catalog is compiled in, so adding a model needs a new app version; that
+  is deliberate for pinned checksums.
+* Model bytes are not part of the durable folder/backup. A restore on a new
+  device shows the manifest rows as missing and re-downloads on demand.
