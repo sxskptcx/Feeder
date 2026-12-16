@@ -1,5 +1,9 @@
 package com.example.feeder.preference
 
+import com.example.feeder.ai.CandidateVectorSource
+import com.example.feeder.ai.SemanticIndex
+import com.example.feeder.ai.SemanticInterest
+import com.example.feeder.ai.SemanticProfilePolicy
 import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.StoredMenuItem
@@ -445,6 +449,132 @@ class CurationPolicyTest {
                     ordered.drop(index).none { CurationPolicy.isShortClip(it.item) },
                 )
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Semantic TopicMatch (Phase 3.0c)
+    // ------------------------------------------------------------------
+
+    private fun interest(label: String, vector: FloatArray, weight: Double = 1.0) =
+        SemanticInterest(
+            key = "topic:$label",
+            label = label,
+            kind = SemanticProfilePolicy.KIND_TOPIC,
+            weight = weight,
+            vector = vector,
+        )
+
+    private fun semanticContext(
+        pageUrl: String,
+        vector: FloatArray?,
+        interests: List<SemanticInterest>,
+    ): CurationContext = CurationContext(
+        semanticIndex = SemanticIndex.of(interests),
+        semanticVectors = CandidateVectorSource { if (it == pageUrl) vector else null },
+    )
+
+    @Test
+    fun `semantic match raises TopicMatch above the lexical score`() {
+        val candidate = item(title = "graphics programming with vulkan")
+        val ctx = semanticContext(
+            candidate.pageUrl,
+            floatArrayOf(1f, 0f, 0f),
+            listOf(interest("graphics programming", floatArrayOf(1f, 0f, 0f))),
+        )
+        val breakdown = CurationPolicy.score(candidate, ctx, Random(1))
+        assertEquals(0.0, breakdown.lexicalMatch, 0.0)
+        assertEquals(1.0, breakdown.semanticMatch, 1e-6)
+        assertEquals(1.0, breakdown.topicMatch, 1e-6)
+        assertEquals(listOf("graphics programming"), breakdown.semanticTopics)
+        assertTrue(breakdown.reasons().any { it.contains("semantic") })
+        assertTrue(breakdown.compactLine().contains("semantic"))
+    }
+
+    @Test
+    fun `lexical match wins when it is stronger than the semantic one`() {
+        val candidate = item(title = "rain world speedrun")
+        val ctx = CurationContext(
+            menuItems = listOf(menuTopic("rain world", 1.0)),
+            semanticIndex = SemanticIndex.of(
+                listOf(interest("cooking", floatArrayOf(0.5f, 1f, 0f))),
+            ),
+            semanticVectors = CandidateVectorSource { floatArrayOf(1f, 0f, 0f) },
+        )
+        val breakdown = CurationPolicy.score(candidate, ctx, Random(1))
+        assertTrue(breakdown.lexicalMatch > breakdown.semanticMatch)
+        assertEquals(breakdown.lexicalMatch, breakdown.topicMatch, 1e-9)
+        assertEquals(listOf("rain world"), breakdown.matchedTopics)
+        assertEquals(listOf("cooking"), breakdown.semanticTopics)
+    }
+
+    @Test
+    fun `semantic never lowers the lexical score`() {
+        val candidate = item(title = "rain world speedrun")
+        val menu = listOf(menuTopic("rain world", 0.4))
+        val lexicalOnly = CurationPolicy.score(candidate, CurationContext(menu), Random(5))
+        val withUnrelated = CurationPolicy.score(
+            candidate,
+            CurationContext(
+                menuItems = menu,
+                semanticIndex = SemanticIndex.of(
+                    listOf(interest("cooking", floatArrayOf(0f, 1f, 0f))),
+                ),
+                semanticVectors = CandidateVectorSource { floatArrayOf(1f, 0f, 0f) },
+            ),
+            Random(5),
+        )
+        assertEquals(lexicalOnly.topicMatch, withUnrelated.topicMatch, 1e-9)
+        assertEquals(0.0, withUnrelated.semanticMatch, 0.0)
+    }
+
+    @Test
+    fun `missing candidate vector falls back to lexical scoring`() {
+        val candidate = item(title = "rain world speedrun")
+        val ctx = CurationContext(
+            menuItems = listOf(menuTopic("rain world", 0.4)),
+            semanticIndex = SemanticIndex.of(
+                listOf(interest("rain world", floatArrayOf(1f, 0f, 0f))),
+            ),
+            semanticVectors = CandidateVectorSource { null },
+        )
+        val breakdown = CurationPolicy.score(candidate, ctx, Random(5))
+        assertEquals(0.0, breakdown.semanticMatch, 0.0)
+        assertTrue(breakdown.topicMatch > 0.0)
+    }
+
+    @Test
+    fun `hostile semantic vector never poisons the score`() {
+        val candidate = item(title = "anything")
+        val ctx = semanticContext(
+            candidate.pageUrl,
+            floatArrayOf(Float.NaN),
+            listOf(interest("x", floatArrayOf(1f, 0f, 0f))),
+        )
+        val breakdown = CurationPolicy.score(candidate, ctx, Random(2))
+        assertTrue(breakdown.semanticMatch.isFinite() && breakdown.semanticMatch in 0.0..1.0)
+        assertTrue(breakdown.topicMatch.isFinite() && breakdown.topicMatch in 0.0..1.0)
+        assertTrue(breakdown.score.isFinite())
+    }
+
+    @Test
+    fun `semantic match orders the pool`() {
+        val liked = item(id = 1, title = "vulkan tutorial")
+        val other = item(id = 2, title = "random clip")
+        val ctx = CurationContext(
+            semanticIndex = SemanticIndex.of(
+                listOf(interest("graphics", floatArrayOf(1f, 0f, 0f))),
+            ),
+            semanticVectors = CandidateVectorSource {
+                if (it == liked.pageUrl) floatArrayOf(1f, 0f, 0f) else floatArrayOf(0f, 1f, 0f)
+            },
+        )
+        repeat(20) { seed ->
+            assertEquals(
+                "seed=$seed",
+                liked.pageUrl,
+                CurationPolicy.curate(listOf(other, liked), ctx, Random(seed)).first().item.pageUrl,
+            )
         }
     }
 }

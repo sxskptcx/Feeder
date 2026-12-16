@@ -36,9 +36,10 @@ fun EmbeddingCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                "Semantic vectors of your eats and menu topics, computed on this device " +
-                    "with the embedding model. The algorithm still learns only from " +
-                    "explicit eats - vectors are derived data.",
+                "Semantic vectors of your eats, menu topics and profile facets, computed " +
+                    "on this device with the embedding model. They power paraphrase-tolerant " +
+                    "matching in the feed. The algorithm still learns only from explicit " +
+                    "eats - vectors are derived data.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -56,11 +57,26 @@ fun EmbeddingCard(
                 )
             } else {
                 Text(
-                    "${status.vectors} vectors · ${status.videoVectors} videos · " +
-                        "${status.topicVectors} topics",
+                    buildString {
+                        append("${status.vectors} vectors · ${status.videoVectors} videos · ")
+                        append("${status.topicVectors} topics")
+                        if (status.facetVectors > 0) append(" · ${status.facetVectors} facets")
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                 )
+                if (status.interests > 0) {
+                    Text(
+                        buildString {
+                            append("${status.interests} interests indexed")
+                            if (status.interestLabels.isNotEmpty()) {
+                                append(": ")
+                                append(status.interestLabels.joinToString(", "))
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 val meta = buildString {
                     append("${status.dim} dimensions")
                     if (status.vectorModel.isNotBlank()) append(" · ").append(status.vectorModel)

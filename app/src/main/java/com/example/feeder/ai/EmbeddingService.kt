@@ -52,6 +52,10 @@ class EmbeddingService private constructor(
         val vectors: Int = 0,
         val videoVectors: Int = 0,
         val topicVectors: Int = 0,
+        val facetVectors: Int = 0,
+        /** Interests the semantic index can match right now (3.0c). */
+        val interests: Int = 0,
+        val interestLabels: List<String> = emptyList(),
         val lastUpdatedAt: Long = 0,
     )
 
@@ -69,14 +73,31 @@ class EmbeddingService private constructor(
     suspend fun status(): Status = withContext(Dispatchers.IO) {
         val rows = storage.loadEmbeddings()
         val state = modelStore.states().firstOrNull { it.entry?.id == ModelCatalog.MINILM.id }
+        val model = rows.firstOrNull()?.model.orEmpty()
+        val dim = rows.firstOrNull()?.dim ?: 0
+        val profile = storage.loadUserProfile()
+        val image = storage.loadUserImage()
+        val eatLabels = storage.loadEatEvents().associate { it.pageUrl to it.title }
+        val interests = SemanticProfilePolicy.aggregate(
+            rows = rows,
+            menuItems = profile.menuItems,
+            facets = image.facets.filter { it.state == FacetState.ACTIVE },
+            eatLabels = eatLabels,
+            modelId = model,
+            dim = dim,
+            nowMs = System.currentTimeMillis(),
+        )
         Status(
             modelInstalled = state?.filePresent == true,
             modelName = ModelCatalog.MINILM.displayName,
-            vectorModel = rows.firstOrNull()?.model.orEmpty(),
-            dim = rows.firstOrNull()?.dim ?: 0,
+            vectorModel = model,
+            dim = dim,
             vectors = rows.size,
             videoVectors = rows.count { it.kind == EmbeddingBackfillPolicy.KIND_VIDEO },
             topicVectors = rows.count { it.kind == EmbeddingBackfillPolicy.KIND_TOPIC },
+            facetVectors = rows.count { it.kind == EmbeddingBackfillPolicy.KIND_FACET },
+            interests = interests.size,
+            interestLabels = interests.take(3).map { it.label },
             lastUpdatedAt = rows.maxOfOrNull { it.updatedAt } ?: 0,
         )
     }
@@ -105,6 +126,7 @@ class EmbeddingService private constructor(
                     if (merged == null) event else event.copy(evidence = merged)
                 }
                 val profile = storage.loadUserProfile()
+                val image = storage.loadUserImage()
                 val existing = storage.loadEmbeddings()
                 val modelId = vectorSpaceId(installed)
                 val plan = EmbeddingBackfillPolicy.plan(
@@ -114,6 +136,8 @@ class EmbeddingService private constructor(
                     existing = existing,
                     modelId = modelId,
                     dim = embedder.dimension,
+                    facets = image.facets.filter { it.state == FacetState.ACTIVE },
+                    imageUpdatedAt = image.updatedAt,
                 )
                 if (!plan.needsWrite) {
                     Log.d(TAG, "Backfill: up to date (${existing.size} vectors)")
@@ -150,6 +174,35 @@ class EmbeddingService private constructor(
             } catch (error: Exception) {
                 Log.w(TAG, "Embedding backfill failed", error)
                 Result(message = error.message ?: "Embedding failed")
+            }
+        }
+    }
+
+    /**
+     * Embeds arbitrary texts with the installed model (Phase 3.0c candidate
+     * matching). Returns null when no model is installed; never throws for a
+     * missing/corrupt model. Serialized with the backfill, so the shared ONNX
+     * session is never used from two places at once.
+     */
+    suspend fun embedTexts(texts: List<String>): List<FloatArray>? {
+        if (texts.isEmpty()) return emptyList()
+        return backfillMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val state = modelStore.states()
+                    .firstOrNull { it.entry?.id == ModelCatalog.MINILM.id }
+                val installed = state?.installed
+                if (state?.filePresent != true || installed == null) {
+                    closeEmbedder()
+                    return@withContext null
+                }
+                try {
+                    embedderFor(installed).embed(texts)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(TAG, "Semantic embedding failed", error)
+                    null
+                }
             }
         }
     }

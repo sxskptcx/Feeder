@@ -61,6 +61,8 @@ class EmbeddingBackfillPolicyTest {
         menuUpdatedAt: Long = 0,
         existing: List<StoredEmbedding> = emptyList(),
         maxEatVectors: Int = EmbeddingBackfillPolicy.MAX_EAT_VECTORS,
+        facets: List<UserFacet> = emptyList(),
+        imageUpdatedAt: Long = 0,
     ) = EmbeddingBackfillPolicy.plan(
         eats = eats,
         menuItems = topics,
@@ -69,6 +71,8 @@ class EmbeddingBackfillPolicyTest {
         modelId = model,
         dim = dim,
         maxEatVectors = maxEatVectors,
+        facets = facets,
+        imageUpdatedAt = imageUpdatedAt,
     )
 
     @Test
@@ -340,5 +344,52 @@ class EmbeddingBackfillPolicyTest {
         assertNotNull(EmbeddingTable.decodeVector(stored.vector, dim))
         assertArrayEquals(vector, EmbeddingTable.decodeVector(stored.vector, dim)!!, 0f)
         assertEquals(1, stored.updatedAt)
+    }
+
+    // ------------------------------------------------------------------
+    // User-image facets (Phase 3.0c)
+    // ------------------------------------------------------------------
+
+    private fun facet(
+        id: String,
+        label: String,
+        state: String = FacetState.ACTIVE,
+        lastSeen: Long = 0,
+    ) = UserFacet(
+        id = id,
+        label = label,
+        weight = 0.5,
+        state = state,
+        lastSeen = lastSeen,
+    )
+
+    @Test
+    fun `active facets are planned with their own kind and pruned when gone`() {
+        val facets = listOf(
+            facet("f1", "Rain World"),
+            facet("f2", "hidden", state = FacetState.DORMANT),
+            facet("f3", "   "),
+        )
+        val result = plan(facets = facets, imageUpdatedAt = 10)
+        assertEquals(listOf("facet:f1"), result.jobs.map { it.key })
+        assertEquals(EmbeddingBackfillPolicy.KIND_FACET, result.jobs.single().kind)
+        assertEquals("Rain World", result.jobs.single().text)
+        assertEquals(10, result.jobs.single().updatedAt)
+        assertEquals(1, result.facetVectors)
+        assertTrue(result.keepKeys.contains("facet:f1"))
+
+        val pruned = plan(existing = listOf(row("facet:f1", updatedAt = 10)))
+        assertEquals(listOf("facet:f1"), pruned.droppedKeys)
+    }
+
+    @Test
+    fun `a facet edit re-embeds only stale facet rows`() {
+        val facets = listOf(facet("f1", "Rain World"))
+        val existing = listOf(row("facet:f1", updatedAt = 10))
+        assertTrue(plan(facets = facets, imageUpdatedAt = 10, existing = existing).jobs.isEmpty())
+        assertEquals(
+            listOf("facet:f1"),
+            plan(facets = facets, imageUpdatedAt = 11, existing = existing).jobs.map { it.key },
+        )
     }
 }

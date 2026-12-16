@@ -2,10 +2,13 @@ package com.example.feeder.repository
 
 import android.util.Log
 import com.example.feeder.ai.EatEnrichmentPolicy
+import com.example.feeder.ai.FacetState
 import com.example.feeder.ai.HeuristicProfileEngine
 import com.example.feeder.ai.MenuProposalOutput
 import com.example.feeder.ai.MenuProposalPolicy
 import com.example.feeder.ai.ProfileViewerPolicy
+import com.example.feeder.ai.SemanticInterest
+import com.example.feeder.ai.SemanticProfilePolicy
 import com.example.feeder.ai.UserImage
 import com.example.feeder.ai.UserImagePolicy
 import com.example.feeder.feed.ResolvedStream
@@ -200,6 +203,33 @@ class FeedRepository(
     /** Reads a vector from the Phase 3 embedding table (null when absent). */
     suspend fun findEmbedding(key: String): StoredEmbedding? =
         StorageBoundary.run(null, ::logStorageError) { storage.findEmbedding(key) }
+
+    /**
+     * Aggregates the derived vector table into the multi-interest semantic
+     * profile (Phase 3.0c). Inputs are only explicit signals (menu topics,
+     * user-image facets, eaten videos); returns an empty list when no vectors
+     * exist yet, so curation simply stays lexical.
+     */
+    suspend fun semanticInterests(nowMs: Long = System.currentTimeMillis()): List<SemanticInterest> =
+        withContext(Dispatchers.IO) {
+            StorageBoundary.run(emptyList(), ::logStorageError) {
+                val rows = storage.loadEmbeddings()
+                val anchor = rows.firstOrNull { it.model.isNotBlank() && it.dim > 0 }
+                    ?: return@run emptyList()
+                val profile = storage.loadUserProfile()
+                val image = storage.loadUserImage()
+                val eatLabels = storage.loadEatEvents().associate { it.pageUrl to it.title }
+                SemanticProfilePolicy.aggregate(
+                    rows = rows,
+                    menuItems = profile.menuItems,
+                    facets = image.facets.filter { it.state == FacetState.ACTIVE },
+                    eatLabels = eatLabels,
+                    modelId = anchor.model,
+                    dim = anchor.dim,
+                    nowMs = nowMs,
+                )
+            }
+        }
 
     /** Get user interests (for Phase 3 ranking). */
     suspend fun getUserInterests(): List<StoredInterest> =

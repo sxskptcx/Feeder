@@ -803,7 +803,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (427 JVM tests across 49 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (457 JVM tests across 51 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -829,7 +829,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (427 tests across 49 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (457 tests across 51 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -1727,7 +1727,7 @@ Two rules keep it safe:
 | 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix | IMPLEMENTED - DEVICE CONFIRMED (section 14.10) |
 | 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete | IMPLEMENTED - DEVICE CONFIRMED (section 14.11) |
 | 3.0b | Embedding runtime + vector backfill into feed_embeddings.json | IMPLEMENTED - DEVICE VERIFIED (section 14.12) |
-| 3.0c | Semantic profile aggregation + indexed candidate matching |
+| 3.0c | Semantic profile aggregation + indexed candidate matching | IMPLEMENTED - DEVICE CONFIRMED (section 14.13) |
 | 3.0d | Preference-aware discovery queries with first-run fallback |
 | 3.1a | llama.cpp runtime + Qwen3 0.6B integration |
 | 3.1b | LLM profile update, menu proposal, category assignment |
@@ -2518,8 +2518,9 @@ Verification
 
 Limitations
 
-* Only eats and menu topics are embedded. Facets, candidates and saved links
-  are 3.0c/4.x (UserFacet.embeddingKey stays empty for now).
+* Only eats, menu topics and active user-image facets are embedded. Candidate
+  vectors are computed on demand into a session cache (3.0c) and saved links
+  are 4.x (UserFacet.embeddingKey stays empty for now).
 * Vector rows are keyed by URL/menu id, so a renamed menu topic keeps its key
   and is refreshed through the menu lastUpdated stamp.
 * The int8 quantized model is numerically sensitive to execution order: two
@@ -2532,4 +2533,121 @@ Limitations
   use for fast later runs; it is closed when the model is removed.
 * The eat-vector cap (5,000) means very old eats stop being embedded; their
   source events stay forever and can be re-embedded by raising the cap.
-* No vector is consumed yet - 3.0c is the first reader.
+* No vector is consumed by the curator until 3.0c (section 14.13).
+
+================================================================================
+14.13 3.0c IMPLEMENTATION STATE (SEMANTIC PROFILE AGGREGATION + INDEXED
+      CANDIDATE MATCHING) - IMPLEMENTED, DEVICE CONFIRMED
+
+Goal: turn the 3.0b vector table into a matching layer the curator can use
+without ever blocking the feed and without touching hidden engagement metrics.
+
+Decisions (asked to the user, Dec 2026)
+
+* Score integration: blend into TopicMatch - topicMatch = max(lexical,
+  semantic). The existing four-term composite formula and both dials are
+  unchanged; a missing model or vector simply keeps the lexical score.
+* Candidate vectors: session-bounded on-demand cache. Only the candidates the
+  non-semantic score promotes into the prefetch window (SEMANTIC_WINDOW = 24)
+  are embedded; nothing is persisted, because the unplayed pool is unbounded.
+* Profile shape: multi-interest index - one weighted vector per menu topic,
+  active user-image facet and eaten video, near-duplicates merged (> 0.92
+  cosine), capped at 32.
+
+What changed
+
+* ai/SemanticProfile.kt (new, pure JVM)
+  - SemanticInterest (key, label, kind, weight, normalized vector),
+    SemanticMatch (raw cosine + mapped 0..1 similarity + top labels) and
+    CandidateVectorSource (the interface the curator reads through).
+  - SemanticProfilePolicy.aggregate: from feed_embeddings rows + menu topics +
+    active facets + eat titles -> weighted interests. Only one vector space
+    (model + dimension) is mixed; corrupt/zero/non-finite rows are skipped; a
+    merged interest keeps the highest-trust label (topic > facet > eat).
+  - matchScore: cosine mapped linearly from NOISE_FLOOR 0.20 (0) to
+    FULL_MATCH 0.80 (1) - unrelated MiniLM sentences sit near 0.0-0.2.
+* ai/SemanticIndex.kt (new, pure JVM)
+  - Immutable index of normalized interests; exact cosine (at 32 x 384 an ANN
+    index would only add recall risk), best match + up to 3 distinct labels.
+  - SemanticVectorCache: access-ordered LRU (512 entries, well under 1 MB),
+    thread-safe because the matcher writes while the curator reads.
+* ai/SemanticMatcher.kt (new)
+  - Background queue (bounded 256, deduped by URL) + batched ONNX calls (8);
+    a failed/missing-model batch is re-queued and retried with a 5 s backoff.
+    The cache is the only thing the curator reads, so inference latency never
+    reaches the pager.
+* ai/EmbeddingBackfill.kt + ai/EmbeddingService.kt
+  - Active user-image facets become facet:<id> rows (the image updatedAt
+    refreshes them), so the profile can name a semantic interest.
+  - EmbeddingService.embedTexts() exposes the shared ONNX session to the
+    matcher under the same mutex as the backfill.
+  - Status reports facet vectors, the interest count and the first labels.
+* preference/CurationPolicy.kt
+  - CurationContext gains semanticIndex + semanticVectors (both default null).
+  - CurationBreakdown gains lexicalMatch, semanticMatch and semanticTopics;
+    topicMatch = max(lexical, semantic). reasons()/compactLine() say which one
+    won, so the panel never implies a menu match that did not happen.
+* repository/FeedRepository.kt: semanticInterests() aggregates on IO.
+* feed/VideoFeedScreen.kt
+  - Builds the index after the app-start backfill, after every new eat (the
+    4 s pool loop notices the eat count) and when the Menu/Settings sheets
+    close; enqueues the top 24 curated candidates per pass while a background
+    loop drains the queue. Each resolved pick logs its lexical/semantic split.
+* settings/EmbeddingCard.kt: facet count and "N interests indexed: ...".
+
+Bounds and invariants
+
+| Thing | Bound |
+|-------|-------|
+| indexed interests | 32 |
+| candidate vector cache | 512 entries (well under 1 MB) |
+| pending embedding queue | 256 URLs, 8 per batch |
+| aggregation input | the 5,000 newest eat vectors + menu topics + 160 facets |
+| text per candidate | 512 chars |
+
+* Watchtime, completion, scroll depth and play counts are unrepresentable in
+  CurationContext and in every input of the aggregation - eats, menu topics and
+  facets are the only signals.
+* Without the model (or before the first vectors land) curation is exactly the
+  pre-3.0c lexical behaviour.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  457/457 JVM tests across 51 classes (30 new, 0 failures/errors/skipped):
+  - SemanticProfilePolicyTest (14): topic/facet aggregation, foreign model or
+    dimension, corrupt vectors / blank labels / orphans, dormant facets,
+    near-duplicate merge, topic label priority, weight clamp, video labels +
+    recency, hostile weights, empty inputs, determinism, score mapping,
+    normalization, bounded text.
+  - SemanticIndexTest (8): empty, best interest, bounded ordered labels, noise
+    floor, mismatched/malformed/hostile vectors, sanitize/dedupe/cap, LRU
+    eviction, cache edge cases.
+  - CurationPolicyTest (+6): semantic raises TopicMatch, lexical wins when
+    stronger, semantic never lowers lexical, missing-vector fallback, hostile
+    vector, semantic ordering over 20 seeds.
+  - EmbeddingBackfillPolicyTest (+2): facet rows planned/refreshed/pruned;
+    dormant and blank facets skipped.
+* Emulator (sdk_gphone64_x86_64, API 37), installed over existing data with the
+  23 MB MiniLM model:
+  - the backfill embedded 15 facet rows (8 -> 23 vectors) and the index
+    aggregated them into 17 interests;
+  - 41 candidate vectors were cached in one session; logcat showed purely
+    semantic picks, e.g. "pick YOUTUBE: topic=37 (lexical=0 semantic=37)";
+  - no-model edge case: the model file was renamed away and the app relaunched
+    -> "Backfill skipped: embedding model not installed", no FATAL, the feed
+    kept serving with lexical scoring; restoring the file resumed
+    "Backfill: up to date (23 vectors)".
+
+Limitations
+
+* New eats get their vectors on the next backfill (app start, Settings ->
+  Update now, or the 4 s eat watcher), so semantic ordering lags one backfill.
+* Only the top 24 candidates per pass are embedded; the rest keep the lexical
+  score until promoted.
+* The cache is per-session: a restart re-embeds what is needed (~25 ms/item).
+* A facet without a vector contributes only lexically.
+* MiniLM is paragraph-level: it recognizes related topics, not subtle taste
+  ("modded Isaac" vs "Isaac speedrun" look alike).
+* feed_embeddings.json grows with menu topics + facets (bounded) and the newest
+  5,000 eats; candidate vectors deliberately never touch it.

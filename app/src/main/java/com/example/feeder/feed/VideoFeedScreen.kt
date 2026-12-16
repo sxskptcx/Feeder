@@ -127,6 +127,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
 import com.example.feeder.ai.EmbeddingService
+import com.example.feeder.ai.SemanticMatcher
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.menu.MenuScreen
@@ -172,6 +173,12 @@ private const val PREFETCH_AHEAD = 4
  * serial pipeline leaves the pager with a single page after a cold start.
  */
 private const val RESOLVE_CONCURRENCY = 3
+
+/**
+ * How many of the best curated candidates are queued for semantic embedding.
+ * Bounded work: only what could be served next, never the whole pool.
+ */
+private const val SEMANTIC_WINDOW = 24
 
 /** Minimum delay between WorkManager refill requests from the UI. */
 private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
@@ -268,6 +275,8 @@ fun VideoFeedScreen(
     val repository = remember { FeedRepository(storage, scope) }
     // Phase 3.0b: shared ONNX embedding runtime (one session for feed + settings).
     val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
+    // Phase 3.0c: bounded, asynchronous candidate matcher over that runtime.
+    val semanticMatcher = remember { SemanticMatcher(embeddingService) }
 
     // Seed default user interests on first run (Phase 3 will wire the feedback buttons).
     LaunchedEffect(Unit) {
@@ -342,10 +351,36 @@ fun VideoFeedScreen(
         scope.launch {
             repository.updateUserImageIfNeeded()
         }
-        // Phase 3.0b: keep feed_embeddings.json in step with eats + menu.
-        // No-op when the embedding model is not installed or nothing changed.
+        // Phase 3.0b/3.0c: keep feed_embeddings.json in step with eats + menu,
+        // then rebuild the in-memory interest index from it. No-op when the
+        // embedding model is not installed or nothing changed.
         scope.launch {
             embeddingService.backfill()
+            semanticMatcher.setInterests(repository.semanticInterests())
+        }
+    }
+
+    // Phase 3.0c: drains the bounded candidate queue in the background. The
+    // curation loop only reads the vector cache, so ONNX latency (or a missing
+    // model) can never stall scrolling; a failed batch is re-queued with backoff.
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            val stored = semanticMatcher.runPending()
+            delay(
+                when {
+                    semanticMatcher.pendingCount() == 0 -> 500
+                    stored == 0 -> 5_000
+                    else -> 50
+                },
+            )
+        }
+    }
+
+    // Menu edits happen behind the Menu/Settings sheets; refresh the interest
+    // index when they close so the dials/topics apply without an app restart.
+    LaunchedEffect(menuOpen, settingsOpen) {
+        if (!menuOpen && !settingsOpen) {
+            semanticMatcher.setInterests(repository.semanticInterests())
         }
     }
 
@@ -390,7 +425,12 @@ fun VideoFeedScreen(
             }
 
             val engine = preferenceEngine
-            val curationContext = CurationContext.of(engine?.userProfile)
+            val curationContext = CurationContext.of(engine?.userProfile).copy(
+                // 3.0c: semantic TopicMatch when the profile index and a cached
+                // candidate vector exist; otherwise the lexical score is kept.
+                semanticIndex = semanticMatcher.interests,
+                semanticVectors = semanticMatcher,
+            )
             val curated = CurationPolicy.curate(remaining, curationContext, Random)
 
             // Rotate the first batch away from a same-source session tail so
@@ -410,6 +450,9 @@ fun VideoFeedScreen(
             } else {
                 curated
             }
+            // 3.0c: embed only the window that could be served next. The
+            // matcher dedupes, caches per session and runs off this thread.
+            preferred.take(SEMANTIC_WINDOW).forEach { semanticMatcher.enqueue(it.item) }
             val need = targetSize - feedItems.size
             val batch = preferred.take(need.coerceIn(1, RESOLVE_CONCURRENCY))
             if (batch.isEmpty()) {
@@ -427,6 +470,13 @@ fun VideoFeedScreen(
             batch.forEach { scored ->
                 attemptedUrls.add(scored.item.pageUrl)
                 curationBreakdowns[scored.item.pageUrl] = scored.breakdown
+                Log.d(
+                    FEED_TAG,
+                    "pick ${scored.item.source}: topic=${scored.breakdown.matchPercent()} " +
+                        "(lexical=${CurationPolicy.percent(scored.breakdown.lexicalMatch)} " +
+                        "semantic=${CurationPolicy.percent(scored.breakdown.semanticMatch)}) " +
+                        (scored.breakdown.semanticTopics.firstOrNull() ?: scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
+                )
             }
             val sizeBeforeBatch = feedItems.size
             Log.d(
@@ -483,6 +533,7 @@ fun VideoFeedScreen(
 
     // Rolling discovery refill + pool stats (4s cadence, never mutates order).
     LaunchedEffect(Unit) {
+        var knownEatCount = -1
         while (isActive) {
             val unplayed = withContext(Dispatchers.IO) {
                 repository.loadUnplayedCandidates()
@@ -490,6 +541,16 @@ fun VideoFeedScreen(
             unplayedCount = unplayed.size
             poolStats = unplayed.groupingBy { it.source }.eachCount()
             if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
+            // A new eat adds a source-of-truth signal: refresh its vector and
+            // the interest index in the background (never blocks the feed).
+            val eatCount = withContext(Dispatchers.IO) { repository.getEatEvents().size }
+            if (knownEatCount >= 0 && eatCount != knownEatCount) {
+                scope.launch {
+                    embeddingService.backfill()
+                    semanticMatcher.setInterests(repository.semanticInterests())
+                }
+            }
+            knownEatCount = eatCount
             delay(4_000)
         }
     }
