@@ -1084,6 +1084,23 @@ class FeedStorage private constructor(
         updated.size
     }
 
+    /**
+     * Replaces the whole embedding table in one document generation
+     * (Phase 3.0b backfill: upserts + pruning are computed by
+     * [com.example.feeder.ai.EmbeddingBackfillPolicy]). Writing once keeps the
+     * cost of embedding N vectors at one envelope write instead of N.
+     */
+    suspend fun saveEmbeddings(
+        items: List<StoredEmbedding>,
+        model: String,
+        dim: Int,
+    ): Int = io {
+        val document = StoredEmbeddingDocument(model = model, dim = dim, items = items)
+        writePayload(StorageFiles.EMBEDDINGS, fullJson.encodeToString(document))
+        embeddingsCache = items
+        items.size
+    }
+
     suspend fun findEmbedding(key: String): StoredEmbedding? = io {
         EmbeddingTable.find(loadEmbeddingsUnlocked(), key)
     }

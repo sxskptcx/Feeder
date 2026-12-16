@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.MenuProposalOutput
 import com.example.feeder.ai.MenuProposalPolicy
+import com.example.feeder.ai.EmbeddingService
 import com.example.feeder.ai.InstallAction
 import com.example.feeder.ai.InstallPlan
 import com.example.feeder.ai.ModelCatalogEntry
@@ -135,6 +136,10 @@ fun SettingsSheet(
     var pendingModelInstall by remember { mutableStateOf<PendingModelInstall?>(null) }
     var pendingModelDelete by remember { mutableStateOf<ModelStore.State?>(null) }
     val modelStore = remember { ModelStore(context, storage) }
+    // Phase 3.0b: embedding vectors of eats + menu topics.
+    var embeddingStatus by remember { mutableStateOf<EmbeddingService.Status?>(null) }
+    var embeddingRunning by remember { mutableStateOf(false) }
+    val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -181,6 +186,14 @@ fun SettingsSheet(
                 modelStore.states()
             } catch (error: Exception) {
                 Log.w(SETTINGS_TAG, "Model store failed", error)
+                null
+            }
+        }
+        embeddingStatus = withContext(Dispatchers.IO) {
+            try {
+                embeddingService.status()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Embedding status failed", error)
                 null
             }
         }
@@ -702,6 +715,38 @@ fun SettingsSheet(
                         },
                         onDelete = { state -> pendingModelDelete = state },
                         onVerify = { state -> verifyModel(state) },
+                    )
+                }
+                item {
+                    EmbeddingCard(
+                        status = embeddingStatus,
+                        busy = embeddingRunning,
+                        enabled = busy == null && downloadingModelId == null,
+                        onUpdate = {
+                            scope.launch {
+                                embeddingRunning = true
+                                busy = "Embedding…"
+                                try {
+                                    val result = withContext(Dispatchers.IO) {
+                                        embeddingService.backfill()
+                                    }
+                                    notify(
+                                        when {
+                                            result.skippedNoModel ->
+                                                "Install the embedding model first"
+                                            result.message.isNotBlank() -> result.message
+                                            result.changed -> "Embedded ${result.embedded} · " +
+                                                "removed ${result.removed} · ${result.total} total"
+                                            else -> "Vectors are up to date (${result.total})"
+                                        },
+                                    )
+                                } finally {
+                                    embeddingRunning = false
+                                    busy = null
+                                    refresh()
+                                }
+                            }
+                        },
                     )
                 }
             }

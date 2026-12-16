@@ -20,7 +20,7 @@ Core principles:
 * Background Pre-Generation: AndroidX WorkManager + Kotlin Coroutines
 * Local Storage: kotlinx.serialization JSON documents with an integrity envelope (schema + generation + SHA-256) and a previous-generation backup slot, written through a StorageBackend: app-private files for the working copy, plus an optional user-chosen SAF folder for the durable copy that survives uninstall. Jetpack DataStore available as dependency
 * Serialization: kotlinx.serialization (kotlin.serialization compiler plugin applied)
-* On-Device AI Embeddings: Google LiteRT (TFLite) or ONNX Runtime Mobile running a quantized sentence-embedding model (all-MiniLM-L6-v2) completely offline (Phase 3 — planned, see Local LLM research below)
+* On-Device AI Embeddings: ONNX Runtime for Android 1.22 running the pinned quantized all-MiniLM-L6-v2 int8 ONNX model completely offline (Phase 3.0b - implemented, see section 14.12)
 * Local LLM (Phase 3+): Quantized small language model for daily menu updates and niche topic extraction from eaten video metadata. See section 11 for researched model recommendations.
 
 # ================================================================================
@@ -769,10 +769,10 @@ platforms with no popularity bias.
 | 2.7 | Storage foundation + Settings: integrity envelopes, previous-generation backups, durable user-owned folder that survives uninstall, move/copy/restore/export(.zip)/reset, cloud-backup privacy, feed error hardening | COMPLETE (section 12) |
 | 2.7.1 | Storage hardening follow-ups (mirror flush, import, snapshots, archives, batched flags) | COMPLETE (section 12.14) |
 | 2.8 | Scalable store: append-only journals + compaction behind the document API, in-memory parsed caches, FTS over eats/menu, embedding table, configurable watch-history retention | COMPLETE (section 13) |
-| 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform ids, local metadata, hashtags), backward-compatible persistence | IMPLEMENTED - awaiting device confirmation (section 14.5) |
-| 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | IMPLEMENTED - awaiting device confirmation (section 14.6) |
-| 2.9b | Bounded user image: schema, caps/hierarchy/decay/merge policy, heuristic engine, revision log | IMPLEMENTED - awaiting device confirmation (section 14.7) |
-| 2.9c | AI contracts: task registry, prompt views + token budgets, strict JSON output validator, fake runtime, eval harness | IMPLEMENTED - awaiting device confirmation (section 14.8) |
+| 2.9a | Evidence capture: bounded EatEvidence card on every eat (platform ids, local metadata, hashtags), backward-compatible persistence | IMPLEMENTED - DEVICE CONFIRMED (section 14.5) |
+| 2.9a.1 | Remote evidence enrichment: real tags, language, categories, creator data; best-effort backfill | IMPLEMENTED - DEVICE CONFIRMED (section 14.6) |
+| 2.9b | Bounded user image: schema, caps/hierarchy/decay/merge policy, heuristic engine, revision log | IMPLEMENTED - DEVICE CONFIRMED (section 14.7) |
+| 2.9c | AI contracts: task registry, prompt views + token budgets, strict JSON output validator, fake runtime, eval harness | IMPLEMENTED - DEVICE CONFIRMED (section 14.8) |
 | 2.9 | AI groundwork: user image, prompt/output schema, model files with checksums, deterministic menu diff + undo, fake-model eval harness | PLANNED - runs through 2.9a..2.9e (section 14) |
 | 3 | On-device embeddings + local LLM ranking (all-MiniLM-L6-v2 + small LLM) | PLANNED (sections 11, 14) |
 
@@ -782,8 +782,9 @@ Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
 2.9b (bounded user image), 2.9c (AI contracts, prompt budget, output validator,
 fake-model eval harness), 2.9d (profile viewer + menu suggestion review/undo),
 2.9e (composite curation score + explainable breakdown) and 3.0a (model store:
-catalog, checksum download, version rules, delete) are implemented;
-next is the rest of the AI plan, then Phase 3 (embeddings + local LLM). The 2.7 audit,
+catalog, checksum download, version rules, delete) are implemented, and 3.0b
+(the ONNX embedding runtime + vector backfill) runs on the pinned MiniLM model;
+next is the rest of the AI plan (3.0c semantic matching, then the local LLM). The 2.7 audit,
 remaining limitations and the detailed roadmap live in section 12; the 2.8
 store design and data contract live in section 13; the AI milestones live in
 section 14. A first-run tutorial, statistics screen and the Saved section are
@@ -802,11 +803,12 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (389 JVM tests across 46 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (427 JVM tests across 49 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
      AI profile-viewer/menu-proposal policy, AI model-store policy/downloader,
+     AI embedding tokenizer/vector-math/backfill policy,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -827,7 +829,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (389 tests across 46 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (427 tests across 49 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -880,6 +882,17 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
       adb shell run-as com.example.feeder rm files/models/all-MiniLM-L6-v2-qint8.onnx
     Model bytes are excluded from cloud backup and device transfer; only the
     manifest in feeder_storage travels with a backup.
+  - Embeddings check (3.0b): long-press -> Settings -> AI models -> Download the
+    all-MiniLM-L6-v2 model, then in the Embeddings card tap Update now.
+    Inspect the vector table (one row per eat + menu topic):
+      adb shell run-as com.example.feeder cat files/feeder_storage/feed_embeddings.json
+    Expected: "N vectors · V videos · T topics", 384 dimensions, model
+    all-minilm-l6-v2-int8:v1. Tap Update now again -> "Vectors are up to date".
+    Eat a new video -> Update now embeds only the new eat/topics (and refreshes
+    topics after a menu edit). Delete a menu topic -> Update now removes its row.
+    Delete the model -> the card says to install it and Update now is disabled.
+    A corrupt model file logs "Embedding backfill failed" and never crashes:
+      adb logcat -s FeederEmbedding
 
 # ================================================================================
 11. LOCAL LLM RESEARCH (PHASE 3)
@@ -1683,9 +1696,11 @@ section is the milestone contract kept with the code.
   a setting can switch to review-first.
 * Profile facets are user-editable: hide, delete and "not interested".
 * Default LLM: Qwen3 0.6B Q4_K_M; Qwen3 1.7B is opt-in on 6 GB+ devices.
-* Embeddings: LiteRT (Google AI Edge / TFLite) is the primary runtime because it
-  is Android-first, Google-maintained and has GPU/NPU delegates; ONNX Runtime
-  Mobile stays swappable behind the Embedder interface if a model needs it.
+* Embeddings: ONNX Runtime for Android 1.22 (decided Dec 2026 for 3.0b): the
+  catalog already pins an ONNX all-MiniLM-L6-v2 int8 file with its SHA-256, and
+  ONNX Runtime runs those exact bytes on arm64 and x86_64 without a conversion
+  step. LiteRT stays an option behind the Embedder interface only if a future
+  model ships as .tflite.
 
 14.2 Architecture in one line
 
@@ -1708,10 +1723,10 @@ Two rules keep it safe:
 | 2.9a.1 | Remote evidence enrichment: real tags, language, categories and creator data from Invidious/yt-dlp/Reddit/X/TikTok; best-effort backfill for old eats |
 | 2.9b | User image: UserImage schema, UserImagePolicy caps/hierarchy/decay/merge, HeuristicProfileEngine from existing n-grams, bounded revision log |
 | 2.9c | AI contracts: AiRuntime/ProfileEngine interfaces, FakeAiRuntime, prompt registry + token budgets, JSON output validator, eval fixtures |
-| 2.9d | Profile viewer in Settings (read/edit/hide/delete), menu suggestion review + undo | IMPLEMENTED - awaiting device confirmation (section 14.9) |
-| 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix | IMPLEMENTED - awaiting device confirmation (section 14.10) |
-| 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete | IMPLEMENTED - awaiting device confirmation (section 14.11) |
-| 3.0b | Embedding runtime + vector backfill into feed_embeddings.json |
+| 2.9d | Profile viewer in Settings (read/edit/hide/delete), menu suggestion review + undo | IMPLEMENTED - DEVICE CONFIRMED (section 14.9) |
+| 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix | IMPLEMENTED - DEVICE CONFIRMED (section 14.10) |
+| 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete | IMPLEMENTED - DEVICE CONFIRMED (section 14.11) |
+| 3.0b | Embedding runtime + vector backfill into feed_embeddings.json | IMPLEMENTED - DEVICE VERIFIED (section 14.12) |
 | 3.0c | Semantic profile aggregation + indexed candidate matching |
 | 3.0d | Preference-aware discovery queries with first-run fallback |
 | 3.1a | llama.cpp runtime + Qwen3 0.6B integration |
@@ -1741,7 +1756,7 @@ repository) user_menu.json. It may never write eat_events.json,
 user_settings.json, saved_links.json or watch history, and it may never read
 watch history as a preference signal.
 
-14.5 2.9a IMPLEMENTATION STATE (EVIDENCE CAPTURE) - IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+14.5 2.9a IMPLEMENTATION STATE (EVIDENCE CAPTURE) - IMPLEMENTED, DEVICE CONFIRMED
 
 Scope: local evidence capture only. Remote enrichment (real tags, language,
 categories, subscriber counts and a backfill for old eats) is 2.9a.1.
@@ -1830,7 +1845,7 @@ Limitations of 2.9a
   the 2.9d profile viewer.
 
 14.6 2.9a.1 IMPLEMENTATION STATE (RESOLVER METADATA + BACKFILL SIDECAR) -
-     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+     IMPLEMENTED, DEVICE CONFIRMED
 
 Goal: stop relying on title/creator alone. The metadata a resolver already
 fetched now reaches the eat evidence, and eats captured before (or without)
@@ -1919,7 +1934,7 @@ Limitations
   EvidenceEnrichment.
 
 14.7 2.9b IMPLEMENTATION STATE (BOUNDED USER IMAGE) -
-     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+     IMPLEMENTED, DEVICE CONFIRMED
 
 Goal: a persistent, detailed picture of taste that a small model can actually
 read without getting lost in its own length. The full image is a database;
@@ -2021,7 +2036,7 @@ Limitations
 * Embeddings are still not produced; embeddingKey stays empty until 3.0.
 
 14.8 2.9c IMPLEMENTATION STATE (AI CONTRACTS, PROMPTS, VALIDATOR, EVAL) -
-     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+     IMPLEMENTED, DEVICE CONFIRMED
 
 Goal: freeze the model boundary before any model exists. The model is
 untrusted, prompts are versioned and bounded, outputs are typed and validated,
@@ -2100,7 +2115,7 @@ Limitations
 
 
 14.9 2.9d IMPLEMENTATION STATE (PROFILE VIEWER + MENU SUGGESTION REVIEW/UNDO) -
-     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+     IMPLEMENTED, DEVICE CONFIRMED
 
 Goal: make the AI's picture of the user visible and correctable before any model
 runs, and give menu proposals a review/apply/undo path.
@@ -2192,7 +2207,7 @@ Limitations
 * ai_revisions.json keeps at most 10 images, so Undo covers the last 10 edits.
 
 14.10 2.9e IMPLEMENTATION STATE (COMPOSITE CURATION SCORE + EXPLAINABLE BREAKDOWN) -
-     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+     IMPLEMENTED, DEVICE CONFIRMED
 
 Goal: replace the fixed bucket ordering (menu > gems > rest) with the
 transparent composite score from section 3, Step 2, and actually consume the two
@@ -2280,8 +2295,12 @@ Verification
     inputs, explanation never blank.
   - MenuProposalPolicyTest (+2): undo restores items but keeps later dial/total
     edits; undo sanitizes hostile previous items, duplicates and negative clocks.
-* Device/emulator confirmation is pending: the user reviews each milestone
-  before the next one starts.
+* Device/emulator confirmation: every AI milestone through 3.0a was confirmed
+  on the emulator in Dec 2026 (2.9a evidence in eat_events.json, 2.9a.1 resolver
+  metadata + legacy backfill sidecar, 2.9b user_image.json and the profile
+  viewer, 2.9c contracts via the JVM suite, 2.9d hide/undo and menu
+  apply/undo, 2.9e the compact chip and the full "Why this video" panel in the
+  split layout).
 
 Limitations
 
@@ -2296,7 +2315,7 @@ Limitations
 * The dial's effect is statistical, not instant: already-visible pages never
   reorder, so a change shows up on the next appended pages.
 
-14.11 3.0a IMPLEMENTATION STATE (MODEL STORE) - IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+14.11 3.0a IMPLEMENTATION STATE (MODEL STORE) - IMPLEMENTED, DEVICE CONFIRMED
 
 Goal: own the model bytes before any runtime exists: a pinned catalog, an
 installed manifest, checksum-verified downloads, explicit version/downgrade
@@ -2378,6 +2397,8 @@ Verification
   - Reset all data removed the device-local model bytes too (files/models
     empty, ai_models.json gone);
   - no FATAL, storage or repository warnings.
+* User confirmation: both catalog models were downloaded successfully on
+  device, so 3.0a is marked DEVICE CONFIRMED.
 
 Limitations
 
@@ -2391,3 +2412,124 @@ Limitations
   is deliberate for pinned checksums.
 * Model bytes are not part of the durable folder/backup. A restore on a new
   device shows the manifest rows as missing and re-downloads on demand.
+
+================================================================================
+14.12 3.0b IMPLEMENTATION STATE (EMBEDDING RUNTIME + VECTOR BACKFILL) -
+     IMPLEMENTED, DEVICE VERIFIED (awaiting the user's confirmation)
+
+Goal: turn the installed all-MiniLM-L6-v2 int8 model into real vectors in
+feed_embeddings.json, fully offline, so 3.0c can do semantic profile
+aggregation and candidate matching on top.
+
+Decisions (asked to the user, Dec 2026)
+
+* Runtime: ONNX Runtime for Android 1.22.0 (com.microsoft.onnxruntime:
+  onnxruntime-android). The catalog already pins an ONNX file with its SHA-256,
+  and ORT runs those exact bytes on arm64-v8a and x86_64 without a conversion
+  step. The alternatives were onnxruntime-mobile 1.18 (much smaller but
+  discontinued in 2024 with a reduced operator set) and LiteRT (Android-first,
+  but it cannot run ONNX - it would need a converted .tflite, a new pinned
+  artifact/checksum and a fresh quality validation).
+* Backfill: automatic at app start (incremental, silent) plus an Embeddings
+  card in Settings with counts and an "Update now" button.
+
+What changed
+
+* gradle/libs.versions.toml + app/build.gradle.kts - onnxruntime-android 1.22.0.
+* app/src/main/assets/ai/vocab.txt - the 30,522-entry bert-base-uncased
+  WordPiece vocabulary (232 KB) used by MiniLM. Bundled with the app: it is a
+  tokenizer table, not model weights, and UnitTest pins it with golden ids.
+* ai/WordPieceTokenizer.kt (new, pure JVM) - the exact HuggingFace
+  BertTokenizer pipeline (clean text, CJK spacing, lowercase, NFD accent
+  stripping, punctuation split, greedy longest-match-first WordPiece,
+  [CLS]/[SEP], truncation at 256). Iterates by code point: a Char loop would
+  corrupt surrogate pairs (emoji became control characters).
+* ai/EmbeddingMath.kt (new, pure JVM) - masked mean pooling and L2
+  normalization; the pinned graph outputs only last_hidden_state, so the
+  sentence-transformers pooling is implemented here. Defensive against
+  non-finite values, empty masks and dimension mismatches.
+* ai/OnnxEmbedder.kt (new) - the Embedder implementation: one ORT session with
+  capped intra-op threads, int64 input tensors built from the tokenizer,
+  float-buffer output read into rows, then pooling + normalization. Inference
+  is serialized; the session is closed when the model file changes/disappears.
+* ai/EmbeddingBackfill.kt (new, pure JVM) - EmbedingBackfillPolicy owns
+  identity, staleness and bounds:
+    - keys: video:<pageUrl> for eats, topic:<menuItemId> for menu topics;
+    - eat text = title + creator + platform + evidence tags/categories/
+      description (bounded to 512 chars); topic text = topic + real category;
+    - a row is re-embedded when missing, when model id/dimension changed, or
+      when newer evidence exists (enriched eat, edited menu);
+    - eat vectors are capped newest-first at MAX_EAT_VECTORS (5,000 ~ 10 MB);
+      topic vectors always follow the menu;
+    - unreferenced rows are pruned; vectors from another model space are never
+      mixed.
+* ai/EmbeddingService.kt (new) - the Android coordinator (app-scoped
+  singleton shared by the feed and Settings): loads the vocabulary, checks the
+  model store, owns the ONNX session, overlays the enrichment sidecar on eats,
+  runs one backfill at a time and persists one document write. A missing or
+  corrupt model is reported, never fatal.
+* storage/FeedStorage.kt - saveEmbeddings(items, model, dim): the whole table
+  in one envelope generation (upserts + pruning computed before writing).
+* settings/EmbeddingCard.kt + SettingsSheet.kt - status (counts, dimensions,
+  model, saved time) and Update now; the card explains that vectors are
+  derived data and that only explicit eats feed the algorithm.
+* feed/VideoFeedScreen.kt - one background backfill at app start next to the
+  user image update.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  427/427 JVM tests across 49 classes (38 new, 0 failures/errors/skipped):
+  - WordPieceTokenizerTest (14): vocabulary size, golden ids from the Python
+    reference (plain, punctuation, contraction, ## continuation, lowercase +
+    accents, CJK, emoji/surrogate pairs, empty/blank, over-long word,
+    truncation at 16 and at the minimum length 2), attention mask, missing
+    special tokens, [unused*] handling.
+  - EmbeddingMathTest (8): masked mean pooling, all-zero mask, short mask,
+    non-finite values, empty input, normalization, zero/non-finite vectors,
+    sentence vector.
+  - EmbeddingBackfillPolicyTest (16): bounded eat text, topic category
+    handling, stable keys, planned kinds, up-to-date skip, re-embed on newer
+    evidence and menu edits, model/dimension change, newest-first eat cap with
+    topic retention, duplicate page dedupe, blank urls/model, hostile
+    timestamps and zero cap, integrate upsert+prune, malformed vectors,
+    prune-only writes, stored-vector round-trip.
+* Emulator (sdk_gphone64_x86_64, API 37), installed over existing data:
+  - the 23 MB MiniLM model was downloaded through Settings -> AI models
+    ("verified on download"), then Embeddings -> Update now wrote 4 vectors
+    (1 video + 3 topics), 384 dimensions, model all-minilm-l6-v2-int8:v1;
+  - numeric check against the Python reference (same ONNX file, HuggingFace
+    tokenizer, numpy pooling): two topic vectors matched bit-for-bit, the
+    others had cosine 0.9995/0.9968. Padding the same input in the Python
+    reference alone changes the vector by up to 0.025 (int8 quantization is
+    execution-order sensitive), so the on-device result is within kernel
+    variance - not a logic difference. On-device norms are exactly 1.0 and
+    same-words topics score 0.94 cosine vs 0.05 for unrelated ones;
+  - second Update now: "Vectors are up to date (4)" with no document write;
+  - eating a new video: 8 jobs embedded (4 new topics, 1 new video, 3 topics
+    refreshed because the menu changed) -> 9 vectors, no duplicates;
+  - deleting a menu topic: 6 topics re-embedded, 1 vector removed -> 8 rows,
+    the deleted key is gone;
+  - deleting the model: the card asks to install it and the button disables;
+    re-downloading and relaunching resumed cleanly ("up to date (8 vectors)");
+  - a corrupted model file: the app-start backfill logged
+    "Embedding backfill failed: ORT_INVALID_ARGUMENT ... Invalid model",
+    the process stayed alive, no FATAL, and the 8 vectors were untouched.
+
+Limitations
+
+* Only eats and menu topics are embedded. Facets, candidates and saved links
+  are 3.0c/4.x (UserFacet.embeddingKey stays empty for now).
+* Vector rows are keyed by URL/menu id, so a renamed menu topic keeps its key
+  and is refreshed through the menu lastUpdated stamp.
+* The int8 quantized model is numerically sensitive to execution order: two
+  runtimes (or batch paddings) can differ by ~1e-2 in one dimension even with
+  identical inputs. Ranking uses cosine over many dimensions, so this is
+  acceptable; do not assert bit-exact vectors across devices.
+* Backfill text is capped at 512 chars and the model at 256 tokens; very long
+  descriptions are truncated (the tokenizer limit is the model's own).
+* The ONNX session (23 MB of weights + activations) stays resident after first
+  use for fast later runs; it is closed when the model is removed.
+* The eat-vector cap (5,000) means very old eats stop being embedded; their
+  source events stay forever and can be re-embedded by raising the cap.
+* No vector is consumed yet - 3.0c is the first reader.

@@ -80,6 +80,8 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
     // Phase 2: Media3 datasource for cache-aware data sources
     implementation(libs.androidx.media3.datasource)
+    // Phase 3.0b: on-device embedding inference (all-MiniLM-L6-v2 int8 ONNX)
+    implementation(libs.onnxruntime.android)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

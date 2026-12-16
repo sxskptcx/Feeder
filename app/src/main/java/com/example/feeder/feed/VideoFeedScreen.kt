@@ -126,6 +126,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
+import com.example.feeder.ai.EmbeddingService
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.menu.MenuScreen
@@ -265,6 +266,8 @@ fun VideoFeedScreen(
     val scope = rememberCoroutineScope()
     val storage = remember { FeedStorage.getInstance(context, scope) }
     val repository = remember { FeedRepository(storage, scope) }
+    // Phase 3.0b: shared ONNX embedding runtime (one session for feed + settings).
+    val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
 
     // Seed default user interests on first run (Phase 3 will wire the feedback buttons).
     LaunchedEffect(Unit) {
@@ -338,6 +341,11 @@ fun VideoFeedScreen(
         // the background; failures are logged by the repository, never shown.
         scope.launch {
             repository.updateUserImageIfNeeded()
+        }
+        // Phase 3.0b: keep feed_embeddings.json in step with eats + menu.
+        // No-op when the embedding model is not installed or nothing changed.
+        scope.launch {
+            embeddingService.backfill()
         }
     }
 
