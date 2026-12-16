@@ -720,6 +720,7 @@ fun VideoFeedScreen(
         ) {
             SettingsSheet(
                 storage = storage,
+                repository = repository,
                 onClose = { settingsOpen = false },
                 modifier = Modifier.fillMaxSize(),
             )

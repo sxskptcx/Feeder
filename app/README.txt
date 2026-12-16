@@ -779,13 +779,14 @@ platforms with no popularity bias.
 Order of work: 2.6 (Menu UI), 2.5e (metadata, descriptions, long-press actions),
 2.7/2.7.1 (storage foundation + hardening), 2.8 (scalable store), 2.9a
 (eat evidence capture), 2.9a.1 (resolver metadata + backfill sidecar) and
-2.9b (bounded user image) and 2.9c (AI contracts, prompt budget, output
-validator, fake-model eval harness) are implemented; next is 2.9d (profile
-viewer + menu suggestion review/undo), then the rest of the AI plan, then
-Phase 3 (embeddings + local LLM). The 2.7 audit, remaining limitations and the detailed
-roadmap live in section 12; the 2.8 store design and data contract live in
-section 13; the AI milestones live in section 14. A first-run tutorial,
-statistics screen and the Saved section are deliberately deferred.
+2.9b (bounded user image), 2.9c (AI contracts, prompt budget, output validator,
+fake-model eval harness) and 2.9d (profile viewer + menu suggestion
+review/undo) are implemented; next is 2.9e (composite curation score), then
+the rest of the AI plan, then Phase 3 (embeddings + local LLM). The 2.7 audit,
+remaining limitations and the detailed roadmap live in section 12; the 2.8
+store design and data contract live in section 13; the AI milestones live in
+section 14. A first-run tutorial, statistics screen and the Saved section are
+deliberately deferred.
 Note: the user-facing milestone "phase 2.5b" (ability to play ANY random available video with an
 infinite mixed zero-error feed) is the COMPLETE+REFINED section 8 above; the Menu UI was the
 original 2.5b label inside section 7 and is now tracked as 2.6 here.
@@ -800,10 +801,11 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (294 JVM tests across 40 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
+    (317 JVM tests across 42 classes in app/src/test/java/com/example/feeder/: discovery parser/policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
+     AI profile-viewer/menu-proposal policy,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -824,7 +826,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
        pool refills and playback resumes; offline mid-stream -> waits/replays without quarantine)
   - Restart persistence test: adb shell am force-stop com.example.feeder, relaunch, re-check
     feed_candidates.json (played/rejected flags and order preserved).
-  - Run unit tests: ./gradlew :app:testDebugUnitTest (294 tests across 40 classes).
+  - Run unit tests: ./gradlew :app:testDebugUnitTest (317 tests across 42 classes).
   - Storage/Settings check (Phase 2.7/2.7.1): long-press a video (or tap ⋮) -> Settings:
       storage folder card, Change storage folder / Copy to another folder /
       Restore from folder / Export backup (.zip) / Import backup (.zip) /
@@ -859,6 +861,12 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
     "Add your own item" -> blank/duplicate/too-long validation. Edits land in
     files/feeder_storage/user_menu.json:
       adb shell run-as com.example.feeder cat files/feeder_storage/user_menu.json
+  - Taste profile / menu suggestions check (2.9d): long-press -> Settings ->
+    scroll to Taste profile -> Open profile (search, kind chips, Rename / Hide /
+    Not for me / Delete, Undo) and Review menu suggestions -> Apply -> Undo.
+    Inspect the documents:
+      adb shell run-as com.example.feeder cat files/feeder_storage/user_image.json
+      adb shell run-as com.example.feeder cat files/feeder_storage/ai_revisions.json
 
 # ================================================================================
 11. LOCAL LLM RESEARCH (PHASE 3)
@@ -1686,7 +1694,7 @@ Two rules keep it safe:
 | 2.9a.1 | Remote evidence enrichment: real tags, language, categories and creator data from Invidious/yt-dlp/Reddit/X/TikTok; best-effort backfill for old eats |
 | 2.9b | User image: UserImage schema, UserImagePolicy caps/hierarchy/decay/merge, HeuristicProfileEngine from existing n-grams, bounded revision log |
 | 2.9c | AI contracts: AiRuntime/ProfileEngine interfaces, FakeAiRuntime, prompt registry + token budgets, JSON output validator, eval fixtures |
-| 2.9d | Profile viewer in Settings (read/edit/hide/delete), menu suggestion review + undo |
+| 2.9d | Profile viewer in Settings (read/edit/hide/delete), menu suggestion review + undo | IMPLEMENTED - awaiting device confirmation (section 14.9) |
 | 2.9e | Composite curation score + explainable breakdown, consume comfortMix/formatMix |
 | 3.0a | Model store: catalog, manifest, checksum download, version/downgrade rules, delete |
 | 3.0b | Embedding runtime + vector backfill into feed_embeddings.json |
@@ -2062,7 +2070,7 @@ Verification
   - EvalHarnessTest (4)
 * Emulator (API 37): installed and launched, no FATAL/storage/repository
   warnings. There is no user-visible change yet (2.9d adds the viewer).
-* Awaiting the user's device confirmation before 2.9d.
+* The user asked to continue; 2.9d is documented in 14.9.
 
 Limitations
 
@@ -2076,3 +2084,95 @@ Limitations
 * Prompt version 1 is intentionally minimal; every schema change must bump the
   PromptId version.
 
+
+14.9 2.9d IMPLEMENTATION STATE (PROFILE VIEWER + MENU SUGGESTION REVIEW/UNDO) -
+     IMPLEMENTED, AWAITING DEVICE CONFIRMATION
+
+Goal: make the AI's picture of the user visible and correctable before any model
+runs, and give menu proposals a review/apply/undo path.
+
+What changed
+
+* ai/ProfileViewerPolicy.kt (new, pure JVM)
+  - sortedFacets: active before dormant before merged, strongest first,
+    free-text search over labels and aliases, optional kind filter.
+  - kindCounts / kindLabel / signatureLabel / topSignatures for the read view.
+  - validateRename + renameFacet: bounds, duplicate label/alias rejection; the
+    old spelling becomes an alias.
+  - deleteFacet: removes the facet and its signatures (it can be learned again).
+  - hideFacet: suppression veto with a reason (user_hidden / not_interested)
+    and an optional expiry; applyEat respects it.
+  - restoreSuppressed: lifts the veto by id or label.
+  - revision(): one undo snapshot with a content-derived id.
+  - Every applied edit re-sanitizes, refreshes the heuristic summary (never a
+    model-written one), bumps the generation and stamps updatedAt.
+
+* ai/MenuProposalPolicy.kt (new, pure JVM)
+  - plan(current, proposal): applies add/merge/recategorize/set_weight in
+    order, dedupes repeated topics, sanitizes through MenuPolicy, and reports
+    every change and every skipped operation with a reason.
+  - merge folds counts/strongest fields when both topics exist, renames the
+    source when only the new name is new, and never loses evidence.
+  - MenuPlan carries the exact previous profile for Undo.
+  - suggestFromImage: deterministic local proposal from the strongest active
+    subject/topic/format facets that are neither on the menu nor hidden; the
+    portion follows the typical video length. The LLM replaces the source
+    later; the review/apply/undo path stays the same.
+
+* repository/FeedRepository.kt
+  - userImageMutex serializes the background rebuild and viewer edits; every
+    viewer edit re-runs against the freshest image and commits the new image
+    plus one undo revision in one storage transaction.
+  - menuEditMutex serializes menu read-modify-write (updateUserMenu, preview,
+    apply and the unreadable-menu fallback).
+  - New API: rename/delete/hide/restore facet, getProfileRevisionCount,
+    suggestMenuFromProfile, previewMenuProposal, applyMenuProposal.
+
+* settings/ProfileViewer.kt (new)
+  - Full-screen viewer opened from Settings: summary + counts, search, kind
+    chips, facet cards (weight bar, eats, strength, last seen, kind badge),
+    Rename / Hide / Not for me / Delete, hidden-topic list with Restore, and a
+    patterns card (signatures, formats, length, languages).
+  - Busy state disables actions; every result is a snackbar; Back returns to
+    Settings.
+* settings/SettingsSheet.kt
+  - Taste profile card (summary, counts, Open profile, Undo) and Menu
+    suggestions card.
+  - Review dialog lists every planned change and skipped operation; Apply
+    shows an Undo snackbar that restores the previous menu.
+  - Back dispatches: viewer -> suggestion dialog -> close settings.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  317/317 JVM tests across 42 classes. New classes:
+  - ProfileViewerPolicyTest (11): ordering/filtering, alias search, rename
+    bounds/duplicates/aliases, delete + signature pruning, hide veto survives
+    an eat, restore by label and id, no-op rejection, revision ids/bounds,
+    summary/generation refresh (model summary preserved), hostile data,
+    signature labels.
+  - MenuProposalPolicyTest (12): add bounds/clamps/dials, skip rules, menu
+    cap, merge both/rename/missing, recategorize by id and topic, weight
+    clamp/no-op, deterministic duplicate folding, hostile values, local
+    suggestions (hidden/menu/dormant/weak excluded), portion mapping.
+* Emulator (API 37), installed over existing data:
+  - Settings -> Taste profile showed 15 topics / 2 patterns / 2 eats.
+  - The viewer listed facets with kind chips; Hide moved one facet to hidden
+    (15 -> 14, hidden 1); Undo restored it (15, hidden 0).
+  - Rename "dipping your hand into" -> "Rain World" applied and enabled Undo (1).
+  - Menu suggestions proposed profile subjects; Apply added them ("Menu
+    updated · 2 change(s)") and the Undo snackbar restored the previous menu
+    ("Menu changes undone", added topic gone from user_menu.json).
+  - No FATAL/storage/repository warnings.
+
+Limitations
+
+* Suggestions are generated locally from the image until the LLM runs; the
+  review/undo UI is the same path the model will use.
+* The auto-apply vs review-first setting from the AI plan is not wired yet: no
+  model applies menu changes automatically in this build.
+* Facet editing covers rename/hide/delete/restore; parent/hierarchy editing and
+  "merge into" stay model-owned (a future viewer addition).
+* The viewer reads the image when it opens; eats made while it is open appear
+  after reopening.
+* ai_revisions.json keeps at most 10 images, so Undo covers the last 10 edits.

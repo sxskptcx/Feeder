@@ -3,6 +3,9 @@ package com.example.feeder.repository
 import android.util.Log
 import com.example.feeder.ai.EatEnrichmentPolicy
 import com.example.feeder.ai.HeuristicProfileEngine
+import com.example.feeder.ai.MenuProposalOutput
+import com.example.feeder.ai.MenuProposalPolicy
+import com.example.feeder.ai.ProfileViewerPolicy
 import com.example.feeder.ai.UserImage
 import com.example.feeder.ai.UserImagePolicy
 import com.example.feeder.feed.ResolvedStream
@@ -23,6 +26,8 @@ import com.example.feeder.storage.StoredWatchHistory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
@@ -52,6 +57,15 @@ class FeedRepository(
 
     /** Preference engine - learns exclusively from explicit eat signals. */
     private var _preferenceEngine: PreferenceEngine? = null
+
+    /**
+     * Serializes read-modify-write cycles on user_image.json between the
+     * background rebuild and explicit viewer edits (2.9d).
+     */
+    private val userImageMutex = Mutex()
+
+    /** Serializes menu read-modify-write cycles (menu UI + suggestion review). */
+    private val menuEditMutex = Mutex()
 
     private fun logStorageError(error: Exception) {
         Log.w(REPO_TAG, "Storage operation failed", error)
@@ -309,6 +323,11 @@ class FeedRepository(
      * next pipeline pass. Only explicit user actions reach this method.
      */
     suspend fun updateUserMenu(profile: StoredUserProfile) {
+        menuEditMutex.withLock { saveMenu(profile) }
+    }
+
+    /** Save + engine sync; callers hold [menuEditMutex]. */
+    private suspend fun saveMenu(profile: StoredUserProfile) {
         StorageBoundary.run(Unit, ::logStorageError) {
             withContext(Dispatchers.IO) { storage.saveUserProfile(profile) }
         }
@@ -325,53 +344,175 @@ class FeedRepository(
      * failure never affects the feed or the eat that caused it.
      */
     suspend fun updateUserImageIfNeeded() {
-        StorageBoundary.run(Unit, ::logStorageError) {
-            val events = storage.loadEatEvents()
-            var image = storage.loadUserImage()
-            if (image.builtFrom.eats > events.size) image = UserImage()
-            val start = image.builtFrom.eats.coerceIn(0, events.size)
-            if (start >= events.size) return@run
+        userImageMutex.withLock {
+            StorageBoundary.run(Unit, ::logStorageError) {
+                val events = storage.loadEatEvents()
+                var image = storage.loadUserImage()
+                if (image.builtFrom.eats > events.size) image = UserImage()
+                val start = image.builtFrom.eats.coerceIn(0, events.size)
+                if (start >= events.size) return@run
 
-            val enrichment = storage.loadEatEnrichment().associateBy { it.key }
-            val engine = HeuristicProfileEngine()
-            for (event in events.drop(start)) {
-                image = UserImagePolicy.applyEat(
-                    image = image,
-                    observation = engine.observe(
-                        event,
-                        EatEnrichmentPolicy.overlay(event, enrichment),
+                val enrichment = storage.loadEatEnrichment().associateBy { it.key }
+                val engine = HeuristicProfileEngine()
+                for (event in events.drop(start)) {
+                    image = UserImagePolicy.applyEat(
+                        image = image,
+                        observation = engine.observe(
+                            event,
+                            EatEnrichmentPolicy.overlay(event, enrichment),
+                        ),
+                        nowMs = event.timestamp.coerceAtLeast(0),
+                    )
+                }
+
+                val now = System.currentTimeMillis()
+                image = UserImagePolicy.decayTo(image, now)
+                image = UserImagePolicy.sanitize(image).copy(
+                    generation = image.generation + 1,
+                    updatedAt = now,
+                    builtFrom = image.builtFrom.copy(
+                        eats = events.size,
+                        lastEatAt = maxOf(
+                            image.builtFrom.lastEatAt,
+                            events.lastOrNull()?.timestamp ?: 0L,
+                        ),
                     ),
-                    nowMs = event.timestamp.coerceAtLeast(0),
                 )
+                image = image.copy(summary = UserImagePolicy.summarize(image))
+                storage.commitUserImage(image)
             }
-
-            val now = System.currentTimeMillis()
-            image = UserImagePolicy.decayTo(image, now)
-            image = UserImagePolicy.sanitize(image).copy(
-                generation = image.generation + 1,
-                updatedAt = now,
-                builtFrom = image.builtFrom.copy(
-                    eats = events.size,
-                    lastEatAt = maxOf(
-                        image.builtFrom.lastEatAt,
-                        events.lastOrNull()?.timestamp ?: 0L,
-                    ),
-                ),
-            )
-            image = image.copy(summary = UserImagePolicy.summarize(image))
-            storage.commitUserImage(image)
         }
     }
 
     /** Restores the newest AI revision; null when there is nothing to undo. */
     suspend fun undoLastUserImageRevision(): UserImage? =
-        StorageBoundary.run(null, ::logStorageError) {
-            storage.undoLastUserImageRevision()
+        userImageMutex.withLock {
+            StorageBoundary.run(null, ::logStorageError) {
+                storage.undoLastUserImageRevision()
+            }
+        }
+
+    /** Number of undo snapshots kept for the taste profile. */
+    suspend fun getProfileRevisionCount(): Int =
+        StorageBoundary.run(0, ::logStorageError) {
+            storage.loadProfileRevisions().size
         }
 
     /** Loads the persisted user image (2.9d reads it). */
     suspend fun getUserImage(): UserImage =
         StorageBoundary.run(UserImage(), ::logStorageError) { storage.loadUserImage() }
+
+    /**
+     * Applies one explicit viewer edit and records an undo revision in the
+     * same storage transaction. The transform is re-run against the freshest
+     * image under [userImageMutex], so a background rebuild cannot be lost.
+     */
+    suspend fun editUserImage(
+        reason: String,
+        transform: (UserImage) -> ProfileViewerPolicy.EditResult,
+    ): ProfileViewerPolicy.EditResult = userImageMutex.withLock {
+        StorageBoundary.run(
+            ProfileViewerPolicy.EditResult.Rejected("Storage unavailable"),
+            ::logStorageError,
+        ) {
+            val current = storage.loadUserImage()
+            when (val result = transform(current)) {
+                is ProfileViewerPolicy.EditResult.Applied -> {
+                    storage.commitUserImage(
+                        result.image,
+                        ProfileViewerPolicy.revision(current, reason, System.currentTimeMillis()),
+                    )
+                    result
+                }
+
+                is ProfileViewerPolicy.EditResult.Rejected -> result
+            }
+        }
+    }
+
+    suspend fun renameUserFacet(facetId: String, newLabel: String) =
+        editUserImage(ProfileViewerPolicy.REASON_RENAMED) {
+            ProfileViewerPolicy.renameFacet(it, facetId, newLabel, System.currentTimeMillis())
+        }
+
+    suspend fun deleteUserFacet(facetId: String) =
+        editUserImage(ProfileViewerPolicy.REASON_DELETED) {
+            ProfileViewerPolicy.deleteFacet(it, facetId, System.currentTimeMillis())
+        }
+
+    suspend fun hideUserFacet(
+        facetId: String,
+        reason: String = ProfileViewerPolicy.REASON_HIDDEN,
+    ) = editUserImage(reason) {
+        ProfileViewerPolicy.hideFacet(
+            it,
+            facetId,
+            reason,
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    suspend fun restoreUserFacet(facetIdOrLabel: String) =
+        editUserImage(ProfileViewerPolicy.REASON_RESTORED) {
+            ProfileViewerPolicy.restoreSuppressed(
+                it,
+                facetIdOrLabel,
+                System.currentTimeMillis(),
+            )
+        }
+
+    // ------------------------------------------------------------------
+    // Menu suggestion review (Phase 2.9d)
+    // ------------------------------------------------------------------
+
+    /**
+     * A deterministic local menu proposal built from the taste profile, or
+     * null when nothing new is worth suggesting. The LLM replaces the source
+     * later; the review/apply/undo path stays the same.
+     */
+    suspend fun suggestMenuFromProfile(): MenuProposalOutput? {
+        val image = getUserImage()
+        val profile = getUserProfile()
+        return MenuProposalPolicy.suggestFromImage(image, profile)
+            .takeIf { it.operations.isNotEmpty() }
+    }
+
+    /** Plans [proposal] against the current menu without saving anything. */
+    suspend fun previewMenuProposal(proposal: MenuProposalOutput): MenuProposalPolicy.MenuPlan =
+        menuEditMutex.withLock {
+            val current = loadMenuOrNull() ?: return@withLock menuUnavailablePlan()
+            MenuProposalPolicy.plan(current, proposal)
+        }
+
+    /**
+     * Applies [proposal] atomically and returns the plan. The caller keeps
+     * [MenuProposalPolicy.MenuPlan.previous] for Undo.
+     */
+    suspend fun applyMenuProposal(proposal: MenuProposalOutput): MenuProposalPolicy.MenuPlan =
+        menuEditMutex.withLock {
+            val current = loadMenuOrNull() ?: return@withLock menuUnavailablePlan()
+            val plan = MenuProposalPolicy.plan(current, proposal)
+            if (plan.changed) saveMenu(plan.profile)
+            plan
+        }
+
+    /** Null on a real I/O failure (a corrupt document still reads as empty). */
+    private suspend fun loadMenuOrNull(): StoredUserProfile? =
+        StorageBoundary.run<StoredUserProfile?>(null, ::logStorageError) {
+            storage.loadUserProfile()
+        }
+
+    private fun menuUnavailablePlan(): MenuProposalPolicy.MenuPlan =
+        MenuProposalPolicy.MenuPlan(
+            profile = StoredUserProfile(),
+            skipped = listOf(
+                MenuProposalPolicy.MenuChange(
+                    MenuProposalPolicy.KIND_SKIP,
+                    "Menu",
+                    "Could not read your menu",
+                ),
+            ),
+        )
 
     /** Purge played candidates (no-op - played items are removed on resolve). */
     suspend fun purgePlayed() {

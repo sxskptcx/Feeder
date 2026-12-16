@@ -17,11 +17,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
@@ -38,8 +41,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,6 +65,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.feeder.ai.MenuProposalOutput
+import com.example.feeder.ai.MenuProposalPolicy
+import com.example.feeder.ai.UserImage
+import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoragePreview
 import com.example.feeder.storage.StorageStats
@@ -89,6 +99,7 @@ private const val SETTINGS_TAG = "FeederSettings"
 @Composable
 fun SettingsSheet(
     storage: FeedStorage,
+    repository: FeedRepository,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -104,6 +115,12 @@ fun SettingsSheet(
     var busy by remember { mutableStateOf<String?>(null) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var restoreRequest by remember { mutableStateOf<RestoreRequest?>(null) }
+    // Phase 2.9d: taste-profile viewer + menu suggestion review.
+    var userImage by remember { mutableStateOf<UserImage?>(null) }
+    var revisionCount by remember { mutableIntStateOf(0) }
+    var viewerOpen by remember { mutableStateOf(false) }
+    var suggestionProposal by remember { mutableStateOf<MenuProposalOutput?>(null) }
+    var suggestionPlan by remember { mutableStateOf<MenuProposalPolicy.MenuPlan?>(null) }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -127,6 +144,22 @@ fun SettingsSheet(
             } catch (error: Exception) {
                 Log.w(SETTINGS_TAG, "Settings failed", error)
                 null
+            }
+        }
+        userImage = withContext(Dispatchers.IO) {
+            try {
+                repository.getUserImage()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Taste profile failed", error)
+                null
+            }
+        }
+        revisionCount = withContext(Dispatchers.IO) {
+            try {
+                repository.getProfileRevisionCount()
+            } catch (error: Exception) {
+                Log.w(SETTINGS_TAG, "Revision count failed", error)
+                0
             }
         }
         locationLabel = vault.currentLabel()
@@ -308,7 +341,19 @@ fun SettingsSheet(
         folderPicker.launch(null)
     }
 
-    BackHandler(onBack = onClose)
+    BackHandler {
+        when {
+            viewerOpen -> {
+                viewerOpen = false
+                scope.launch { refresh() }
+            }
+            suggestionPlan != null -> {
+                suggestionPlan = null
+                suggestionProposal = null
+            }
+            else -> onClose()
+        }
+    }
 
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Scaffold(
@@ -450,8 +495,86 @@ fun SettingsSheet(
                         },
                     )
                 }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Taste profile",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    TasteProfileCard(
+                        image = userImage,
+                        revisionCount = revisionCount,
+                        busy = busy,
+                        onOpen = { viewerOpen = true },
+                        onUndo = {
+                            scope.launch {
+                                busy = "Undoing…"
+                                try {
+                                    val restored = withContext(Dispatchers.IO) {
+                                        repository.undoLastUserImageRevision()
+                                    }
+                                    notify(
+                                        if (restored == null) {
+                                            "Nothing to undo"
+                                        } else {
+                                            "Profile change undone"
+                                        },
+                                    )
+                                } finally {
+                                    busy = null
+                                    refresh()
+                                }
+                            }
+                        },
+                    )
+                }
+                item {
+                    MenuSuggestionsCard(
+                        busy = busy,
+                        onReview = {
+                            scope.launch {
+                                busy = "Reading your profile…"
+                                try {
+                                    val proposal = withContext(Dispatchers.IO) {
+                                        repository.suggestMenuFromProfile()
+                                    }
+                                    if (proposal == null) {
+                                        notify("Nothing new to suggest yet")
+                                    } else {
+                                        val plan = withContext(Dispatchers.IO) {
+                                            repository.previewMenuProposal(proposal)
+                                        }
+                                        if (!plan.changed) {
+                                            notify("Your menu already covers these topics")
+                                        } else {
+                                            suggestionProposal = proposal
+                                            suggestionPlan = plan
+                                        }
+                                    }
+                                } finally {
+                                    busy = null
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
+    }
+
+    // Phase 2.9d: full-screen taste-profile viewer over the settings sheet.
+    if (viewerOpen) {
+        ProfileViewer(
+            repository = repository,
+            onClose = {
+                viewerOpen = false
+                scope.launch { refresh() }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 
     if (showResetConfirm) {
@@ -522,6 +645,49 @@ fun SettingsSheet(
                 }
             } else {
                 null
+            },
+        )
+    }
+
+    // Phase 2.9d: review a menu proposal before anything changes; Apply is
+    // followed by an Undo snackbar restoring the exact previous menu.
+    suggestionPlan?.let { plan ->
+        MenuSuggestionDialog(
+            plan = plan,
+            onDismiss = {
+                suggestionPlan = null
+                suggestionProposal = null
+            },
+            onApply = {
+                val proposal = suggestionProposal
+                suggestionPlan = null
+                suggestionProposal = null
+                if (proposal != null) {
+                    scope.launch {
+                        busy = "Updating your menu…"
+                        try {
+                            val applied = withContext(Dispatchers.IO) {
+                                repository.applyMenuProposal(proposal)
+                            }
+                            busy = null
+                            refresh()
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            val result = snackbarHostState.showSnackbar(
+                                message = "Menu updated · ${applied.changes.size} change(s)",
+                                actionLabel = "Undo",
+                                duration = SnackbarDuration.Long,
+                            )
+                            if (result == SnackbarResult.ActionPerformed) {
+                                withContext(Dispatchers.IO) {
+                                    repository.updateUserMenu(applied.previous)
+                                }
+                                notify("Menu changes undone")
+                            }
+                        } finally {
+                            busy = null
+                        }
+                    }
+                }
             },
         )
     }
@@ -836,3 +1002,167 @@ private fun formatSize(chars: Long): String {
 private suspend fun delayForSnackbar() {
     kotlinx.coroutines.delay(900)
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2.9d - taste profile + menu suggestion review
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun TasteProfileCard(
+    image: UserImage?,
+    revisionCount: Int,
+    busy: String?,
+    onOpen: () -> Unit,
+    onUndo: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                "What Feeder learned about your taste",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (image == null) {
+                Text("Reading…", style = MaterialTheme.typography.bodySmall)
+            } else {
+                Text(
+                    image.summary.ifBlank { "No profile yet - eat videos to build one." },
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${image.facets.size} topics · ${image.signatures.size} patterns · " +
+                        "${image.builtFrom.eats} eats · ${image.suppressed.size} hidden",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = onOpen,
+                    enabled = busy == null && image != null,
+                    modifier = Modifier.weight(1f),
+                ) { Text("Open profile") }
+                TextButton(onClick = onUndo, enabled = busy == null && revisionCount > 0) {
+                    Text(if (revisionCount > 0) "Undo ($revisionCount)" else "Undo")
+                }
+            }
+            Text(
+                "Read, rename, hide or delete anything. Only explicit eats and your " +
+                    "edits change it - never watch time.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MenuSuggestionsCard(
+    busy: String?,
+    onReview: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                "Menu suggestions",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "Topics from your taste profile that are not on your menu yet. " +
+                    "Nothing changes until you review and apply - and Apply can be " +
+                    "undone right away.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                onClick = onReview,
+                enabled = busy == null,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Review menu suggestions") }
+        }
+    }
+}
+
+@Composable
+private fun MenuSuggestionDialog(
+    plan: MenuProposalPolicy.MenuPlan,
+    onDismiss: () -> Unit,
+    onApply: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Review menu changes") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "Applying updates your menu. An Undo action appears right after.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for (change in plan.changes) {
+                    Text(
+                        "• ${menuChangeTitle(change)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (change.detail.isNotBlank()) {
+                        Text(
+                            change.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 12.dp),
+                        )
+                    }
+                }
+                if (plan.skipped.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Skipped",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    for (skip in plan.skipped) {
+                        Text(
+                            "– ${skip.title}: ${skip.detail}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onApply) { Text("Apply") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Not now") }
+        },
+    )
+}
+
+private fun menuChangeTitle(change: MenuProposalPolicy.MenuChange): String =
+    when (change.kind) {
+        MenuProposalPolicy.KIND_ADD -> "Add \"${change.title}\""
+        MenuProposalPolicy.KIND_MERGE -> "Merge ${change.title}"
+        MenuProposalPolicy.KIND_RENAME -> "Rename ${change.title}"
+        MenuProposalPolicy.KIND_RECATEGORIZE -> "Categorize ${change.title}"
+        MenuProposalPolicy.KIND_WEIGHT -> "Weight ${change.title}"
+        else -> "${change.title}${if (change.detail.isBlank()) "" else ": ${change.detail}"}"
+    }
