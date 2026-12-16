@@ -13,7 +13,7 @@ class MenuMatcherTest {
             id = id,
             topic = name,
             weight = weight,
-            source = "AUTO",
+            source = "AI",
             eatCount = 1,
             lastEaten = 0,
         )

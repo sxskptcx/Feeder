@@ -1,6 +1,7 @@
 package com.example.feeder.ai
 
 import android.content.Context
+import android.app.ActivityManager
 import android.os.SystemClock
 import android.util.Log
 import com.example.feeder.storage.FeedStorage
@@ -38,6 +39,9 @@ class TextGenerationService private constructor(
 
     private var loadedKey: String = ""
 
+    /** The catalog entry backing the loaded session (null when unloaded). */
+    private var activeEntry: ModelCatalogEntry? = null
+
     @Volatile
     private var generating: Boolean = false
 
@@ -51,6 +55,12 @@ class TextGenerationService private constructor(
     data class Status(
         val modelInstalled: Boolean = false,
         val modelName: String = "",
+        val activeModelId: String = "",
+        val selectedModelId: String = "",
+        val selectionReason: String = "",
+        val installedModelIds: List<String> = emptyList(),
+        val deviceRamMb: Int = 0,
+        val recommendedModelId: String = "",
         val loaded: Boolean = false,
         val contextTokens: Int = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
         val threads: Int = 0,
@@ -73,13 +83,29 @@ class TextGenerationService private constructor(
     }
 
     suspend fun status(): Status = withContext(Dispatchers.IO) {
-        val state = modelStore.states().firstOrNull { it.entry?.id == ModelCatalog.QWEN3_0_6B.id }
+        val states = runCatching { modelStore.states() }.getOrNull().orEmpty()
+            .filter { it.entry?.kind == ModelKind.TEXT_GENERATION }
+        val installedIds = states
+            .filter { it.installed != null && it.filePresent }
+            .mapNotNullTo(HashSet()) { it.entry?.id }
+        val selected = runCatching { storage.loadAppSettings().activeTextModelId }
+            .getOrDefault("")
+        val ram = totalRamMb()
+        val choice = ModelSelectionPolicy.choose(selected, installedIds, ram)
+        val active = choice.activeId?.let { ModelCatalog.find(it) }
         Status(
-            modelInstalled = state?.filePresent == true,
-            modelName = ModelCatalog.QWEN3_0_6B.displayName,
+            modelInstalled = active != null,
+            modelName = active?.displayName.orEmpty(),
+            activeModelId = active?.id.orEmpty(),
+            selectedModelId = choice.selectedId,
+            selectionReason = choice.reason,
+            installedModelIds = installedIds.sorted(),
+            deviceRamMb = ram,
+            recommendedModelId = ModelSelectionPolicy.recommendedId(ram),
             loaded = engine.isLoaded,
-            contextTokens = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
-            threads = TextGenerationPolicy.threads(),
+            contextTokens = active?.contextTokens
+                ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
+            threads = active?.let { threadsFor(it) } ?: 0,
         )
     }
 
@@ -130,14 +156,18 @@ class TextGenerationService private constructor(
                     message = "The language model is not installed",
                 )
             }
+            val entry = activeEntry
             val charBudget = TextGenerationPolicy.promptCharBudget(
-                contextTokens = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
+                contextTokens = entry?.contextTokens
+                    ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
                 maxOutputTokens = sampling.maxTokens,
             )
             val boundedSystem = TextGenerationPolicy.fitText(system, charBudget / 3)
             val maxUserChars = (charBudget - boundedSystem.length - TURN_OVERHEAD_CHARS)
                 .coerceAtLeast(0)
-            val prompt = Qwen3Prompt.render(
+            val family = entry?.family ?: ModelFamily.QWEN3
+            val prompt = ChatPromptPolicy.render(
+                family = family,
                 system = boundedSystem,
                 user = user,
                 thinking = thinking,
@@ -147,9 +177,11 @@ class TextGenerationService private constructor(
             generating = true
             cancelRequested = false
             try {
+                // Plain generation: the runtime's native JSON grammar crashed
+                // the process on this model (see LlamaEngine.generateJson).
                 val raw = engine.generate(prompt, sampling)
                 val elapsed = SystemClock.elapsedRealtime() - started
-                val text = TextGenerationPolicy.cleanOutput(raw, thinking)
+                val text = TextGenerationPolicy.cleanOutput(raw, thinking, family)
                 Log.i(
                     TAG,
                     "Generated ${TextGenerationPolicy.estimateTokens(text)} tokens in " +
@@ -208,36 +240,63 @@ class TextGenerationService private constructor(
     }
 
     private suspend fun ensureLoadedLocked(): Boolean {
-        val state = runCatching { modelStore.states() }.getOrNull()
-            ?.firstOrNull { it.entry?.id == ModelCatalog.QWEN3_0_6B.id }
-        val installed = state?.installed
-        if (state?.filePresent != true || installed == null) {
+        val states = runCatching { modelStore.states() }.getOrNull().orEmpty()
+            .filter { it.entry?.kind == ModelKind.TEXT_GENERATION }
+        val installedIds = states
+            .filter { it.installed != null && it.filePresent }
+            .mapNotNullTo(HashSet()) { it.entry?.id }
+        val selected = runCatching { storage.loadAppSettings().activeTextModelId }
+            .getOrDefault("")
+        val choice = ModelSelectionPolicy.choose(selected, installedIds, totalRamMb())
+        val entry = choice.activeId?.let { ModelCatalog.find(it) }
+        val installed = states.firstOrNull { it.entry?.id == entry?.id }?.installed
+        if (entry == null || installed == null) {
             unloadLocked()
             return false
         }
         val file = File(modelStore.directory(), installed.fileName)
-        val key = "${installed.id}:${installed.version}:${installed.sha256}:" +
+        val key = "${entry.id}:${entry.version}:${entry.sha256}:" +
             "${file.length()}:${file.lastModified()}"
-        if (key == loadedKey && engine.isLoaded) return true
+        if (key == loadedKey && engine.isLoaded) {
+            activeEntry = entry
+            return true
+        }
         unloadLocked()
         val loaded = runCatching {
             engine.load(
                 modelPath = file.absolutePath,
-                contextTokens = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
-                threads = TextGenerationPolicy.threads(),
+                contextTokens = entry.contextTokens,
+                threads = threadsFor(entry),
             )
         }.getOrElse { error ->
             Log.w(TAG, "Could not load the language model", error)
             false
         }
         loadedKey = if (loaded) key else ""
+        activeEntry = if (loaded) entry else null
         if (!loaded) Log.w(TAG, "The runtime rejected ${file.name}")
         return loaded
+    }
+
+    private fun threadsFor(entry: ModelCatalogEntry): Int =
+        entry.threads.coerceIn(
+            1,
+            minOf(TextGenerationPolicy.MAX_THREADS, Runtime.getRuntime().availableProcessors()),
+        )
+
+    /** Total device RAM in MB (a model is never run on a device it cannot fit). */
+    private fun totalRamMb(): Int {
+        val manager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return 0
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        return (info.totalMem / (1024L * 1024L)).toInt()
     }
 
     private fun unloadLocked() {
         engine.unload()
         loadedKey = ""
+        activeEntry = null
         unloadRequested = false
     }
 

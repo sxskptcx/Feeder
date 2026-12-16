@@ -195,6 +195,7 @@ object StorageFiles {
     const val USER_MENU = "user_menu.json"
     const val USER_IMAGE = "user_image.json"
     const val AI_REVISIONS = "ai_revisions.json"
+    const val AI_MENU_CHANGES = "ai_menu_changes.json"
     const val AI_MODELS = "ai_models.json"
     const val SAVED_LINKS = "saved_links.json"
     const val APP_SETTINGS = "user_settings.json"
@@ -208,6 +209,7 @@ object StorageFiles {
         USER_MENU,
         USER_IMAGE,
         AI_REVISIONS,
+        AI_MENU_CHANGES,
         AI_MODELS,
         SAVED_LINKS,
         WATCH_HISTORY,

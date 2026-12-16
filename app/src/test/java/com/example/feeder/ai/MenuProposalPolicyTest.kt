@@ -1,5 +1,6 @@
 package com.example.feeder.ai
 
+import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
 import org.junit.Assert.assertEquals
@@ -16,7 +17,7 @@ class MenuProposalPolicyTest {
         eatCount: Int = 0,
         category: String = "",
         portion: Int = 3,
-        source: String = "AUTO",
+        source: String = "AI",
     ) = StoredMenuItem(
         id = id,
         topic = topic,
@@ -51,7 +52,7 @@ class MenuProposalPolicyTest {
         assertEquals(5, added.portion) // clamped to the menu maximum
         assertEquals(1.0, added.weight, 1e-9)
         assertEquals("Games", added.category)
-        assertEquals("AUTO", added.source)
+        assertEquals("AI", added.source)
         assertTrue(added.id.startsWith("ai_"))
         assertEquals(0.8, plan.profile.comfortMix, 1e-9)
         assertEquals(0.2, plan.profile.formatMix, 1e-9)
@@ -184,6 +185,72 @@ class MenuProposalPolicyTest {
         )
         assertFalse(unchanged.changed)
         assertEquals("Weight unchanged", unchanged.skipped.single().detail)
+    }
+
+    @Test
+    fun `category provenance follows the caller`() {
+        val current = profile(item("1", "rain world"))
+        val edit = proposal(MenuOperation.Recategorize("1", "Gaming"))
+        val ai = MenuProposalPolicy.plan(
+            current,
+            edit,
+            nowMs = 100,
+            categorySource = MenuPolicy.CATEGORY_SOURCE_AI,
+        )
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_AI, ai.profile.menuItems.first().categorySource)
+        val user = MenuProposalPolicy.plan(current, edit, nowMs = 100)
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_USER, user.profile.menuItems.first().categorySource)
+        val added = MenuProposalPolicy.plan(
+            profile(),
+            proposal(MenuOperation.Add("vulkan", "Tech", 3, 0.5, "")),
+            nowMs = 100,
+            categorySource = MenuPolicy.CATEGORY_SOURCE_AI,
+        )
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_AI, added.profile.menuItems.first().categorySource)
+    }
+
+    @Test
+    fun `a category that repeats the topic is skipped`() {
+        val plan = MenuProposalPolicy.plan(
+            profile(item("1", "rain world")),
+            proposal(MenuOperation.Recategorize("1", "Rain  World")),
+            nowMs = 100,
+        )
+        assertEquals("", plan.profile.menuItems.first().category)
+        assertTrue(plan.skipped.any { it.detail.contains("repeats the topic") })
+    }
+
+    @Test
+    fun `AI plans protect user items and user categories`() {
+        val current = profile(
+            item("1", "my own", category = "Mine", source = "USER")
+                .copy(categorySource = MenuPolicy.CATEGORY_SOURCE_USER),
+            item("2", "learned"),
+        )
+        val edit = proposal(
+            MenuOperation.Merge("my own", "learned"),
+            MenuOperation.Recategorize("1", "Other"),
+            MenuOperation.Recategorize("2", "Gaming"),
+        )
+        val protectedPlan = MenuProposalPolicy.plan(
+            current,
+            edit,
+            nowMs = 100,
+            categorySource = MenuPolicy.CATEGORY_SOURCE_AI,
+            protectUserItems = true,
+        )
+        assertEquals(2, protectedPlan.profile.menuItems.size)
+        assertEquals("Mine", protectedPlan.profile.menuItems.first { it.id == "1" }.category)
+        assertEquals("Gaming", protectedPlan.profile.menuItems.first { it.id == "2" }.category)
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_AI,
+            protectedPlan.profile.menuItems.first { it.id == "2" }.categorySource)
+        assertEquals(2, protectedPlan.skipped.size)
+
+        val unprotected = MenuProposalPolicy.plan(current, edit, nowMs = 100)
+        assertEquals(1, unprotected.profile.menuItems.size)
+        // The merge folds the user item into "learned", then the later
+        // recategorize by id sets Gaming on the surviving item.
+        assertEquals("Gaming", unprotected.profile.menuItems.first().category)
     }
 
     @Test

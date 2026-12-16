@@ -64,6 +64,8 @@ object MenuProposalPolicy {
         current: StoredUserProfile,
         proposal: MenuProposalOutput,
         nowMs: Long = System.currentTimeMillis(),
+        categorySource: String = MenuPolicy.CATEGORY_SOURCE_USER,
+        protectUserItems: Boolean = false,
     ): MenuPlan {
         val previous = MenuPolicy.sanitizeProfile(current)
         val items = previous.menuItems.toMutableList()
@@ -119,6 +121,7 @@ object MenuProposalPolicy {
                                 eatCount = 0,
                                 lastEaten = 0,
                                 category = category,
+                                categorySource = if (category.isEmpty()) "" else categorySource,
                                 portion = portion,
                             )
                             changes += MenuChange(
@@ -141,6 +144,14 @@ object MenuProposalPolicy {
                             KIND_SKIP,
                             "Merge ${operation.from}",
                             "Not on your menu",
+                        )
+                    } else if (protectUserItems && items[fromIndex].source == "USER") {
+                        // The model contract says it never removes or renames a
+                        // user item; enforce it even when the model forgets.
+                        skipped += MenuChange(
+                            KIND_SKIP,
+                            "Merge ${items[fromIndex].topic}",
+                            "You added that item",
                         )
                     } else {
                         val from = items[fromIndex]
@@ -205,19 +216,39 @@ object MenuProposalPolicy {
                             "Categorize ${operation.id}",
                             "Not on your menu",
                         )
+                    } else if (protectUserItems &&
+                        items[index].categorySource == MenuPolicy.CATEGORY_SOURCE_USER &&
+                        items[index].category.isNotBlank()
+                    ) {
+                        skipped += MenuChange(
+                            KIND_SKIP,
+                            items[index].topic,
+                            "You set that category yourself",
+                        )
                     } else {
                         val item = items[index]
                         val category = operation.category
                             .trim()
                             .take(MenuPolicy.MAX_CATEGORY_LENGTH)
-                        if (item.category == category) {
+                        if (UserImagePolicy.canonicalLabel(category) ==
+                            UserImagePolicy.canonicalLabel(item.topic)
+                        ) {
+                            skipped += MenuChange(
+                                KIND_SKIP,
+                                item.topic,
+                                "The category repeats the topic",
+                            )
+                        } else if (item.category == category) {
                             skipped += MenuChange(
                                 KIND_SKIP,
                                 item.topic,
                                 "Already in that category",
                             )
                         } else {
-                            items[index] = item.copy(category = category)
+                            items[index] = item.copy(
+                                category = category,
+                                categorySource = if (category.isEmpty()) "" else categorySource,
+                            )
                             changes += MenuChange(
                                 KIND_RECATEGORIZE,
                                 item.topic,

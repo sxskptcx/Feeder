@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
+import com.example.feeder.ai.CookService
 import com.example.feeder.ai.TextGenerationService
 import com.example.feeder.feed.VideoFeedScreen
 import com.example.feeder.storage.FeedStorage
@@ -31,6 +32,9 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         FeedStorage.flushOnStopIfInitialized()
+        // Phase 3.1c: stop a running cook before the model is unloaded, so a
+        // partial answer is never treated as complete.
+        CookService.cancelIfInitialized()
         // Phase 3.1a: the text model and its KV cache are hundreds of MB; do
         // not keep them resident in the background.
         TextGenerationService.unloadOnStopIfInitialized()

@@ -68,7 +68,7 @@ data class MenuTopic(
     /** 0.0–1.0. Derived from eat frequency; higher = stronger preference. */
     val weight: Double,
     val eatCount: Int,
-    val source: String, // "AUTO" (learned) or "USER" (manual)
+    val source: String, // "AI" (written by a cook) or "USER" (manual)
     val lastEaten: Long,
 )
 
@@ -97,64 +97,10 @@ class SimplePreferenceEngine(
     }
 
     override suspend fun onEat(event: StoredEatEvent) {
-        val keywords = NichePhraseExtractor.extract(event.title, event.creator)
-        if (keywords.isEmpty()) {
-            // Still count the eat even if we can't extract a topic.
-            currentProfile = currentProfile.copy(
-                totalEats = currentProfile.totalEats + 1,
-                lastUpdated = event.timestamp,
-            )
-            return
-        }
-
-        // Use the most specific (longest) keyword as the primary topic.
-        val primaryTopic = keywords.maxByOrNull { it.length } ?: keywords.first()
-        val existingIndex =
-            currentProfile.menuItems.indexOfFirst { it.topic.equals(primaryTopic, ignoreCase = true) }
-
-        val updatedMenuItems = if (existingIndex >= 0) {
-            val existing = currentProfile.menuItems[existingIndex]
-            currentProfile.menuItems.toMutableList().apply {
-                set(
-                    existingIndex,
-                    existing.copy(
-                        eatCount = existing.eatCount + 1,
-                        lastEaten = event.timestamp,
-                        weight = recalculateWeight(existing.eatCount + 1, currentProfile.totalEats + 1),
-                    ),
-                )
-            }
-        } else {
-            currentProfile.menuItems +
-                StoredMenuItem(
-                    id = java.util.UUID.randomUUID().toString(),
-                    topic = primaryTopic,
-                    weight = recalculateWeight(1, currentProfile.totalEats + 1),
-                    source = "AUTO",
-                    eatCount = 1,
-                    lastEaten = event.timestamp,
-                )
-        }
-
-        // Also record secondary keywords as weaker associations.
-        val secondaryTopics = keywords.drop(1).take(3)
-        var finalMenuItems = updatedMenuItems.toMutableList()
-        for (secondary in secondaryTopics) {
-            val secIndex = finalMenuItems.indexOfFirst { it.topic.equals(secondary, ignoreCase = true) }
-            if (secIndex < 0) {
-                finalMenuItems += StoredMenuItem(
-                    id = java.util.UUID.randomUUID().toString(),
-                    topic = secondary,
-                    weight = recalculateWeight(1, currentProfile.totalEats + 1) * 0.5,
-                    source = "AUTO",
-                    eatCount = 1,
-                    lastEaten = event.timestamp,
-                )
-            }
-        }
-
+        // 3.1c: an eat is evidence, not a menu edit. The menu is written only
+        // by an explicit cook or by the user; a single eat can no longer
+        // create a permanent n-gram topic ("https", "think", ...).
         currentProfile = currentProfile.copy(
-            menuItems = finalMenuItems,
             totalEats = currentProfile.totalEats + 1,
             lastUpdated = event.timestamp,
         )

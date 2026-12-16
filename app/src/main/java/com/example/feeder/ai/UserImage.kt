@@ -69,6 +69,13 @@ data class UserFacet(
     val parent: String = "",
     val weight: Double = 0.0,
     val confidence: Double = 0.0,
+    /**
+     * Weight contributed by a local-model proposal (3.1b). Evidence always
+     * wins: the effective weight is max(evidence weight, decayed model weight),
+     * so a model topic can never outrank a genuinely eaten one and fades away
+     * unless the user eats matching videos.
+     */
+    val modelWeight: Double = 0.0,
     val eats: Int = 0,
     val negative: Int = 0,
     val lastSeen: Long = 0,

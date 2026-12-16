@@ -6,6 +6,13 @@ enum class ModelKind(val label: String) {
     EMBEDDING("Embedding"),
 }
 
+/** Which chat template a model family speaks (3.1c multi-model). */
+object ModelFamily {
+    const val QWEN3 = "qwen3"
+    const val LLAMA3 = "llama3"
+    const val GEMMA4 = "gemma4"
+}
+
 /**
  * One model the app knows how to install (3.0a).
  *
@@ -26,6 +33,12 @@ data class ModelCatalogEntry(
     val license: String,
     val description: String = "",
     val minRamMb: Int = 0,
+    /** Chat template family; embeddings ignore it. */
+    val family: String = ModelFamily.QWEN3,
+    /** Context window the app requests when this model is active. */
+    val contextTokens: Int = 4096,
+    /** Worker threads the app requests when this model is active. */
+    val threads: Int = 4,
 )
 
 /**
@@ -48,8 +61,62 @@ object ModelCatalog {
         sha256 = "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
         url = "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
         license = "Apache-2.0",
-        description = "On-device text model for menu updates and niche topic extraction.",
+        description = "Ultra-low-end text model. Small and fast, but easily confused.",
         minRamMb = 2048,
+        family = ModelFamily.QWEN3,
+        contextTokens = 4096,
+        threads = 4,
+    )
+
+    val LLAMA_3_2_1B: ModelCatalogEntry = ModelCatalogEntry(
+        id = "llama-3.2-1b-q4-k-m",
+        displayName = "Llama 3.2 1B (Q4_K_M)",
+        kind = ModelKind.TEXT_GENERATION,
+        version = 1,
+        fileName = "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        sizeBytes = 807_694_464L,
+        sha256 = "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+        url = "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        license = "Llama 3.2 Community License",
+        description = "Low-end text model for 6-8 GB phones.",
+        minRamMb = 3072,
+        family = ModelFamily.LLAMA3,
+        contextTokens = 8192,
+        threads = 4,
+    )
+
+    val GEMMA_4_E2B: ModelCatalogEntry = ModelCatalogEntry(
+        id = "gemma-4-e2b-it-q4-k-m",
+        displayName = "Gemma 4 E2B (Q4_K_M)",
+        kind = ModelKind.TEXT_GENERATION,
+        version = 1,
+        fileName = "gemma-4-E2B-it-Q4_K_M.gguf",
+        sizeBytes = 3_106_738_272L,
+        sha256 = "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+        url = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+        license = "Gemma Terms of Use",
+        description = "Mid-tier text model for 8 GB phones.",
+        minRamMb = 6144,
+        family = ModelFamily.GEMMA4,
+        contextTokens = 8192,
+        threads = 4,
+    )
+
+    val QWEN3_8B: ModelCatalogEntry = ModelCatalogEntry(
+        id = "qwen3-8b-q4-k-m",
+        displayName = "Qwen3 8B (Q4_K_M)",
+        kind = ModelKind.TEXT_GENERATION,
+        version = 1,
+        fileName = "Qwen3-8B-Q4_K_M.gguf",
+        sizeBytes = 5_027_783_488L,
+        sha256 = "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+        url = "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
+        license = "Apache-2.0",
+        description = "Main high-end driver for 12 GB phones. Runs non-thinking for structured tasks.",
+        minRamMb = 10240,
+        family = ModelFamily.QWEN3,
+        contextTokens = 8192,
+        threads = 4,
     )
 
     val MINILM: ModelCatalogEntry = ModelCatalogEntry(
@@ -66,8 +133,14 @@ object ModelCatalog {
         minRamMb = 1024,
     )
 
-    /** Stable display order: text model first, then embeddings. */
-    val all: List<ModelCatalogEntry> = listOf(QWEN3_0_6B, MINILM)
+    /** Stable display order: text models smallest first, then embeddings. */
+    val all: List<ModelCatalogEntry> = listOf(
+        QWEN3_0_6B,
+        LLAMA_3_2_1B,
+        GEMMA_4_E2B,
+        QWEN3_8B,
+        MINILM,
+    )
 
     fun find(id: String): ModelCatalogEntry? = all.firstOrNull { it.id == id }
 

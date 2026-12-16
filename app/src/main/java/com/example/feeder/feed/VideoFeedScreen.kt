@@ -348,6 +348,7 @@ fun VideoFeedScreen(
         }
         // Phase 2.9b: fold any new eats into the bounded user image. Runs in
         // the background; failures are logged by the repository, never shown.
+        // 3.1c: no automatic AI run - the user starts a cook explicitly.
         scope.launch {
             repository.updateUserImageIfNeeded()
         }

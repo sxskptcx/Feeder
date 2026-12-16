@@ -144,4 +144,37 @@ class TextGenerationPolicyTest {
             TextGenerationPolicy.samplingFor(request(temperature = 0.3), true),
         )
     }
+
+    @Test
+    fun `gemma thought channels are stripped outside thinking mode`() {
+        val raw = "<|channel>thought\nhmm\n<channel|>The answer"
+        assertEquals(
+            "The answer",
+            TextGenerationPolicy.cleanOutput(raw, thinking = false, family = ModelFamily.GEMMA4),
+        )
+        assertTrue(
+            TextGenerationPolicy.cleanOutput(raw, thinking = true, family = ModelFamily.GEMMA4)
+                .contains("hmm"),
+        )
+        assertEquals(
+            "",
+            TextGenerationPolicy.cleanOutput(
+                "<|channel>thought\nhmm",
+                thinking = false,
+                family = ModelFamily.GEMMA4,
+            ),
+        )
+    }
+
+    @Test
+    fun `llama turn token cuts the output`() {
+        assertEquals(
+            "hello",
+            TextGenerationPolicy.cleanOutput(
+                "hello<|eot_id|>junk",
+                thinking = false,
+                family = ModelFamily.LLAMA3,
+            ),
+        )
+    }
 }

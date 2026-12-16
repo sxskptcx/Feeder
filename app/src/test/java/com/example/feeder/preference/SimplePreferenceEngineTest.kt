@@ -6,6 +6,7 @@ import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import kotlin.random.Random
 
@@ -51,11 +52,11 @@ class SimplePreferenceEngineTest {
         val profile = StoredUserProfile(
             menuItems = listOf(
                 StoredMenuItem(
-                    id = "1", topic = "rain world", weight = 0.5, source = "AUTO",
+                    id = "1", topic = "rain world", weight = 0.5, source = "AI",
                     eatCount = 1, lastEaten = 0,
                 ),
                 StoredMenuItem(
-                    id = "2", topic = "gaming", weight = 0.3, source = "AUTO",
+                    id = "2", topic = "gaming", weight = 0.3, source = "AI",
                     eatCount = 1, lastEaten = 0,
                 ),
             ),
@@ -75,6 +76,15 @@ class SimplePreferenceEngineTest {
     }
 
     @Test
+    fun `onEat only counts - it never creates menu items`() = runBlocking {
+        val engine = SimplePreferenceEngine(StoredUserProfile(), emptyList())
+        engine.onEat(event("Rain World speedrun part 12", "Some Creator"))
+        engine.onEat(event("Modded Binding of Isaac run", "Other Creator"))
+        assertTrue(engine.userProfile.menuItems.isEmpty())
+        assertEquals(2, engine.userProfile.totalEats)
+    }
+
+    @Test
     fun `score is zero when menu is empty`() {
         val engine = SimplePreferenceEngine(StoredUserProfile(), emptyList())
         assertEquals(0.0, engine.scoreCandidate(item("anything")), 0.001)
@@ -84,9 +94,9 @@ class SimplePreferenceEngineTest {
     fun `menuTopics returns topics sorted by weight descending`() {
         val profile = StoredUserProfile(
             menuItems = listOf(
-                StoredMenuItem(id = "1", topic = "topic A", weight = 0.2, source = "AUTO",
+                StoredMenuItem(id = "1", topic = "topic A", weight = 0.2, source = "AI",
                     eatCount = 1, lastEaten = 0),
-                StoredMenuItem(id = "2", topic = "topic B", weight = 0.8, source = "AUTO",
+                StoredMenuItem(id = "2", topic = "topic B", weight = 0.8, source = "AI",
                     eatCount = 4, lastEaten = 0),
                 StoredMenuItem(id = "3", topic = "topic C", weight = 0.5, source = "USER",
                     eatCount = 2, lastEaten = 0),

@@ -21,7 +21,7 @@ import kotlin.math.roundToInt
 object UserImagePolicy {
 
     const val FORMAT: String = "feeder-user-image"
-    const val VERSION: Int = 1
+    const val VERSION: Int = 2
 
     const val MAX_DOMAINS: Int = 12
     const val MAX_ACTIVE_FACETS: Int = 160
@@ -30,11 +30,14 @@ object UserImagePolicy {
     const val MAX_EXEMPLARS: Int = 3
     const val MAX_SIGNATURES: Int = 40
     const val MAX_LABEL_CHARS: Int = 60
-    const val MAX_SUMMARY_CHARS: Int = 600
+    const val MAX_SUMMARY_CHARS: Int = 1200
     const val MAX_SUPPRESSED: Int = 50
     const val MAX_DISTRIBUTION_KEYS: Int = 16
     const val MAX_EATS: Int = 1_000_000
     const val MAX_DURATION_SEC: Int = 24 * 60 * 60
+
+    /** A model proposal can contribute at most this much weight (3.1b). */
+    const val MAX_MODEL_WEIGHT: Double = 0.25
 
     const val HALF_LIFE_DAYS: Double = 180.0
     const val DORMANT_AFTER_DAYS: Long = 180
@@ -73,6 +76,21 @@ object UserImagePolicy {
 
     fun weightOf(eats: Int, lastSeen: Long, nowMs: Long): Double =
         (saturation(eats) * recency(lastSeen, nowMs)).coerceIn(0.0, 1.0)
+
+    /**
+     * Evidence weight or the decayed model-proposal weight, whichever is
+     * stronger. A model topic therefore survives sanitize but can never beat a
+     * topic the user actually ate.
+     */
+    fun effectiveWeight(
+        eats: Int,
+        lastSeen: Long,
+        modelWeight: Double,
+        nowMs: Long,
+    ): Double = maxOf(
+        weightOf(eats, lastSeen, nowMs),
+        modelWeight.coerceIn(0.0, MAX_MODEL_WEIGHT) * recency(lastSeen, nowMs),
+    ).coerceIn(0.0, 1.0)
 
     fun confidenceOf(eats: Int): Double =
         (1.0 - exp(-eats.coerceAtLeast(0) / 4.0)).coerceIn(0.0, 1.0)
@@ -197,10 +215,10 @@ object UserImagePolicy {
         val now = nowMs.coerceAtLeast(0)
         return image.copy(
             facets = image.facets.map {
-                val weight = weightOf(it.eats, it.lastSeen, now)
+                val weight = effectiveWeight(it.eats, it.lastSeen, it.modelWeight, now)
                 it.copy(
                     weight = weight,
-                    confidence = confidenceOf(it.eats),
+                    confidence = maxOf(confidenceOf(it.eats), it.modelWeight),
                     state = derivedState(it, now, weight),
                 )
             },
@@ -246,10 +264,10 @@ object UserImagePolicy {
 
         val hierarchical = fixHierarchy(byLabel.values.toList())
         val weighted = hierarchical.map {
-            val weight = weightOf(it.eats, it.lastSeen, referenceNow)
+            val weight = effectiveWeight(it.eats, it.lastSeen, it.modelWeight, referenceNow)
             it.copy(
                 weight = weight,
-                confidence = confidenceOf(it.eats),
+                confidence = maxOf(confidenceOf(it.eats), it.modelWeight),
                 state = derivedState(it, referenceNow, weight),
             )
         }.sortedWith(compareByDescending<UserFacet> { it.weight }.thenBy { it.id })
@@ -472,6 +490,11 @@ object UserImagePolicy {
             parent = cleanToken(raw.parent, 80),
             weight = 0.0,
             confidence = 0.0,
+            modelWeight = if (raw.modelWeight.isFinite()) {
+                raw.modelWeight.coerceIn(0.0, MAX_MODEL_WEIGHT)
+            } else {
+                0.0
+            },
             eats = raw.eats.coerceIn(0, MAX_EATS),
             negative = raw.negative.coerceIn(0, MAX_EATS),
             lastSeen = raw.lastSeen.coerceAtLeast(0),

@@ -21,7 +21,7 @@ Core principles:
 * Local Storage: kotlinx.serialization JSON documents with an integrity envelope (schema + generation + SHA-256) and a previous-generation backup slot, written through a StorageBackend: app-private files for the working copy, plus an optional user-chosen SAF folder for the durable copy that survives uninstall. Jetpack DataStore available as dependency
 * Serialization: kotlinx.serialization (kotlin.serialization compiler plugin applied)
 * On-Device AI Embeddings: ONNX Runtime for Android 1.22 running the pinned quantized all-MiniLM-L6-v2 int8 ONNX model completely offline (Phase 3.0b - implemented, see section 14.12)
-* Local LLM (Phase 3+): Qwen3 0.6B Q4_K_M GGUF running on llama.cpp through the Llamatik AAR (3.1a - implemented, section 14.15) for daily menu updates and niche topic extraction from eaten video metadata. See section 11 for the model research.
+* Local LLM (Phase 3+): Qwen3 0.6B Q4_K_M GGUF running on llama.cpp through the Llamatik AAR (3.1a runtime, section 14.15; 3.1b product tasks, section 14.16) for profile updates, menu proposals and category assignment. See section 11 for the model research.
 
 # ================================================================================
 3. SYSTEM ARCHITECTURE AND DATA PIPELINE
@@ -790,7 +790,9 @@ fake-model eval harness), 2.9d (profile viewer + menu suggestion review/undo),
 catalog, checksum download, version rules, delete), 3.0b (the ONNX embedding
 runtime + vector backfill on the pinned MiniLM model), 3.0c (semantic profile
 aggregation + indexed candidate matching) and 3.0d (preference-aware discovery
-queries with first-run fallback) are implemented; next is the local LLM (3.1).
+queries with first-run fallback) are implemented. The local LLM is wired too:
+3.1a is the runtime (section 14.15) and 3.1b the profile/menu/category tasks
+(section 14.16); next is 3.1c scheduler hardening.
 The 2.7 audit,
 remaining limitations and the detailed roadmap live in section 12; the 2.8
 store design and data contract live in section 13; the AI milestones live in
@@ -810,13 +812,15 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (507 JVM tests across 54 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (601 JVM tests across 64 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
      AI profile-viewer/menu-proposal policy, AI model-store policy/downloader,
      AI embedding tokenizer/vector-math/backfill policy,
      AI Qwen3 prompt rendering and text-generation sampling/context/cleanup policy,
+     AI profile-update/menu-categorization policy, AI update gate/merge policy,
+     AI menu-change log policy, prompt JSON schemas,
      storage integrity/document-store/vault-transfer/eat-archive/pending-flags/vault-snapshots/backup-import
      (Phase 2.7 + 2.7.1), Phase 2.8 journal/journal-policy/watch-history/search/embedding-table,
      repository storage boundary, preference engine, hidden gems,
@@ -911,6 +915,29 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
       adb shell run-as com.example.feeder mv files/models/Qwen3-0.6B-Q4_K_M.gguf files/models/Qwen3-0.6B-Q4_K_M.gguf.bak
       (run the test, then restore it)
       adb shell run-as com.example.feeder mv files/models/Qwen3-0.6B-Q4_K_M.gguf.bak files/models/Qwen3-0.6B-Q4_K_M.gguf
+  - AI update check (3.1b): long-press -> Settings -> AI update -> Run AI update now.
+    The first run loads the model; three tasks run one after another (profile,
+    categories, menu) and can take minutes on the emulator. Watch:
+      adb logcat -s FeederAiUpdate FeederTextGen
+    Expected: a line per task (ok/skip with the reason), then
+    "AI update finished ..." or "stopped ...". A rejected answer is repaired once
+    ("Repairing <task>: <reason>") and never partially applied.
+    Inspect the results:
+      adb shell run-as com.example.feeder cat files/feeder_storage/user_image.json
+      adb shell run-as com.example.feeder cat files/feeder_storage/user_menu.json
+      adb shell run-as com.example.feeder cat files/feeder_storage/ai_menu_changes.json
+      adb shell run-as com.example.feeder cat files/feeder_storage/ai_revisions.json
+    Swipe right-to-left -> Recent AI changes -> Undo (only the newest entry has it).
+    Tap Change on a menu item -> set a category -> run AI again: your category
+    must be kept ("You set that category yourself" in the change log).
+    Cancel check: tap Run, then Cancel -> "AI update stopped ...: Cancelled".
+    Background check: tap Run, then Home -> the run is cancelled, no crash.
+    Missing model: rename the GGUF away, tap Run -> "Install the language model
+    first" (restore the file afterwards, as above).
+    Automatic check: with >=3 eats, clear shared_prefs/ai_update_state.xml,
+    relaunch -> the log shows no "Automatic AI update skipped" and a run starts.
+    With no new eats it logs "Automatic AI update skipped: No new eats since the
+    last run"; with <3 eats, "Not enough eats yet".
 
 # ================================================================================
 11. LOCAL LLM RESEARCH (PHASE 3)
@@ -1091,6 +1118,7 @@ export ZIP contains exactly those plain payloads, not envelopes).
 | user_menu.json | menu topics, weights, dials, portions | user edits + learning | from eats (loses manual edits) |
 | user_image.json | bounded, versioned AI interpretation of taste (2.9b) | derived from eats | yes - rebuilt from eats |
 | ai_revisions.json | bounded undo snapshots for AI image changes | derived | yes - discard |
+| ai_menu_changes.json | recent AI menu changes + their Undo snapshots (3.1b) | derived | yes - discard |
 | saved_links.json | links saved from the action sheet | YES | no |
 | feed_candidates.json | discovery pool + played/rejected flags | ephemeral | rediscovered |
 | feed_watch_history.json | played history, kept per the user's retention (Phase 2.8) | derived | no - NEVER used for preference |
@@ -1748,7 +1776,7 @@ Two rules keep it safe:
 | 3.0c | Semantic profile aggregation + indexed candidate matching | IMPLEMENTED - DEVICE CONFIRMED (section 14.13) |
 | 3.0d | Preference-aware discovery queries with first-run fallback | IMPLEMENTED - DEVICE CONFIRMED (section 14.14) |
 | 3.1a | llama.cpp runtime + Qwen3 0.6B integration - IMPLEMENTED, DEVICE VERIFIED (section 14.15) |
-| 3.1b | LLM profile update, menu proposal, category assignment |
+| 3.1b | LLM profile update, menu proposal, category assignment - IMPLEMENTED, DEVICE VERIFIED (section 14.16) |
 | 3.1c | Scheduler hardening: thermal/battery budget, checkpoint/resume, no duplicate work |
 | 3.2 | Tuning, expanded evals, model comparison, documented defaults |
 | 4.x | Other AI tasks (search, summaries, saved-link categorization, Q&A) reuse the same subsystem |
@@ -1766,13 +1794,15 @@ confirmable on device.
 | eat_enrichment.json | AI subsystem (backfill) | derived resolver evidence keyed to an eat; pruned, never a source of truth |
 | user_image.json | AI subsystem | bounded, versioned, evidence-linked user image |
 | ai_revisions.json | AI subsystem | bounded undo ring for profile/menu diffs |
+| ai_menu_changes.json | AI subsystem | recent menu changes + exact previous menu for Undo (3.1b) |
 | ai_models.json | AI subsystem | installed model manifests/checksums/licenses (the bytes live in files/models) |
 | feed_embeddings.json | AI subsystem | derived vectors (already designed in 13.7) |
 
-The AI may write user_image.json, feed_embeddings.json and (through the
-repository) user_menu.json. It may never write eat_events.json,
-user_settings.json, saved_links.json or watch history, and it may never read
-watch history as a preference signal.
+The AI may write user_image.json, feed_embeddings.json, its own
+ai_revisions.json / ai_menu_changes.json logs and (through the repository)
+user_menu.json. It may never write eat_events.json, user_settings.json,
+saved_links.json or watch history, and it may never read watch history as a
+preference signal.
 
 14.5 2.9a IMPLEMENTATION STATE (EVIDENCE CAPTURE) - IMPLEMENTED, DEVICE CONFIRMED
 
@@ -2746,7 +2776,8 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
-  507/507 across 54 classes after 3.1a (section 14.15):
+  507/507 across 54 classes after 3.1a (section 14.15);
+  601/601 across 64 classes after 3.1c (section 14.17):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2853,7 +2884,8 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped):
+  507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
+  601/601 across 64 classes after 3.1c (section 14.17):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -2907,3 +2939,442 @@ Limitations
   expose the cache type.
 * The 4096-token context fits the current prompt budgets; a much larger menu
   view would be truncated (the policy keeps the head and the assistant turn).
+
+================================================================================
+14.16 3.1b IMPLEMENTATION STATE (LLM PROFILE UPDATE, MENU PROPOSAL, CATEGORY
+      ASSIGNMENT) - IMPLEMENTED, DEVICE VERIFIED (awaiting your confirmation)
+
+Goal: make the local Qwen3 0.6B do real work instead of only the smoke test.
+The three product tasks the 2.9c contracts already described now run through
+the real model, are validated, and are applied to the profile/menu with Undo.
+The ranking math is unchanged and no hidden engagement signal is introduced.
+
+Decisions (asked to the user, Dec 2026)
+
+* Scope: all three tasks - profile_update, menu_proposal, categorize_topics.
+  GenerateQueries stays for a later milestone.
+* Trigger: a manual "Run AI update now" button AND one gated automatic run.
+* Apply: profile changes and menu changes are both auto-applied.
+* Categories: the AI assigns them, but the user can edit any item's category.
+* Undo: shown in the Menu together with a list of recent AI changes.
+* Invalid model output: one repair retry with the exact rejection reason, then
+  fail closed (nothing applied).
+
+What changed
+
+* ai/AiUpdateService.kt (new) - app-scoped coordinator and the single-run
+  guard. It runs the pipeline sequentially (the model is single-flight anyway):
+    1. refresh the heuristic image (updateUserImageIfNeeded);
+    2. profile_update -> ProfileUpdatePolicy -> user_image.json + revision;
+    3. categorize_topics -> MenuCategorizationPolicy -> category operations;
+    4. menu_proposal -> merged with the categories -> MenuProposalPolicy
+       -> user_menu.json + one ai_menu_changes entry.
+  Each call is bounded by a 180 s watchdog, is cancellable, and runs in an
+  app-scoped coroutine so closing Settings does not kill it. ON_STOP cancels it
+  before the runtime unloads the model. Status is exposed as a StateFlow for
+  the Settings card.
+* ai/AiUpdatePolicy.kt (new, pure JVM) - the automatic gate (3+ eats, at least
+  one new eat, 24 h cooldown after success / 15 min after failure, battery
+  >=15% or charging, model installed, not running), the merge of category
+  operations with the menu proposal (proposal wins on the same target, capped
+  at 130), the recent-evidence selection and the plausibility filters.
+* ai/ProfileUpdatePolicy.kt (new, pure JVM) - applies a validated model update:
+  stale generation is rejected as a unit; suppressed topics are never
+  re-added; merges fold evidence and re-point signatures/children; model
+  facet labels get a bounded modelWeight; the result goes through
+  UserImagePolicy.sanitize.
+* ai/MenuCategorizationPolicy.kt (new, pure JVM) - turns validated assignments
+  into menu operations, skips unknown ids, blank categories and categories the
+  user set by hand.
+* ai/AiMenuChanges.kt (new) - ai_menu_changes.json: the last 10 AI menu
+  changes, newest first, each with the complete previous menu (exact Undo),
+  bounded summary/skipped lines and a Strict sanitizer.
+* ai/UserImage.kt + UserImagePolicy.kt - UserFacet.modelWeight (capped 0.35):
+  effective weight = max(eat evidence, decayed model weight), so a model topic
+  survives sanitize but can never outrank a topic the user actually ate. The
+  image version is now 2 (old payloads upgrade through the defaults).
+* storage/FeedStorage.kt + StorageDocumentStore.kt - StoredMenuItem
+  .categorySource ("AI"/"USER"/""), and ai_menu_changes.json is a first-class
+  Feeder document (mirrored, exported, restored, cached, counted).
+* menu/MenuPolicy.kt - category provenance is normalized (a legacy non-blank
+  category is treated as the user's), setCategory/categoryNames helpers.
+* ai/MenuProposalPolicy.kt - plan(..., categorySource, protectUserItems). The
+  AI path passes AI + true: it never merges a USER item and never overwrites a
+  USER category. It also skips a category that only repeats the topic.
+* repository/FeedRepository.kt - applyProfileUpdate (mutex + revision in one
+  storage transaction), applyAiMenuOperations (re-plans against the CURRENT
+  menu under the menu mutex, saves and records the change), getAiMenuChanges,
+  undoAiMenuChange (newest only), updateMenuItemCategory (manual, USER).
+* settings/AiUpdateCard.kt + SettingsSheet.kt - AI update card: last run,
+  stage, per-task result lines, Run/Cancel. The card only enables Run when the
+  text model is installed.
+* menu/MenuScreen.kt - "Recent AI changes" card (newest entry has Undo, older
+  entries are history) and per-item "Change" category dialog with the existing
+  categories as chips.
+* feed/VideoFeedScreen.kt + MainActivity.kt - the gated automatic run after
+  the app-start image update, and cancellation on ON_STOP.
+* ai/PromptRegistry.kt - clearer prompts (baseGeneration must match PROFILE
+  SUMMARY, real names instead of copyable placeholders, category plausibility)
+  and per-task JSON schemas kept as the machine-readable contract.
+
+Apply/Undo semantics
+
+* Profile: auto-applied, one undo snapshot in ai_revisions.json. The existing
+  Settings -> Taste profile -> Undo (N) restores it (ring of 10).
+* Menu: auto-applied and recorded in ai_menu_changes.json (ring of 10). The
+  Menu shows the recent changes; only the newest can be undone, because
+  undoing an older one after newer edits would silently revert them. Undo
+  restores ONLY the menu items - dials, eats and later manual edits stay.
+* Categories: an AI assignment is stored with categorySource=AI; a manual edit
+  is USER and is never overwritten by a later AI run. The user can type a new
+  category or reuse an existing one, which creates/removes groups implicitly.
+
+Bounds and invariants
+
+| Thing | Bound |
+|-------|-------|
+| model tasks per run | 3 (profile, categories, menu) |
+| one model call | 180 s watchdog, AiTask token cap (512-768) |
+| repair retries | 1 per task |
+| menu operations applied | 130 (<=100 category + <=30 proposal) |
+| AI menu history | 10 entries, 20 summary + 20 skipped lines each |
+| profile model weight | 0.35 per facet, decays with the 180-day half life |
+| automatic run | 1 per 24 h (15 min after a failure), >=3 eats, new eats, battery >=15% or charging |
+| evidence per profile prompt | 20 newest eats |
+| concurrent runs | 1 |
+
+Research findings and rejected approaches
+
+* The pinned Llamatik AAR exposes a native generateJson(prompt, jsonSchema).
+  It looked like the ideal reliability win for a 0.6B model, but on the first
+  emulator run it ABORTED the process inside llama_grammar_accept_token
+  (libggml-base/libllama) with our schema. A native abort cannot be caught, so
+  the grammar path is disabled; LlamaEngine.generateJson falls back to plain
+  generation and PromptRegistry.jsonSchema stays as a tested contract for a
+  future runtime that proves it safe.
+* Small models fail semantically even with valid JSON. The pipeline therefore
+  keeps the strict validator and does exactly one repair retry with the exact
+  rejection reason. Real failures seen and repaired on device: "missing task",
+  "merges a label into itself", "stale baseGeneration 1 != 3",
+  "operations[7] duplicates add:...". Some repairs still fail (for example the
+  model returned a non-object) - then nothing is applied.
+* The 0.6B model copies placeholder words from the prompt. After seeing
+  category "<=40", topic "group" and a from==into self-merge, the prompts were
+  rewritten without copyable example values and the AI path now rejects
+  placeholder/nonsense topics and categories ("group", "why", "<=40",
+  "u/handle", URLs) before they can reach storage. A legit user-created topic
+  named "Group" is still allowed because the filter only guards model output.
+* A privacy-safe shape log (field names and JSON types only, never values)
+  showed the model omitting baseGeneration entirely after repair. The validator
+  now fills a MISSING baseGeneration from the caller's expected generation - a
+  wrong value is still rejected as stale, so the safety check is unchanged -
+  and accepts a quoted numeric generation ("3"). The final emulator run passed
+  all three tasks after this change.
+* Human-in-the-loop practice: undoable derived state may auto-apply, but a
+  consequential document should be reviewable. The user chose auto-apply for
+  both; the change log + exact snapshots make it safely reversible.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  601/601 JVM tests across 64 classes (50 new at 3.1b, 44 more at 3.1c, 0 failures/errors/skipped):
+  - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
+    merge + signature re-pointing, rename when the target is new, suppression
+    wins, stale generation, low confidence, model summary, hostile values,
+    no-op keeps the generation, model weight never outranks evidence,
+    self-merge.
+  - MenuCategorizationPolicyTest (8): assignment, USER category protected,
+    blank category on a USER topic filled, AI category improved, unknown and
+    duplicate ids, blank/unchanged, normalization + 40-char cap, zero cap.
+  - AiMenuChangesPolicyTest (7): ring + dedupe + cap, newest/remove, hostile
+    sanitizing, blank id, sanitizeAll, plan summary lines, JSON round-trip.
+  - AiUpdatePolicyTest (11): manual ignores cooldown/battery, automatic needs
+    eats/new eats, cooldown by outcome, battery/charging/unknown, merge
+    precedence + cap, placeholder filtering, operation identity, chronological
+    evidence, task lines, repair hints.
+  - PromptSchemaTest (4): every task schema is valid JSON, is an object with
+    declared required keys, names its task, and the system prompt forbids
+    hidden signals.
+  - MenuPolicyTest (+3): legacy category provenance, setCategory, categoryNames.
+  - MenuProposalPolicyTest (+3): category provenance AI/USER, AI protection of
+    user items/categories, category repeating the topic skipped.
+* Emulator (sdk_gphone64_x86_64, API 37, x86_64, 4 GB RAM), installed over
+  existing data with the 396.7 MB Qwen3 model:
+  - the native JSON grammar crash described above (app killed; no data
+    written) led to disabling that path;
+  - manual run 1: 127 s. Profile accepted. Categorize rejected ("missing task")
+    -> repaired. Menu rejected ("stale baseGeneration 1 != 3") -> repaired.
+    Wrote 4 category changes and a 7-line menu change with its Undo entry, plus
+    one image revision;
+  - manual run 2 (empty menu, prose prompts): 72 s, "Nothing changed"; the
+    category task was skipped without a model call because there was nothing
+    to categorize;
+  - manual run 3 (after the provenance/placeholder fixes): 81 s, 3 category and
+    3 menu changes; the model's attempt on a USER category was skipped ("You
+    set that category yourself"); AI categories stored with categorySource=AI;
+  - automatic run (5 eats, cleared ai_update_state, relaunched): started
+    without a gate skip, ran 290 s, recorded trigger="automatic", 6 category
+    changes applied, profile and menu proposals failed after repair and applied
+    nothing; last_run_at/ok/eat_count were persisted;
+  - Undo: the Menu's newest entry restored its exact previous menu, the entry
+    disappeared and the snackbar said "AI change undone"; undoing again
+    restored the older snapshot. A USER category survived both.
+  - category edit: "Reddit Creators" typed in the dialog persisted with
+    categorySource=USER;
+  - Cancel: 32 s into a run -> "AI update stopped ...: Cancelled";
+  - ON_STOP: Home 12 s into a run -> cancelled after ~30 s, no crash, no
+    partial menu write;
+  - missing model: the GGUF renamed away, Run -> "AI update stopped in 0ms:
+    Install the language model first" (no crash), file restored;
+  - profile Undo in Settings restored the previous image generation and
+    consumed one revision;
+  - final manual run on the shipping build (275 s): all three tasks ok -
+    profile refined "Let's play" and "Lightmc", 5 category changes, 4 menu
+    changes with Undo; the menu proposal was repaired once
+    ("operations[3] merges into itself").
+* The automatic-gate test needed a fifth eat; adb double-tap injection was not
+  reliable on the emulator, so one eat event was seeded into the enveloped
+  eat_events.json for that test. The gate decision itself is unit-tested.
+
+How to confirm it yourself
+
+1. Long-press a video (or tap the three dots) -> Settings -> AI update.
+2. Keep the Qwen3 0.6B model installed, tap Run AI update now. Expect task
+   lines as each stage finishes; the full run takes minutes on the emulator.
+3. Open the Menu (swipe right-to-left): "Recent AI changes" lists the run.
+   Tap Undo on the newest entry - the menu returns to its previous state.
+4. Tap Change on an item, type a category, save. Run the AI again: the log
+   must say your category was kept.
+5. Tap Run, then Cancel (and separately press Home) - the run stops cleanly.
+6. Rename the GGUF away and tap Run - the card reports the missing model.
+7. For the automatic run: with >=3 eats, delete
+   shared_prefs/ai_update_state.xml, relaunch, and watch
+   adb logcat -s FeederAiUpdate.
+8. Inspect the documents:
+     adb shell run-as com.example.feeder cat files/feeder_storage/user_image.json
+     adb shell run-as com.example.feeder cat files/feeder_storage/user_menu.json
+     adb shell run-as com.example.feeder cat files/feeder_storage/ai_menu_changes.json
+     adb shell run-as com.example.feeder cat files/feeder_storage/ai_revisions.json
+     adb shell run-as com.example.feeder cat shared_prefs/ai_update_state.xml
+
+Limitations
+
+* Qwen3 0.6B is a small model. It copies placeholders, repeats topics, invents
+  redundant ones ("best", "best shots", "shots"), and sometimes returns JSON
+  that even one repair cannot fix. The validator/policies keep every bad answer
+  out of storage, but the menu can still end up noisy; the user can delete
+  items and edit categories.
+* The automatic run happens in the foreground at app start, competing with
+  playback for CPU. 3.1c (scheduler hardening: thermal/battery budget,
+  checkpoint/resume, no duplicate work) is the next milestone.
+* A run is not checkpointed: if the process dies, completed tasks are kept
+  (each is atomic with its Undo) and the rest is retried later.
+* The one-repair budget is deliberate: each retry is 20-70 s of CPU on the
+  emulator.
+* The model summary is heuristic again after the next eat replay (new evidence
+  invalidates it) until the next AI run.
+* The JSON grammar path is unusable with the pinned runtime (native abort), so
+  syntax errors are handled by validation + repair instead of being prevented.
+* Menu Undo is newest-only; older entries in ai_menu_changes.json are history.
+* Categories are a free-text model label with a plausibility filter, not a
+  fixed taxonomy; two similar groups can coexist ("Gaming" and "Games").
+
+# ================================================================================
+15. ROADMAP TO THE AI-FIRST VISION
+
+The destination: a user opens Feeder, eats a handful of videos, taps Cook once
+and gets a detailed, human-readable picture of their taste plus a complete,
+categorized menu they can accept, edit or reject. The feed then serves that
+menu. Everything runs locally, and only explicit eats are ever a signal.
+
+Current state after 3.1c (section 14.17): a manual cook over ALL eaten videos,
+a pickable model lineup (Llama 3.2 1B / Gemma 4 E2B / Qwen3 8B / Qwen3 0.6B),
+an AI-or-USER menu with locks and a blacklist, and a reviewed apply. The
+implementation is complete and the JVM suite is green; the end-to-end cook
+review is still being verified on the emulator with the 0.6B because the 8B is
+too slow on an emulated CPU (the Fold 6 is the real 8B target).
+
+The remaining work, one milestone at a time:
+
+* 3.2 Quality and speed tuning (next): measure the 8B on the Z Fold 6, compare
+  batch sizes (10 / 40 / 100), tune the cook prompts with a fixed eval corpus,
+  and set a cook-duration target. No new architecture.
+* 3.3 GPU/NPU acceleration (required for a great 8B experience): keep the cook
+  and the TextGenerator contract unchanged, add a faster backend behind it.
+  Candidate paths, best first: LiteRT-LM GPU (portable), llama.cpp OpenCL on
+  Adreno, Qualcomm NPU bundles (per-chip). Target: a full 8B cook under five
+  minutes on the Fold 6.
+* 3.4 Cook history and incremental cook: keep past proposals, show what changed
+  between two cooks, and cook only new eats using the profile cursor (with a
+  full re-cook option).
+* 3.5 Profile quality: language-aware evidence, a critic pass over the proposed
+  profile, embedding-assisted clustering for very large eat logs, and a
+  category taxonomy the model can reuse across cooks.
+* 3.6 Discovery and curation from the profile: feed the cooked profile into
+  GenerateQueries and the platform hint policy, so discovery follows the same
+  picture the menu uses.
+* 3.7 Model management polish: per-model speed benchmarks on the device, RAM
+  warnings, license links and "import a GGUF" for gated or private models.
+* 4.x Product polish: Saved section, first-run tutorial, statistics screen,
+  localization, accessibility, CI and instrumented tests.
+
+Guiding rules that must not change: a model answer is validated and never
+partially applied; USER items and locked items are sacred; the AI never learns
+from watchtime, completion, scroll depth or play count; every engine stays
+behind the same TextGenerator seam so acceleration is not a rewrite.
+
+================================================================================
+14.17 3.1c IMPLEMENTATION STATE (COOK REVAMP, MODEL LINEUP, AI-OWNED MENU) -
+      IMPLEMENTED, DEVICE TEST IN PROGRESS (paused Dec 17 2026)
+
+Goal: replace the incremental AI update with the user's vision - eat some
+videos, press Cook, let the model read ALL of them, get a detailed taste
+profile plus a complete categorized menu, then accept, edit or reject it.
+
+Decisions (asked to the user, Dec 2026)
+
+* Menu rows are AI or USER only. Eating never writes the menu; AUTO is gone.
+* Deleting an item offers plain delete or delete + blacklist. Edited AI items
+  stay AI, but a lock protects them from later cooks.
+* A cook may rebuild the whole AI menu. USER items are always kept.
+* Models: Llama 3.2 1B (low), Gemma 4 E2B (mid), Qwen3 8B (high/main driver),
+  Qwen3 0.6B (ultra low). Qwen3 8B runs non-thinking.
+* Bigger batches when they improve precision; test 10 / 40 / 100.
+* No automatic AI runs: only the user starts a cook.
+* A single eat must never become a permanent menu topic; that is the AI's job.
+* GPU/NPU acceleration is a separate required milestone (section 15).
+* Reset: "Reset data" keeps models and the folder connection; "Factory reset"
+  removes everything and exits.
+
+What changed
+
+* Model lineup and selection
+  - ai/ModelCatalog.kt: Qwen3 0.6B (0.40 GB), Llama 3.2 1B (807,694,464 B),
+    Gemma 4 E2B (3,106,738,272 B) and Qwen3 8B (5,027,783,488 B), each with the
+    publisher's LFS SHA-256, license, minimum RAM, context and thread hints.
+  - ai/ModelSelectionPolicy.kt (pure JVM): recommended model by device RAM
+    (>=10 GB -> 8B, >=6 GB -> E2B, >=3 GB -> 1B, else 0.6B), explicit choice
+    wins only when installed and fitting, otherwise the largest installed
+    model that fits is used, never a model that does not fit.
+  - ai/ChatPromptPolicy.kt (pure JVM): Qwen3 keeps Qwen3Prompt; Llama 3.2 and
+    Gemma 4 get their own minimal templates; all neutralize reserved tokens.
+  - ai/TextGenerationService.kt: resolves the active model from
+    user_settings.activeTextModelId + the installed catalog, uses that entry's
+    context/threads/chat family, exposes the full selection status.
+  - settings/TextModelPicker.kt: per-model "Use" rows with size, license and
+    RAM requirement, plus the recommendation for this device.
+  - StoredAppSettings.activeTextModelId (user-owned; the AI never writes it).
+* AI-owned menu
+  - Every eat now only appends the eat event. SimplePreferenceEngine.onEat only
+    counts; it no longer creates n-gram topics (the source of "https", "think",
+    "little", language names, ...).
+  - StoredMenuItem: source AI/USER (legacy AUTO reads as AI), new `locked`.
+  - Menu: lock button on AI items, delete dialog with "Delete" (Undo) and
+    "Delete & blacklist" (adds a suppression the cook must respect), manual
+    category editing.
+  - The old Menu suggestions card and the AI update card were removed.
+* The cook
+  - ai/CookService.kt (app-scoped): manual only, single run, 180 s watchdog per
+    call, cancel on ON_STOP. Batches every eat chronologically with
+    CookPolicy.batches (batch cap and context budget), feeds each batch to
+    profile_update, applies the result IN MEMORY through ProfileUpdatePolicy
+    (nothing is written), then calls menu_rebuild with the finished profile.
+    The result is a CookProposal, held until the user decides.
+  - ai/CookPolicy.kt (pure JVM): compact eat lines with every metadata field,
+    URL stripping, batch packing, prompt/view budgets, progress + ETA.
+  - ai/CookProposal.kt + CookReviewPolicy: accept/keep profile, per-item
+    selection, category overrides, edited summary.
+  - ai/MenuRebuildPolicy.kt (pure JVM): keeps USER and locked items, replaces
+    all unlocked AI items, skips blacklisted/placeholder/duplicate topics,
+    keeps the old menu when nothing usable came back, stable AI ids.
+  - AiTask.MenuRebuild + MenuRebuildOutput + validator (baseGeneration, <=20
+    categories, <=100 items, bounded fields, dedupe).
+  - settings/CookCard.kt: Cook now / Cancel / progress bar / ETA / review entry.
+  - settings/CookReviewSheet.kt: editable profile summary, profile toggle,
+    per-item checkbox + category editor, reject/accept.
+  - Accept commits the profile (one revision, generation-checked) and the menu
+    (re-planned against the current menu, one ai_menu_changes entry) and then
+    refreshes embeddings best-effort.
+* Reset
+  - Settings -> Reset data: clears every Feeder document, AI history, runtime
+    prefs and the folder copy, keeps downloaded models (the manifest is
+    restored) and the folder connection.
+  - Settings -> Factory reset: also deletes model bytes and every pref/file,
+    then exits the process.
+* Profile/contracts
+  - Profile summary cap 600 -> 1200 chars with domain-grouped instructions.
+  - Model-only facets carry modelWeight (max 0.25, decays, never outranks one
+    real eat).
+  - PromptRegistry: clearer prose templates, per-task JSON schemas (kept for a
+    future constrained decoder).
+
+Cook pipeline (one manual run)
+
+  eats (all, oldest first)
+    -> batches by context (default cap 40 eats)
+    -> per batch: profile_update -> validator (+1 repair) -> ProfileUpdatePolicy
+       (in memory only)
+    -> menu_rebuild on the final profile -> validator (+1 repair)
+    -> MenuRebuildPolicy plan
+    -> CookProposal held in memory
+    -> Review (edit) -> Accept -> profile revision + AI menu change entry
+    -> Reject -> nothing was written
+
+Bounds and invariants
+
+| Thing | Bound |
+|-------|-------|
+| eats per batch | 5..100, default 40, also limited by context |
+| model calls per cook | batches + 1 |
+| one model call | 180 s watchdog, AiTask token cap |
+| repair retries | 1 per task |
+| profile facets | 32 from the model, 160 in the image |
+| model facet weight | 0.25 max |
+| menu items from a cook | 5..40 requested, 100 validated, 200 in the policy |
+| categories | 20 validated, 3..8 requested |
+| AI menu history | 10 entries |
+| summary | 1200 chars |
+| concurrent cooks | 1 |
+| writes before Accept | none |
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  601/601 JVM tests across 64 classes (44 new since 3.1b, 0 failures/errors/
+  skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
+  (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
+  (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
+  menu-rebuild cases (2), MenuPolicyTest lock/source cases (2), MenuProposal
+  PolicyTest provenance/protection cases (3), TextGenerationPolicyTest Gemma/
+  Llama cleanup (2), plus the AiUpdatePolicy placeholder/hint/shape tests.
+* Emulator (sdk_gphone64_x86_64, API 37, 12 GB RAM after the AVD bump):
+  - Qwen3 8B downloaded through the app: 5,027,783,488 bytes, SHA-256 verified,
+    manifest row written.
+  - Language model card: "This device: 11 GB RAM · recommended: Qwen3 8B".
+  - Reset data: eats/menu/image/history documents removed; both Qwen models and
+    their manifest survived; the app recreated normally.
+  - A 50-eat realistic corpus was seeded from the discovered pool.
+  - 8B cook attempt: the model loaded (n_ctx=8192, 4 threads) but the emulated
+    x86_64 CPU produces roughly 1-2 tokens/s, so a 3-call cook would take 30+
+    minutes. It was cancelled. This is an emulator limitation, not a Fold 6
+    measurement.
+* Still to verify on device (tomorrow):
+  - a full cook with the 0.6B on the emulator (pipeline, ETA, review sheet,
+    accept, Undo, lock, blacklist);
+  - batch sizes 10 / 40 / 100 with the same corpus and the quality notes;
+  - factory reset;
+  - the 8B cook on the real Z Fold 6 (the only meaningful 8B speed test).
+
+Known limitations
+
+* The 8B is not practical on this emulator; use the 0.6B/1B for pipeline work
+  there and the Fold for real 8B quality/speed evaluation.
+* The cook quality depends on the model. The 0.6B still copies placeholders and
+  invents redundant topics; the plausibility filters and the review screen are
+  the safety net.
+* A cook is not persisted: process death loses an un-reviewed proposal.
+* The review edits categories and item selection, not topic spelling or weight.
+* The profile summary is regenerated per batch; the last batch's summary wins.
+* Menu Undo is newest-only and restores items only (dials/totals stay current).
+* Batches default to 40; the 10/100 comparison is still pending.
+* GPU/NPU acceleration is not implemented yet (section 15, milestone 3.3).

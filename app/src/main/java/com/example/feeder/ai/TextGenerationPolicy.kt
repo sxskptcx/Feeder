@@ -95,14 +95,54 @@ object TextGenerationPolicy {
      * cuts at the first turn-control token and, outside thinking mode, removes
      * any reasoning block the model emitted anyway.
      */
-    fun cleanOutput(raw: String, thinking: Boolean): String {
+    fun cleanOutput(
+        raw: String,
+        thinking: Boolean,
+        family: String = ModelFamily.QWEN3,
+    ): String {
         var text = raw
-        val cut = listOf(Qwen3Prompt.IM_END, Qwen3Prompt.IM_START, END_OF_TEXT)
-            .mapNotNull { marker -> text.indexOf(marker).takeIf { it >= 0 } }
-            .minOrNull()
+        val cut = listOf(
+            Qwen3Prompt.IM_END,
+            Qwen3Prompt.IM_START,
+            END_OF_TEXT,
+            ChatPromptPolicy.LLAMA_EOT,
+            "<|end_of_text|>",
+            ChatPromptPolicy.GEMMA_TURN_CLOSE,
+        ).mapNotNull { marker -> text.indexOf(marker).takeIf { it >= 0 } }.minOrNull()
         if (cut != null) text = text.substring(0, cut)
+        if (family == ModelFamily.GEMMA4) text = stripGemmaThoughts(text, keep = thinking)
         if (!thinking) text = stripThinking(text)
         return text.trim()
+    }
+
+    /**
+     * Removes Gemma 4's `<|channel>thought ... <channel|>` blocks (complete or
+     * dangling). In thinking mode they are kept for the Settings smoke test.
+     */
+    fun stripGemmaThoughts(text: String, keep: Boolean): String {
+        if (keep) return text
+        var out = text
+        while (true) {
+            val open = out.indexOf(ChatPromptPolicy.GEMMA_THOUGHT_OPEN)
+            if (open < 0) break
+            val close = out.indexOf(
+                ChatPromptPolicy.GEMMA_THOUGHT_CLOSE,
+                open + ChatPromptPolicy.GEMMA_THOUGHT_OPEN.length,
+            )
+            out = if (close >= 0) {
+                out.removeRange(
+                    open,
+                    close + ChatPromptPolicy.GEMMA_THOUGHT_CLOSE.length,
+                )
+            } else {
+                out.substring(0, open)
+            }
+        }
+        val dangling = out.indexOf(ChatPromptPolicy.GEMMA_THOUGHT_CLOSE)
+        if (dangling >= 0) {
+            out = out.substring(dangling + ChatPromptPolicy.GEMMA_THOUGHT_CLOSE.length)
+        }
+        return out.trim()
     }
 
     /**

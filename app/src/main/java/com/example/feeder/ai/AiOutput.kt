@@ -75,6 +75,23 @@ sealed interface MenuOperation {
     }
 }
 
+/** Category tree and complete AI menu proposed by a cook. */
+data class MenuRebuildOutput(
+    val baseGeneration: Long,
+    val categories: List<String>,
+    val items: List<MenuRebuildItem>,
+) : AiOutput {
+    override val task: AiTask get() = AiTask.MenuRebuild
+}
+
+data class MenuRebuildItem(
+    val topic: String,
+    val category: String,
+    val portion: Int,
+    val weight: Double,
+    val reason: String = "",
+)
+
 /** Category assignment for existing menu items. */
 data class CategorizationOutput(
     val assignments: List<CategoryAssignment>,

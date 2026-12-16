@@ -19,6 +19,20 @@ interface LlamaEngine {
     /** Blocking generation of one already-rendered prompt. */
     fun generate(prompt: String, sampling: TextGenerationPolicy.Sampling): String
 
+    /**
+     * Generation with the runtime's JSON grammar (3.1b). The default falls
+     * back to plain generation. Deliberately NOT overridden by the pinned
+     * Llamatik runtime: its native `generateJson` aborted the process in
+     * `llama_grammar_accept_token` on the emulator (Dec 2026), so the grammar
+     * path stays reserved for a runtime version that proves it safe. The
+     * prompt + strict validator + one repair retry is the shipping path.
+     */
+    fun generateJson(
+        prompt: String,
+        jsonSchema: String?,
+        sampling: TextGenerationPolicy.Sampling,
+    ): String = generate(prompt, sampling)
+
     /** Asks an in-flight generation to stop; returns its partial text. */
     fun cancel()
 

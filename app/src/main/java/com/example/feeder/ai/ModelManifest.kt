@@ -86,7 +86,7 @@ object ModelStorePolicy {
     const val MAX_MODELS: Int = 16
 
     /** Hard ceiling for one model file (4 GiB). */
-    const val MAX_MODEL_BYTES: Long = 4L * 1024 * 1024 * 1024
+    const val MAX_MODEL_BYTES: Long = 16L * 1024 * 1024 * 1024
 
     private const val MAX_ID_CHARS = 64
     private const val MAX_FILE_NAME_CHARS = 96

@@ -52,6 +52,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,8 +66,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.feeder.ai.MenuProposalOutput
-import com.example.feeder.ai.MenuProposalPolicy
+import com.example.feeder.ai.CookService
 import com.example.feeder.ai.EmbeddingService
 import com.example.feeder.ai.TextGenerationService
 import com.example.feeder.ai.InstallAction
@@ -89,6 +89,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.system.exitProcess
 
 private const val SETTINGS_TAG = "FeederSettings"
 
@@ -121,14 +122,12 @@ fun SettingsSheet(
     var locationLabel by remember { mutableStateOf(vault.currentLabel()) }
     var locationAvailable by remember { mutableStateOf(vault.isConfigured() && vault.isAvailable()) }
     var busy by remember { mutableStateOf<String?>(null) }
-    var showResetConfirm by remember { mutableStateOf(false) }
+    var resetMode by remember { mutableStateOf<ResetMode?>(null) }
     var restoreRequest by remember { mutableStateOf<RestoreRequest?>(null) }
     // Phase 2.9d: taste-profile viewer + menu suggestion review.
     var userImage by remember { mutableStateOf<UserImage?>(null) }
     var revisionCount by remember { mutableIntStateOf(0) }
     var viewerOpen by remember { mutableStateOf(false) }
-    var suggestionProposal by remember { mutableStateOf<MenuProposalOutput?>(null) }
-    var suggestionPlan by remember { mutableStateOf<MenuProposalPolicy.MenuPlan?>(null) }
     // Phase 3.0a: model store (catalog, download progress, delete/verify).
     var modelStates by remember { mutableStateOf<List<ModelStore.State>?>(null) }
     var downloadingModelId by remember { mutableStateOf<String?>(null) }
@@ -148,6 +147,10 @@ fun SettingsSheet(
     var textThinking by remember { mutableStateOf(false) }
     var textResult by remember { mutableStateOf<TextGenerationService.Result?>(null) }
     val textService = remember { TextGenerationService.getInstance(context, storage) }
+    // Phase 3.1c: the cook (manual, reviewed) replaces the old AI update.
+    val cookService = remember { CookService.getInstance(context, storage, repository) }
+    val cookStatus by cookService.state.collectAsState()
+    var cookReviewOpen by remember { mutableStateOf(false) }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -219,8 +222,66 @@ fun SettingsSheet(
 
     LaunchedEffect(Unit) { refresh() }
 
+    // A finished cook changes the profile, the menu or both: reload the cards.
+    LaunchedEffect(cookStatus.proposal?.id, cookStatus.lastResult) {
+        if (cookStatus.proposal != null || cookStatus.lastResult != null) refresh()
+    }
+
     fun recreateActivity() {
         (context as? Activity)?.recreate()
+    }
+
+    /**
+     * 3.1c data reset: every Feeder document, AI history and runtime pref is
+     * cleared, but downloaded model bytes stay. The model manifest is restored
+     * afterwards so the kept files remain visible/deletable in Settings.
+     */
+    suspend fun resetDataKeepingModels() {
+        val models = withContext(Dispatchers.IO) { storage.loadAiModels() }
+        withContext(Dispatchers.IO) { storage.resetAll() }
+        val uri = vault.currentUri()
+        if (uri != null) {
+            // Drop debounced mirrors first: a late flush would write the
+            // deleted data back into the folder.
+            withContext(Dispatchers.IO) { vault.discardPending() }
+            withContext(Dispatchers.IO) { vault.deleteFeederFiles(uri) }
+        }
+        val kept = models.copy(
+            models = models.models.filter {
+                java.io.File(modelStore.directory(), it.fileName).exists()
+            },
+        )
+        withContext(Dispatchers.IO) { storage.saveAiModels(kept) }
+        clearRuntimePreferences(context)
+        notify("Data reset - AI models kept")
+        delayForSnackbar()
+        recreateActivity()
+    }
+
+    /**
+     * 3.1c factory reset: also removes models, the folder connection and every
+     * remaining file/pref, then ends the process so the next launch is fresh.
+     */
+    suspend fun factoryReset() {
+        withContext(Dispatchers.IO) {
+            storage.resetAll()
+            val uri = vault.currentUri()
+            if (uri != null) {
+                vault.discardPending()
+                vault.deleteFeederFiles(uri)
+            }
+            modelStore.clearAllFiles()
+            clearRuntimePreferences(context)
+            // The folder connection is user state too: a factory reset forgets it.
+            context.getSharedPreferences("feeder_storage_location", Context.MODE_PRIVATE)
+                .edit().clear().commit()
+            context.filesDir.listFiles()?.forEach { it.deleteRecursively() }
+            context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+            context.getDatabasePath("androidx.work.workdb").parentFile
+                ?.listFiles()
+                ?.forEach { it.deleteRecursively() }
+        }
+        exitProcess(0)
     }
 
     /**
@@ -493,13 +554,13 @@ fun SettingsSheet(
 
     BackHandler {
         when {
+            cookReviewOpen -> {
+                // Keep the finished cook; the card can reopen the review.
+                cookReviewOpen = false
+            }
             viewerOpen -> {
                 viewerOpen = false
                 scope.launch { refresh() }
-            }
-            suggestionPlan != null -> {
-                suggestionPlan = null
-                suggestionProposal = null
             }
             else -> onClose()
         }
@@ -572,16 +633,29 @@ fun SettingsSheet(
                     )
                 }
                 item {
-                    Button(
-                        onClick = { showResetConfirm = true },
-                        enabled = busy == null,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Reset all data")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { resetMode = ResetMode.DATA },
+                            enabled = busy == null,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Reset data")
+                        }
+                        Button(
+                            onClick = { resetMode = ResetMode.FACTORY },
+                            enabled = busy == null,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Factory reset")
+                        }
                     }
                 }
                 item {
@@ -682,33 +756,13 @@ fun SettingsSheet(
                     )
                 }
                 item {
-                    MenuSuggestionsCard(
-                        busy = busy,
-                        onReview = {
-                            scope.launch {
-                                busy = "Reading your profile…"
-                                try {
-                                    val proposal = withContext(Dispatchers.IO) {
-                                        repository.suggestMenuFromProfile()
-                                    }
-                                    if (proposal == null) {
-                                        notify("Nothing new to suggest yet")
-                                    } else {
-                                        val plan = withContext(Dispatchers.IO) {
-                                            repository.previewMenuProposal(proposal)
-                                        }
-                                        if (!plan.changed) {
-                                            notify("Your menu already covers these topics")
-                                        } else {
-                                            suggestionProposal = proposal
-                                            suggestionPlan = plan
-                                        }
-                                    }
-                                } finally {
-                                    busy = null
-                                }
-                            }
-                        },
+                    CookCard(
+                        status = cookStatus,
+                        modelInstalled = textStatus?.modelInstalled == true,
+                        enabled = busy == null && !cookStatus.running,
+                        onCook = { cookService.cook() },
+                        onCancel = { cookService.cancel() },
+                        onReview = { cookReviewOpen = true },
                     )
                 }
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
@@ -731,6 +785,34 @@ fun SettingsSheet(
                         },
                         onDelete = { state -> pendingModelDelete = state },
                         onVerify = { state -> verifyModel(state) },
+                    )
+                }
+                item {
+                    TextModelPickerCard(
+                        status = textStatus,
+                        busy = busy,
+                        onSelect = { id ->
+                            scope.launch {
+                                busy = "Saving…"
+                                try {
+                                    val updated = (appSettings ?: StoredAppSettings())
+                                        .copy(activeTextModelId = id)
+                                    withContext(Dispatchers.IO) {
+                                        storage.saveAppSettings(updated)
+                                    }
+                                    notify(
+                                        if (id.isEmpty()) {
+                                            "The app will choose a model"
+                                        } else {
+                                            "Language model selected"
+                                        },
+                                    )
+                                } finally {
+                                    busy = null
+                                    refresh()
+                                }
+                            }
+                        },
                     )
                 }
                 item {
@@ -827,41 +909,81 @@ fun SettingsSheet(
         )
     }
 
-    if (showResetConfirm) {
+    // Phase 3.1c: review a finished cook before anything is written.
+    if (cookReviewOpen) {
+        val proposal = cookStatus.proposal
+        if (proposal != null) {
+            CookReviewSheet(
+                proposal = proposal,
+                busy = busy != null,
+                onAccept = { review ->
+                    scope.launch {
+                        busy = "Applying your cook…"
+                        try {
+                            val result = cookService.accept(proposal, review)
+                            cookReviewOpen = false
+                            notify(result.message)
+                        } finally {
+                            busy = null
+                            refresh()
+                        }
+                    }
+                },
+                onReject = {
+                    cookService.discardProposal()
+                    cookReviewOpen = false
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+
+    resetMode?.let { mode ->
         AlertDialog(
-            onDismissRequest = { showResetConfirm = false },
-            title = { Text("Reset all data?") },
+            onDismissRequest = { resetMode = null },
+            title = {
+                Text(if (mode == ResetMode.DATA) "Reset all data?" else "Factory reset?")
+            },
             text = {
                 Text(
-                    "This permanently deletes your eats, menu, saved links, video pool" +
-                        (if (vault.isConfigured()) " and the copy in ${vault.currentLabel()}" else "") +
-                        ". This cannot be undone.",
+                    if (mode == ResetMode.DATA) {
+                        "This permanently deletes your eats, menu, saved links, video " +
+                            "pool, AI history and settings" +
+                            (if (vault.isConfigured()) {
+                                " and the Feeder copy in ${vault.currentLabel()}"
+                            } else {
+                                ""
+                            }) +
+                            ". Downloaded AI models are kept - delete one in AI models. " +
+                            "The storage folder stays connected. This cannot be undone."
+                    } else {
+                        "This deletes EVERYTHING: eats, menu, saved links, video pool, " +
+                            "downloaded AI models, settings and the storage-folder " +
+                            "connection" +
+                            (if (vault.isConfigured()) {
+                                ", plus the Feeder files in ${vault.currentLabel()}"
+                            } else {
+                                ""
+                            }) +
+                            ". The app closes and the next start is completely fresh."
+                    },
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showResetConfirm = false
+                        val chosen = mode
+                        resetMode = null
                         scope.launch {
                             busy = "Resetting…"
                             try {
-                                withContext(Dispatchers.IO) { storage.resetAll() }
-                                // Model bytes are device-local and outside the
-                                // document store; a full reset removes them too.
-                                withContext(Dispatchers.IO) { modelStore.clearAllFiles() }
-                                val uri = vault.currentUri()
-                                if (uri != null) {
-                                    // Drop debounced mirrors first: a late flush
-                                    // would write the deleted data back.
-                                    withContext(Dispatchers.IO) { vault.discardPending() }
-                                    withContext(Dispatchers.IO) { vault.deleteFeederFiles(uri) }
+                                if (chosen == ResetMode.DATA) {
+                                    resetDataKeepingModels()
+                                } else {
+                                    factoryReset()
                                 }
-                                notify("All data reset")
-                                delayForSnackbar()
-                                recreateActivity()
                             } finally {
                                 busy = null
-                                refresh()
                             }
                         }
                     },
@@ -869,11 +991,11 @@ fun SettingsSheet(
                         contentColor = MaterialTheme.colorScheme.error,
                     ),
                 ) {
-                    Text("Reset")
+                    Text(if (mode == ResetMode.DATA) "Reset data" else "Factory reset")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showResetConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { resetMode = null }) { Text("Cancel") }
             },
         )
     }
@@ -898,49 +1020,6 @@ fun SettingsSheet(
                 }
             } else {
                 null
-            },
-        )
-    }
-
-    // Phase 2.9d: review a menu proposal before anything changes; Apply is
-    // followed by an Undo snackbar restoring the exact previous menu.
-    suggestionPlan?.let { plan ->
-        MenuSuggestionDialog(
-            plan = plan,
-            onDismiss = {
-                suggestionPlan = null
-                suggestionProposal = null
-            },
-            onApply = {
-                val proposal = suggestionProposal
-                suggestionPlan = null
-                suggestionProposal = null
-                if (proposal != null) {
-                    scope.launch {
-                        busy = "Updating your menu…"
-                        try {
-                            val applied = withContext(Dispatchers.IO) {
-                                repository.applyMenuProposal(proposal)
-                            }
-                            busy = null
-                            refresh()
-                            snackbarHostState.currentSnackbarData?.dismiss()
-                            val result = snackbarHostState.showSnackbar(
-                                message = "Menu updated · ${applied.changes.size} change(s)",
-                                actionLabel = "Undo",
-                                duration = SnackbarDuration.Long,
-                            )
-                            if (result == SnackbarResult.ActionPerformed) {
-                                withContext(Dispatchers.IO) {
-                                    repository.undoMenuProposal(applied.previous)
-                                }
-                                notify("Menu changes undone")
-                            }
-                        } finally {
-                            busy = null
-                        }
-                    }
-                }
             },
         )
     }
@@ -1387,104 +1466,25 @@ private fun TasteProfileCard(
     }
 }
 
-@Composable
-private fun MenuSuggestionsCard(
-    busy: String?,
-    onReview: () -> Unit,
-) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                "Menu suggestions",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                "Topics from your taste profile that are not on your menu yet. " +
-                    "Nothing changes until you review and apply - and Apply can be " +
-                    "undone right away.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedButton(
-                onClick = onReview,
-                enabled = busy == null,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Review menu suggestions") }
-        }
+/** 3.1c: which reset the confirmation dialog is for. */
+private enum class ResetMode { DATA, FACTORY }
+
+/**
+ * Clears the runtime preferences that describe derived/testing state. The
+ * durable-folder location is deliberately kept by a data reset; a factory
+ * reset clears it separately.
+ */
+private fun clearRuntimePreferences(context: Context) {
+    listOf(
+        "discovery_cooldowns",
+        "eat_enrichment",
+        "stream_resolver",
+        "ai_update_state",
+        "ai_cook_state",
+    ).forEach { name ->
+        context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
     }
 }
-
-@Composable
-private fun MenuSuggestionDialog(
-    plan: MenuProposalPolicy.MenuPlan,
-    onDismiss: () -> Unit,
-    onApply: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Review menu changes") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 380.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    "Applying updates your menu. An Undo action appears right after.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                for (change in plan.changes) {
-                    Text(
-                        "• ${menuChangeTitle(change)}",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    if (change.detail.isNotBlank()) {
-                        Text(
-                            change.detail,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 12.dp),
-                        )
-                    }
-                }
-                if (plan.skipped.isNotEmpty()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "Skipped",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    for (skip in plan.skipped) {
-                        Text(
-                            "– ${skip.title}: ${skip.detail}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onApply) { Text("Apply") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Not now") }
-        },
-    )
-}
-
-private fun menuChangeTitle(change: MenuProposalPolicy.MenuChange): String =
-    when (change.kind) {
-        MenuProposalPolicy.KIND_ADD -> "Add \"${change.title}\""
-        MenuProposalPolicy.KIND_MERGE -> "Merge ${change.title}"
-        MenuProposalPolicy.KIND_RENAME -> "Rename ${change.title}"
-        MenuProposalPolicy.KIND_RECATEGORIZE -> "Categorize ${change.title}"
-        MenuProposalPolicy.KIND_WEIGHT -> "Weight ${change.title}"
-        else -> "${change.title}${if (change.detail.isBlank()) "" else ": ${change.detail}"}"
-    }

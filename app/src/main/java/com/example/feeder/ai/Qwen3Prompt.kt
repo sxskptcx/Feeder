@@ -88,6 +88,12 @@ object Qwen3Prompt {
         .replace(IM_END, "<im_end>")
         .replace(THINK_CLOSE, "&lt;/think&gt;")
         .replace(THINK_OPEN, "&lt;think&gt;")
+        // Also defuse foreign control tokens (Llama/Gemma markers) that a
+        // title may contain: they are plain text to Qwen and must stay plain.
+        .replace("<|", "< |")
+        .replace("|>", "| >")
+        .replace("<bos>", "&lt;bos&gt;")
+        .replace("<eos>", "&lt;eos&gt;")
         .trim()
 
     /**

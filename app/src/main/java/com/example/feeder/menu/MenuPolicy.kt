@@ -22,6 +22,8 @@ object MenuPolicy {
     const val MAX_PORTION = 5
     const val DEFAULT_PORTION = 3
     const val UNCATEGORIZED_LABEL = "Uncategorized"
+    const val CATEGORY_SOURCE_AI = "AI"
+    const val CATEGORY_SOURCE_USER = "USER"
     const val DEFAULT_COMFORT_MIX = 0.6
     const val DEFAULT_FORMAT_MIX = 0.4
     const val DEFAULT_USER_WEIGHT = 0.5
@@ -127,15 +129,27 @@ object MenuPolicy {
             }
             // Keep intentionally long names; the UI ellipsizes them safely.
             val category = raw.category.trim()
+            // A legacy non-blank category has no provenance: treat it as the
+            // user's own so no model run silently rewrites it.
+            val categorySource = when {
+                category.isEmpty() -> ""
+                raw.categorySource.equals(CATEGORY_SOURCE_AI, ignoreCase = true) ->
+                    CATEGORY_SOURCE_AI
+                else -> CATEGORY_SOURCE_USER
+            }
             items += raw.copy(
                 id = id,
                 topic = topic,
                 weight = sanitizeUnit(raw.weight, 0.0),
-                source = if (raw.source.equals("USER", ignoreCase = true)) "USER" else "AUTO",
+                // 3.1c: the menu is written either by a cook (AI) or by the
+                // user. Legacy AUTO rows are AI rows.
+                source = if (raw.source.equals("USER", ignoreCase = true)) "USER" else "AI",
                 eatCount = raw.eatCount.coerceAtLeast(0),
                 lastEaten = raw.lastEaten.coerceAtLeast(0),
                 category = category,
+                categorySource = categorySource,
                 portion = raw.portion.coerceIn(MIN_PORTION, MAX_PORTION),
+                locked = raw.locked,
             )
         }
         return profile.copy(
@@ -211,6 +225,56 @@ object MenuPolicy {
         return profile.copy(
             menuItems = profile.menuItems.map {
                 if (it.id == itemId) it.copy(portion = nextPortion(it.portion)) else it
+            },
+            lastUpdated = System.currentTimeMillis(),
+        )
+    }
+
+    /**
+     * Sets one item's category. [source] is [CATEGORY_SOURCE_USER] for a manual
+     * edit or [CATEGORY_SOURCE_AI] for a model run; a blank category clears it.
+     */
+    fun setCategory(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawCategory: String,
+        source: String = CATEGORY_SOURCE_USER,
+    ): StoredUserProfile {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val category = rawCategory.trim()
+            .replace(WHITESPACE, " ")
+            .take(MAX_CATEGORY_LENGTH)
+        val item = profile.menuItems[index]
+        if (item.category == category && item.categorySource ==
+            (if (category.isEmpty()) "" else source)
+        ) {
+            return profile
+        }
+        val updated = profile.menuItems.toMutableList()
+        updated[index] = item.copy(
+            category = category,
+            categorySource = if (category.isEmpty()) "" else source,
+        )
+        return profile.copy(
+            menuItems = updated,
+            lastUpdated = System.currentTimeMillis(),
+        )
+    }
+
+    /** Distinct non-blank categories, case-insensitively deduplicated, sorted. */
+    fun categoryNames(items: List<StoredMenuItem>): List<String> = items
+        .map { it.category.trim() }
+        .filter { it.isNotEmpty() }
+        .distinctBy { it.lowercase() }
+        .sortedBy { it.lowercase() }
+
+    /** Protects/unprotects one item from AI rebuilds. */
+    fun setLocked(profile: StoredUserProfile, itemId: String, locked: Boolean): StoredUserProfile {
+        if (profile.menuItems.none { it.id == itemId }) return profile
+        return profile.copy(
+            menuItems = profile.menuItems.map {
+                if (it.id == itemId) it.copy(locked = locked) else it
             },
             lastUpdated = System.currentTimeMillis(),
         )

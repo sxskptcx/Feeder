@@ -1,18 +1,27 @@
 package com.example.feeder.repository
 
 import android.util.Log
+import com.example.feeder.ai.AiMenuChange
+import com.example.feeder.ai.AiMenuChangesPolicy
 import com.example.feeder.ai.EatEnrichmentPolicy
 import com.example.feeder.ai.FacetState
 import com.example.feeder.ai.HeuristicProfileEngine
+import com.example.feeder.ai.MenuOperation
 import com.example.feeder.ai.MenuProposalOutput
 import com.example.feeder.ai.MenuProposalPolicy
+import com.example.feeder.ai.MenuRebuildOutput
+import com.example.feeder.ai.MenuRebuildPolicy
+import com.example.feeder.ai.ProfileUpdateOutput
+import com.example.feeder.ai.ProfileUpdatePolicy
 import com.example.feeder.ai.ProfileViewerPolicy
 import com.example.feeder.ai.SemanticInterest
 import com.example.feeder.ai.SemanticProfilePolicy
+import com.example.feeder.ai.StableHash
 import com.example.feeder.ai.UserImage
 import com.example.feeder.ai.UserImagePolicy
 import com.example.feeder.feed.ResolvedStream
 import com.example.feeder.feed.StreamResolver
+import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.preference.PreferenceEngineFactory
 import com.example.feeder.storage.EvidencePolicy
@@ -35,6 +44,12 @@ import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
 private const val REPO_TAG = "FeederRepository"
+
+/** Revision reason for a model-applied profile update (bounded by the log policy). */
+private const val AI_PROFILE_REASON = "AI profile update"
+
+/** Revision reason for a cook-applied profile. */
+private const val COOK_PROFILE_REASON = "AI cook"
 
 /**
  * Single source of truth for the feed: bridges the local storage layer with the
@@ -307,25 +322,14 @@ class FeedRepository(
                 creatorSubscribers = stream?.creatorSubscribers ?: 0L,
             ),
         )
-        // If the source-of-truth append failed, do not update the menu: a
-        // learned topic without its eat event would be unexplainable.
+        // If the source-of-truth append failed, stop: the eat never happened.
         val appended = StorageBoundary.run(false, ::logStorageError) {
             storage.appendEatEvent(event)
             true
         }
         if (!appended) return
-        // Ensure the engine exists even if the first eat lands before the UI's
-        // lazy load finishes, so the new topic reliably appears in the menu.
-        val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
-        // Serialize with menu edits: otherwise an eat could persist the engine's
-        // old profile right after the Menu UI saved a newer one (dial/topic loss).
-        menuEditMutex.withLock {
-            engine.onEat(event)
-            // Persist the learned menu so it survives process death/restart.
-            StorageBoundary.run(Unit, ::logStorageError) {
-                storage.saveUserProfile(engine.userProfile)
-            }
-        }
+        // 3.1c: no menu write here. Eats are evidence; the menu changes only
+        // when the user cooks or edits it explicitly.
     }
 
     /** Load all eat events from storage (hot log + monthly archives). */
@@ -365,6 +369,11 @@ class FeedRepository(
         StorageBoundary.run(Unit, ::logStorageError) {
             withContext(Dispatchers.IO) { storage.saveUserProfile(profile) }
         }
+        syncPreferenceEngine(profile)
+    }
+
+    /** Updates the live engine after a menu write; callers hold [menuEditMutex]. */
+    private suspend fun syncPreferenceEngine(profile: StoredUserProfile) {
         val engine = _preferenceEngine ?: getPreferenceEngine().also { _preferenceEngine = it }
         engine.updateProfile(profile)
     }
@@ -558,6 +567,202 @@ class FeedRepository(
                 ),
             ),
         )
+
+    // ------------------------------------------------------------------
+    // AI update apply/undo (Phase 3.1b)
+    // ------------------------------------------------------------------
+
+    /**
+     * Applies a validated model profile update and records one undo revision in
+     * the same storage transaction. Re-runs against the freshest image under
+     * [userImageMutex], so a background rebuild cannot be lost.
+     */
+    suspend fun applyProfileUpdate(update: ProfileUpdateOutput): ProfileUpdatePolicy.ApplyResult =
+        userImageMutex.withLock {
+            StorageBoundary.run(
+                ProfileUpdatePolicy.ApplyResult(UserImage()),
+                ::logStorageError,
+            ) {
+                val current = storage.loadUserImage()
+                val now = System.currentTimeMillis()
+                val result = ProfileUpdatePolicy.apply(current, update, now)
+                if (result.changed) {
+                    storage.commitUserImage(
+                        result.image,
+                        ProfileViewerPolicy.revision(current, AI_PROFILE_REASON, now),
+                    )
+                }
+                result
+            }
+        }
+
+    /**
+     * Plans [operations] against the CURRENT menu under [menuEditMutex], saves
+     * the result and appends one undoable entry to the AI change log. Planning
+     * inside the lock means a menu edit made while the model was thinking is
+     * never overwritten by a stale plan.
+     */
+    suspend fun applyAiMenuOperations(
+        operations: List<MenuOperation>,
+        baseGeneration: Long,
+        trigger: String,
+        promptId: String,
+    ): AiMenuChange? = menuEditMutex.withLock {
+        if (operations.isEmpty()) return@withLock null
+        val current = loadMenuOrNull() ?: return@withLock null
+        val plan = MenuProposalPolicy.plan(
+            current,
+            MenuProposalOutput(baseGeneration = baseGeneration, operations = operations),
+            System.currentTimeMillis(),
+            categorySource = MenuPolicy.CATEGORY_SOURCE_AI,
+            protectUserItems = true,
+        )
+        if (!plan.changed) return@withLock null
+        val at = System.currentTimeMillis()
+        val summary = AiMenuChangesPolicy.summarize(plan)
+        val change = AiMenuChange(
+            id = StableHash.short("ai-menu|$at|$promptId|${summary.joinToString("|")}", 12),
+            at = at,
+            trigger = trigger,
+            promptId = promptId,
+            summary = summary,
+            skipped = AiMenuChangesPolicy.summarizeSkipped(plan),
+            previous = plan.previous,
+        )
+        StorageBoundary.run(Unit, ::logStorageError) {
+            storage.commitAiMenuChange(plan.profile, change)
+        }
+        syncPreferenceEngine(plan.profile)
+        change
+    }
+
+    /** Recent AI menu changes, newest first. */
+    suspend fun getAiMenuChanges(): List<AiMenuChange> =
+        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadAiMenuChanges() }
+
+    /**
+     * Commits the profile part of a reviewed cook. Fails (false) when the image
+     * changed since the cook started, so a stale proposal is never written.
+     */
+    suspend fun commitCookProfile(beforeGeneration: Long, after: UserImage): Boolean =
+        userImageMutex.withLock {
+            StorageBoundary.run(false, ::logStorageError) {
+                val current = storage.loadUserImage()
+                if (current.generation != beforeGeneration) return@run false
+                storage.commitUserImage(
+                    after,
+                    ProfileViewerPolicy.revision(
+                        current,
+                        COOK_PROFILE_REASON,
+                        System.currentTimeMillis(),
+                    ),
+                )
+                true
+            }
+        }
+
+    /**
+     * Applies a reviewed menu rebuild under [menuEditMutex], re-planning against
+     * the CURRENT menu so user edits made during the cook are kept. Records one
+     * undoable AI menu change.
+     */
+    suspend fun applyMenuRebuild(
+        output: MenuRebuildOutput,
+        image: UserImage,
+        promptId: String,
+    ): MenuRebuildPolicy.Result? = menuEditMutex.withLock {
+        StorageBoundary.run(null, ::logStorageError) {
+            val current = storage.loadUserProfile()
+            val plan = MenuRebuildPolicy.plan(
+                current,
+                output,
+                image,
+                System.currentTimeMillis(),
+                totalEats = storage.loadEatEvents().size,
+            )
+            if (!plan.changed) return@run plan
+            val at = System.currentTimeMillis()
+            val change = AiMenuChange(
+                id = StableHash.short(
+                    "ai-menu|$at|$promptId|${plan.added}|${plan.removed}",
+                    12,
+                ),
+                at = at,
+                trigger = "cook",
+                promptId = promptId,
+                summary = plan.changes,
+                skipped = plan.skipped,
+                previous = plan.previous,
+            )
+            storage.commitAiMenuChange(plan.profile, change)
+            syncPreferenceEngine(plan.profile)
+            plan
+        }
+    }
+
+    /**
+     * Undoes the NEWEST AI menu change only. Undoing an older one after newer
+     * edits would silently revert them, so the stack is strict.
+     */
+    suspend fun undoAiMenuChange(id: String): Boolean = menuEditMutex.withLock {
+        StorageBoundary.run(false, ::logStorageError) {
+            val newest = storage.loadAiMenuChanges().firstOrNull() ?: return@run false
+            if (newest.id != id) return@run false
+            val current = storage.loadUserProfile()
+            saveMenu(MenuProposalPolicy.undo(current, newest.previous))
+            storage.removeAiMenuChange(id)
+            true
+        }
+    }
+
+    /** A manual category edit from the Menu; the AI will never overwrite it. */
+    suspend fun updateMenuItemCategory(
+        itemId: String,
+        category: String,
+    ): StoredUserProfile? = menuEditMutex.withLock {
+        val current = loadMenuOrNull() ?: return@withLock null
+        val updated = MenuPolicy.setCategory(
+            current,
+            itemId,
+            category,
+            MenuPolicy.CATEGORY_SOURCE_USER,
+        )
+        if (updated == current) return@withLock current
+        saveMenu(updated)
+        updated
+    }
+
+    /** Locks/unlocks one item so AI rebuilds keep it exactly as it is. */
+    suspend fun setMenuItemLocked(itemId: String, locked: Boolean) {
+        menuEditMutex.withLock {
+            val current = loadMenuOrNull() ?: return@withLock
+            saveMenu(MenuPolicy.setLocked(current, itemId, locked))
+        }
+    }
+
+    /**
+     * Vetoes a topic so no future cook can add it again. Stored in the user
+     * image's suppression list, which the profile viewer can restore.
+     */
+    suspend fun blacklistMenuTopic(topic: String) {
+        userImageMutex.withLock {
+            StorageBoundary.run(Unit, ::logStorageError) {
+                val current = storage.loadUserImage()
+                val now = System.currentTimeMillis()
+                val updated = UserImagePolicy.suppress(
+                    current,
+                    topic,
+                    ProfileViewerPolicy.REASON_NOT_INTERESTED,
+                )
+                if (updated != current) {
+                    storage.commitUserImage(
+                        updated,
+                        ProfileViewerPolicy.revision(current, "Menu topic blacklisted", now),
+                    )
+                }
+            }
+        }
+    }
 
     /** Purge played candidates (no-op - played items are removed on resolve). */
     suspend fun purgePlayed() {

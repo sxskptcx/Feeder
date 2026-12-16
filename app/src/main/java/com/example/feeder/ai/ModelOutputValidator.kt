@@ -22,9 +22,11 @@ object ModelOutputValidator {
     const val MAX_PROFILE_FACETS: Int = 32
     const val MAX_MERGES: Int = 16
     const val MAX_MENU_OPS: Int = 30
+    const val MAX_REBUILD_ITEMS: Int = 100
+    const val MAX_REBUILD_CATEGORIES: Int = 20
     const val MAX_ASSIGNMENTS: Int = 100
     const val MAX_QUERIES: Int = 12
-    const val MAX_SUMMARY_CHARS: Int = 600
+    const val MAX_SUMMARY_CHARS: Int = 1200
     const val MAX_LABEL_CHARS: Int = 60
     const val MAX_CATEGORY_CHARS: Int = 40
     const val MAX_REASON_CHARS: Int = 160
@@ -48,6 +50,7 @@ object ModelOutputValidator {
             AiTask.ProfileUpdate -> validateProfileUpdate(obj, expectedGeneration)
             AiTask.MenuProposal -> validateMenuProposal(obj, expectedGeneration)
             AiTask.CategorizeTopics -> validateCategorization(obj)
+            AiTask.MenuRebuild -> validateMenuRebuild(obj, expectedGeneration)
             AiTask.GenerateQueries -> validateQueries(obj)
         }
     }
@@ -61,6 +64,7 @@ object ModelOutputValidator {
         expectedGeneration: Long?,
     ): ValidationResult {
         val base = obj.generation("baseGeneration")
+            ?: expectedGeneration
             ?: return ValidationResult.Rejected("baseGeneration must be a non-negative number")
         if (expectedGeneration != null && base != expectedGeneration) {
             return ValidationResult.Rejected("stale baseGeneration $base != $expectedGeneration")
@@ -137,6 +141,7 @@ object ModelOutputValidator {
         expectedGeneration: Long?,
     ): ValidationResult {
         val base = obj.generation("baseGeneration")
+            ?: expectedGeneration
             ?: return ValidationResult.Rejected("baseGeneration must be a non-negative number")
         if (expectedGeneration != null && base != expectedGeneration) {
             return ValidationResult.Rejected("stale baseGeneration $base != $expectedGeneration")
@@ -218,6 +223,61 @@ object ModelOutputValidator {
         return ValidationResult.Accepted(MenuProposalOutput(base, operations))
     }
 
+    private fun validateMenuRebuild(
+        obj: JsonObject,
+        expectedGeneration: Long?,
+    ): ValidationResult {
+        val base = obj.generation("baseGeneration")
+            ?: expectedGeneration
+            ?: return ValidationResult.Rejected("baseGeneration must be a non-negative number")
+        if (expectedGeneration != null && base != expectedGeneration) {
+            return ValidationResult.Rejected("stale baseGeneration $base != $expectedGeneration")
+        }
+        val categories = ArrayList<String>()
+        val seenCategories = HashSet<String>()
+        for (element in (obj["categories"] as? JsonArray)?.toList().orEmpty()) {
+            if (categories.size >= MAX_REBUILD_CATEGORIES) break
+            val primitive = element as? JsonPrimitive ?: continue
+            if (!primitive.isString) continue
+            val category = bound(primitive.content.trim(), MAX_CATEGORY_CHARS)
+            if (category.isEmpty()) continue
+            if (seenCategories.add(category.lowercase())) categories += category
+        }
+        val elements = (obj["items"] as? JsonArray)?.toList()
+            ?: return ValidationResult.Rejected("items is required")
+        if (elements.size > MAX_REBUILD_ITEMS) {
+            return ValidationResult.Rejected("too many items (max $MAX_REBUILD_ITEMS)")
+        }
+        val items = ArrayList<MenuRebuildItem>()
+        val seenTopics = HashSet<String>()
+        for ((index, element) in elements.withIndex()) {
+            val item = element as? JsonObject
+                ?: return ValidationResult.Rejected("items[$index] must be an object")
+            val topic = item.requiredString("topic", MAX_LABEL_CHARS)
+                ?: return ValidationResult.Rejected("items[$index].topic is required")
+            if (!seenTopics.add(UserImagePolicy.canonicalLabel(topic))) continue
+            val portion = item.intOrNull("portion") ?: 3
+            if (portion !in 1..5) {
+                return ValidationResult.Rejected("items[$index].portion out of range")
+            }
+            val weight = item.number("weight") ?: 0.5
+            if (weight !in 0.0..1.0) {
+                return ValidationResult.Rejected("items[$index].weight out of range")
+            }
+            items += MenuRebuildItem(
+                topic = topic,
+                category = item.optionalString("category", MAX_CATEGORY_CHARS),
+                portion = portion,
+                weight = weight,
+                reason = item.optionalString("reason", MAX_REASON_CHARS),
+            )
+        }
+        if (items.isEmpty()) return ValidationResult.Rejected("no items")
+        return ValidationResult.Accepted(
+            MenuRebuildOutput(baseGeneration = base, categories = categories, items = items),
+        )
+    }
+
     private fun validateCategorization(obj: JsonObject): ValidationResult {
         val elements = (obj["assignments"] as? JsonArray)?.toList()
             ?: return ValidationResult.Rejected("assignments is required")
@@ -297,11 +357,18 @@ object ModelOutputValidator {
         return bound(primitive.content.trim(), maxChars)
     }
 
-    private fun JsonObject.generation(key: String): Long? =
-        (this[key] as? JsonPrimitive)
-            ?.takeIf { !it.isString }
-            ?.longOrNull
-            ?.takeIf { it >= 0 }
+    private fun JsonObject.generation(key: String): Long? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        // A weak model sometimes quotes the number ("3"). That is
+        // unambiguous, so it is accepted; the value is still range-checked.
+        val value = if (primitive.isString) {
+            primitive.content.trim().toLongOrNull()
+        } else {
+            primitive.longOrNull
+        }
+        return value?.takeIf { it >= 0 }
+    }
 
     private fun JsonObject.intOrNull(key: String): Int? =
         (this[key] as? JsonPrimitive)

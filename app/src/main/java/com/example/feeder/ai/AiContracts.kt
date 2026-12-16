@@ -45,6 +45,12 @@ sealed class AiTask(
         maxOutputTokens = 512,
     )
 
+    data object MenuRebuild : AiTask(
+        id = "menu_rebuild",
+        promptId = PromptId("menu-rebuild", 1),
+        maxOutputTokens = 1024,
+    )
+
     data object GenerateQueries : AiTask(
         id = "generate_queries",
         promptId = PromptId("generate-queries", 1),
@@ -63,6 +69,7 @@ sealed class AiTask(
                 ProfileUpdate,
                 MenuProposal,
                 CategorizeTopics,
+                MenuRebuild,
                 GenerateQueries,
             )
 

@@ -78,15 +78,24 @@ object PromptViewBuilder {
         val sections = when (task) {
             AiTask.ProfileUpdate -> listOf(
                 summarySection(context.image),
+                // The batch eats are the point of this call: keep them before
+                // the (already summarized) facets so a tight budget cannot cut them.
+                evidenceSection(context.evidence),
                 facetSection(context.image, MAX_PROFILE_FACETS),
                 formatSection(context.image),
-                evidenceSection(context.evidence),
             )
             AiTask.MenuProposal -> listOf(
                 summarySection(context.image),
                 facetSection(context.image, MAX_MENU_FACETS),
                 signatureSection(context.image, MAX_SIGNATURES),
                 menuSection(context.menu),
+            )
+            AiTask.MenuRebuild -> listOf(
+                summarySection(context.image),
+                menuSection(context.menu),
+                suppressedSection(context.image),
+                facetSection(context.image, MAX_MENU_FACETS),
+                signatureSection(context.image, MAX_SIGNATURES),
             )
             AiTask.CategorizeTopics -> listOf(
                 summarySection(context.image),
@@ -249,7 +258,9 @@ object PromptViewBuilder {
                 } else {
                     menu.menuItems.take(MAX_MENU_ITEMS).forEach {
                         append("- ").append(bounded(it.id, 80))
-                        append(" [").append(it.source).append("] ")
+                        append(" [").append(it.source)
+                        if (it.locked) append(", locked")
+                        append("] ")
                         append(bounded(it.topic, 60))
                         append(" | weight=").append(fmt(it.weight))
                         append(" | category=").append(
@@ -291,6 +302,22 @@ object PromptViewBuilder {
             },
         )
     }
+
+    private fun suppressedSection(image: UserImage): PromptBudget.Section =
+        PromptBudget.Section(
+            id = "avoid",
+            text = buildString {
+                append("AVOID (never propose these)\n")
+                if (image.suppressed.isEmpty()) {
+                    append("(none)")
+                } else {
+                    image.suppressed.take(30).forEach {
+                        append("- ").append(bounded(it.label, 60))
+                        append(" (").append(bounded(it.reason, 30)).append(")\n")
+                    }
+                }
+            },
+        )
 
     private fun querySection(image: UserImage): PromptBudget.Section =
         PromptBudget.Section(

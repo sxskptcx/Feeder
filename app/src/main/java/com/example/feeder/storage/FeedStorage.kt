@@ -2,10 +2,13 @@ package com.example.feeder.storage
 
 import android.content.Context
 import android.util.Log
+import com.example.feeder.ai.AiMenuChange
+import com.example.feeder.ai.AiMenuChangesPolicy
 import com.example.feeder.ai.EatEnrichmentPolicy
 import com.example.feeder.ai.ModelStorePolicy
 import com.example.feeder.ai.ProfileRevision
 import com.example.feeder.ai.RevisionLogPolicy
+import com.example.feeder.ai.StoredAiMenuChanges
 import com.example.feeder.ai.StoredAiModels
 import com.example.feeder.ai.StoredEatEnrichment
 import com.example.feeder.ai.StoredEnrichmentEntry
@@ -79,19 +82,30 @@ data class StoredMenuItem(
     val topic: String,
     /** 0.0–1.0 per-item content frequency, controlled by the item slider. */
     val weight: Double = 1.0,
-    val source: String = "AUTO",
+    /** "AI" (written by a cook) or "USER" (added by the user). */
+    val source: String = "AI",
     val eatCount: Int = 0,
     val lastEaten: Long = 0,
     /**
-     * Category assigned by the on-device model (Phase 3) for grouping the
+     * Category assigned by a cook (or edited by the user) for grouping the
      * menu. Blank means "not categorized yet" (shown under Uncategorized).
      */
     val category: String = "",
+    /**
+     * Who set [category]: "AI", "USER" or "" (never categorized).
+     */
+    val categorySource: String = "",
     /**
      * Portion level 1..5 for this topic (see MenuPolicy.portionInfo).
      * Controls the target video length the model should surface for the topic.
      */
     val portion: Int = 3,
+    /**
+     * Protects the item from AI menu rebuilds (3.1c). A locked item is kept
+     * exactly as-is; an unlocked AI item may be replaced on the next cook.
+     * USER items are always kept, locked or not.
+     */
+    val locked: Boolean = false,
 )
 
 /** The user's complete editable menu. */
@@ -124,6 +138,12 @@ data class StoredAppSettings(
     val schema: Int = 1,
     /** One of [WatchHistoryRetention.storageValue]. */
     val watchHistoryRetention: String = WatchHistoryRetention.MONTH.storageValue,
+    /**
+     * The text model the user picked in Settings (3.1c). Empty means "let the
+     * app pick the best installed model for this device". User-owned: the AI
+     * never writes this document.
+     */
+    val activeTextModelId: String = "",
     val updatedAt: Long = 0,
 )
 
@@ -245,6 +265,7 @@ class FeedStorage private constructor(
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
     private var userImageCache: UserImage? = null
     private var profileRevisionsCache: List<ProfileRevision>? = null
+    private var aiMenuChangesCache: List<AiMenuChange>? = null
     private var aiModelsCache: StoredAiModels? = null
     private var eatSearchIndex: SearchIndex? = null
     private var menuSearchIndex: SearchIndex? = null
@@ -870,6 +891,68 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
+    // AI menu change log (Phase 3.1b)
+    // ------------------------------------------------------------------
+
+    /** Recent AI menu changes with their Undo snapshots, newest first. */
+    suspend fun loadAiMenuChanges(): List<AiMenuChange> = io { loadAiMenuChangesUnlocked() }
+
+    private suspend fun loadAiMenuChangesUnlocked(): List<AiMenuChange> {
+        aiMenuChangesCache?.let { return it }
+        val text = readPayload(StorageFiles.AI_MENU_CHANGES)
+        val parsed = if (text == null) {
+            emptyList()
+        } else {
+            try {
+                AiMenuChangesPolicy.sanitizeAll(
+                    json.decodeFromString<StoredAiMenuChanges>(text).items,
+                )
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt AI-menu-change payload; ignoring", error)
+                emptyList()
+            }
+        }
+        aiMenuChangesCache = parsed
+        return parsed
+    }
+
+    /** Appends one AI menu change, keeping the bounded newest-first ring. */
+    suspend fun appendAiMenuChange(change: AiMenuChange) = io {
+        val updated = AiMenuChangesPolicy.append(loadAiMenuChangesUnlocked(), change)
+        writePayload(
+            StorageFiles.AI_MENU_CHANGES,
+            fullJson.encodeToString(StoredAiMenuChanges(items = updated)),
+        )
+        aiMenuChangesCache = updated
+    }
+
+    /** Removes one change (after its Undo was applied). */
+    suspend fun removeAiMenuChange(id: String) = io {
+        val updated = AiMenuChangesPolicy.remove(loadAiMenuChangesUnlocked(), id)
+        writePayload(
+            StorageFiles.AI_MENU_CHANGES,
+            fullJson.encodeToString(StoredAiMenuChanges(items = updated)),
+        )
+        aiMenuChangesCache = updated
+    }
+
+    /**
+     * Persists an AI-applied menu and its undo entry under one I/O lock. A
+     * crash between the two writes keeps the new menu but can lose that undo
+     * entry - never the reverse (the entry is written after the menu).
+     */
+    suspend fun commitAiMenuChange(profile: StoredUserProfile, change: AiMenuChange) = io {
+        writePayload(StorageFiles.USER_MENU, json.encodeToString(profile))
+        menuSearchIndex = null
+        val updated = AiMenuChangesPolicy.append(loadAiMenuChangesUnlocked(), change)
+        writePayload(
+            StorageFiles.AI_MENU_CHANGES,
+            fullJson.encodeToString(StoredAiMenuChanges(items = updated)),
+        )
+        aiMenuChangesCache = updated
+    }
+
+    // ------------------------------------------------------------------
     // AI model manifest (Phase 3.0a)
     // ------------------------------------------------------------------
 
@@ -1262,6 +1345,7 @@ class FeedStorage private constructor(
         eatEnrichmentCache = null
         userImageCache = null
         profileRevisionsCache = null
+        aiMenuChangesCache = null
         aiModelsCache = null
         eatSearchIndex = null
         menuSearchIndex = null

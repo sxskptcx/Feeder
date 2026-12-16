@@ -16,7 +16,7 @@ class MenuPolicyTest {
         id: String,
         topic: String = "topic-$id",
         weight: Double = 0.5,
-        source: String = "AUTO",
+        source: String = "AI",
         category: String = "",
         portion: Int = 3,
     ) = StoredMenuItem(
@@ -273,7 +273,7 @@ class MenuPolicyTest {
                     id = "   ",
                     topic = longTopic,
                     weight = -2.0,
-                    source = "AUTO",
+                    source = "AI",
                     category = "  C  ",
                     portion = -4,
                 ),
@@ -302,7 +302,7 @@ class MenuPolicyTest {
         val second = safe.menuItems[1]
         assertEquals("Untitled", second.topic)
         assertEquals(1.0, second.weight, 0.0001)
-        assertEquals("AUTO", second.source)
+        assertEquals("AI", second.source)
         assertEquals(5, second.portion)
 
         val third = safe.menuItems[2]
@@ -320,8 +320,10 @@ class MenuPolicyTest {
     fun `sanitizeProfile preserves valid profiles`() {
         val original = StoredUserProfile(
             menuItems = listOf(
-                item("1", topic = "Rain World", weight = 0.75, source = "AUTO", category = "Gaming", portion = 4),
-                item("2", topic = "Vulkan", weight = 0.25, source = "USER", category = "Tech", portion = 2),
+                item("1", topic = "Rain World", weight = 0.75, source = "AI", category = "Gaming", portion = 4)
+                    .copy(categorySource = MenuPolicy.CATEGORY_SOURCE_USER),
+                item("2", topic = "Vulkan", weight = 0.25, source = "USER", category = "Tech", portion = 2)
+                    .copy(categorySource = MenuPolicy.CATEGORY_SOURCE_USER),
             ),
             totalEats = 12,
             comfortMix = 0.8,
@@ -332,5 +334,83 @@ class MenuPolicyTest {
         assertEquals(12, safe.totalEats)
         assertEquals(0.8, safe.comfortMix, 0.0001)
         assertEquals(0.2, safe.formatMix, 0.0001)
+    }
+
+    @Test
+    fun `legacy non-blank category is protected as a user category`() {
+        val safe = MenuPolicy.sanitizeProfile(
+            StoredUserProfile(menuItems = listOf(item("1", topic = "Rain World", category = "Gaming"))),
+        )
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_USER, safe.menuItems.first().categorySource)
+        val ai = MenuPolicy.sanitizeProfile(
+            StoredUserProfile(
+                menuItems = listOf(
+                    item("1", topic = "Rain World", category = "Gaming")
+                        .copy(categorySource = MenuPolicy.CATEGORY_SOURCE_AI),
+                ),
+            ),
+        )
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_AI, ai.menuItems.first().categorySource)
+        val blank = MenuPolicy.sanitizeProfile(
+            StoredUserProfile(menuItems = listOf(item("1", topic = "Rain World"))),
+        )
+        assertEquals("", blank.menuItems.first().categorySource)
+    }
+
+    @Test
+    fun `setCategory normalizes bounds and keeps provenance`() {
+        val profile = StoredUserProfile(
+            menuItems = listOf(item("1", topic = "Rain World"), item("2", topic = "Vulkan")),
+        )
+        val ai = MenuPolicy.setCategory(profile, "1", "  Game   Dev ", MenuPolicy.CATEGORY_SOURCE_AI)
+        assertEquals("Game Dev", ai.menuItems[0].category)
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_AI, ai.menuItems[0].categorySource)
+        val user = MenuPolicy.setCategory(ai, "1", "Indie", MenuPolicy.CATEGORY_SOURCE_USER)
+        assertEquals("Indie", user.menuItems[0].category)
+        assertEquals(MenuPolicy.CATEGORY_SOURCE_USER, user.menuItems[0].categorySource)
+        val cleared = MenuPolicy.setCategory(user, "1", "  ")
+        assertEquals("", cleared.menuItems[0].category)
+        assertEquals("", cleared.menuItems[0].categorySource)
+        assertEquals(user, MenuPolicy.setCategory(user, "missing", "X"))
+        val long = MenuPolicy.setCategory(profile, "2", "x".repeat(100))
+        assertEquals(MenuPolicy.MAX_CATEGORY_LENGTH, long.menuItems[1].category.length)
+    }
+
+    @Test
+    fun `legacy AUTO becomes AI and the lock survives sanitize`() {
+        val safe = MenuPolicy.sanitizeProfile(
+            StoredUserProfile(
+                menuItems = listOf(
+                    item("1", topic = "rain world").copy(source = "AUTO", locked = true),
+                    item("2", topic = "vulkan").copy(source = "auto", locked = false),
+                ),
+            ),
+        )
+        assertEquals(listOf("AI", "AI"), safe.menuItems.map { it.source })
+        assertEquals(listOf(true, false), safe.menuItems.map { it.locked })
+    }
+
+    @Test
+    fun `setLocked toggles exactly one item`() {
+        val profile = StoredUserProfile(
+            menuItems = listOf(item("1", topic = "a"), item("2", topic = "b")),
+        )
+        val locked = MenuPolicy.setLocked(profile, "1", true)
+        assertEquals(listOf(true, false), locked.menuItems.map { it.locked })
+        val unlocked = MenuPolicy.setLocked(locked, "1", false)
+        assertEquals(listOf(false, false), unlocked.menuItems.map { it.locked })
+        assertEquals(profile.menuItems.map { it.copy(lastEaten = it.lastEaten) },
+            MenuPolicy.setLocked(profile, "missing", true).menuItems)
+    }
+
+    @Test
+    fun `categoryNames are distinct sorted and blank-free`() {
+        val items = listOf(
+            item("1", topic = "a", category = "Music"),
+            item("2", topic = "b", category = "gaming"),
+            item("3", topic = "c", category = "Gaming"),
+            item("4", topic = "d", category = ""),
+        )
+        assertEquals(listOf("gaming", "Music"), MenuPolicy.categoryNames(items))
     }
 }

@@ -29,12 +29,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,6 +70,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.feeder.ai.AiMenuChange
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
@@ -75,6 +79,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -105,6 +112,11 @@ fun MenuScreen(
 
     var profile by remember { mutableStateOf<StoredUserProfile?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+    // Phase 3.1b: AI history with Undo + manual category editing.
+    var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
+    var categoryEditItem by remember { mutableStateOf<StoredMenuItem?>(null) }
+    // 3.1c: delete asks whether to blacklist the topic as well.
+    var removeTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
 
     // Serializes saves and always writes the newest state, so dragging a
     // slider or tapping quickly can never persist an older snapshot last.
@@ -121,6 +133,12 @@ fun MenuScreen(
         val safe = MenuPolicy.sanitizeProfile(loaded)
         profile = safe
         latestProfile.set(safe)
+        aiChanges = try {
+            withContext(Dispatchers.IO) { repository.getAiMenuChanges() }
+        } catch (error: Exception) {
+            Log.w(MENU_TAG, "Failed to load AI changes", error)
+            emptyList()
+        }
     }
 
     fun updateLocal(transform: (StoredUserProfile) -> StoredUserProfile) {
@@ -147,6 +165,81 @@ fun MenuScreen(
     fun applyAndSave(transform: (StoredUserProfile) -> StoredUserProfile) {
         updateLocal(transform)
         scheduleSave()
+    }
+
+    /** Reloads the menu and the AI history after an out-of-band change. */
+    fun reloadAfterAiChange() {
+        scope.launch {
+            val fresh = withContext(Dispatchers.IO) {
+                try {
+                    repository.getUserProfile()
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "Reload failed", error)
+                    latestProfile.get() ?: StoredUserProfile()
+                }
+            }
+            val safe = MenuPolicy.sanitizeProfile(fresh)
+            profile = safe
+            latestProfile.set(safe)
+            aiChanges = withContext(Dispatchers.IO) {
+                try {
+                    repository.getAiMenuChanges()
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "AI history reload failed", error)
+                    emptyList()
+                }
+            }
+        }
+    }
+
+    fun undoAiChange(change: AiMenuChange) {
+        scope.launch {
+            val undone = withContext(Dispatchers.IO) {
+                try {
+                    repository.undoAiMenuChange(change.id)
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "Undo failed", error)
+                    false
+                }
+            }
+            reloadAfterAiChange()
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                if (undone) "AI change undone" else "Could not undo that change",
+            )
+        }
+    }
+
+    /** 3.1c: plain delete (with Undo) or delete + blacklist (no re-add). */
+    fun deleteItem(item: StoredMenuItem, blacklist: Boolean) {
+        val base = latestProfile.get()
+        val index = base?.menuItems?.indexOfFirst { it.id == item.id } ?: -1
+        applyAndSave { MenuPolicy.removeMenuItem(it, item.id) }
+        scope.launch {
+            if (blacklist) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        repository.blacklistMenuTopic(item.topic)
+                    } catch (error: Exception) {
+                        Log.w(MENU_TAG, "Blacklist failed", error)
+                    }
+                }
+            }
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val shortName = if (item.topic.length > 40) item.topic.take(40) + "…" else item.topic
+            if (blacklist) {
+                snackbarHostState.showSnackbar("Removed and blacklisted \"$shortName\"")
+            } else {
+                val result = snackbarHostState.showSnackbar(
+                    message = "Removed \"$shortName\"",
+                    actionLabel = "Undo",
+                    duration = SnackbarDuration.Short,
+                )
+                if (result == SnackbarResult.ActionPerformed && index >= 0) {
+                    applyAndSave { MenuPolicy.restoreMenuItem(it, item, index) }
+                }
+            }
+        }
     }
 
     fun close() {
@@ -259,6 +352,9 @@ fun MenuScreen(
                 ) {
                     MenuList(
                         profile = current,
+                        aiChanges = aiChanges,
+                        onUndoAiChange = { undoAiChange(it) },
+                        onEditCategory = { categoryEditItem = it },
                         onComfortMixChange = { value ->
                             updateLocal { MenuPolicy.setComfortMix(it, value.toDouble()) }
                         },
@@ -274,31 +370,10 @@ fun MenuScreen(
                             updateLocal { MenuPolicy.setWeight(it, item.id, value.toDouble()) }
                         },
                         onWeightCommit = { scheduleSave() },
-                        onRemove = { item ->
-                            val base = latestProfile.get()
-                            val index = base?.menuItems?.indexOfFirst { it.id == item.id } ?: -1
-                            applyAndSave { MenuPolicy.removeMenuItem(it, item.id) }
-                            if (index >= 0) {
-                                scope.launch {
-                                    snackbarHostState.currentSnackbarData?.dismiss()
-                                    val shortName = if (item.topic.length > 40) {
-                                        item.topic.take(40) + "…"
-                                    } else {
-                                        item.topic
-                                    }
-                                    val result = snackbarHostState.showSnackbar(
-                                        message = "Removed \"$shortName\"",
-                                        actionLabel = "Undo",
-                                        duration = SnackbarDuration.Short,
-                                    )
-                                    if (result == SnackbarResult.ActionPerformed) {
-                                        applyAndSave {
-                                            MenuPolicy.restoreMenuItem(it, item, index)
-                                        }
-                                    }
-                                }
-                            }
+                        onToggleLock = { item ->
+                            applyAndSave { MenuPolicy.setLocked(it, item.id, !item.locked) }
                         },
+                        onRemove = { item -> removeTarget = item },
                         modifier = Modifier
                             .widthIn(max = 840.dp)
                             .fillMaxWidth()
@@ -339,11 +414,66 @@ fun MenuScreen(
             },
         )
     }
+
+    categoryEditItem?.let { item ->
+        CategoryEditDialog(
+            item = item,
+            categories = MenuPolicy.categoryNames(profile?.menuItems.orEmpty()),
+            onDismiss = { categoryEditItem = null },
+            onSave = { category ->
+                categoryEditItem = null
+                applyAndSave {
+                    MenuPolicy.setCategory(
+                        it,
+                        item.id,
+                        category,
+                        MenuPolicy.CATEGORY_SOURCE_USER,
+                    )
+                }
+            },
+        )
+    }
+
+    removeTarget?.let { item ->
+        AlertDialog(
+            onDismissRequest = { removeTarget = null },
+            title = { Text("Remove \"${item.topic}\"?") },
+            text = {
+                Text(
+                    "Delete it from the menu, or also blacklist it so the AI never " +
+                        "brings it back. A blacklisted topic can be restored in the " +
+                        "taste profile.",
+                )
+            },
+            confirmButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            removeTarget = null
+                            deleteItem(item, blacklist = false)
+                        },
+                    ) { Text("Delete") }
+                    TextButton(
+                        onClick = {
+                            removeTarget = null
+                            deleteItem(item, blacklist = true)
+                        },
+                    ) { Text("Delete & blacklist") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
 private fun MenuList(
     profile: StoredUserProfile,
+    aiChanges: List<AiMenuChange>,
+    onUndoAiChange: (AiMenuChange) -> Unit,
+    onEditCategory: (StoredMenuItem) -> Unit,
     onComfortMixChange: (Float) -> Unit,
     onComfortMixCommit: () -> Unit,
     onFormatMixChange: (Float) -> Unit,
@@ -351,6 +481,7 @@ private fun MenuList(
     onIncreasePortion: (StoredMenuItem) -> Unit,
     onWeightChange: (StoredMenuItem, Float) -> Unit,
     onWeightCommit: () -> Unit,
+    onToggleLock: (StoredMenuItem) -> Unit,
     onRemove: (StoredMenuItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -373,6 +504,15 @@ private fun MenuList(
             )
         }
 
+        if (aiChanges.isNotEmpty()) {
+            item(key = "ai-changes") {
+                RecentAiChangesCard(
+                    changes = aiChanges,
+                    onUndo = onUndoAiChange,
+                )
+            }
+        }
+
         if (profile.menuItems.isEmpty()) {
             item(key = "empty-menu") {
                 EmptyMenuState()
@@ -391,7 +531,9 @@ private fun MenuList(
                         onIncreasePortion = { onIncreasePortion(item) },
                         onWeightChange = { value -> onWeightChange(item, value) },
                         onWeightCommit = onWeightCommit,
+                        onToggleLock = { onToggleLock(item) },
                         onRemove = { onRemove(item) },
+                        onEditCategory = { onEditCategory(item) },
                     )
                 }
             }
@@ -567,7 +709,9 @@ private fun MenuItemCard(
     onIncreasePortion: () -> Unit,
     onWeightChange: (Float) -> Unit,
     onWeightCommit: () -> Unit,
+    onToggleLock: () -> Unit,
     onRemove: () -> Unit,
+    onEditCategory: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val portion = MenuPolicy.portionInfo(item.portion)
@@ -610,6 +754,26 @@ private fun MenuItemCard(
                     )
                     SourceBadge(isUser = isUserItem)
                 }
+                if (!isUserItem) {
+                    IconButton(
+                        onClick = onToggleLock,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = if (item.locked) {
+                                "Unlock ${item.topic}"
+                            } else {
+                                "Lock ${item.topic} through AI rebuilds"
+                            },
+                            tint = if (item.locked) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onRemove,
                     modifier = Modifier.size(40.dp),
@@ -619,6 +783,34 @@ private fun MenuItemCard(
                         contentDescription = "Remove ${item.topic}",
                         tint = MaterialTheme.colorScheme.error,
                     )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Category",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = item.category.ifBlank { MenuPolicy.UNCATEGORIZED_LABEL },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onEditCategory) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Change")
                 }
             }
 
@@ -714,7 +906,7 @@ private fun SourceBadge(isUser: Boolean) {
         color = container,
     ) {
         Text(
-            text = if (isUser) "USER" else "AUTO",
+            text = if (isUser) "USER" else "AI",
             style = MaterialTheme.typography.labelSmall,
             color = content,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -828,3 +1020,140 @@ private fun AddItemDialog(
         },
     )
 }
+
+/**
+ * Phase 3.1b: the recent AI menu changes with the Undo for the newest one.
+ * Older entries are history only - undoing them after newer edits would
+ * silently revert those edits.
+ */
+@Composable
+private fun RecentAiChangesCard(
+    changes: List<AiMenuChange>,
+    onUndo: (AiMenuChange) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val visible = if (expanded) changes else changes.take(2)
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Recent AI changes",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) "Show less" else "Show all")
+                }
+            }
+            for ((index, change) in visible.withIndex()) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "${formatMenuTime(change.at)} · ${change.trigger}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (index == 0 && changes.firstOrNull()?.id == change.id) {
+                            TextButton(onClick = { onUndo(change) }) {
+                                Text("Undo")
+                            }
+                        }
+                    }
+                    for (line in change.summary.take(3)) {
+                        Text(
+                            text = "• $line",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (index != visible.lastIndex) HorizontalDivider()
+            }
+            Text(
+                text = "AI edits are applied automatically. Undo restores the menu from " +
+                    "before the newest change.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Manual category edit: pick an existing group or type a new one. */
+@Composable
+private fun CategoryEditDialog(
+    item: StoredMenuItem,
+    categories: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var category by remember { mutableStateOf(item.category) }
+    val tooLong = category.length > MenuPolicy.MAX_CATEGORY_LENGTH
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Category for \"${item.topic}\"") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("Category") },
+                    placeholder = { Text("e.g. Gaming, Music, Documentaries") },
+                    singleLine = true,
+                    isError = tooLong,
+                    supportingText = {
+                        Text(
+                            if (tooLong) {
+                                "Keep it under ${MenuPolicy.MAX_CATEGORY_LENGTH} characters"
+                            } else {
+                                "${category.length}/${MenuPolicy.MAX_CATEGORY_LENGTH} · " +
+                                    "blank means Uncategorized"
+                            },
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (categories.isNotEmpty()) {
+                    Text(
+                        "Existing categories",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    for (name in categories.take(12)) {
+                        FilterChip(
+                            selected = category.trim().equals(name, ignoreCase = true),
+                            onClick = { category = name },
+                            label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(category.trim()) },
+                enabled = !tooLong,
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+private fun formatMenuTime(epochMs: Long): String = SimpleDateFormat(
+    "MMM d, HH:mm",
+    Locale.getDefault(),
+).format(Date(epochMs))

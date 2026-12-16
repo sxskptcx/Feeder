@@ -33,6 +33,109 @@ class ModelOutputValidatorTest {
     }
 
     @Test
+    fun `quoted generation is accepted but hostile values are not`() {
+        val quoted = """{"task":"profile_update","baseGeneration":"3","summary":"x"}"""
+        val output = accepted(
+            ModelOutputValidator.validate(AiTask.ProfileUpdate, quoted, expectedGeneration = 3),
+        ) as ProfileUpdateOutput
+        assertEquals(3L, output.baseGeneration)
+        for (bad in listOf("-1", "abc", "3.5")) {
+            val raw = """{"task":"profile_update","baseGeneration":"$bad","summary":"x"}"""
+            assertTrue(
+                rejected(ModelOutputValidator.validate(AiTask.ProfileUpdate, raw))
+                    .contains("baseGeneration"),
+            )
+        }
+    }
+
+    @Test
+    fun `menu rebuild accepts and normalizes a valid answer`() {
+        val raw = """
+            {"task":"menu_rebuild","baseGeneration":"4",
+             "categories":["Gaming","gaming","  "],
+             "items":[
+               {"topic":"minecraft","category":"Gaming","portion":3,"weight":0.8},
+               {"topic":"Minecraft"},
+               {"topic":"animals","category":"Animals","portion":5,"weight":1.0}
+             ]}
+        """.trimIndent()
+        val output = accepted(
+            ModelOutputValidator.validate(AiTask.MenuRebuild, raw, expectedGeneration = 4),
+        ) as MenuRebuildOutput
+        assertEquals(4L, output.baseGeneration)
+        assertEquals(listOf("Gaming"), output.categories)
+        assertEquals(listOf("minecraft", "animals"), output.items.map { it.topic })
+        assertEquals(5, output.items[1].portion)
+    }
+
+    @Test
+    fun `menu rebuild rejects hostile or empty answers`() {
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.MenuRebuild,
+                    """{"task":"menu_rebuild","baseGeneration":2,"items":[]}""",
+                    3,
+                ),
+            ).contains("stale"),
+        )
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.MenuRebuild,
+                    """{"task":"menu_rebuild","baseGeneration":3}""",
+                    3,
+                ),
+            ).contains("items"),
+        )
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.MenuRebuild,
+                    """{"task":"menu_rebuild","baseGeneration":3,"items":[]}""",
+                    3,
+                ),
+            ).contains("no items"),
+        )
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.MenuRebuild,
+                    """{"task":"menu_rebuild","baseGeneration":3,"items":[{"topic":"x","portion":0}]}""",
+                    3,
+                ),
+            ).contains("portion"),
+        )
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.MenuRebuild,
+                    """{"task":"menu_rebuild","baseGeneration":3,"items":[{"topic":"x","weight":2}]}""",
+                    3,
+                ),
+            ).contains("weight"),
+        )
+    }
+
+    @Test
+    fun `missing generation is filled from the caller but a wrong one is rejected`() {
+        val missing = """{"task":"profile_update","summary":"x"}"""
+        val filled = accepted(
+            ModelOutputValidator.validate(AiTask.ProfileUpdate, missing, expectedGeneration = 4),
+        ) as ProfileUpdateOutput
+        assertEquals(4L, filled.baseGeneration)
+        assertTrue(
+            rejected(ModelOutputValidator.validate(AiTask.ProfileUpdate, missing))
+                .contains("baseGeneration"),
+        )
+        val wrong = """{"task":"profile_update","baseGeneration":2,"summary":"x"}"""
+        assertTrue(
+            rejected(ModelOutputValidator.validate(AiTask.ProfileUpdate, wrong, 3))
+                .contains("stale"),
+        )
+    }
+
+    @Test
     fun `profile update rejects stale empty and invalid responses`() {
         val stale = """{"task":"profile_update","baseGeneration":2,"summary":"x"}"""
         assertTrue(
