@@ -532,12 +532,8 @@ class CookService private constructor(
     }
 
     /** Eats after the stored cursor; a shrunken log means start over. */
-    private fun newEatList(events: List<StoredEatEvent>): List<StoredEatEvent> {
-        val last = prefs.getInt(KEY_EAT_COUNT, 0)
-        if (last <= 0) return events
-        if (last > events.size) return events
-        return events.drop(last)
-    }
+    private fun newEatList(events: List<StoredEatEvent>): List<StoredEatEvent> =
+        CookTriggerPolicy.newEats(events, prefs.getInt(KEY_EAT_COUNT, 0))
 
     private fun thermalStatus(): Int {
         if (Build.VERSION.SDK_INT < 29) return 0

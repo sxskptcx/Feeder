@@ -68,4 +68,25 @@ class CookTriggerPolicyTest {
         val old = input(lastCookAt = 1_000_000 - CookTriggerPolicy.COOLDOWN_MS, now = 1_000_000)
         assertEquals(CookTriggerPolicy.Decision.Ready, CookTriggerPolicy.decide(old))
     }
+
+    @Test
+    fun newEatsUsesTheCursorSafely() {
+        val events = (1..10).map {
+            com.example.feeder.storage.StoredEatEvent(
+                videoId = "$it",
+                platform = "YOUTUBE",
+                pageUrl = "https://example.com/$it",
+                title = "t$it",
+                creator = "c",
+                timestamp = it.toLong(),
+                foodEmoji = "🍕",
+            )
+        }
+        assertEquals(10, CookTriggerPolicy.newEats(events, 0).size)
+        assertEquals(4, CookTriggerPolicy.newEats(events, 6).size)
+        assertEquals("t7", CookTriggerPolicy.newEats(events, 6).first().title)
+        // A shrunken log (reset/restore) starts over instead of skipping.
+        assertEquals(10, CookTriggerPolicy.newEats(events, 99).size)
+        assertTrue(CookTriggerPolicy.newEats(emptyList(), 5).isEmpty())
+    }
 }

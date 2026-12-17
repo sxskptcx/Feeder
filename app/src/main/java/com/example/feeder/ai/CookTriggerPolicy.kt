@@ -48,6 +48,17 @@ object CookTriggerPolicy {
         data class Blocked(val reason: String) : Decision
     }
 
+    /**
+     * Eats after the stored cursor. A shrunken log (reset/restore) or a fresh
+     * install returns everything, so nothing is ever silently skipped.
+     */
+    fun newEats(events: List<com.example.feeder.storage.StoredEatEvent>, lastCount: Int): List<com.example.feeder.storage.StoredEatEvent> =
+        when {
+            lastCount <= 0 -> events
+            lastCount > events.size -> events
+            else -> events.drop(lastCount)
+        }
+
     fun decide(input: Input): Decision {
         if (input.running) return Decision.Blocked("A cook is already running")
         if (!input.foreground) return Decision.Blocked("The app is not open")

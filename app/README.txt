@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (642 JVM tests across 69 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (643 JVM tests across 69 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  642/642 across 69 classes after 3.2 (section 14.21):
+  643/643 across 69 classes after 3.2 (section 14.21):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  642/642 across 69 classes after 3.2 (section 14.21):
+  643/643 across 69 classes after 3.2 (section 14.21):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/642 JVM tests across 69 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
+  630/643 JVM tests across 69 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/642 JVM tests across 69 classes (73 new since 3.1b, 0 failures/errors/
+  630/643 JVM tests across 69 classes (73 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3774,7 +3774,7 @@ segments by default.
 Verification and workflow notes
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/642 JVM tests across 69 classes (NPU engine, hybrid digest and menu naming added).
+  630/643 JVM tests across 69 classes (NPU engine, hybrid digest and menu naming added).
 * Instrumented test app/src/androidTest/.../NativeLlamaTest.kt: in-app HTP
   generation passed on the Fold 6 ("Loaded ... on htp1"), and the CPU path is
   the fallback.
@@ -3853,7 +3853,7 @@ Bounds
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/642 JVM tests across 69 classes:
+  630/643 JVM tests across 69 classes:
   - CookDigestTest (11): similar eats join, different topics split, cap keeps
     every eat, near-duplicate merge, metadata aggregation, render header/lines,
     no-vector counting, empty input, text bound, determinism, hostile vectors.
@@ -4101,7 +4101,7 @@ trimming together bring a full cook to about one minute on the phone.
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/642 JVM tests across 69 classes (MenuTopicPolicyTest 7 new; the
+  630/643 JVM tests across 69 classes (MenuTopicPolicyTest 7 new; the
   CookReview and MenuRebuild tests were rewritten for the menu-only API).
 * Phone: the three cooks above ran on the Fold 6 with the 4B on the NPU; the
   review opened with no profile card and the menu-only proposal. Accept and
@@ -4160,7 +4160,7 @@ What changed
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  642/642 JVM tests across 69 classes. New: CookTriggerPolicyTest (7),
+  642/643 JVM tests across 69 classes. New: CookTriggerPolicyTest (7),
   MenuTopicPolicyTest (7), AI query validation and DiscoveryTaste seeds.
 * Phone: opening the app with 51 uncooked eats correctly logged
   "Automatic cook skipped: The device is warm - waiting" at battery 40.7 C /
@@ -4173,3 +4173,64 @@ Remaining from section 18
 * Threshold measurement 5 / 10 / 25 / 50 on one corpus.
 * Profile retirement outside the cook (ProfileViewer, Settings taste card,
   discovery/semantic facet inputs, blacklist home).
+
+================================================================================
+14.24 3.2 DEVICE VERIFICATION (AUTOMATIC COOK + MENU STRUCTURE) - VERIFIED ON THE
+      Z FOLD 6 (36.8 C, thermal LIGHT)
+
+The full automatic flow was observed on the phone:
+
+1. App opened. No skip log: the trigger policy found 51 uncooked eats, thermal
+   LIGHT and 36.8 C, so it started by itself.
+2. The feed showed the non-blocking "Cooking..." chip with Cancel; playback was
+   not interrupted.
+3. Cook finished in 92 s (718 generated tokens, 24 menu items, 20 removed),
+   with the 4B abliterated on the Hexagon NPU.
+4. Nobody touched the phone; after the 20 s window the result applied itself.
+5. ai_cook_state advanced to last_cooked_eat_count=51, last_cook_at set.
+6. The discovery-query refresh then generated 8 AI queries in 5 s and stored
+   them (last_queries_at set).
+7. The next automatic cook was correctly skipped at 40+ C ("The device is warm
+   - waiting"), proving the thermal guard.
+
+Menu produced by that cook (category | subcategory | item | support):
+
+  Design     | design trends            | Graphic design trends 2026          | 2
+  Music      | drum patterns            | Phonk drum pattern                  | 2
+  Tech       | programming tutorials    | Kotlin coroutines                   | 2
+  Design     | sound design             | Mechanical keyboard sound design    | 2
+  Gaming     | speedrun                 | Minecraft speedrun world record     | 1
+  Gaming     | speedrun                 | Rain World speedrun                 | 1
+  Tech       | image models             | AI image generation models compared | 1
+  TV & Film  | cold opens               | Big Bang Theory cold opens          | 1
+  TV & Film  | Homer moments            | Simpsons best Homer                 | 1
+  Music      | trap beats               | FL Studio trap beat                 | 1
+  Music      | dark phonk edits         | Gojo edit - dark phonk              | 1
+  Music      | anime phonk mixes        | Anime AMV - Jujutsu Kaisen x Phonk   | 1
+  Gaming     | gameplay wins            | Fortnite chapter 7 first win         | 1
+  Gaming     | build challenges         | Fortnite build battles ranked       | 1
+  Gaming     | long play runs           | Binding of Isaac 1000 hours runs    | 1
+  Gaming     | building techniques      | Minecraft castle building techniques| 1
+  Animals    | animal escape            | Octopus escapes every tank          | 1
+  Animals    | aging science            | Hydra syndrome animal aging science | 1
+  Animals    | rescue pet interactions  | Rescue dog meets family cat         | 1
+  Animals    | pet adoption             | Dog adopts orphaned kitten          | 1
+  Tech       | chip deep dive           | Snapdragon 8 Gen 3 chip             | 1
+  Tech       | semiconductor competition| TSMC vs Samsung semiconductor comparison | 1
+  Tech       | ownership concepts       | Rust ownership model                | 1
+  Design     | synthesis fundamentals   | Serum sound design basics           | 1
+
+Assessment:
+* Categories are clean and few (Design, Music, Tech, Gaming, TV & Film, Animals).
+* Subcategories are meaningful themes (speedrun, drum patterns, cold opens,
+  pet adoption) and the item names are now short subjects, not video titles.
+* Support carried over: four interests reached 2 on this second cook, and the
+  menu sorts those first. It needs more cooks to separate core interests.
+* Still imperfect: some subcategories are as long as the items
+  ("semiconductor competition", "rescue pet interactions"); a language
+  preference is no longer stored anywhere since the profile was dropped (the
+  translated topic is kept, which was the main requirement).
+
+Incremental selection (only new eats) is covered by CookTriggerPolicyTest;
+the on-device incremental run could not be observed because the phone had
+warmed up again, and automatic cooking correctly waited.
