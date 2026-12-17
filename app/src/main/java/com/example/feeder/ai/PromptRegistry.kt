@@ -75,18 +75,18 @@ object PromptRegistry {
     private const val MENU_REBUILD =
         "Task menu_rebuild: write the complete AI-curated menu from the taste digest.\n" +
             "Return one JSON object: {\"task\":\"menu_rebuild\",\"items\":[" +
-            "{\"topic\":short leaf,\"subcategory\":theme,\"category\":group," +
+            "{\"topic\":leaf,\"subcategory\":entity,\"category\":group," +
             "\"portion\":1-5,\"weight\":0.0-1.0}]}.\n" +
-            "Rules: every item must be supported by the digest; use specific but SHORT " +
-            "multi-word topics (the subject, not the format - \"Big Bang Theory\", not " +
-            "\"Big Bang Theory bloopers and compilation scenes\"); never a single generic " +
-            "word, a language, a platform name, a URL or a field name; at most 20 items; " +
-            "use 3 to 8 broad categories such as Gaming, Tech, Music, TV & Film, Animals, " +
-            "Design; subcategory is the theme inside the category (Gaming > Minecraft, Tech > " +
-            "Kotlin) and topic is the leaf (parkour, lets play, coroutines); assign every " +
-            "item to exactly one category; portion follows the typical " +
-            "length (1 = under a minute, 5 = over an hour); weight is how central the " +
-            "interest is; never propose a topic listed under AVOID; do not repeat a topic."
+            "Rules: every item must be supported by the digest; subcategory is the ENTITY " +
+            "the interest is about (a game, show, creator, tool, animal) and topic is the " +
+            "specific angle: Gaming > Minecraft > parkour, Tech > Kotlin > coroutines, " +
+            "TV & Film > Big Bang Theory > cold opens. Keep BOTH short (2-4 words). Never a " +
+            "single generic word, a language, a platform name, a URL or a field name; at " +
+            "most 20 items; use 3 to 8 broad categories such as Gaming, Tech, Music, TV & " +
+            "Film, Animals, Design; assign every item to exactly one category; portion " +
+            "follows the typical length (1 = under a minute, 5 = over an hour); weight is " +
+            "how central the interest is; never propose a topic listed under AVOID; do not " +
+            "repeat a topic."
 
     private const val MENU_PROPOSAL =
         "Task menu_proposal: propose a bounded menu diff from the image and current menu.\n" +

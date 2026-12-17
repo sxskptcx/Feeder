@@ -148,6 +148,11 @@ data class StoredAppSettings(
      * never writes this document.
      */
     val activeTextModelId: String = "",
+    /**
+     * Languages the user wants in the feed (ISO 639-1). Empty = all.
+     * User-owned: a cook never writes it.
+     */
+    val allowedLanguages: List<String> = emptyList(),
     val updatedAt: Long = 0,
 )
 

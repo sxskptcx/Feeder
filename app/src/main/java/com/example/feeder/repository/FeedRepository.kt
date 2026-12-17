@@ -346,6 +346,25 @@ class FeedRepository(
     // User Menu (Phase 2.5b - User Menu UI + 2.5c - Preference Learning)
     // ------------------------------------------------------------------
 
+    /** The user's feed language filter (empty = all). */
+    suspend fun languageFilter(): List<String> =
+        StorageBoundary.run(emptyList(), ::logStorageError) {
+            storage.loadAppSettings().allowedLanguages
+        }
+
+    /** Saves the language filter from the Menu's Languages tab. */
+    suspend fun updateLanguageFilter(codes: List<String>) {
+        StorageBoundary.run(Unit, ::logStorageError) {
+            val current = storage.loadAppSettings()
+            storage.saveAppSettings(
+                current.copy(
+                    allowedLanguages = com.example.feeder.language.LanguagePolicy.sanitize(codes),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
     /** Persists AI-invented exploration queries for discovery. */
     suspend fun saveDiscoveryQueries(queries: List<String>) {
         StorageBoundary.run(Unit, ::logStorageError) {

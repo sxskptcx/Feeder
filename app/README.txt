@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (643 JVM tests across 69 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (664 JVM tests across 71 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  643/643 across 69 classes after 3.2 (section 14.21):
+  664/664 across 71 classes after 3.3 (section 14.21):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  643/643 across 69 classes after 3.2 (section 14.21):
+  664/664 across 71 classes after 3.3 (section 14.21):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/643 JVM tests across 69 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
+  630/664 JVM tests across 71 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/643 JVM tests across 69 classes (73 new since 3.1b, 0 failures/errors/
+  630/664 JVM tests across 71 classes (73 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3774,7 +3774,7 @@ segments by default.
 Verification and workflow notes
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/643 JVM tests across 69 classes (NPU engine, hybrid digest and menu naming added).
+  630/664 JVM tests across 71 classes (NPU engine, hybrid digest and menu naming added).
 * Instrumented test app/src/androidTest/.../NativeLlamaTest.kt: in-app HTP
   generation passed on the Fold 6 ("Loaded ... on htp1"), and the CPU path is
   the fallback.
@@ -3853,7 +3853,7 @@ Bounds
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/643 JVM tests across 69 classes:
+  630/664 JVM tests across 71 classes:
   - CookDigestTest (11): similar eats join, different topics split, cap keeps
     every eat, near-duplicate merge, metadata aggregation, render header/lines,
     no-vector counting, empty input, text bound, determinism, hostile vectors.
@@ -4101,7 +4101,7 @@ trimming together bring a full cook to about one minute on the phone.
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/643 JVM tests across 69 classes (MenuTopicPolicyTest 7 new; the
+  630/664 JVM tests across 71 classes (MenuTopicPolicyTest 7 new; the
   CookReview and MenuRebuild tests were rewritten for the menu-only API).
 * Phone: the three cooks above ran on the Fold 6 with the 4B on the NPU; the
   review opened with no profile card and the menu-only proposal. Accept and
@@ -4160,7 +4160,7 @@ What changed
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  642/643 JVM tests across 69 classes. New: CookTriggerPolicyTest (7),
+  642/664 JVM tests across 71 classes. New: CookTriggerPolicyTest (7),
   MenuTopicPolicyTest (7), AI query validation and DiscoveryTaste seeds.
 * Phone: opening the app with 51 uncooked eats correctly logged
   "Automatic cook skipped: The device is warm - waiting" at battery 40.7 C /
@@ -4234,3 +4234,55 @@ Assessment:
 Incremental selection (only new eats) is covered by CookTriggerPolicyTest;
 the on-device incremental run could not be observed because the phone had
 warmed up again, and automatic cooking correctly waited.
+
+================================================================================
+14.25 3.3 IMPLEMENTATION STATE (LANGUAGE FILTER, NAMING HIERARCHY, THERMAL
+      TEST SWITCH) - IMPLEMENTED, LANGUAGE TAB VERIFIED ON THE Z FOLD 6
+
+What changed
+
+* Language filter (Menu -> Languages tab, user-owned, never written by a cook)
+  - language/LanguageCatalog.kt: 47 display languages (English first).
+  - language/LanguageDetector.kt (pure JVM): writing-system detection first
+    (Devanagari, Bengali, Gurmukhi, Gujarati, Tamil, Telugu, Kannada,
+    Malayalam, Thai, Hebrew, Arabic, Greek, Cyrillic, Kana/Han, Hangul), then
+    Latin stop words + diacritics for European languages. URLs are stripped;
+    unknown content is "und" and is never silently dropped by a filter.
+  - language/LanguagePolicy.kt (pure JVM): empty = all, allows(), sanitize(),
+    toggle() (removing the last language falls back to "all"), summary().
+  - StoredAppSettings.allowedLanguages; the feed pipeline filters candidates by
+    detected language (cached per URL), reloaded when the Menu/Settings close.
+  - MenuScreen: Menu | Languages tabs; an "All languages" switch and a
+    checkbox per language. Verified on device: toggling writes
+    user_settings.json, Arabic on/off persisted, and removing the last
+    language returned to "all".
+* Naming hierarchy: the menu prompt now asks for subcategory = ENTITY
+  (Minecraft, Kotlin, Big Bang Theory) and topic = leaf (parkour, coroutines,
+  cold opens); the validator also accepts "entity" as an alias. Result after
+  one cook: names are shorter and Title Case, but the 4B still often picks
+  themes ("gameplay", "compilation", "programming") - especially when the
+  previous menu already contains theme subcategories, which it imitates.
+  Next step: a "never use these as a subcategory" blocklist and a test from an
+  empty menu.
+* Thermal test switch: Dev card -> "Bypass thermal guard" (debug only; release
+  builds always return false). It lets us force the automatic flow while the
+  phone is warm; the guard stays on by default.
+* Automatic cook: verified end-to-end (92 s cook, overlay chip, auto-apply
+  after 20 s, cursor advanced, 8 AI discovery queries in 5 s).
+* Discovery queries are now AI-invented, refreshed every 6 h while the app is
+  open and fed into discovery as high-weight seeds.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL.
+  New: LanguageDetectorTest (15), LanguagePolicyTest (6), CookTriggerPolicy
+  thermal-override and cursor cases.
+* Phone: the Languages tab (toggle/persist/fallback) and the automatic cook were
+  checked as described above; the naming hierarchy is partially improved and
+  still needs prompt iteration.
+
+Remaining
+
+* Enforce/review the entity hierarchy from an empty menu and with a blocklist.
+* Language filter also in discovery (currently the feed only).
+* Threshold measurement 5 / 10 / 25 / 50 with the thermal bypass available.

@@ -10,6 +10,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,8 +32,10 @@ import androidx.compose.ui.unit.dp
 fun DevServerCard(
     currentUrl: String,
     busy: Boolean,
+    ignoreThermal: Boolean,
     onApply: (String) -> Unit,
     onClear: () -> Unit,
+    onIgnoreThermal: (Boolean) -> Unit,
 ) {
     var url by remember(currentUrl) {
         mutableStateOf(currentUrl.ifBlank { "http://10.0.2.2:8080" })
@@ -68,6 +71,23 @@ fun DevServerCard(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Row(
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Bypass thermal guard",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Testing only. Automatic cooking ignores the phone temperature.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = ignoreThermal, onCheckedChange = onIgnoreThermal)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { onApply(url.trim()) },

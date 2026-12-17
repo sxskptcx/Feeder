@@ -38,6 +38,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -48,6 +49,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -60,10 +64,12 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +81,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.AiMenuChange
+import com.example.feeder.language.LanguageCatalog
+import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
@@ -118,6 +126,8 @@ fun MenuScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     // Phase 3.1b: AI history with Undo + manual category editing.
     var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
     var categoryEditItem by remember { mutableStateOf<StoredMenuItem?>(null) }
     // 3.1c: delete asks whether to blacklist the topic as well.
     var removeTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
@@ -141,6 +151,12 @@ fun MenuScreen(
             withContext(Dispatchers.IO) { repository.getAiMenuChanges() }
         } catch (error: Exception) {
             Log.w(MENU_TAG, "Failed to load AI changes", error)
+            emptyList()
+        }
+        allowedLanguages = try {
+            withContext(Dispatchers.IO) { repository.languageFilter() }
+        } catch (error: Exception) {
+            Log.w(MENU_TAG, "Failed to load languages", error)
             emptyList()
         }
     }
@@ -338,50 +354,71 @@ fun MenuScreen(
             },
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         ) { innerPadding ->
-            if (current == null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator()
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                TabRow(selectedTabIndex = tab) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Menu") })
+                    Tab(
+                        selected = tab == 1,
+                        onClick = { tab = 1 },
+                        text = { Text("Languages") },
+                    )
                 }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    contentAlignment = Alignment.TopCenter,
-                ) {
-                    MenuList(
-                        profile = current,
-                        aiChanges = aiChanges,
-                        onUndoAiChange = { undoAiChange(it) },
-                        onEditCategory = { categoryEditItem = it },
-                        onComfortMixChange = { value ->
-                            updateLocal { MenuPolicy.setComfortMix(it, value.toDouble()) }
-                        },
-                        onComfortMixCommit = { scheduleSave() },
-                        onFormatMixChange = { value ->
-                            updateLocal { MenuPolicy.setFormatMix(it, value.toDouble()) }
-                        },
-                        onFormatMixCommit = { scheduleSave() },
-                        onIncreasePortion = { item ->
-                            applyAndSave { MenuPolicy.incrementPortion(it, item.id) }
-                        },
-                        onWeightChange = { item, value ->
-                            updateLocal { MenuPolicy.setWeight(it, item.id, value.toDouble()) }
-                        },
-                        onWeightCommit = { scheduleSave() },
-                        onToggleLock = { item ->
-                            applyAndSave { MenuPolicy.setLocked(it, item.id, !item.locked) }
-                        },
-                        onRemove = { item -> removeTarget = item },
+                if (current == null) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else if (tab == 0) {
+                    Box(
                         modifier = Modifier
-                            .widthIn(max = 840.dp)
-                            .fillMaxWidth()
-                            .fillMaxHeight(),
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                            MenuList(
+                                profile = current,
+                                aiChanges = aiChanges,
+                                onUndoAiChange = { undoAiChange(it) },
+                                onEditCategory = { categoryEditItem = it },
+                                onComfortMixChange = { value ->
+                                    updateLocal { MenuPolicy.setComfortMix(it, value.toDouble()) }
+                                },
+                                onComfortMixCommit = { scheduleSave() },
+                                onFormatMixChange = { value ->
+                                    updateLocal { MenuPolicy.setFormatMix(it, value.toDouble()) }
+                                },
+                                onFormatMixCommit = { scheduleSave() },
+                                onIncreasePortion = { item ->
+                                    applyAndSave { MenuPolicy.incrementPortion(it, item.id) }
+                                },
+                                onWeightChange = { item, value ->
+                                    updateLocal { MenuPolicy.setWeight(it, item.id, value.toDouble()) }
+                                },
+                                onWeightCommit = { scheduleSave() },
+                                onToggleLock = { item ->
+                                    applyAndSave { MenuPolicy.setLocked(it, item.id, !item.locked) }
+                                },
+                                onRemove = { item -> removeTarget = item },
+                                modifier = Modifier
+                                    .widthIn(max = 840.dp)
+                                    .fillMaxWidth()
+                                    .fillMaxHeight(),
+                            )
+                    }
+                } else {
+                    LanguageList(
+                        allowed = allowedLanguages,
+                        onSet = { codes ->
+                            allowedLanguages = codes
+                            scope.launch { repository.updateLanguageFilter(codes) }
+                        },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -1258,3 +1295,88 @@ private fun formatMenuTime(epochMs: Long): String = SimpleDateFormat(
     "MMM d, HH:mm",
     Locale.getDefault(),
 ).format(Date(epochMs))
+
+
+/**
+ * The user-owned language filter. A cook never touches this list; an empty
+ * selection means every language.
+ */
+@Composable
+private fun LanguageList(
+    allowed: List<String>,
+    onSet: (List<String>) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        item(key = "language-header") {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "Languages",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Which languages you want in the feed. The AI never changes " +
+                            "this list - it is yours. Nothing selected means every language.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "All languages",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = allowed.isEmpty(),
+                            onCheckedChange = { all ->
+                                onSet(if (all) emptyList() else listOf("en"))
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        if (allowed.isNotEmpty()) {
+            items(LanguageCatalog.options, key = { "lang:${it.code}" }) { option ->
+                val checked = option.code in allowed
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSet(LanguagePolicy.toggle(allowed, option.code)) }
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Checkbox(
+                        checked = checked,
+                        onCheckedChange = {
+                            onSet(LanguagePolicy.toggle(allowed, option.code))
+                        },
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(option.name, style = MaterialTheme.typography.bodyMedium)
+                        if (option.native != option.name) {
+                            Text(
+                                option.native,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

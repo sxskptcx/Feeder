@@ -41,6 +41,8 @@ object CookTriggerPolicy {
         val batteryTempC: Double = Double.NaN,
         val lastCookAt: Long = 0,
         val nowMs: Long = 0,
+        /** Debug-only testing switch: ignore heat (never set in release). */
+        val ignoreThermal: Boolean = false,
     )
 
     sealed interface Decision {
@@ -67,10 +69,12 @@ object CookTriggerPolicy {
         if (input.newEats < MIN_NEW_EATS) {
             return Decision.Blocked("${MIN_NEW_EATS - input.newEats} more new eats needed")
         }
-        if (input.thermalStatus >= MAX_THERMAL_STATUS) {
+        if (!input.ignoreThermal && input.thermalStatus >= MAX_THERMAL_STATUS) {
             return Decision.Blocked("The device is warm - waiting")
         }
-        if (input.batteryTempC.isFinite() && input.batteryTempC >= MAX_BATTERY_TEMP_C) {
+        if (!input.ignoreThermal && input.batteryTempC.isFinite() &&
+            input.batteryTempC >= MAX_BATTERY_TEMP_C
+        ) {
             return Decision.Blocked("The battery is warm - waiting")
         }
         if (input.lastCookAt > 0 && input.nowMs - input.lastCookAt < COOLDOWN_MS) {

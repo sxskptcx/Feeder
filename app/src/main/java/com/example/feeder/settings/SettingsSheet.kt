@@ -151,6 +151,7 @@ fun SettingsSheet(
     // Phase 3.1c: the cook (manual, reviewed) replaces the old AI update.
     val cookService = remember { CookService.getInstance(context, storage, repository) }
     val cookStatus by cookService.state.collectAsState()
+    var ignoreThermal by remember { mutableStateOf(cookService.ignoreThermal()) }
     var cookReviewOpen by remember { mutableStateOf(false) }
 
     // Which action the next folder pick feeds into.
@@ -899,6 +900,11 @@ fun SettingsSheet(
                         DevServerCard(
                             currentUrl = textStatus?.devServerUrl.orEmpty(),
                             busy = busy != null,
+                            ignoreThermal = ignoreThermal,
+                            onIgnoreThermal = {
+                                ignoreThermal = it
+                                cookService.setIgnoreThermal(it)
+                            },
                             onApply = { url ->
                                 textService.setDevServerUrl(url)
                                 scope.launch {

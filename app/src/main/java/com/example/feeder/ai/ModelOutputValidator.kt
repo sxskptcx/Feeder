@@ -276,7 +276,8 @@ object ModelOutputValidator {
                 portion = portion,
                 weight = weight,
                 reason = item.optionalString("reason", MAX_REASON_CHARS),
-                subcategory = item.optionalString("subcategory", MAX_CATEGORY_CHARS),
+                subcategory = item.optionalString("subcategory", MAX_CATEGORY_CHARS)
+                    .ifEmpty { item.optionalString("entity", MAX_CATEGORY_CHARS) },
             )
         }
         if (items.isEmpty()) return ValidationResult.Rejected("no items")

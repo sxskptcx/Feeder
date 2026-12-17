@@ -3,6 +3,7 @@ package com.example.feeder.ai
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -61,6 +62,7 @@ class CookService private constructor(
     val state: StateFlow<Status> = _state.asStateFlow()
 
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val devPrefs = appContext.getSharedPreferences("ai_dev", Context.MODE_PRIVATE)
     private var job: Job? = null
     private var debounceJob: Job? = null
     private var autoApplyJob: Job? = null
@@ -167,6 +169,7 @@ class CookService private constructor(
                     batteryTempC = batteryTempC(),
                     lastCookAt = prefs.getLong(KEY_LAST_COOK_AT, 0),
                     nowMs = System.currentTimeMillis(),
+                    ignoreThermal = ignoreThermal(),
                 ),
             )
             when (decision) {
@@ -535,6 +538,15 @@ class CookService private constructor(
     private fun newEatList(events: List<StoredEatEvent>): List<StoredEatEvent> =
         CookTriggerPolicy.newEats(events, prefs.getInt(KEY_EAT_COUNT, 0))
 
+    /** Debug-only testing switch; a release build always returns false. */
+    fun ignoreThermal(): Boolean =
+        (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            devPrefs.getBoolean(KEY_IGNORE_THERMAL, false)
+
+    fun setIgnoreThermal(value: Boolean) {
+        devPrefs.edit().putBoolean(KEY_IGNORE_THERMAL, value).apply()
+    }
+
     private fun thermalStatus(): Int {
         if (Build.VERSION.SDK_INT < 29) return 0
         val manager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -600,6 +612,7 @@ class CookService private constructor(
         private const val KEY_LAST_COOK_AT = "last_cook_at"
         private const val KEY_QUERIES_AT = "last_queries_at"
         private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
+        private const val KEY_IGNORE_THERMAL = "ignore_thermal"
 
         @Volatile
         private var instance: CookService? = null

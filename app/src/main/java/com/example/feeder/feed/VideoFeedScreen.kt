@@ -137,6 +137,8 @@ import com.example.feeder.preference.CurationBreakdown
 import com.example.feeder.preference.CurationContext
 import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
+import com.example.feeder.language.LanguageDetector
+import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.settings.CookReviewSheet
 import com.example.feeder.settings.SettingsSheet
@@ -313,6 +315,9 @@ fun VideoFeedScreen(
     val attemptedUrls = remember { mutableSetOf<String>() }
     val rejectedUrls = remember { mutableSetOf<String>() }
     val eatenUrls = remember { mutableSetOf<String>() }
+    // 3.2: user language filter (empty = all) + per-URL detection cache.
+    var allowedLanguages by remember { mutableStateOf<List<String>>(emptyList()) }
+    val languageCache = remember { mutableMapOf<String, String>() }
     val playedIds = remember { mutableSetOf<Long>() }
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolStats by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
@@ -399,6 +404,7 @@ fun VideoFeedScreen(
     LaunchedEffect(menuOpen, settingsOpen) {
         if (!menuOpen && !settingsOpen) {
             semanticMatcher.setInterests(repository.semanticInterests())
+            allowedLanguages = repository.languageFilter()
         }
     }
 
@@ -434,7 +440,13 @@ fun VideoFeedScreen(
             val remaining = unplayed.filter {
                 it.pageUrl !in attemptedUrls &&
                     it.pageUrl !in rejectedUrls &&
-                    it.pageUrl !in eatenUrls
+                    it.pageUrl !in eatenUrls &&
+                    LanguagePolicy.allows(
+                        languageCache.getOrPut(it.pageUrl) {
+                            LanguageDetector.detect("${it.title} ${it.description}")
+                        },
+                        allowedLanguages,
+                    )
             }
             if (remaining.isEmpty()) {
                 if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
