@@ -4286,3 +4286,114 @@ Remaining
 * Enforce/review the entity hierarchy from an empty menu and with a blocklist.
 * Language filter also in discovery (currently the feed only).
 * Threshold measurement 5 / 10 / 25 / 50 with the thermal bypass available.
+
+================================================================================
+14.26 3.4 IMPLEMENTATION STATE (SECOND NAMING PASS) - IMPLEMENTED, DEVICE VERIFIED
+
+Goal: naming is what makes the menu usable. The first rebuild often labels a
+theme ("gameplay", "compilation") instead of the entity. A second, short model
+call now rewrites the names before the proposal is shown.
+
+What changed
+
+* CookService.polishMenu(): after the first MenuRebuild answer validates, the
+  proposed items are sent back with "POLISH THIS MENU (rename only, keep every
+  item)": subcategory = ENTITY (game, show, creator, tool, animal; 1-3 words),
+  topic = LEAF (specific angle; never repeats the entity), category unchanged.
+  Generic subcategories (gameplay, compilation, music, programming, technology,
+  animal behavior) are explicitly forbidden.
+* It reuses the MenuRebuild validator (same JSON schema), attributed to
+  PromptId "menu-polish.v1". A failed polish keeps the first answer.
+* Nothing else changed: the polished output goes through the same
+  MenuRebuildPolicy (merge by interest, support carry-over, blacklist, cap).
+
+Measured on the Fold 6 (51 eats, 4B abliterated, Hexagon NPU)
+
+  First pass + polish: 2 calls, 140 s, 22 menu items (was 80 s without).
+
+  Gaming    > Minecraft        > speedrun world record
+  Gaming    > Rain World       > speedrun
+  Gaming    > Fortnite         > chapter 7 first win
+  Gaming    > Fortnite         > build battles ranked
+  Gaming    > Binding of Isaac > 1000 hours runs
+  Tech      > AI               > image models compared
+  Tech      > Snapdragon       > 8 gen 3
+  Tech      > TSMC             > vs samsung comparison
+  Tech      > Rust             > ownership
+  Tech      > Kotlin           > coroutines guide
+  TV & Film > Big Bang Theory  > cold opens
+  TV & Film > Simpsons         > best homer
+  Music     > FL Studio        > trap beat
+  Music     > Phonk            > drum pattern
+  Music     > Anime AMV        > jujutsu kaisen x phonk
+  Music     > Gojo             > edit - dark phonk
+  Animals   > Dog              > rescue meets family cat
+  Animals   > Dog              > adopts orphaned kitten
+  Animals   > Octopus          > escapes every tank
+  Animals   > Hydra            > aging syndrome science
+  Design    > Graphic Design   > trends 2026
+  Design    > Serum            > basics
+
+  The entity repeats where it should (Fortnite, Dog) and every leaf is readable
+  on its own. Cost: about one extra minute; it can be skipped when the first
+  pass is already clean.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  663/663 JVM tests across 71 classes. The polish pass is integration-tested
+  on the device (the validator and apply policy are unchanged and unit-tested).
+
+================================================================================
+19. KNOWN ISSUES AND NEXT FIXES
+
+19.1 Immediate
+
+* [DONE] SaveFrom.net in the Download action (2.5e): removed. Every platform,
+  YouTube included, now opens Cobalt (feed/DownloaderPolicy.kt). The tests
+  assert SaveFrom/ssyoutube can never come back.
+* Release signing and R8/ProGuard verification: release builds are unsigned and
+  minification has never been checked on a release artifact. Needs a keystore
+  (or the user's), a release build, and a smoke test of playback, yt-dlp,
+  ONNX, Llamatik and the native NPU bridge with R8 enabled.
+* Cook survival across ON_STOP: MainActivity.onStop calls
+  CookService.cancelIfInitialized(), so switching apps throws away a cook
+  (up to ~2.5 minutes of NPU work). Fix, in order of preference:
+  1. persist CookProposal and per-batch checkpoints to a document, and
+  2. run the cook in a short foreground service with a notification, so it
+     keeps running while the app is backgrounded.
+  Until then, do not leave the app during a cook.
+
+19.2 AI and menu
+
+* Enforce the entity/leaf hierarchy: the second pass works, but add a
+  forbidden-subcategory blocklist and a test that starts from an empty menu.
+* Menu scale: core-vs-more sections, a 40-item AI cap is in the policy, add
+  search when the menu is large.
+* Threshold test 5 / 10 / 25 / 50 new eats (the thermal bypass makes it possible).
+* Finish the profile retirement outside the cook: ProfileViewer, the Settings
+  taste card, discovery/semantic facet inputs and a new home for the blacklist.
+* Language filter in discovery (the feed filter is done), plus per-item
+  language metadata if we want to show it.
+* AI discovery queries: 8 generated in 5 s and verified; add a manual refresh
+  action and steer them with the language filter.
+
+19.3 Performance and reliability
+
+* GPU/NPU llama.cpp (section 16): on the Fold 6 the Hexagon NPU runs Qwen3 0.6B
+  at 83.7 t/s and 8B at 8.5 t/s across two virtual sessions (adb). A normal app
+  gets ONE session, so the in-app 8B cannot use the NPU; the 4B can.
+* Model downloads do not resume: an app kill restarts a multi-GB download.
+* Thermal thresholds (38 C / MODERATE) are heuristics; measure more devices.
+* The host development server is debug-only and never ships.
+
+19.4 Housekeeping
+
+* README is 4,000+ lines and the AI sections are out of order (14.17 after 15,
+  14.19 after 16, ...). Consider moving the AI log into docs/ with a table of
+  contents.
+* Dead code from the 3.1b incremental path remains (MenuCategorizationPolicy,
+  parts of MenuProposalPolicy and AiUpdatePolicy).
+* No CI and few instrumented tests. Gradle's connectedAndroidTest uninstalls
+  the app afterwards; on a real phone use adb install + am instrument.
+* The emulator is CPU-only for LLMs: use the host server or a 1B-class model there.

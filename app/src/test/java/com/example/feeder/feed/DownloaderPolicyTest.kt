@@ -7,33 +7,28 @@ import org.junit.Test
 class DownloaderPolicyTest {
 
     @Test
-    fun `youtube watch links use the ssyoutube shortcut`() {
+    fun `youtube links also use cobalt`() {
         assertEquals(
-            "https://ssyoutube.com/watch?v=aqz-KE-bpKQ",
-            DownloaderPolicy.downloaderUrl("https://www.youtube.com/watch?v=aqz-KE-bpKQ", "YOUTUBE"),
-        )
-    }
-
-    @Test
-    fun `youtube short links and shorts keep the video id`() {
-        assertEquals(
-            "https://ssyoutube.com/watch?v=aqz-KE-bpKQ",
-            DownloaderPolicy.downloaderUrl("https://youtu.be/aqz-KE-bpKQ", "youtube"),
-        )
-        assertEquals(
-            "https://ssyoutube.com/watch?v=aqz-KE-bpKQ",
+            "https://cobalt.tools/?u=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Daqz-KE-bpKQ",
             DownloaderPolicy.downloaderUrl(
-                "https://www.youtube.com/shorts/aqz-KE-bpKQ",
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
                 "YOUTUBE",
             ),
         )
+        assertEquals(
+            "https://cobalt.tools/?u=https%3A%2F%2Fyoutu.be%2Faqz-KE-bpKQ",
+            DownloaderPolicy.downloaderUrl("https://youtu.be/aqz-KE-bpKQ", "youtube"),
+        )
     }
 
     @Test
-    fun `youtube without a video id falls back to a prefilled savefrom page`() {
-        val url = DownloaderPolicy.downloaderUrl("https://www.youtube.com/@somechannel", "YOUTUBE")
-        assertTrue(url.startsWith("https://en.savefrom.net/1/"))
-        assertTrue(url.contains("youtube.com"))
+    fun `savefrom is never used`() {
+        val url = DownloaderPolicy.downloaderUrl(
+            "https://www.youtube.com/@somechannel",
+            "YOUTUBE",
+        )
+        assertTrue(url.startsWith("https://cobalt.tools/?u="))
+        assertTrue(!url.contains("savefrom") && !url.contains("ssyoutube"))
     }
 
     @Test

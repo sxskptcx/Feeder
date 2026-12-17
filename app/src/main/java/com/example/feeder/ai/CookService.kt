@@ -316,10 +316,14 @@ class CookService private constructor(
                     if (output == null) {
                         menuSkipped += "Unexpected menu output"
                     } else {
-                        menuOutput = output
+                        // Second naming pass: rewrite the names into the
+                        // entity/leaf hierarchy. Naming is the whole point of
+                        // the menu, so it is worth one extra short call.
+                        val polished = polishMenu(output)
+                        if (polished != null) menuOutput = polished else menuOutput = output
                         menuPlan = MenuRebuildPolicy.plan(
                             menuBefore,
-                            output,
+                            menuOutput!!,
                             blacklist,
                             System.currentTimeMillis(),
                         )
@@ -484,6 +488,44 @@ class CookService private constructor(
     // ------------------------------------------------------------------
     // Status helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Second naming pass over a validated menu: entity as subcategory, leaf as
+     * topic. Returns null on failure (the first pass is kept).
+     */
+    private suspend fun polishMenu(output: MenuRebuildOutput): MenuRebuildOutput? {
+        if (output.items.isEmpty()) return null
+        val listing = output.items.joinToString("\n") {
+            "- ${it.topic} [${it.category} / ${it.subcategory}]"
+        }
+        val text = buildString {
+            append("POLISH THIS MENU (rename only, keep every item)\n")
+            append(listing).append("\n\n")
+            append("Rules: keep the same number of items and their category; ")
+            append("subcategory = the ENTITY (a game, show, creator, tool, animal; 1-3 words); ")
+            append("topic = the LEAF (the specific angle; 1-3 words, never repeats the entity). ")
+            append("Examples: \"Minecraft Speedrun World Record\" -> subcategory \"Minecraft\", topic \"speedrun\"; ")
+            append("\"Big Bang Theory Cold Opens\" -> subcategory \"Big Bang Theory\", topic \"cold opens\". ")
+            append("Never use gameplay, compilation, music, programming, technology or animal behavior as a subcategory. ")
+            append("Return {\"task\":\"menu_rebuild\",\"items\":[{\"topic\":...,\"subcategory\":...,")
+            append("\"category\":...,\"portion\":1-5,\"weight\":0.0-1.0}]} and nothing else.")
+        }
+        val view = PromptView(
+            task = AiTask.MenuRebuild,
+            promptId = PromptId("menu-polish", 1),
+            text = text,
+            estimatedTokens = text.length / 4,
+            truncated = false,
+            includedSections = listOf("polish"),
+        )
+        return when (val result = runTask(view, expectedGeneration = null)) {
+            is TaskResult.Success -> result.output as? MenuRebuildOutput
+            is TaskResult.Failure -> {
+                Log.w(TAG, "Menu polish skipped: ${result.reason}")
+                null
+            }
+        }
+    }
 
     /**
      * Embeds every eat's compact text with the on-device MiniLM model and
