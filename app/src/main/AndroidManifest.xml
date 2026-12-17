@@ -16,6 +16,15 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Feeder">
+        <!-- Vendor libraries the accelerated llama.cpp backends load at
+             runtime: OpenCL for the Adreno GPU and the FastRPC driver for the
+             Hexagon NPU. required=false keeps the app installable elsewhere. -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

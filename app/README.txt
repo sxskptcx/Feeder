@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (605 JVM tests across 65 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (612 JVM tests across 66 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  605/605 across 65 classes after 3.1c (section 14.17):
+  612/612 across 66 classes after 3.1d (section 14.20):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  605/605 across 65 classes after 3.1c (section 14.17):
+  612/612 across 66 classes after 3.1d (section 14.20):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  605/605 JVM tests across 65 classes (50 new at 3.1b, 48 more at 3.1c, 0 failures/errors/skipped):
+  612/612 JVM tests across 66 classes (50 new at 3.1b, 48 more at 3.1c, 7 at 3.1d, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  605/605 JVM tests across 65 classes (48 new since 3.1b, 0 failures/errors/
+  612/612 JVM tests across 66 classes (55 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3614,3 +3614,183 @@ with mmap (the weights stay file-backed; resident pages are reclaimable), 8192
 context and 12 threads. The emulator was lowered to 4 GB, so the 8B is only run
 through the host server there. RSS includes reclaimable mmap pages; no model
 bytes are copied into anonymous RAM.
+
+================================================================================
+16.7 MEASURED ON THE GALAXY Z FOLD 6 (Dec 2026) - NPU WORKS
+
+Device: SM-F956B, Android 17 (API 37), Snapdragon 8 Gen 3 for Galaxy, 12 GB.
+Setup: llama.cpp b13418 prebuilt Android Snapdragon package
+(llama-b13418-bin-android-arm64-snapdragon.tar.gz) pushed to
+/data/local/tmp. It contains libggml-opencl.so, libggml-hexagon.so,
+libggml-htp-v73/v75/v79/v81/v85.so and libadreno-opencl-kernels.so.
+Model: Qwen3 0.6B Q4_K_M, and Qwen3 8B Q4_K_M for the split test.
+Command shape:
+  LD_LIBRARY_PATH=... ADSP_LIBRARY_PATH=... llama-bench -m model.gguf
+    -p 64 -n 16 -t 4 [-dev GPUOpenCL|HTP0|HTP0/HTP1] [-ngl 0|99]
+
+| Backend | Model | Prefill | Decode |
+|---------|-------|--------:|-------:|
+| CPU, ngl 0, 4 threads | Qwen3 0.6B | - | 8.0 t/s |
+| Adreno 750 OpenCL | Qwen3 0.6B | 535.7 t/s | killed during decode |
+| Hexagon HTP0 | Qwen3 0.6B | 2,874.7 t/s | 83.7 t/s |
+| Hexagon HTP0/HTP1 | Qwen3 8B | 127.0 t/s | 8.5 t/s |
+| Hexagon 4 sessions | Qwen3 8B | 124.4 t/s | 8.4 t/s |
+
+Conclusions:
+* The retail, unrooted Fold 6 runs the Hexagon backend (arch v75, cdsp:3).
+* 0.6B on the NPU is ~10x the CPU decode and ~30x the prefill.
+* The 8B does not fit one NPU session ("fastrpc_mmap failed"); layer-split
+  across two virtual sessions works. Four sessions add nothing over two.
+* The 8B on the NPU is ~8.5 t/s decode, ~6x the measured CPU cook (1.5 t/s),
+  with far lower heat. A 4B should land between the two.
+* Adreno OpenCL prefill works but decode was killed; the NPU is the priority.
+* Rebuilding the native package needs the Qualcomm Snapdragon toolchain
+  Docker image (ghcr.io/snapdragon-toolchain/arm64-android:v0.8); the prebuilt
+  release is enough for the first integration.
+
+16.8 ROADMAP: ACCELERATED LLAMA.CPP, IN SMALL TESTABLE STEPS
+
+Phase 1 - native acceleration (the foundation)
+ S1 [DONE] Device spike: prebuilt CLI + HTP/OpenCL/CPU on the Fold.
+ S2 Minimal JNI wrapper (C++ over libllama/libggml): init(model, backend,
+    ctx, threads), generate(prompt, sampler, callback), cancel, free.
+    Test: an instrumented test on the Fold generates text with the 0.6B on
+    HTP0 and on CPU, and the outputs are non-empty.
+ S3 Package the native libs: arm64 accelerated libs in jniLibs, Llamatik stays
+    the x86_64/CPU fallback. Load order + ADSP_LIBRARY_PATH + graceful
+    UnsatisfiedLinkError fallback.
+    Test: app launches on the Fold and the emulator; no native crash.
+ S4 ai/DeviceBackendPolicy.kt (pure JVM): SoC model/vendor, GPU renderer, AICore
+    feature flags, RAM, thermal state -> backend (HTP one/two sessions,
+    GPUOpenCL, CPU) and model tier (0.6B/1B/4B/8B).
+    Test: the real Fold values, the emulator values, hostile/unknown values.
+ S5 ai/NativeLlamaEngine.kt implements LlamaEngine over the JNI wrapper;
+    TextGenerationService picks it when the policy says so.
+    Test: the Settings smoke test on the Fold with HTP.
+ S6 Cook on the Fold on HTP with the 8B (2 sessions), measure every stage.
+    Acceptance: a complete reviewed cook, then tune to a <10 min target and
+    compare 4B vs 8B.
+ S7 Thermal/power guard: battery temperature + PowerManager thermal status,
+    GGML_HEXAGON_POWER_MODE=sustained_high_performance, pause/stop above a
+    threshold, always unload after the cook.
+ S8 Model tiers on device: 0.6B/1B for 6-8 GB phones, 4B for 8-12 GB, 8B for
+    12 GB with 2 HTP sessions. Measure each and publish a table.
+
+Phase 2 - hybrid digest (after acceleration is solid)
+ S9 Embedding clusters + metadata digest (MiniLM, already on device).
+ S10 Feed the digest to the cook instead of raw eat lines; compare quality and
+     time on the coherent eval corpus.
+ S11 Batch-size and prompt tuning with the 8B on the NPU.
+
+Phase 3 - everywhere else
+ S12 Non-Qualcomm fallback: CPU 1-2B (already works), optional Gemini Nano via
+     ML Kit on supported devices, LiteRT-LM GPU later.
+ S13 Product polish: cook history, incremental cook, language handling, docs.
+
+Why this order: acceleration is the bottleneck for progress, and the NPU spike
+proved it works on the target phone. Each step has a device test and keeps the
+CPU fallback intact, so the app never stops working.
+
+================================================================================
+14.20 3.1d IMPLEMENTATION STATE (NATIVE NPU ENGINE + 16 KB PAGE COMPATIBILITY) -
+      IMPLEMENTED, DEVICE VERIFIED ON THE Z FOLD 6
+
+Goal: stop waiting on CPU cooks. The app now runs llama.cpp's Hexagon NPU
+backend on the phone through its own JNI bridge, with a model lineup that fits
+a normal app's one available NPU session.
+
+What changed
+
+* Native engine (S2/S3/S5 of section 16.8)
+  - app/src/main/cpp/llama_jni.cpp: a minimal JNI bridge over the prebuilt
+    Snapdragon llama.cpp - init(model, backend, ctx, threads),
+    generate(prompt, sampler), cancel, free. It sets GGML_HEXAGON_DEVICES and
+    ADSP_LIBRARY_PATH before backend init, selects HTP0 / GPUOpenCL / CPU
+    devices, memory-maps the model, clears the KV between calls, and converts
+    UTF-8 <-> Java UTF-16 safely (emoji titles survive).
+  - ai/NativeLlama.kt + ai/NativeLlamaEngine.kt: load the bridge (arm64 only;
+    the x86_64 emulator gets an empty stub), implement the existing LlamaEngine
+    seam.
+  - ai/DeviceBackendPolicy.kt (pure JVM): Qualcomm + arm64 + native bridge +
+    a model that fits one session -> Hexagon; everything else -> CPU.
+  - TextGenerationService resolves the active model, picks the backend,
+    passes it to the engine and reports it in Settings.
+  - jniLibs/arm64-v8a: libllama, libggml, libggml-base/cpu/rpc/opencl/hexagon,
+    the HTP DSP libs and (build-time) the Adreno kernels.
+* Model lineup
+  - Added the abliterated Qwen3-4B-Instruct-2507 (non-thinking) as the main
+    driver: 2,497,280,416 bytes, Apache-2.0, from mradermacher's i1 GGUF
+    (SHA-256 pinned in ModelCatalog).
+  - Qwen3 8B, Gemma 4 E2B, Llama 3.2 1B and Qwen3 0.6B remain selectable.
+* Measured on the Fold 6 (SM-F956B, Android 17, Snapdragon 8 Gen 3)
+  | Backend | Model | Result |
+  |---------|-------|--------|
+  | CPU | 0.6B | 8.0 tok/s |
+  | Hexagon HTP0 | 0.6B | 83.7 tok/s |
+  | Hexagon HTP0/HTP1 (adb CLI) | 8B | 8.5 tok/s |
+  | Hexagon HTP0 (in-app) | 4B | ~12 tok/s |
+  | CPU (in-app) | 8B | ~1.5 tok/s |
+* The first fully accelerated cook in the app: 51 eats, 3 batches + 1 menu
+  rebuild, 127 s on the 4B NPU, no repair retries. It produced:
+  - a detailed narrative (Minecraft hardcore/castle building, Fortnite build
+    battles, Kotlin/Rust/AI tutorials, Simpsons/Big Bang Theory compilations,
+    octopus/crow-squirrel/hippo-tortoise animals, semiconductor and Snapdragon
+    deep dives);
+  - 12 AI menu items in Gaming / Tech / TV & Film / Animals;
+  - a 24-facet image (down from 160 heuristic ones), a model summary and one
+    undoable AI menu change entry.
+  Accept and Menu Undo were verified on the phone (12 items -> 0, entry
+  removed).
+
+The one-session limit (important)
+
+A normal app gets exactly ONE Hexagon session on a retail device. The second
+virtual session (HTP1) fails with EACCES ("remote_session_control Unsupported
+request ID 20"). The adb shell has more access, which is why the CLI could run
+the 8B on two sessions at 8.5 tok/s. The shipped app therefore runs the 0.6B or
+4B on the NPU and falls back to CPU for the 8B (slow: ~1.5 tok/s). Making the
+8B fast in the app needs either a vendor-supported multi-session path or the
+GPU/LiteRT route (section 16).
+
+16 KB page compatibility
+
+Android 15+ devices can use 16 KB memory pages. A check of the arm64 libraries
+in the APK showed every library the Android linker loads is 16 KB aligned
+(0x4000): libfeeder_llama, libllama/libggml (Snapdragon), Llamatik's
+libllama_jni, libpython, libonnxruntime and the rest. Two exceptions were
+found:
+* the Hexagon DSP libraries (libggml-htp-v*.so) are 4 KB aligned. They are
+  loaded by the Hexagon DSP through FastRPC, not by the Android linker. Moving
+  them out of the native library directory to app storage was tried and FAILS
+  (the FastRPC daemon cannot read app-private files: EACCES), so they must stay
+  in jniLibs. This is a checker false positive for the host loader, documented
+  here.
+* the Adreno OpenCL kernel blob was also 4 KB aligned; it was removed (the
+  Adreno decode path was not stable anyway - prefill worked, decode was
+  killed).
+The app's own native code is built with NDK 30, which emits 16 KB-aligned
+segments by default.
+
+Verification and workflow notes
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  612/612 JVM tests across 66 classes (DeviceBackendPolicy added).
+* Instrumented test app/src/androidTest/.../NativeLlamaTest.kt: in-app HTP
+  generation passed on the Fold 6 ("Loaded ... on htp1"), and the CPU path is
+  the fallback.
+* Gradle's connectedAndroidTest UNINSTALLS the app afterwards (it wiped the
+  phone data and models twice). For a real device use:
+    adb install -r app-debug.apk
+    adb install -r app-debug-androidTest.apk
+    adb shell am instrument -w -e class <Class#method> \
+      com.example.feeder.test/androidx.test.runner.AndroidJUnitRunner
+
+Remaining limitations
+
+* The 8B cannot use the NPU in a third-party app (one session only); it stays a
+  CPU option or a CLI/PC model.
+* 127 s per cook is still far from the ~1 min target; the hybrid digest
+  (section 15, phase 2) and larger contexts on the NPU are the next wins.
+* The GPU OpenCL path is not shipped (decode instability, 16 KB blob).
+* Prompt quality on the 4B is good but not yet tuned against an eval corpus.
+* The cook still re-reads the full eat log; incremental cooking is future work.

@@ -3,6 +3,7 @@ package com.example.feeder.ai
 import android.content.Context
 import android.app.ActivityManager
 import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.example.feeder.storage.FeedStorage
@@ -31,7 +32,7 @@ import java.io.File
 class TextGenerationService private constructor(
     context: Context,
     private val storage: FeedStorage,
-    private val engine: LlamaEngine = LlamatikEngine(),
+    private val engine: LlamaEngine = defaultEngine(),
 ) : Closeable {
 
     private val appContext: Context = context.applicationContext
@@ -67,6 +68,8 @@ class TextGenerationService private constructor(
         val installedModelIds: List<String> = emptyList(),
         val deviceRamMb: Int = 0,
         val recommendedModelId: String = "",
+        val backend: String = "",
+        val backendLabel: String = "",
         val loaded: Boolean = false,
         val contextTokens: Int = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
         val threads: Int = 0,
@@ -128,6 +131,15 @@ class TextGenerationService private constructor(
             installedModelIds = installedIds.sorted(),
             deviceRamMb = ram,
             recommendedModelId = ModelSelectionPolicy.recommendedId(ram),
+            backend = active?.let {
+                DeviceBackendPolicy.backendFor(device(), it.sizeBytes, it.contextTokens)
+            }.orEmpty(),
+            backendLabel = active?.let {
+                DeviceBackendPolicy.describe(
+                    device(),
+                    DeviceBackendPolicy.backendFor(device(), it.sizeBytes, it.contextTokens),
+                )
+            }.orEmpty(),
             loaded = engine.isLoaded,
             contextTokens = active?.contextTokens
                 ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
@@ -373,11 +385,21 @@ class TextGenerationService private constructor(
             return true
         }
         unloadLocked()
+        val backend = DeviceBackendPolicy.backendFor(
+            device(),
+            file.length(),
+            entry.contextTokens,
+        )
+        Log.i(
+            TAG,
+            "Loading ${entry.displayName} on ${DeviceBackendPolicy.describe(device(), backend)}",
+        )
         val loaded = runCatching {
             engine.load(
                 modelPath = file.absolutePath,
                 contextTokens = entry.contextTokens,
                 threads = threadsFor(entry),
+                backend = backend,
             )
         }.getOrElse { error ->
             Log.w(TAG, "Could not load the language model", error)
@@ -394,6 +416,15 @@ class TextGenerationService private constructor(
             1,
             minOf(TextGenerationPolicy.MAX_THREADS, Runtime.getRuntime().availableProcessors()),
         )
+
+    /** Device facts for the backend policy; SoC properties need API 31. */
+    private fun device(): DeviceBackendPolicy.Device = DeviceBackendPolicy.Device(
+        socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "",
+        socManufacturer = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MANUFACTURER else "",
+        totalRamMb = totalRamMb(),
+        abis = Build.SUPPORTED_ABIS.toList(),
+        nativeAvailable = NativeLlama.available,
+    )
 
     /** Total device RAM in MB (a model is never run on a device it cannot fit). */
     private fun totalRamMb(): Int {
@@ -417,6 +448,13 @@ class TextGenerationService private constructor(
 
     companion object {
         private const val TAG = "FeederTextGen"
+
+        /**
+         * arm64 packages the accelerated llama.cpp bridge; everywhere else
+         * (the x86_64 emulator) keeps the proven Llamatik CPU runtime.
+         */
+        private fun defaultEngine(): LlamaEngine =
+            if (NativeLlama.available) NativeLlamaEngine() else LlamatikEngine()
 
         /** Debug-only host server setting (SharedPreferences, never a backup). */
         private const val DEV_PREFS = "ai_dev"

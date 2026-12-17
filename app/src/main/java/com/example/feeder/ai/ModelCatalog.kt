@@ -102,8 +102,31 @@ object ModelCatalog {
         threads = 4,
     )
 
-    val QWEN3_8B: ModelCatalogEntry = ModelCatalogEntry(
-        id = "qwen3-8b-q4-k-m",
+    /**
+     * The abliterated 4B main driver: Qwen3-4B-Instruct-2507 (non-thinking)
+     * with the refusal direction removed, so a sensitive taste is summarized
+     * instead of refused. Apache-2.0 base.
+     */
+    val QWEN3_4B_ABLITERATED: ModelCatalogEntry = ModelCatalogEntry(
+        id = "qwen3-4b-instruct-2507-abliterated-q4-k-m",
+        displayName = "Qwen3 4B Instruct 2507 Abliterated (Q4_K_M)",
+        kind = ModelKind.TEXT_GENERATION,
+        version = 1,
+        fileName = "Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf",
+        sizeBytes = 2_497_280_416L,
+        sha256 = "2ce8d9df06c01bdc6e17c5fa754bc31b6ee4fe9ea1634a8a20c3dfd84b18b317",
+        url = "https://huggingface.co/mradermacher/Qwen3-4B-Instruct-2507-abliterated-i1-GGUF/resolve/main/Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf",
+        license = "Apache-2.0",
+        description = "Abliterated non-thinking 4B. The main driver: fast on the NPU and " +
+            "willing to describe any taste.",
+        minRamMb = 6144,
+        family = ModelFamily.QWEN3,
+        // One Hexagon session cannot hold 8k of KV next to 2.5 GB of weights.
+        contextTokens = 4096,
+        threads = 4,
+    )
+
+    val QWEN3_8B: ModelCatalogEntry = ModelCatalogEntry(        id = "qwen3-8b-q4-k-m",
         displayName = "Qwen3 8B (Q4_K_M)",
         kind = ModelKind.TEXT_GENERATION,
         version = 1,
@@ -115,7 +138,9 @@ object ModelCatalog {
         description = "Main high-end driver for 12 GB phones. Runs non-thinking for structured tasks.",
         minRamMb = 10240,
         family = ModelFamily.QWEN3,
-        contextTokens = 8192,
+        // 4k keeps the f16 KV cache (~0.6 GB) inside a 12 GB phone; the cook
+        // batches adapt to the smaller prompt budget.
+        contextTokens = 4096,
         threads = 4,
     )
 
@@ -137,6 +162,7 @@ object ModelCatalog {
     val all: List<ModelCatalogEntry> = listOf(
         QWEN3_0_6B,
         LLAMA_3_2_1B,
+        QWEN3_4B_ABLITERATED,
         GEMMA_4_E2B,
         QWEN3_8B,
         MINILM,

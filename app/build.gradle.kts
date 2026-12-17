@@ -23,6 +23,19 @@ android {
             // youtubedl-android ships arm64-v8a (devices) and x86_64 (emulator).
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
+        externalNativeBuild {
+            cmake {
+                // The accelerated llama.cpp libs statically link their STL;
+                // keep the wrapper the same so no libc++_shared is needed.
+                arguments += "-DANDROID_STL=c++_static"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     packaging {

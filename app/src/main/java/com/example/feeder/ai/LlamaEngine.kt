@@ -14,7 +14,12 @@ interface LlamaEngine {
     val isLoaded: Boolean
 
     /** Loads [modelPath]; false when the runtime rejects the file. */
-    fun load(modelPath: String, contextTokens: Int, threads: Int): Boolean
+    fun load(
+        modelPath: String,
+        contextTokens: Int,
+        threads: Int,
+        backend: String = "cpu",
+    ): Boolean
 
     /** Blocking generation of one already-rendered prompt. */
     fun generate(prompt: String, sampling: TextGenerationPolicy.Sampling): String
@@ -55,7 +60,12 @@ class LlamatikEngine : LlamaEngine {
 
     override val isLoaded: Boolean get() = loaded
 
-    override fun load(modelPath: String, contextTokens: Int, threads: Int): Boolean {
+    override fun load(
+        modelPath: String,
+        contextTokens: Int,
+        threads: Int,
+        backend: String,
+    ): Boolean {
         this.contextTokens = contextTokens.coerceAtLeast(128)
         this.threads = threads.coerceAtLeast(1)
         // Context/thread/mmap/batch only take effect at init time.
