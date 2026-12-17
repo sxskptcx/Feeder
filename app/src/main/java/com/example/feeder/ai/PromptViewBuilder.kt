@@ -35,6 +35,11 @@ data class PromptContext(
     val menu: StoredUserProfile = StoredUserProfile(),
     val evidence: List<PromptEvidence> = emptyList(),
     val topicsToCategorize: List<StoredMenuItem> = emptyList(),
+    /**
+     * One-line-per-interest digest of ALL eats (3.1e). When present the model
+     * reads the whole eat history through it instead of raw batches.
+     */
+    val digest: String = "",
 )
 
 /** The bounded, rendered user view of one task. */
@@ -76,14 +81,17 @@ object PromptViewBuilder {
         budgetChars: Int = PromptRegistry.budgetChars(task),
     ): PromptView {
         val sections = when (task) {
-            AiTask.ProfileUpdate -> listOf(
-                summarySection(context.image),
+            AiTask.ProfileUpdate -> buildList {
+                add(summarySection(context.image))
+                if (context.digest.isNotBlank()) {
+                    add(digestSection(context.digest))
+                }
                 // The batch eats are the point of this call: keep them before
                 // the (already summarized) facets so a tight budget cannot cut them.
-                evidenceSection(context.evidence),
-                facetSection(context.image, MAX_PROFILE_FACETS),
-                formatSection(context.image),
-            )
+                add(evidenceSection(context.evidence))
+                add(facetSection(context.image, MAX_PROFILE_FACETS))
+                add(formatSection(context.image))
+            }
             AiTask.MenuProposal -> listOf(
                 summarySection(context.image),
                 facetSection(context.image, MAX_MENU_FACETS),
@@ -216,8 +224,14 @@ object PromptViewBuilder {
             },
         )
 
-    private fun evidenceSection(evidence: List<PromptEvidence>): PromptBudget.Section =
+    private fun digestSection(digest: String): PromptBudget.Section =
         PromptBudget.Section(
+            id = "digest",
+            required = true,
+            text = "WHAT THE EATS SHOW\n" + digest.take(6_500),
+        )
+
+    private fun evidenceSection(evidence: List<PromptEvidence>): PromptBudget.Section =        PromptBudget.Section(
             id = "evidence",
             text = buildString {
                 append("NEW EATS\n")

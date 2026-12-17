@@ -22,8 +22,9 @@ object ModelSelectionPolicy {
     fun recommendedId(totalRamMb: Int): String {
         val ram = totalRamMb.coerceAtLeast(0)
         return when {
-            ram >= ModelCatalog.QWEN3_8B.minRamMb -> ModelCatalog.QWEN3_8B.id
-            ram >= ModelCatalog.GEMMA_4_E2B.minRamMb -> ModelCatalog.GEMMA_4_E2B.id
+            // The abliterated 4B is the main driver whenever it fits.
+            ram >= ModelCatalog.QWEN3_4B_ABLITERATED.minRamMb ->
+                ModelCatalog.QWEN3_4B_ABLITERATED.id
             ram >= ModelCatalog.LLAMA_3_2_1B.minRamMb -> ModelCatalog.LLAMA_3_2_1B.id
             else -> ModelCatalog.QWEN3_0_6B.id
         }
@@ -51,7 +52,11 @@ object ModelSelectionPolicy {
         val candidates = ModelCatalog.byKind(ModelKind.TEXT_GENERATION)
             .filter { it.id in installed }
             .sortedByDescending { it.sizeBytes }
-        val fitting = candidates.firstOrNull { fits(it, totalRamMb) }
+        // Prefer the model recommended for this device when installed; the
+        // largest fitting one is only a fallback (size is a poor quality proxy).
+        val recommended = recommendedId(totalRamMb)
+        val fitting = candidates.firstOrNull { it.id == recommended && fits(it, totalRamMb) }
+            ?: candidates.firstOrNull { fits(it, totalRamMb) }
         return when {
             fitting != null -> Choice(
                 activeId = fitting.id,

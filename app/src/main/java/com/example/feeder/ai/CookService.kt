@@ -3,6 +3,7 @@ package com.example.feeder.ai
 import android.content.Context
 import android.util.Log
 import com.example.feeder.repository.FeedRepository
+import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoredEatEvent
 import kotlinx.coroutines.CancellationException
@@ -154,46 +155,51 @@ class CookService private constructor(
             fun evidenceFor(event: StoredEatEvent) =
                 EatEnrichmentPolicy.overlay(event, enrichment)
 
-            val batches = CookPolicy.batches(
-                events = events,
-                contextTokens = modelStatus.contextTokens,
-                batchEats = CookPolicy.DEFAULT_BATCH_EATS,
-                evidenceFor = ::evidenceFor,
-            )
-            if (batches.isEmpty()) {
+            if (events.isEmpty()) {
                 finishError("Eat some videos first")
                 return
             }
-            totalSteps = batches.size + 1
+            // The hybrid digest: cluster ALL eats with the on-device
+            // embeddings and let the model read one grounded line per
+            // interest. Falls back to raw batches when embeddings are
+            // unavailable.
+            val digest = buildDigest(events, ::evidenceFor)
+            val batches = if (digest == null) {
+                CookPolicy.batches(
+                    events = events,
+                    contextTokens = modelStatus.contextTokens,
+                    batchEats = CookPolicy.DEFAULT_BATCH_EATS,
+                    evidenceFor = ::evidenceFor,
+                )
+            } else {
+                emptyList()
+            }
+            val profileSteps = if (digest != null) 1 else batches.size
+            if (profileSteps == 0) {
+                finishError("Eat some videos first")
+                return
+            }
+            totalSteps = profileSteps + 1
             val profileChanges = ArrayList<String>()
             val profileSkipped = ArrayList<String>()
             val promptIds = ArrayList<String>()
 
-            for (batch in batches) {
-                if (abortRequested) {
-                    finishCancelled()
-                    return
-                }
-                publishProgress(
-                    "Reading eats ${batch.index + 1}/${batches.size}",
-                )
-                val evidence = batch.eats.map {
+            if (digest != null) {
+                publishProgress("Reading all eats")
+                val newest = AiUpdatePolicy.recentEvidence(events, 10).map {
                     PromptEvidence.from(it, evidenceFor(it))
                 }
                 val view = PromptViewBuilder.build(
                     AiTask.ProfileUpdate,
-                    PromptContext(image = image, evidence = evidence),
-                    budgetChars = viewBudget(
-                        modelStatus.contextTokens,
-                        AiTask.ProfileUpdate,
-                    ),
+                    PromptContext(image = image, evidence = newest, digest = digest),
+                    budgetChars = viewBudget(modelStatus.contextTokens, AiTask.ProfileUpdate),
                 )
                 when (val result = runTask(view, expectedGeneration = image.generation)) {
                     is TaskResult.Success -> {
                         promptIds += view.promptId.toString()
                         val output = result.output as? ProfileUpdateOutput
                         if (output == null) {
-                            profileSkipped += "Batch ${batch.index + 1}: unexpected output"
+                            profileSkipped += "Digest: unexpected output"
                         } else {
                             val applied = ProfileUpdatePolicy.apply(
                                 image,
@@ -201,11 +207,7 @@ class CookService private constructor(
                                 System.currentTimeMillis(),
                             )
                             if (applied.stale) {
-                                // Do NOT reload from storage: it would discard
-                                // the profile built by earlier batches in this
-                                // cook (nothing is committed until accept).
-                                profileSkipped +=
-                                    "Batch ${batch.index + 1}: the profile changed meanwhile"
+                                profileSkipped += "Digest: the profile changed meanwhile"
                             } else {
                                 image = applied.image
                                 profileChanges += applied.changes
@@ -213,11 +215,59 @@ class CookService private constructor(
                             }
                         }
                     }
-                    is TaskResult.Failure -> profileSkipped +=
-                        "Batch ${batch.index + 1}: ${result.reason}"
+                    is TaskResult.Failure -> profileSkipped += "Digest: ${result.reason}"
                 }
                 doneSteps++
-                publishProgress("Read ${doneSteps}/${totalSteps}")
+                publishProgress("Read all eats")
+            } else {
+                for (batch in batches) {
+                    if (abortRequested) {
+                        finishCancelled()
+                        return
+                    }
+                    publishProgress("Reading eats ${batch.index + 1}/${batches.size}")
+                    val evidence = batch.eats.map {
+                        PromptEvidence.from(it, evidenceFor(it))
+                    }
+                    val view = PromptViewBuilder.build(
+                        AiTask.ProfileUpdate,
+                        PromptContext(image = image, evidence = evidence),
+                        budgetChars = viewBudget(
+                            modelStatus.contextTokens,
+                            AiTask.ProfileUpdate,
+                        ),
+                    )
+                    when (val result = runTask(view, expectedGeneration = image.generation)) {
+                        is TaskResult.Success -> {
+                            promptIds += view.promptId.toString()
+                            val output = result.output as? ProfileUpdateOutput
+                            if (output == null) {
+                                profileSkipped += "Batch ${batch.index + 1}: unexpected output"
+                            } else {
+                                val applied = ProfileUpdatePolicy.apply(
+                                    image,
+                                    output,
+                                    System.currentTimeMillis(),
+                                )
+                                if (applied.stale) {
+                                    // Do NOT reload from storage: it would
+                                    // discard the profile built by earlier
+                                    // batches (nothing is committed yet).
+                                    profileSkipped +=
+                                        "Batch ${batch.index + 1}: the profile changed meanwhile"
+                                } else {
+                                    image = applied.image
+                                    profileChanges += applied.changes
+                                    profileSkipped += applied.skipped
+                                }
+                            }
+                        }
+                        is TaskResult.Failure -> profileSkipped +=
+                            "Batch ${batch.index + 1}: ${result.reason}"
+                    }
+                    doneSteps++
+                    publishProgress("Read ${doneSteps}/${totalSteps}")
+                }
             }
 
             if (abortRequested) {
@@ -407,6 +457,55 @@ class CookService private constructor(
     // ------------------------------------------------------------------
     // Status helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Embeds every eat's compact text with the on-device MiniLM model and
+     * clusters the vectors into interests. Null when the embedding model is
+     * not installed (the caller then uses raw batches).
+     */
+    private suspend fun buildDigest(
+        events: List<StoredEatEvent>,
+        evidenceFor: (StoredEatEvent) -> EatEvidence?,
+    ): String? {
+        if (events.size < 2) return null
+        val selected = events.takeLast(CookDigest.MAX_EATS)
+        val texts = selected.map { event ->
+            val evidence = evidenceFor(event)
+            listOf(
+                event.title,
+                event.creator,
+                evidence?.tags.orEmpty().joinToString(" "),
+                evidence?.categories.orEmpty().joinToString(" "),
+                evidence?.description.orEmpty(),
+            ).joinToString(" ").take(400)
+        }
+        val vectors = try {
+            EmbeddingService.getInstance(appContext, storage).embedTexts(texts)
+        } catch (error: Exception) {
+            Log.w(TAG, "Digest embeddings failed", error)
+            null
+        } ?: return null
+        if (vectors.size != selected.size) return null
+        val eats = selected.mapIndexed { index, event ->
+            val evidence = evidenceFor(event)
+            CookDigest.Eat(
+                vector = vectors[index],
+                title = event.title,
+                creator = event.creator,
+                platform = event.platform,
+                tags = evidence?.tags.orEmpty(),
+                language = evidence?.language.orEmpty(),
+                durationSec = evidence?.durationSec ?: 0,
+            )
+        }
+        val digest = CookDigest.render(eats)
+        Log.i(
+            TAG,
+            "Digest: ${digest.clusters.size} interest(s) from ${digest.clustered} eats" +
+                " (${digest.withoutVector} without vector)",
+        )
+        return digest.text.ifBlank { null }
+    }
 
     private fun viewBudget(contextTokens: Int, task: AiTask): Int = CookPolicy.viewCharBudget(
         contextTokens,

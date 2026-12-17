@@ -126,24 +126,6 @@ object ModelCatalog {
         threads = 4,
     )
 
-    val QWEN3_8B: ModelCatalogEntry = ModelCatalogEntry(        id = "qwen3-8b-q4-k-m",
-        displayName = "Qwen3 8B (Q4_K_M)",
-        kind = ModelKind.TEXT_GENERATION,
-        version = 1,
-        fileName = "Qwen3-8B-Q4_K_M.gguf",
-        sizeBytes = 5_027_783_488L,
-        sha256 = "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
-        url = "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
-        license = "Apache-2.0",
-        description = "Main high-end driver for 12 GB phones. Runs non-thinking for structured tasks.",
-        minRamMb = 10240,
-        family = ModelFamily.QWEN3,
-        // 4k keeps the f16 KV cache (~0.6 GB) inside a 12 GB phone; the cook
-        // batches adapt to the smaller prompt budget.
-        contextTokens = 4096,
-        threads = 4,
-    )
-
     val MINILM: ModelCatalogEntry = ModelCatalogEntry(
         id = "all-minilm-l6-v2-int8",
         displayName = "all-MiniLM-L6-v2 (int8)",
@@ -164,7 +146,6 @@ object ModelCatalog {
         LLAMA_3_2_1B,
         QWEN3_4B_ABLITERATED,
         GEMMA_4_E2B,
-        QWEN3_8B,
         MINILM,
     )
 

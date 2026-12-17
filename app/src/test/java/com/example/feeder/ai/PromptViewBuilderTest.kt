@@ -52,6 +52,23 @@ class PromptViewBuilderTest {
     }
 
     @Test
+    fun `digest comes after the summary and before raw evidence`() {
+        val view = PromptViewBuilder.build(
+            AiTask.ProfileUpdate,
+            PromptContext(
+                image = UserImage(),
+                digest = "Clustered from 5 eaten videos\n- 5 eats: \"minecraft\"",
+            ),
+        )
+        assertTrue(view.text.startsWith("PROFILE SUMMARY"))
+        assertTrue(view.text.contains("WHAT THE EATS SHOW"))
+        assertTrue(view.text.contains("minecraft"))
+        assertTrue(
+            view.text.indexOf("WHAT THE EATS SHOW") < view.text.indexOf("NEW EATS"),
+        )
+    }
+
+    @Test
     fun `menu view includes item ids and dials`() {
         val menu = StoredUserProfile(
             menuItems = listOf(

@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (612 JVM tests across 66 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (624 JVM tests across 67 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  612/612 across 66 classes after 3.1d (section 14.20):
+  624/624 across 67 classes after 3.1e (section 14.21):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  612/612 across 66 classes after 3.1d (section 14.20):
+  624/624 across 67 classes after 3.1e (section 14.21):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  612/612 JVM tests across 66 classes (50 new at 3.1b, 48 more at 3.1c, 7 at 3.1d, 0 failures/errors/skipped):
+  624/624 JVM tests across 67 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  612/612 JVM tests across 66 classes (55 new since 3.1b, 0 failures/errors/
+  624/624 JVM tests across 67 classes (67 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3774,7 +3774,7 @@ segments by default.
 Verification and workflow notes
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  612/612 JVM tests across 66 classes (DeviceBackendPolicy added).
+  624/624 JVM tests across 67 classes (DeviceBackendPolicy and the hybrid digest added).
 * Instrumented test app/src/androidTest/.../NativeLlamaTest.kt: in-app HTP
   generation passed on the Fold 6 ("Loaded ... on htp1"), and the CPU path is
   the fallback.
@@ -3794,3 +3794,83 @@ Remaining limitations
 * The GPU OpenCL path is not shipped (decode instability, 16 KB blob).
 * Prompt quality on the 4B is good but not yet tuned against an eval corpus.
 * The cook still re-reads the full eat log; incremental cooking is future work.
+
+================================================================================
+14.21 3.1e IMPLEMENTATION STATE (HYBRID DIGEST + 8B RETIRED) -
+      IMPLEMENTED, DEVICE VERIFIED ON THE Z FOLD 6
+
+Goal: the model should not read hundreds of raw titles. The on-device MiniLM
+embeddings (already part of the semantic ranking) group the eaten videos into
+interests, and the LLM reads one grounded line per interest - all eats, a much
+smaller prompt.
+
+What changed
+
+* ai/CookDigest.kt (new, pure JVM): greedy cosine clustering of eat vectors
+  (join 0.55, merge 0.80, at most 24 interests; beyond the cap an eat joins its
+  nearest cluster so nothing is dropped), then metadata aggregation (titles,
+  tags, creators, languages, platforms, average duration) and a bounded text
+  rendering (240 chars/line, 6,000 chars total). Eats without a usable vector
+  are counted, never silently lost.
+* PromptContext.digest + a required "WHAT THE EATS SHOW" section that sits
+  right after the profile summary and before raw evidence.
+* CookService: builds the digest from ALL eats (up to 500) by embedding
+  title + creator + tags + categories + description with the installed MiniLM
+  model. When the digest exists it is ONE profile call (plus the menu rebuild)
+  instead of one call per batch; without the embedding model it falls back to
+  the batch path unchanged.
+* CookPolicy default batch is 100; the digest path makes batches irrelevant for
+  normal logs.
+* The 8B was retired from the model lineup: the 4B abliterated does the job on
+  the NPU (the 8B cannot use the NPU in a third-party app anyway) and the user
+  chose to drop it. ModelSelectionPolicy now prefers the recommended model when
+  installed instead of the largest file.
+
+Measured on the Fold 6 (51 coherent eats, 4B abliterated, Hexagon NPU)
+
+| Path | Calls | Time | Result |
+|------|-------|-----:|--------|
+| Batched profile | 3 + 1 | 127 s | 12 menu items |
+| Hybrid digest | 1 + 1 | 72 s | 11 menu items |
+
+Digest log: "Digest: 24 interest(s) from 51 eats (0 without vector)". The
+resulting narrative named Minecraft castle/hardcore, Fortnite build battles,
+Kotlin/Rust/LLM tutorials, Simpsons/Big Bang Theory compilations, octopus /
+crow-squirrel / hippo-tortoise animal stories and Snapdragon/chip content; the
+menu had 11 specific AI items in Gaming / Tech / TV & Film / Animals and was
+accepted on the phone (Undo path already verified in 14.20).
+
+Bounds
+
+| Thing | Bound |
+|-------|-------|
+| eats embedded per cook | 500 newest |
+| interests | 24 |
+| text per eat for embedding | 400 chars |
+| digest line / total | 240 / 6,000 chars |
+| titles / tags / creators per interest | 3 / 6 / 3 |
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  624/624 JVM tests across 67 classes (12 new):
+  - CookDigestTest (11): similar eats join, different topics split, cap keeps
+    every eat, near-duplicate merge, metadata aggregation, render header/lines,
+    no-vector counting, empty input, text bound, determinism, hostile vectors.
+  - PromptViewBuilderTest (+1): the digest follows the summary and precedes
+    raw evidence.
+* Emulator/phone evidence above; the embedding model (23 MB) was downloaded
+  through Settings for the test.
+
+Limitations
+
+* The digest needs the MiniLM model installed; otherwise the cook uses raw
+  batches (still correct, just slower).
+* Clustering is greedy and metadata-blind; a cluster is only as meaningful as
+  the titles/tags in it.
+* One profile call now carries all eats; a very large log is capped at 500
+  eats (the newest) per digest and the oldest are not re-read.
+* The profile summary is still the only narrative field; there is no per-domain
+  drill-down yet.
+* No incremental cook: every cook re-embeds and re-clusters the full log (the
+  embeddings themselves are cheap: ~1 s for 51 eats).

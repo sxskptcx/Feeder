@@ -49,7 +49,7 @@ class DeviceBackendPolicyTest {
         // any 8k-context model fall back to the CPU.
         assertEquals(
             DeviceBackendPolicy.CPU,
-            DeviceBackendPolicy.backendFor(fold(), ModelCatalog.QWEN3_8B.sizeBytes, 4096),
+            DeviceBackendPolicy.backendFor(fold(), 5_000_000_000L, 4096),
         )
         assertEquals(
             DeviceBackendPolicy.CPU,
@@ -105,7 +105,7 @@ class DeviceBackendPolicyTest {
         val lowRam = fold().copy(totalRamMb = 4096)
         assertEquals(
             DeviceBackendPolicy.CPU,
-            DeviceBackendPolicy.backendFor(lowRam, ModelCatalog.QWEN3_8B.sizeBytes, 4096),
+            DeviceBackendPolicy.backendFor(lowRam, 5_000_000_000L, 4096),
         )
     }
 
