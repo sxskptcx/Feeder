@@ -1,6 +1,11 @@
 package com.example.feeder.ai
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.EatEvidence
@@ -34,6 +39,8 @@ class CookService private constructor(
     private val repository: FeedRepository,
 ) {
 
+    enum class Trigger { MANUAL, AUTOMATIC }
+
     data class Status(
         val running: Boolean = false,
         val message: String = "",
@@ -41,6 +48,10 @@ class CookService private constructor(
         val progress: CookPolicy.Progress? = null,
         val proposal: CookProposal? = null,
         val lastResult: CookApplyResult? = null,
+        /** "manual" or "automatic" for the last/current cook. */
+        val trigger: String = "",
+        /** When an automatic result will apply itself (0 = no pending timer). */
+        val autoApplyAt: Long = 0,
     )
 
     private val appContext: Context = context.applicationContext
@@ -49,7 +60,14 @@ class CookService private constructor(
     private val _state = MutableStateFlow(Status())
     val state: StateFlow<Status> = _state.asStateFlow()
 
+    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private var job: Job? = null
+    private var debounceJob: Job? = null
+    private var autoApplyJob: Job? = null
+    private var queryJob: Job? = null
+
+    @Volatile
+    private var foreground: Boolean = true
 
     @Volatile
     private var abortRequested: Boolean = false
@@ -64,9 +82,119 @@ class CookService private constructor(
 
     /** Starts a cook; a second tap while running is ignored. */
     @Synchronized
-    fun cook() {
+    fun cook(trigger: Trigger = Trigger.MANUAL) {
         if (job?.isActive == true) return
-        job = scope.launch { runCook() }
+        job = scope.launch { runCook(trigger) }
+    }
+
+    /** Called by the feed after an eat: debounce, then maybe cook. */
+    fun onEatRecorded() {
+        foreground = true
+        debounceJob?.cancel()
+        debounceJob = scope.launch {
+            delay(CookTriggerPolicy.DEBOUNCE_MS)
+            maybeCookAutomatic()
+        }
+    }
+
+    /** App-open entry point: cook now if the automatic policy says so. */
+    fun onAppOpened() {
+        foreground = true
+        scope.launch { maybeCookAutomatic() }
+        maybeRefreshDiscoveryQueries()
+    }
+
+    /**
+     * Keeps the AI-invented discovery queries fresh (6 h cooldown). Runs on the
+     * same single-flight model, so it never overlaps a cook's generation.
+     */
+    fun maybeRefreshDiscoveryQueries() {
+        if (queryJob?.isActive == true) return
+        val last = prefs.getLong(KEY_QUERIES_AT, 0)
+        if (last > 0 && System.currentTimeMillis() - last < QUERY_REFRESH_MS) return
+        queryJob = scope.launch {
+            // Same heat limit as the cook: never spin up the model on a hot phone.
+            if (thermalStatus() >= CookTriggerPolicy.MAX_THERMAL_STATUS ||
+                batteryTempC() >= CookTriggerPolicy.MAX_BATTERY_TEMP_C
+            ) {
+                Log.d(TAG, "Discovery query refresh skipped: the device is warm")
+                return@launch
+            }
+            val modelStatus = textService.status()
+            if (!modelStatus.modelInstalled) return@launch
+            val view = PromptViewBuilder.build(
+                AiTask.RandomQueries,
+                PromptContext(
+                    menu = repository.getUserProfile(),
+                    blacklist = repository.getBlacklistedTopics(),
+                ),
+                budgetChars = viewBudget(modelStatus.contextTokens, AiTask.RandomQueries),
+            )
+            when (val result = runTask(view, expectedGeneration = null)) {
+                is TaskResult.Success -> {
+                    val output = result.output as? RandomQueriesOutput
+                    if (output != null) {
+                        repository.saveDiscoveryQueries(output.queries)
+                        prefs.edit()
+                            .putLong(KEY_QUERIES_AT, System.currentTimeMillis())
+                            .apply()
+                        Log.i(TAG, "Discovery queries refreshed: ${output.queries.size}")
+                    }
+                }
+                is TaskResult.Failure ->
+                    Log.w(TAG, "Discovery query generation failed: ${result.reason}")
+            }
+        }
+    }
+
+    /**
+     * Automatic cooking: only new eats, only while the app is open, only when
+     * the device is cool and the threshold is reached. No battery-percentage rule.
+     */
+    fun maybeCookAutomatic() {
+        if (job?.isActive == true) return
+        scope.launch {
+            val events = repository.getEatEvents()
+            val decision = CookTriggerPolicy.decide(
+                CookTriggerPolicy.Input(
+                    newEats = newEatList(events).size,
+                    running = job?.isActive == true,
+                    foreground = foreground,
+                    modelInstalled = textService.status().modelInstalled,
+                    embeddingInstalled =
+                        EmbeddingService.getInstance(appContext, storage).status().modelInstalled,
+                    thermalStatus = thermalStatus(),
+                    batteryTempC = batteryTempC(),
+                    lastCookAt = prefs.getLong(KEY_LAST_COOK_AT, 0),
+                    nowMs = System.currentTimeMillis(),
+                ),
+            )
+            when (decision) {
+                is CookTriggerPolicy.Decision.Ready -> cook(Trigger.AUTOMATIC)
+                is CookTriggerPolicy.Decision.Blocked ->
+                    Log.d(TAG, "Automatic cook skipped: ${decision.reason}")
+            }
+        }
+    }
+
+    /** Keeps the pending automatic result for review instead of applying it. */
+    fun reviewPending() {
+        autoApplyJob?.cancel()
+        autoApplyJob = null
+        _state.value = _state.value.copy(autoApplyAt = 0)
+    }
+
+    /** Applies the pending proposal (all topics) right now. */
+    fun applyPending() {
+        val pending = _state.value.proposal ?: return
+        autoApplyJob?.cancel()
+        autoApplyJob = null
+        scope.launch {
+            accept(
+                pending,
+                CookReview(acceptedTopics = CookReviewPolicy.allTopics(pending)),
+            )
+        }
     }
 
     /** Stops the native call and prevents any retry/apply. */
@@ -76,7 +204,9 @@ class CookService private constructor(
     }
 
     fun discardProposal() {
-        _state.value = _state.value.copy(proposal = null)
+        autoApplyJob?.cancel()
+        autoApplyJob = null
+        _state.value = _state.value.copy(proposal = null, autoApplyAt = 0)
     }
 
     /**
@@ -104,7 +234,13 @@ class CookService private constructor(
         // Keep semantic scoring in step with the accepted profile/menu.
         runCatching { EmbeddingService.getInstance(appContext, storage).backfill() }
             .onFailure { Log.w(TAG, "Post-cook embedding backfill failed", it) }
-        _state.value = _state.value.copy(proposal = null, lastResult = result)
+        autoApplyJob?.cancel()
+        autoApplyJob = null
+        _state.value = _state.value.copy(
+            proposal = null,
+            lastResult = result,
+            autoApplyAt = 0,
+        )
         return result
     }
 
@@ -112,7 +248,7 @@ class CookService private constructor(
     // The pipeline
     // ------------------------------------------------------------------
 
-    private suspend fun runCook() {
+    private suspend fun runCook(trigger: Trigger) {
         abortRequested = false
         startedAt = System.currentTimeMillis()
         totalSteps = 0
@@ -124,7 +260,14 @@ class CookService private constructor(
                 finishError("Install a language model first")
                 return
             }
-            val events = repository.getEatEvents()
+            val allEvents = repository.getEatEvents()
+            // Automatic cooks are incremental: only eats since the cursor.
+            // A manual cook is always a full rebuild the user can force.
+            val events = if (trigger == Trigger.AUTOMATIC) {
+                newEatList(allEvents)
+            } else {
+                allEvents
+            }
             val enrichment = storage.loadEatEnrichment().associateBy { it.key }
             fun evidenceFor(event: StoredEatEvent) =
                 EatEnrichmentPolicy.overlay(event, enrichment)
@@ -136,7 +279,15 @@ class CookService private constructor(
             // 3.1f: the taste profile is gone from the cook. All eats are
             // compressed into the embedding digest and ONE model call writes
             // the menu - the document the user actually controls.
-            val digest = buildDigest(events, ::evidenceFor)
+            val digest = buildDigest(events, ::evidenceFor)?.let { text ->
+                if (trigger == Trigger.AUTOMATIC) {
+                    "Incremental update from ${events.size} new eats. Keep the " +
+                        "current menu items that are still supported and only add " +
+                        "or refine what these new eats justify.\n$text"
+                } else {
+                    text
+                }
+            }
             if (digest == null) {
                 finishError("Install the embedding model first (AI models)")
                 return
@@ -184,7 +335,7 @@ class CookService private constructor(
 
             val proposal = CookProposal(
                 id = StableHash.short("cook|${System.currentTimeMillis()}|${events.size}", 12),
-                trigger = "manual",
+                trigger = trigger.name.lowercase(),
                 startedAt = startedAt,
                 finishedAt = System.currentTimeMillis(),
                 eats = events.size,
@@ -199,13 +350,37 @@ class CookService private constructor(
                     .distinct()
                     .take(30),
             )
+            prefs.edit()
+                .putInt(KEY_EAT_COUNT, allEvents.size)
+                .putLong(KEY_LAST_COOK_AT, System.currentTimeMillis())
+                .apply()
             publish(
                 Status(
                     running = false,
                     message = "Cook finished",
                     proposal = proposal,
+                    trigger = trigger.name.lowercase(),
                 ),
             )
+            if (trigger == Trigger.AUTOMATIC && menuOutput != null) {
+                // Apply automatically unless the user reviews or cancels.
+                val at = System.currentTimeMillis() + CookTriggerPolicy.AUTO_APPLY_DELAY_MS
+                _state.value = _state.value.copy(autoApplyAt = at)
+                autoApplyJob?.cancel()
+                autoApplyJob = scope.launch {
+                    delay(CookTriggerPolicy.AUTO_APPLY_DELAY_MS)
+                    val pending = _state.value.proposal
+                    if (pending != null && _state.value.autoApplyAt == at) {
+                        accept(
+                            pending,
+                            CookReview(
+                                acceptedTopics = CookReviewPolicy.allTopics(pending),
+                            ),
+                        )
+                    }
+                }
+            }
+            maybeRefreshDiscoveryQueries()
             Log.i(
                 TAG,
                 "Cook finished in ${proposal.millis}ms: " +
@@ -356,6 +531,30 @@ class CookService private constructor(
         return digest.text.ifBlank { null }
     }
 
+    /** Eats after the stored cursor; a shrunken log means start over. */
+    private fun newEatList(events: List<StoredEatEvent>): List<StoredEatEvent> {
+        val last = prefs.getInt(KEY_EAT_COUNT, 0)
+        if (last <= 0) return events
+        if (last > events.size) return events
+        return events.drop(last)
+    }
+
+    private fun thermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < 29) return 0
+        val manager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            ?: return 0
+        return manager.currentThermalStatus
+    }
+
+    private fun batteryTempC(): Double {
+        val intent = appContext.registerReceiver(
+            null,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+        ) ?: return Double.NaN
+        val tenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+        return if (tenths > 0) tenths / 10.0 else Double.NaN
+    }
+
     private fun viewBudget(contextTokens: Int, task: AiTask): Int = CookPolicy.viewCharBudget(
         contextTokens,
         PromptRegistry.system(task).length,
@@ -400,6 +599,11 @@ class CookService private constructor(
 
     companion object {
         private const val TAG = "FeederCook"
+        private const val PREFS = "ai_cook_state"
+        private const val KEY_EAT_COUNT = "last_cooked_eat_count"
+        private const val KEY_LAST_COOK_AT = "last_cook_at"
+        private const val KEY_QUERIES_AT = "last_queries_at"
+        private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
 
         @Volatile
         private var instance: CookService? = null
@@ -417,9 +621,16 @@ class CookService private constructor(
                 .also { instance = it }
         }
 
-        /** ON_STOP: stop the cook before the runtime unloads the model. */
+        /** ON_STOP: stop the cook and its timers before the model unloads. */
         fun cancelIfInitialized() {
-            instance?.cancel()
+            instance?.let {
+                it.foreground = false
+                it.debounceJob?.cancel()
+                it.autoApplyJob?.cancel()
+                it.autoApplyJob = null
+                it._state.value = it._state.value.copy(autoApplyAt = 0)
+                it.cancel()
+            }
         }
     }
 }

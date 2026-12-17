@@ -105,6 +105,11 @@ data class CategoryAssignment(
     val category: String,
 )
 
+/** Spontaneous discovery queries invented by the model (3.3 query randomizer). */
+data class RandomQueriesOutput(val queries: List<String>) : AiOutput {
+    override val task: AiTask get() = AiTask.RandomQueries
+}
+
 /** Discovery query suggestions derived from the profile. */
 data class QuerySuggestionsOutput(
     val queries: List<String>,

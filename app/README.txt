@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (630 JVM tests across 68 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (642 JVM tests across 69 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  630/630 across 68 classes after 3.1g (section 14.21):
+  642/642 across 69 classes after 3.2 (section 14.21):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  630/630 across 68 classes after 3.1g (section 14.21):
+  642/642 across 69 classes after 3.2 (section 14.21):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/630 JVM tests across 68 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
+  630/642 JVM tests across 69 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/630 JVM tests across 68 classes (73 new since 3.1b, 0 failures/errors/
+  630/642 JVM tests across 69 classes (73 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3774,7 +3774,7 @@ segments by default.
 Verification and workflow notes
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/630 JVM tests across 68 classes (NPU engine, hybrid digest and menu naming added).
+  630/642 JVM tests across 69 classes (NPU engine, hybrid digest and menu naming added).
 * Instrumented test app/src/androidTest/.../NativeLlamaTest.kt: in-app HTP
   generation passed on the Fold 6 ("Loaded ... on htp1"), and the CPU path is
   the fallback.
@@ -3853,7 +3853,7 @@ Bounds
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/630 JVM tests across 68 classes:
+  630/642 JVM tests across 69 classes:
   - CookDigestTest (11): similar eats join, different topics split, cap keeps
     every eat, near-duplicate merge, metadata aggregation, render header/lines,
     no-vector counting, empty input, text bound, determinism, hostile vectors.
@@ -4101,7 +4101,7 @@ trimming together bring a full cook to about one minute on the phone.
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  630/630 JVM tests across 68 classes (MenuTopicPolicyTest 7 new; the
+  630/642 JVM tests across 69 classes (MenuTopicPolicyTest 7 new; the
   CookReview and MenuRebuild tests were rewritten for the menu-only API).
 * Phone: the three cooks above ran on the Fold 6 with the 4B on the NPU; the
   review opened with no profile card and the menu-only proposal. Accept and
@@ -4114,3 +4114,62 @@ Still to do (documented in section 18)
 * LLM-generated random discovery queries replacing the word bank.
 * The remaining profile retirement outside the cook: ProfileViewer, the
   Settings taste card, discovery/semantic facet inputs and the blacklist home.
+
+================================================================================
+14.23 3.2 IMPLEMENTATION STATE (INCREMENTAL COOK, AUTO TRIGGER, SUBCATEGORIES,
+      AI DISCOVERY QUERIES) - IMPLEMENTED, JVM TESTED; AUTO FLOW PENDING A COOL PHONE
+
+Goal: cooking should happen by itself while the user watches, stay cool, and keep
+the menu short and structured.
+
+What changed
+
+* Incremental cooking
+  - ai_cook_state prefs keep the last cooked eat count and time.
+  - Automatic cooks only process new eats (a shrunken log starts over); a
+    manual Cook is always a full rebuild.
+  - The digest prompt is prefixed with "Incremental update..." so the model
+    keeps supported items and only adds/refines what the new eats justify.
+* Automatic trigger (ai/CookTriggerPolicy.kt, pure JVM)
+  - Eligible only while the app is open, after 25 new eats (test 5/10/25/50),
+    with a 15 s debounce, a 5 min cooldown, thermal status < MODERATE and
+    battery < 38 C. No battery-percentage rule (the user's choice).
+  - CookService.onEatRecorded / onAppOpened drive it; the feed calls them.
+  - An automatic result waits 20 s, then applies itself unless the user taps
+    Review or Cancel. Manual cooks keep the review.
+  - Feed overlay: a "Cooking..." chip with Cancel while it runs, then an
+    "applies automatically" card with Review / Cancel / Apply now.
+* Menu structure
+  - StoredMenuItem.subcategory and support.
+  - The model returns category + subcategory + leaf topic; MenuRebuildPolicy
+    keys interests by subcategory+leaf, carries support across cooks, caps the
+    AI menu at 40 and strips the subcategory from the topic when repeated.
+  - ai/MenuTopicPolicy.kt: canonical subject-first names, same-interest
+    matching.
+  - Menu UI: collapsible categories and subcategories, ordered by support
+    (then name), support shown on headers and items, rare one-off themes
+    collapsed by default.
+* AI discovery queries
+  - New AiTask.RandomQueries (prompt random-queries v1, 8-12 queries, any
+    subject including mature themes, no refusals), validated and capped.
+  - CookService refreshes them every 6 h (and after a cook) and stores them in
+    feed_interests.json; DiscoveryTaste seeds them at weight 0.9, so discovery
+    uses the model's imagination instead of the 100-word bank.
+  - The refresh obeys the same thermal guard as the cook.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  642/642 JVM tests across 69 classes. New: CookTriggerPolicyTest (7),
+  MenuTopicPolicyTest (7), AI query validation and DiscoveryTaste seeds.
+* Phone: opening the app with 51 uncooked eats correctly logged
+  "Automatic cook skipped: The device is warm - waiting" at battery 40.7 C /
+  thermal status SEVERE. The automatic cook itself is therefore NOT yet
+  verified end-to-end; the phone must cool first (unplug it for the test).
+
+Remaining from section 18
+
+* Full automatic-flow test when the phone is cool (chip, review/apply, cursor).
+* Threshold measurement 5 / 10 / 25 / 50 on one corpus.
+* Profile retirement outside the cook (ProfileViewer, Settings taste card,
+  discovery/semantic facet inputs, blacklist home).

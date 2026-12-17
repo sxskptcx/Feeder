@@ -103,6 +103,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
@@ -126,6 +127,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
+import com.example.feeder.ai.CookService
 import com.example.feeder.ai.EmbeddingService
 import com.example.feeder.ai.SemanticMatcher
 import com.example.feeder.discovery.DiscoveryWorker
@@ -136,11 +138,14 @@ import com.example.feeder.preference.CurationContext
 import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.repository.FeedRepository
+import com.example.feeder.settings.CookReviewSheet
 import com.example.feeder.settings.SettingsSheet
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -273,6 +278,18 @@ fun VideoFeedScreen(
     val scope = rememberCoroutineScope()
     val storage = remember { FeedStorage.getInstance(context, scope) }
     val repository = remember { FeedRepository(storage, scope) }
+    // Phase 3.2: automatic incremental cooking while the app is open.
+    val cookService = remember { CookService.getInstance(context, storage, repository) }
+    val cookStatus by cookService.state.collectAsState()
+    var cookReviewOpen by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) cookService.onAppOpened()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // Phase 3.0b: shared ONNX embedding runtime (one session for feed + settings).
     val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
     // Phase 3.0c: bounded, asynchronous candidate matcher over that runtime.
@@ -714,6 +731,7 @@ fun VideoFeedScreen(
                 poolStats = poolStats,
                 eatenUrls = eatenUrls,
                 onLongPress = { actionItem = it },
+                onEaten = { cookService.onEatRecorded() },
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -730,6 +748,7 @@ fun VideoFeedScreen(
                     poolStats = poolStats,
                     eatenUrls = eatenUrls,
                     onLongPress = { actionItem = it },
+                    onEaten = { cookService.onEatRecorded() },
                     modifier = Modifier.weight(0.6f),
                 )
                 InfoPanel(
@@ -743,6 +762,70 @@ fun VideoFeedScreen(
                     onAction = { actionItem = it },
                     modifier = Modifier.weight(0.4f),
                 )
+            }
+        }
+
+        // Automatic cook: a non-blocking chip while it runs, then a short
+        // apply/review card. Playback is never interrupted.
+        if (cookStatus.running) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.75f),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 44.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(start = 14.dp, end = 4.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        cookStatus.message.ifBlank { "Cooking…" },
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    TextButton(onClick = { cookService.cancel() }) {
+                        Text("Cancel", color = Color.White)
+                    }
+                }
+            }
+        } else if (cookStatus.proposal != null &&
+            cookStatus.trigger == "automatic" &&
+            cookStatus.autoApplyAt > 0
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 44.dp, start = 12.dp, end = 12.dp),
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        "Menu updated - applies automatically in a few seconds",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                cookService.reviewPending()
+                                cookReviewOpen = true
+                            },
+                        ) { Text("Review") }
+                        TextButton(
+                            onClick = { cookService.discardProposal() },
+                        ) { Text("Cancel") }
+                        TextButton(
+                            onClick = { cookService.applyPending() },
+                        ) { Text("Apply now") }
+                    }
+                }
             }
         }
 
@@ -771,6 +854,25 @@ fun VideoFeedScreen(
                 onClose = { settingsOpen = false },
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+
+        // Review sheet for a pending cook (opened from the overlay chip).
+        if (cookReviewOpen) {
+            cookStatus.proposal?.let { proposal ->
+                CookReviewSheet(
+                    proposal = proposal,
+                    busy = false,
+                    onAccept = { review ->
+                        cookReviewOpen = false
+                        scope.launch { cookService.accept(proposal, review) }
+                    },
+                    onReject = {
+                        cookReviewOpen = false
+                        cookService.discardProposal()
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
         // Long-press (or the ⋮ button) action sheet for the current video.
@@ -1109,6 +1211,7 @@ private fun FeedPager(
     poolStats: Map<String, Int>,
     eatenUrls: MutableSet<String>,
     onLongPress: (FeedItem) -> Unit,
+    onEaten: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -1180,6 +1283,7 @@ private fun FeedPager(
                 poolStats = poolStats,
                 eatenUrls = eatenUrls,
                 onLongPress = onLongPress,
+                onEaten = onEaten,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -1256,6 +1360,7 @@ private fun VideoPage(
     poolStats: Map<String, Int>,
     eatenUrls: MutableSet<String>,
     onLongPress: (FeedItem) -> Unit,
+    onEaten: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1392,6 +1497,7 @@ private fun VideoPage(
                 repository.recordEat(item, stream, foodEmoji = emoji)
                 eatenUrls.add(item.pageUrl)
                 isEaten = true
+                onEaten()
             } catch (error: Exception) {
                 // Storage full/unavailable: never crash the feed for a signal
                 // that could not be persisted.

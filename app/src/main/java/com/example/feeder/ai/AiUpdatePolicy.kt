@@ -240,6 +240,7 @@ object AiUpdatePolicy {
             AiTask.CategorizeTopics -> "Categories"
             AiTask.MenuRebuild -> "Menu rebuild"
             AiTask.GenerateQueries -> "Queries"
+            AiTask.RandomQueries -> "Discovery ideas"
         }
         val status = if (ok) "updated" else "skipped"
         return "$name $status" + if (detail.isBlank()) "" else ": $detail"

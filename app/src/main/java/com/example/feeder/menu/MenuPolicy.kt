@@ -22,6 +22,7 @@ object MenuPolicy {
     const val MAX_PORTION = 5
     const val DEFAULT_PORTION = 3
     const val UNCATEGORIZED_LABEL = "Uncategorized"
+    const val GENERAL_SUBCATEGORY = "General"
     const val CATEGORY_SOURCE_AI = "AI"
     const val CATEGORY_SOURCE_USER = "USER"
     const val DEFAULT_COMFORT_MIX = 0.6
@@ -37,11 +38,22 @@ object MenuPolicy {
         val durationLabel: String,
     )
 
+    /** Items inside one category that share a subcategory (theme). */
+    data class SubcategoryGroup(
+        val name: String,
+        val items: List<StoredMenuItem>,
+        /** Sum of the items' support; higher = more central. */
+        val support: Int,
+    )
+
     /** A group of menu items sharing the same (model-assigned) category. */
     data class CategoryGroup(
         val name: String,
         val items: List<StoredMenuItem>,
         val isUncategorized: Boolean,
+        val subcategories: List<SubcategoryGroup> = emptyList(),
+        /** Sum of the items' support; higher = more central. */
+        val support: Int = 0,
     )
 
     sealed interface TopicValidation {
@@ -103,11 +115,36 @@ object MenuPolicy {
             builder.items += item
         }
         return groups.values
+            .map { group ->
+                val subs = LinkedHashMap<String, MutableList<StoredMenuItem>>()
+                for (item in group.items) {
+                    val sub = item.subcategory.trim()
+                    subs.getOrPut(sub) { ArrayList() } += item
+                }
+                CategoryGroup(
+                    name = group.name,
+                    items = group.items.toList(),
+                    isUncategorized = group.uncategorized,
+                    subcategories = subs.entries
+                        .map { (name, rows) ->
+                            SubcategoryGroup(
+                                name = name.ifBlank { GENERAL_SUBCATEGORY },
+                                items = rows.toList(),
+                                support = rows.sumOf { it.support.coerceAtLeast(0) },
+                            )
+                        }
+                        .sortedWith(
+                            compareByDescending<SubcategoryGroup> { it.support }
+                                .thenBy { it.name.lowercase() },
+                        ),
+                    support = group.items.sumOf { it.support.coerceAtLeast(0) },
+                )
+            }
             .sortedWith(
-                compareBy<GroupBuilder> { it.uncategorized }
+                compareBy<CategoryGroup> { it.isUncategorized }
+                    .thenByDescending { it.support }
                     .thenBy { it.name.lowercase() },
             )
-            .map { CategoryGroup(it.name, it.items.toList(), it.uncategorized) }
     }
 
     /**

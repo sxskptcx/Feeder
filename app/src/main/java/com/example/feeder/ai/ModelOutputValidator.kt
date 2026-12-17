@@ -26,6 +26,7 @@ object ModelOutputValidator {
     const val MAX_REBUILD_CATEGORIES: Int = 20
     const val MAX_ASSIGNMENTS: Int = 100
     const val MAX_QUERIES: Int = 12
+    const val MAX_RANDOM_QUERIES: Int = 16
     const val MAX_SUMMARY_CHARS: Int = 1200
     const val MAX_LABEL_CHARS: Int = 60
     const val MAX_CATEGORY_CHARS: Int = 40
@@ -52,6 +53,7 @@ object ModelOutputValidator {
             AiTask.CategorizeTopics -> validateCategorization(obj)
             AiTask.MenuRebuild -> validateMenuRebuild(obj, expectedGeneration)
             AiTask.GenerateQueries -> validateQueries(obj)
+            AiTask.RandomQueries -> validateRandomQueries(obj)
         }
     }
 
@@ -327,6 +329,28 @@ object ModelOutputValidator {
         }
         if (queries.isEmpty()) return ValidationResult.Rejected("no queries")
         return ValidationResult.Accepted(QuerySuggestionsOutput(queries))
+    }
+
+    private fun validateRandomQueries(obj: JsonObject): ValidationResult {
+        val elements = (obj["queries"] as? JsonArray)?.toList()
+            ?: return ValidationResult.Rejected("queries is required")
+        if (elements.size > MAX_RANDOM_QUERIES) {
+            return ValidationResult.Rejected("too many queries (max $MAX_RANDOM_QUERIES)")
+        }
+        val queries = ArrayList<String>()
+        val seen = HashSet<String>()
+        for ((index, element) in elements.withIndex()) {
+            val primitive = element as? JsonPrimitive
+            if (primitive == null || !primitive.isString) {
+                return ValidationResult.Rejected("queries[$index] must be a string")
+            }
+            val query = primitive.content.trim()
+            if (query.isEmpty()) continue
+            val bounded = bound(query, MAX_QUERY_CHARS)
+            if (seen.add(bounded.lowercase())) queries += bounded
+        }
+        if (queries.isEmpty()) return ValidationResult.Rejected("no queries")
+        return ValidationResult.Accepted(RandomQueriesOutput(queries))
     }
 
     // ------------------------------------------------------------------

@@ -61,11 +61,24 @@ class DiscoveryQueryPolicyTest {
         profile: StoredUserProfile = StoredUserProfile(),
         image: UserImage = UserImage(),
         eats: List<StoredEatEvent> = emptyList(),
-    ) = DiscoveryTaste.from(profile, image, eats)
+        aiQueries: List<String> = emptyList(),
+    ) = DiscoveryTaste.from(profile, image, eats, aiQueries)
 
     // ------------------------------------------------------------------
     // First-run fallback
     // ------------------------------------------------------------------
+
+    @Test
+    fun `AI exploration queries become deduped seeds`() {
+        val t = taste(
+            aiQueries = listOf("deep sea gigantism", "  ", "Deep Sea Gigantism", "medieval cooking"),
+        )
+        assertEquals(
+            listOf("deep sea gigantism", "medieval cooking"),
+            t.seeds.map { it.text }.sorted(),
+        )
+        assertTrue(t.seeds.all { it.weight > 0.0 })
+    }
 
     @Test
     fun `empty taste returns a full random batch for every platform`() {

@@ -224,6 +224,7 @@ class DiscoveryWorker(
             profile = storage.loadUserProfile(),
             image = storage.loadUserImage(),
             eats = storage.loadEatEvents(),
+            aiQueries = storage.loadInterests().map { it.topic },
         )
     } catch (error: Exception) {
         android.util.Log.w(WORKER_TAG, "Taste profile unavailable; discovery stays random", error)

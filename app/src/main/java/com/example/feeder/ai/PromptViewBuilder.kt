@@ -118,6 +118,10 @@ object PromptViewBuilder {
                 summarySection(context.image),
                 querySection(context.image),
             )
+            AiTask.RandomQueries -> buildList {
+                if (context.menu.menuItems.isNotEmpty()) add(menuSection(context.menu))
+                if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
+            }
         }
         val fitted = PromptBudget.fit(sections, budgetChars)
         return PromptView(

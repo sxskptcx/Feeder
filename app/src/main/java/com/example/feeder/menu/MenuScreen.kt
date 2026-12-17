@@ -3,6 +3,7 @@ package com.example.feeder.menu
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -57,6 +60,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -488,6 +492,10 @@ private fun MenuList(
     val categories = remember(profile.menuItems) {
         MenuPolicy.groupByCategory(profile.menuItems)
     }
+    // Collapsible groups: rare one-off themes start closed so the menu stays
+    // scannable as it grows.
+    val expandedCategories = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedSubcategories = remember { mutableStateMapOf<String, Boolean>() }
 
     LazyColumn(
         modifier = modifier,
@@ -519,22 +527,46 @@ private fun MenuList(
             }
         } else {
             categories.forEach { category ->
+                val categoryKey = category.name.lowercase()
+                val categoryOpen = expandedCategories[categoryKey] ?: true
                 item(key = "category:${category.name}") {
-                    CategoryHeader(category = category)
-                }
-                items(
-                    items = category.items,
-                    key = { item -> "item:${item.id}" },
-                ) { item ->
-                    MenuItemCard(
-                        item = item,
-                        onIncreasePortion = { onIncreasePortion(item) },
-                        onWeightChange = { value -> onWeightChange(item, value) },
-                        onWeightCommit = onWeightCommit,
-                        onToggleLock = { onToggleLock(item) },
-                        onRemove = { onRemove(item) },
-                        onEditCategory = { onEditCategory(item) },
+                    CategoryHeader(
+                        category = category,
+                        expanded = categoryOpen,
+                        onToggle = { expandedCategories[categoryKey] = !categoryOpen },
                     )
+                }
+                if (categoryOpen) {
+                    for (sub in category.subcategories) {
+                        val subKey = "$categoryKey|${sub.name.lowercase()}"
+                        val subOpen = expandedSubcategories[subKey]
+                            ?: (sub.support > sub.items.size || sub.items.size <= 4)
+                        item(key = "sub:$subKey") {
+                            SubcategoryHeader(
+                                name = sub.name,
+                                count = sub.items.size,
+                                support = sub.support,
+                                expanded = subOpen,
+                                onToggle = { expandedSubcategories[subKey] = !subOpen },
+                            )
+                        }
+                        if (subOpen) {
+                            items(
+                                items = sub.items,
+                                key = { item -> "item:${item.id}" },
+                            ) { item ->
+                                MenuItemCard(
+                                    item = item,
+                                    onIncreasePortion = { onIncreasePortion(item) },
+                                    onWeightChange = { value -> onWeightChange(item, value) },
+                                    onWeightCommit = onWeightCommit,
+                                    onToggleLock = { onToggleLock(item) },
+                                    onRemove = { onRemove(item) },
+                                    onEditCategory = { onEditCategory(item) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -667,12 +699,15 @@ private fun DialSlider(
 @Composable
 private fun CategoryHeader(
     category: MenuPolicy.CategoryGroup,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(top = 4.dp),
+            .clickable(onClick = onToggle)
+            .padding(top = 4.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -689,6 +724,13 @@ private fun CategoryHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (category.support > 0) {
+            Text(
+                "from ${category.support} eats",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -700,6 +742,65 @@ private fun CategoryHeader(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
+        Icon(
+            imageVector = if (expanded) {
+                Icons.Default.KeyboardArrowUp
+            } else {
+                Icons.Default.KeyboardArrowDown
+            },
+            contentDescription = if (expanded) "Collapse" else "Expand",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** Second-level header: a theme inside a category (Gaming > Minecraft). */
+@Composable
+private fun SubcategoryHeader(
+    name: String,
+    count: Int,
+    support: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle)
+            .padding(start = 8.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = name,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (support > 0) {
+            Text(
+                "from $support eats",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text(
+            count.toString(),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Icon(
+            imageVector = if (expanded) {
+                Icons.Default.KeyboardArrowUp
+            } else {
+                Icons.Default.KeyboardArrowDown
+            },
+            contentDescription = if (expanded) "Collapse $name" else "Expand $name",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

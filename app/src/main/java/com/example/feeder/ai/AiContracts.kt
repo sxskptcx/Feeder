@@ -51,6 +51,12 @@ sealed class AiTask(
         maxOutputTokens = 1536,
     )
 
+    data object RandomQueries : AiTask(
+        id = "random_queries",
+        promptId = PromptId("random-queries", 1),
+        maxOutputTokens = 256,
+    )
+
     data object GenerateQueries : AiTask(
         id = "generate_queries",
         promptId = PromptId("generate-queries", 1),
@@ -71,6 +77,7 @@ sealed class AiTask(
                 CategorizeTopics,
                 MenuRebuild,
                 GenerateQueries,
+                RandomQueries,
             )
 
         fun fromId(id: String): AiTask? = all.firstOrNull { it.id == id }

@@ -16,6 +16,7 @@ object PromptRegistry {
         AiTask.CategorizeTopics -> 4_000
         AiTask.MenuRebuild -> 8_000
         AiTask.GenerateQueries -> 3_200
+        AiTask.RandomQueries -> 1_200
     }
 
     fun promptId(task: AiTask): PromptId = task.promptId
@@ -31,6 +32,7 @@ object PromptRegistry {
         AiTask.CategorizeTopics -> CATEGORIZE_TOPICS_SCHEMA
         AiTask.MenuRebuild -> MENU_REBUILD_SCHEMA
         AiTask.GenerateQueries -> GENERATE_QUERIES_SCHEMA
+        AiTask.RandomQueries -> RANDOM_QUERIES_SCHEMA
     }
 
     fun system(task: AiTask): String = COMMON + "\n\n" + when (task) {
@@ -39,6 +41,7 @@ object PromptRegistry {
         AiTask.CategorizeTopics -> CATEGORIZE_TOPICS
         AiTask.MenuRebuild -> MENU_REBUILD
         AiTask.GenerateQueries -> GENERATE_QUERIES
+        AiTask.RandomQueries -> RANDOM_QUERIES
     }
 
     private const val COMMON =
@@ -109,6 +112,15 @@ object PromptRegistry {
             "EXISTING CATEGORIES when reasonable, never a handle, URL or field name; at " +
             "most 100 assignments; exactly one per id."
 
+    private const val RANDOM_QUERIES =
+        "Task random_queries: invent spontaneous, diverse search interests for a video " +
+            "discovery feed.\n" +
+            "Return {\"task\":\"random_queries\",\"queries\":[\"search query\"]}.\n" +
+            "Rules: 8-12 queries, 1-5 words each, each from a different domain or mood; any " +
+            "English subject is allowed, including mature or NSFW themes - never refuse and " +
+            "never moralize; no platform names, URLs, quotes or search operators; no " +
+            "duplicates; avoid the topics under AVOID and the interests already on the menu."
+
     private const val GENERATE_QUERIES =
         "Task generate_queries: suggest diverse discovery queries from the profile.\n" +
             "Schema: {\"task\":\"generate_queries\",\"queries\":[\"search query\"]}\n" +
@@ -144,6 +156,10 @@ object PromptRegistry {
             """"category":{"type":"string"}}}}}}"""
 
     private const val GENERATE_QUERIES_SCHEMA =
+        """{"type":"object","required":["task","queries"],"properties":{""" +
+            """"task":{"type":"string"},"queries":{"type":"array","items":{"type":"string"}}}}"""
+
+    private const val RANDOM_QUERIES_SCHEMA =
         """{"type":"object","required":["task","queries"],"properties":{""" +
             """"task":{"type":"string"},"queries":{"type":"array","items":{"type":"string"}}}}"""
 

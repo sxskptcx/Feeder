@@ -346,6 +346,26 @@ class FeedRepository(
     // User Menu (Phase 2.5b - User Menu UI + 2.5c - Preference Learning)
     // ------------------------------------------------------------------
 
+    /** Persists AI-invented exploration queries for discovery. */
+    suspend fun saveDiscoveryQueries(queries: List<String>) {
+        StorageBoundary.run(Unit, ::logStorageError) {
+            storage.saveInterests(
+                queries
+                    .map { it.trim().take(80) }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                    .take(16)
+                    .map { StoredInterest(it, 1.0) },
+            )
+        }
+    }
+
+    /** The AI-invented exploration queries currently in use. */
+    suspend fun discoveryQueries(): List<String> =
+        StorageBoundary.run(emptyList(), ::logStorageError) {
+            storage.loadInterests().map { it.topic }
+        }
+
     /** Load the user profile (menu + stats). */
     suspend fun getUserProfile(): StoredUserProfile =
         StorageBoundary.run(StoredUserProfile(), ::logStorageError) { storage.loadUserProfile() }

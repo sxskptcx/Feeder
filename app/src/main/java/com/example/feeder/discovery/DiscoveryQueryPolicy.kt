@@ -51,6 +51,10 @@ data class DiscoveryTaste(
         /** A raw eat title is weaker evidence than a menu topic or facet. */
         const val EAT_SEED_WEIGHT = 0.25
 
+        /** AI-invented exploration queries: strong but bounded. */
+        const val AI_QUERY_WEIGHT = 0.9
+        const val MAX_AI_QUERIES = 16
+
         /** A menu item exists because the user kept it; never weight it to zero. */
         const val MENU_WEIGHT_FLOOR = 0.05
 
@@ -70,6 +74,7 @@ data class DiscoveryTaste(
             profile: StoredUserProfile,
             image: UserImage,
             eats: List<StoredEatEvent>,
+            aiQueries: List<String> = emptyList(),
         ): DiscoveryTaste {
             val suppressedIds = image.suppressed
                 .mapNotNull { it.facetId.trim().takeIf(String::isNotEmpty) }
@@ -127,6 +132,10 @@ data class DiscoveryTaste(
                     labels.joinToString(" "),
                     (signature.weight * SIGNATURE_BOOST).coerceAtMost(1.0),
                 )
+            }
+
+            for (query in aiQueries.take(MAX_AI_QUERIES)) {
+                addSeed(query, AI_QUERY_WEIGHT)
             }
 
             val orderedEats = eats.sortedByDescending { it.timestamp }

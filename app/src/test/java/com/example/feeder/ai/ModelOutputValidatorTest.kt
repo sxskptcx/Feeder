@@ -320,4 +320,29 @@ class ModelOutputValidatorTest {
                 is ProfileUpdateOutput,
         )
     }
+
+    @Test
+    fun `random queries are validated deduped and capped`() {
+        val raw = """{"task":"random_queries","queries":["deep sea","Deep Sea","","  ","medieval cooking"]}"""
+        val output = accepted(
+            ModelOutputValidator.validate(AiTask.RandomQueries, raw),
+        ) as RandomQueriesOutput
+        assertEquals(listOf("deep sea", "medieval cooking"), output.queries)
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.RandomQueries,
+                    """{"task":"random_queries","queries":[]}""",
+                ),
+            ).contains("no queries"),
+        )
+        assertTrue(
+            rejected(
+                ModelOutputValidator.validate(
+                    AiTask.RandomQueries,
+                    """{"task":"menu_rebuild","queries":["x"]}""",
+                ),
+            ).contains("task mismatch"),
+        )
+    }
 }
