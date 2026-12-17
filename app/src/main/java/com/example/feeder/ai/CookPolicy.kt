@@ -13,7 +13,7 @@ import com.example.feeder.storage.StoredEatEvent
 object CookPolicy {
 
     /** Eats per profile batch; measured against 10/100 during tuning. */
-    const val DEFAULT_BATCH_EATS: Int = 40
+    const val DEFAULT_BATCH_EATS: Int = 100
     const val MIN_BATCH_EATS: Int = 5
     const val MAX_BATCH_EATS: Int = 100
 

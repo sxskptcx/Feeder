@@ -47,7 +47,7 @@ class PromptViewBuilderTest {
         assertTrue(view.text.contains("\"A video\""))
         assertTrue(view.text.contains("tags=tag"))
         assertTrue(view.text.contains("lang=en"))
-        assertEquals("profile-update.v1", view.promptId.toString())
+        assertEquals(AiTask.ProfileUpdate.promptId, view.promptId)
         assertTrue(view.estimatedTokens > 0)
     }
 

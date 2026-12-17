@@ -63,7 +63,8 @@ object PromptRegistry {
             "animals, formats and languages you can actually see - never generic praise; " +
             "never turn a language, platform name, URL or generic word into a topic; prefer " +
             "specific multi-word labels; merge near-duplicates; never invent a topic without " +
-            "evidence; at most 32 facets and 16 merges."
+            "evidence; return at most 10 NEW or REFINED facets and 6 merges (do not repeat " +
+            "unchanged facets)."
 
     private const val MENU_REBUILD =
         "Task menu_rebuild: write the complete AI-curated menu from the taste profile.\n" +
@@ -73,7 +74,7 @@ object PromptRegistry {
             "N MUST be exactly the Generation number in PROFILE SUMMARY.\n" +
             "Rules: every item must be supported by the profile; use specific multi-word " +
             "topics (a game, series, creator, subject), never a single generic word, a " +
-            "language, a platform name, a URL or a field name; 5 to 40 items; use 3 to 8 " +
+            "language, a platform name, a URL or a field name; 5 to 30 items; use 3 to 8 " +
             "broad categories such as Gaming, Tech, Music, TV & Film, Animals, Design; " +
             "assign every item to exactly one category; portion follows the typical length " +
             "(1 = under a minute, 5 = over an hour); weight is how central the interest is; " +

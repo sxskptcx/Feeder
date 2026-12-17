@@ -2,6 +2,7 @@ package com.example.feeder.ai
 
 import android.content.Context
 import android.app.ActivityManager
+import android.content.pm.ApplicationInfo
 import android.os.SystemClock
 import android.util.Log
 import com.example.feeder.storage.FeedStorage
@@ -36,6 +37,7 @@ class TextGenerationService private constructor(
     private val appContext: Context = context.applicationContext
     private val modelStore = ModelStore(appContext, storage)
     private val mutex = Mutex()
+    private val devPrefs = appContext.getSharedPreferences(DEV_PREFS, Context.MODE_PRIVATE)
 
     private var loadedKey: String = ""
 
@@ -51,6 +53,10 @@ class TextGenerationService private constructor(
     @Volatile
     private var unloadRequested: Boolean = false
 
+    /** Blocking host-server request that [cancel] can interrupt. */
+    @Volatile
+    private var activeHttp: java.net.HttpURLConnection? = null
+
     /** What the Settings card shows without loading anything. */
     data class Status(
         val modelInstalled: Boolean = false,
@@ -64,6 +70,8 @@ class TextGenerationService private constructor(
         val loaded: Boolean = false,
         val contextTokens: Int = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
         val threads: Int = 0,
+        /** Debug-only: a host llama.cpp server replacing the on-device model. */
+        val devServerUrl: String = "",
     )
 
     /** Outcome of one generation. Empty [message] means success. */
@@ -83,6 +91,7 @@ class TextGenerationService private constructor(
     }
 
     suspend fun status(): Status = withContext(Dispatchers.IO) {
+        val devUrl = devServerUrl()
         val states = runCatching { modelStore.states() }.getOrNull().orEmpty()
             .filter { it.entry?.kind == ModelKind.TEXT_GENERATION }
         val installedIds = states
@@ -93,6 +102,23 @@ class TextGenerationService private constructor(
         val ram = totalRamMb()
         val choice = ModelSelectionPolicy.choose(selected, installedIds, ram)
         val active = choice.activeId?.let { ModelCatalog.find(it) }
+        if (devUrl.isNotEmpty()) {
+            // The host server has no local file, but it can run every task.
+            return@withContext Status(
+                modelInstalled = true,
+                modelName = "Host server",
+                activeModelId = DEV_MODEL_ID,
+                selectedModelId = choice.selectedId,
+                selectionReason = "Developer host server: $devUrl",
+                installedModelIds = installedIds.sorted(),
+                deviceRamMb = ram,
+                recommendedModelId = ModelSelectionPolicy.recommendedId(ram),
+                loaded = engine.isLoaded,
+                contextTokens = DEV_CONTEXT_TOKENS,
+                threads = 0,
+                devServerUrl = devUrl,
+            )
+        }
         Status(
             modelInstalled = active != null,
             modelName = active?.displayName.orEmpty(),
@@ -148,18 +174,21 @@ class TextGenerationService private constructor(
         sampling: TextGenerationPolicy.Sampling,
     ): Result = mutex.withLock {
         withContext(Dispatchers.Default) {
-            if (unloadRequested) unloadLocked()
-            if (!ensureLoadedLocked()) {
-                Log.d(TAG, "Generation skipped: text model not installed")
-                return@withContext Result(
-                    skippedNoModel = true,
-                    message = "The language model is not installed",
-                )
+            val devUrl = devServerUrl()
+            if (devUrl.isEmpty()) {
+                if (unloadRequested) unloadLocked()
+                if (!ensureLoadedLocked()) {
+                    Log.d(TAG, "Generation skipped: text model not installed")
+                    return@withContext Result(
+                        skippedNoModel = true,
+                        message = "The language model is not installed",
+                    )
+                }
             }
-            val entry = activeEntry
+            val entry = if (devUrl.isEmpty()) activeEntry else null
             val charBudget = TextGenerationPolicy.promptCharBudget(
                 contextTokens = entry?.contextTokens
-                    ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
+                    ?: if (devUrl.isNotEmpty()) DEV_CONTEXT_TOKENS else TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
                 maxOutputTokens = sampling.maxTokens,
             )
             val boundedSystem = TextGenerationPolicy.fitText(system, charBudget / 3)
@@ -179,7 +208,15 @@ class TextGenerationService private constructor(
             try {
                 // Plain generation: the runtime's native JSON grammar crashed
                 // the process on this model (see LlamaEngine.generateJson).
-                val raw = engine.generate(prompt, sampling)
+                val raw = if (devUrl.isNotEmpty()) {
+                    generateOverHttp(devUrl, prompt, sampling)
+                } else {
+                    engine.generate(prompt, sampling)
+                }
+                if (devUrl.isNotEmpty()) {
+                    // Debug-only diagnosis: the host server is a development tool.
+                    Log.d(TAG, "Host raw: ${raw.replace('\n', ' ').take(500)}")
+                }
                 val elapsed = SystemClock.elapsedRealtime() - started
                 val text = TextGenerationPolicy.cleanOutput(raw, thinking, family)
                 Log.i(
@@ -213,6 +250,7 @@ class TextGenerationService private constructor(
      */
     fun cancel() {
         cancelRequested = true
+        activeHttp?.let { runCatching { it.disconnect() } }
         engine.cancel()
     }
 
@@ -236,6 +274,79 @@ class TextGenerationService private constructor(
             } finally {
                 mutex.unlock()
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Debug-only host server (emulator development)
+    // ------------------------------------------------------------------
+
+    /**
+     * The host llama.cpp URL, read only in debuggable builds. A release build
+     * always returns "" so a stray preference can never route user data off
+     * the device.
+     */
+    fun devServerUrl(): String {
+        val debuggable =
+            (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable) return ""
+        return devPrefs.getString(KEY_DEV_URL, "").orEmpty().trim()
+    }
+
+    fun setDevServerUrl(url: String) {
+        devPrefs.edit().putString(KEY_DEV_URL, url.trim()).apply()
+    }
+
+    /**
+     * One blocking request to llama-server's raw /completion endpoint. The
+     * prompt is already rendered by [ChatPromptPolicy], so no chat template is
+     * applied twice. [activeHttp] lets [cancel] disconnect the socket.
+     */
+    private fun generateOverHttp(
+        baseUrl: String,
+        prompt: String,
+        sampling: TextGenerationPolicy.Sampling,
+    ): String {
+        val endpoint = baseUrl.trimEnd('/') + "/completion"
+        val payload = kotlinx.serialization.json.buildJsonObject {
+            put("prompt", kotlinx.serialization.json.JsonPrimitive(prompt))
+            put("n_predict", kotlinx.serialization.json.JsonPrimitive(sampling.maxTokens))
+            put("temperature", kotlinx.serialization.json.JsonPrimitive(sampling.temperature))
+            put("top_p", kotlinx.serialization.json.JsonPrimitive(sampling.topP))
+            put("top_k", kotlinx.serialization.json.JsonPrimitive(sampling.topK))
+            put(
+                "repeat_penalty",
+                kotlinx.serialization.json.JsonPrimitive(sampling.repeatPenalty),
+            )
+            put("stream", kotlinx.serialization.json.JsonPrimitive(false))
+            put("cache_prompt", kotlinx.serialization.json.JsonPrimitive(true))
+        }.toString()
+        val connection = java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection
+        activeHttp = connection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 5_000
+            connection.readTimeout = 600_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(payload.toByteArray()) }
+            val code = connection.responseCode
+            val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
+                ?.bufferedReader()
+                ?.use { it.readText() }
+                .orEmpty()
+            if (code !in 200..299) {
+                throw java.io.IOException("Host server HTTP $code: ${body.take(200)}")
+            }
+            val objectBody = kotlinx.serialization.json.Json
+                .parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject
+                ?: throw java.io.IOException("Host server returned non-JSON")
+            return (objectBody["content"] as? kotlinx.serialization.json.JsonPrimitive)
+                ?.content
+                .orEmpty()
+        } finally {
+            activeHttp = null
+            runCatching { connection.disconnect() }
         }
     }
 
@@ -306,6 +417,12 @@ class TextGenerationService private constructor(
 
     companion object {
         private const val TAG = "FeederTextGen"
+
+        /** Debug-only host server setting (SharedPreferences, never a backup). */
+        private const val DEV_PREFS = "ai_dev"
+        private const val KEY_DEV_URL = "server_url"
+        const val DEV_MODEL_ID = "dev-host-server"
+        const val DEV_CONTEXT_TOKENS = 8192
 
         /** Smoke-test bounds; product tasks use their own AiTask limits. */
         const val DEFAULT_SMOKE_TOKENS: Int = 96

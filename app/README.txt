@@ -3201,9 +3201,10 @@ The remaining work, one milestone at a time:
   and set a cook-duration target. No new architecture.
 * 3.3 GPU/NPU acceleration (required for a great 8B experience): keep the cook
   and the TextGenerator contract unchanged, add a faster backend behind it.
-  Candidate paths, best first: LiteRT-LM GPU (portable), llama.cpp OpenCL on
-  Adreno, Qualcomm NPU bundles (per-chip). Target: a full 8B cook under five
-  minutes on the Fold 6.
+  Researched in section 16: CPU llama.cpp is the portable reference, GPU
+  (llama.cpp OpenCL or LiteRT-LM) is the next performance step, Hexagon/QNN
+  NPU is optional per-chip R&D. The emulator has no mobile GPU/NPU, so it is
+  validated with a small CPU model while the Fold 6 is the 8B target.
 * 3.4 Cook history and incremental cook: keep past proposals, show what changed
   between two cooks, and cook only new eats using the profile cursor (with a
   full re-cook option).
@@ -3378,3 +3379,163 @@ Known limitations
 * Menu Undo is newest-only and restores items only (dials/totals stay current).
 * Batches default to 40; the 10/100 comparison is still pending.
 * GPU/NPU acceleration is not implemented yet (section 15, milestone 3.3).
+
+# ================================================================================
+16. ACCELERATION RESEARCH AND ROADMAP (GPU/NPU)
+
+Researched Dec 2026. Goal: make the cook pleasant on a phone and usable on the
+development emulator without tying the app to one chip vendor.
+
+16.1 The hardware we target
+
+| Device | SoC | GPU | NPU | RAM | Reality |
+|--------|-----|-----|-----|-----|---------|
+| Galaxy Z Fold 6 | Snapdragon 8 Gen 3 for Galaxy | Adreno 750 | Hexagon v75 | 12 GB | CPU works today; OpenCL GPU and Hexagon are technically possible |
+| Dev emulator | x86_64 QEMU on a laptop | host/software | none | 12 GB | no Adreno, no Hexagon: acceleration cannot help here |
+
+The emulator has no real mobile GPU or NPU exposed to the app. "Smooth on the
+emulator" therefore means a small CPU model (0.6B/1B), not a faster backend.
+The 8B is a phone-quality test, not an emulator test.
+
+16.2 What the research says
+
+* llama.cpp CPU (current): portable, one AAR, works everywhere. Snapdragon
+  8 Gen 3 reference figures put an 8B-class Q4 model around 5-9 tok/s decode
+  and a 1B-class model around 15-22 tok/s.
+* llama.cpp OpenCL (Adreno GPU): an official ggml backend for Qualcomm Adreno.
+  Community measurements on Adreno 830 with a 1.5B Q4 report ~663 tok/s
+  prefill and ~45 tok/s generation; older/other Adreno phones report anything
+  from a large win to no win. On Snapdragon 8 Gen 3 the results are mixed, and
+  model load takes 7-11 s. It accelerates prefill more reliably than decode.
+* llama.cpp Hexagon (NPU): experimental ggml-hexagon backend, supports v73,
+  v75, v79, v81 - v75 is exactly the Fold 6. Requires the proprietary Hexagon
+  SDK at build time plus DSP libraries; measured prefill gains are 9-13x with
+  a smaller decode gain. Not available in our pinned Llamatik AAR and not
+  reachable from a plain Gradle dependency.
+* LiteRT-LM (Google): CPU/GPU/NPU. GPU uses ML Drift (up to ~25x over CPU for
+  transformer workloads in Google's claims). NPU needs per-chip QAIRT bundles
+  and version-matched parts. Models must be converted to `.litertlm`; community
+  Qwen3.5-4B bundles exist. GPU output has had correctness bugs for some
+  models, so every accelerated model needs an output-quality check.
+* ONNX Runtime GenAI + QNN EP: can run LLMs on Snapdragon NPU, but needs an ONNX
+  conversion, Qualcomm AI Hub compilation and the QAIRT SDK. It is a research
+  project, not a drop-in.
+* ExecuTorch: stable CPU (XNNPACK), GPU/NPU paths are less mature for our use.
+
+16.3 Decision
+
+* The TextGenerator/LlamaEngine seam stays the contract: acceleration is an
+  engine swap, never a cook rewrite.
+* CPU llama.cpp remains the reference and the fallback on every device.
+* GPU (llama.cpp OpenCL or LiteRT-LM) is the next performance milestone, after
+  the cook is proven useful.
+* NPU (Hexagon/QNN) is an R&D milestone with a per-chip bundle; it is optional
+  acceleration, never a requirement for the app to work.
+* The emulator is validated with a small CPU model. The 8B is validated on the
+  Fold 6.
+
+16.4 Roadmap and acceptance criteria
+
+| Step | Work | Acceptance |
+|------|------|------------|
+| P0 | Finish the cook on the emulator with a 1B/0.6B CPU model | full cook -> review -> accept -> Undo, no crash |
+| P1 | Measure Qwen3 8B CPU on the Fold 6 | recorded tok/s, cook time for 50/200 eats |
+| P2 | GPU spike: llama.cpp OpenCL vs LiteRT-LM on the Fold | a measured decode/prefill number for both, and a quality check |
+| P3 | Adopt the winning GPU engine behind TextGenerator | 8B cook at least 2x faster, identical validated output |
+| P4 | NPU R&D: Hexagon v75 (llama.cpp) or QAIRT bundle | optional fast path on Snapdragon, CPU still the fallback |
+| P5 | Fallback tuning if acceleration fails | a 1B-4B "fast" cook profile that is smooth today |
+
+16.5 Cook-level optimizations (independent of the engine)
+
+* Model cascade: a small fast model digests each batch, the 8B only writes the
+  final profile and menu. Cuts the expensive model's output tokens sharply.
+* Prompt-prefix reuse: the system prompt and the profile image repeat across
+  batches; a runtime with KV/session reuse would skip that prefill.
+* Batch size tuning: 10 / 40 / 100 with the same corpus; pick by quality per
+  minute, not by raw speed.
+* Embedding-assisted clustering for very large logs: feed the 8B one line per
+  cluster with its size instead of hundreds of near-duplicates.
+* Output caps: the menu answer is bounded; shorter JSON is faster JSON.
+* Unload the model after a cook (already done on ON_STOP; a cook can unload on
+  finish too).
+
+16.6 Risks
+
+* Vendor lock-in: NPU bundles are per-chip and often proprietary. Keep them
+  optional.
+* Model conversion: LiteRT-LM needs `.litertlm`; a conversion pipeline must be
+  reproducible and checksummed like the GGUF catalog.
+* Quality regressions on GPU/NPU: run the same eval corpus on every backend.
+* Emulator drift: the emulator will never represent phone acceleration; do not
+  tune performance against it.
+* Thermal throttling on a phone during a multi-minute cook; measure sustained
+  speed, not the first ten seconds.
+
+================================================================================
+14.18 3.1c DEVICE VERIFICATION (P0) - HOST-SERVER WORKFLOW AND RESULTS - PARTIAL
+
+Why this exists: the 8B on the emulator is not viable. Measured on the
+12 GB x86_64 AVD, the first batch alone took ~10 minutes before producing a
+single token, at roughly 1-2 tokens/s. The emulator has no mobile GPU/NPU, so
+no backend change can fix that. Waiting hours per cook is not a workflow.
+
+The host-server path (debug builds only)
+
+The model runs on the development computer; the emulator app talks to it over
+HTTP. The laptop here has 16 cores and an RTX 3060 (6 GB), so llama.cpp runs the
+same GGUF at useful speed.
+
+1. Download a llama.cpp Linux build (the release binaries include CUDA and CPU
+   variants) and extract it.
+2. Start the server (detached, or it dies with the terminal):
+     setsid nohup llama-server -m Qwen3-8B-Q4_K_M.gguf -c 8192 -t 12 \
+       --fit on --host 0.0.0.0 --port 8080 > server.log 2>&1 < /dev/null &
+3. In the app (debug build): Settings -> Developer: host model server ->
+   http://10.0.2.2:8080 -> Use server. 10.0.2.2 is the host from the emulator.
+4. In release builds the setting is ignored: TextGenerationService only reads
+   it when ApplicationInfo.FLAG_DEBUGGABLE is set, and cleartext HTTP is allowed
+   only in the debug manifest for 10.0.2.2 / localhost / 127.0.0.1.
+
+Measured on this laptop: Qwen3 8B Q4_K_M at ~6-8.5 tokens/s decode and
+~33-40 tokens/s prefill with partial GPU offload (6 GB VRAM cannot hold the
+whole 5 GB model plus KV), 8-12 threads. That is roughly 5-8x the emulator.
+
+Results
+
+* Llama 3.2 1B on the emulator: NOT VIABLE for the cook. 14.3 minutes for
+  50 eats, every answer was non-JSON prose even after the repair retry,
+  0 profile changes and 0 menu items. It stays as the low-end chat option, but
+  it should not be the default cook model.
+* Qwen3 8B through the host server: VIABLE.
+  - cook 1: 191 s. Profile accepted (469 tokens), menu rebuild accepted
+    (346 tokens), 17 profile changes, 8 menu items across 6 categories. The
+    narrative named politics/NYT, alternate history, sports, tech and robotics,
+    matching the seeded corpus.
+  - cook 2: 208 s. 15 profile changes, 10 specific multi-word menu items
+    (Politics & History, Tech & Engineering, Sports Highlights, Gaming & Media).
+  - Review -> accept -> Menu Undo: verified (the menu and the change entry were
+    restored). Lock: verified (locked=true persisted). Delete & blacklist:
+    verified (the item was removed and user_image.suppressed gained the topic
+    with reason not_interested).
+  - cook 3 (after locking one item and blacklisting another): 271 s, 13 profile
+    changes, 9 proposed menu items. The review header said "Kept: ... 1 locked".
+    After accept the menu had 10 items: the locked item survived unchanged and
+    the blacklisted topic was NOT re-added.
+  - A truncated answer was the first failure mode: the 768-token profile cap cut
+    the JSON mid-object. ProfileUpdate is now 1024 and MenuRebuild 1536, and the
+    prompt asks for at most 10 facets / 30 items.
+* Batch default is now 100 eats (50 eats = one profile call + one menu call).
+  The 10/100 precision comparison is still pending.
+
+Still unverified
+
+* The full cook on the emulator against the ON-DEVICE 0.6B (the local path,
+  as opposed to the host server).
+* The factory reset path on device (it deletes models; the data reset was
+  verified).
+* GPU/NPU on the phone (section 16; the RTX 3060 above accelerates only the
+  development host, not the app on a phone).
+
+Note: the emulator's data partition is still 10 GB, so the 8B was removed from
+the emulator after it was copied to the development host; the phone keeps its
+own copy. The 1B (0.8 GB), 0.6B (0.4 GB) and both model manifests remain.

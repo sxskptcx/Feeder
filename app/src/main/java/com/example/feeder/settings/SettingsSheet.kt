@@ -2,6 +2,7 @@ package com.example.feeder.settings
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -892,6 +893,28 @@ fun SettingsSheet(
                             }
                         },
                     )
+                }
+                if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    item {
+                        DevServerCard(
+                            currentUrl = textStatus?.devServerUrl.orEmpty(),
+                            busy = busy != null,
+                            onApply = { url ->
+                                textService.setDevServerUrl(url)
+                                scope.launch {
+                                    refresh()
+                                    notify("Host server: $url")
+                                }
+                            },
+                            onClear = {
+                                textService.setDevServerUrl("")
+                                scope.launch {
+                                    refresh()
+                                    notify("Using the on-device model")
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }

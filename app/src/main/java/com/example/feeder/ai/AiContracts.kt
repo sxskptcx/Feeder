@@ -29,8 +29,8 @@ sealed class AiTask(
 ) {
     data object ProfileUpdate : AiTask(
         id = "profile_update",
-        promptId = PromptId("profile-update", 1),
-        maxOutputTokens = 768,
+        promptId = PromptId("profile-update", 2),
+        maxOutputTokens = 1024,
     )
 
     data object MenuProposal : AiTask(
@@ -47,8 +47,8 @@ sealed class AiTask(
 
     data object MenuRebuild : AiTask(
         id = "menu_rebuild",
-        promptId = PromptId("menu-rebuild", 1),
-        maxOutputTokens = 1024,
+        promptId = PromptId("menu-rebuild", 2),
+        maxOutputTokens = 1536,
     )
 
     data object GenerateQueries : AiTask(
