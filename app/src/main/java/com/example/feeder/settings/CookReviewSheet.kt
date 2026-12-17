@@ -218,7 +218,8 @@ fun CookReviewSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "portion ${item.portion} · ${(item.weight * 100).toInt()}%",
+                                    (if (item.subcategory.isBlank()) "" else "${item.subcategory} · ") +
+                                        "portion ${item.portion} · ${(item.weight * 100).toInt()}%",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

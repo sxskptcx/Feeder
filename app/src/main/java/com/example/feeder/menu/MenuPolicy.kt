@@ -148,6 +148,8 @@ object MenuPolicy {
                 lastEaten = raw.lastEaten.coerceAtLeast(0),
                 category = category,
                 categorySource = categorySource,
+                subcategory = raw.subcategory.trim().take(MAX_CATEGORY_LENGTH),
+                support = raw.support.coerceAtLeast(0),
                 portion = raw.portion.coerceIn(MIN_PORTION, MAX_PORTION),
                 locked = raw.locked,
             )

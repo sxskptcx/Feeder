@@ -90,6 +90,7 @@ data class MenuRebuildItem(
     val portion: Int,
     val weight: Double,
     val reason: String = "",
+    val subcategory: String = "",
 )
 
 /** Category assignment for existing menu items. */

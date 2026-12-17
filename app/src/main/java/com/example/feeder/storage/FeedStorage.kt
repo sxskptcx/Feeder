@@ -95,6 +95,10 @@ data class StoredMenuItem(
      * Who set [category]: "AI", "USER" or "" (never categorized).
      */
     val categorySource: String = "",
+    /** Second level under [category] (e.g. Gaming > Minecraft > parkour). */
+    val subcategory: String = "",
+    /** How many eats/clusters back this item; higher = more central. */
+    val support: Int = 0,
     /**
      * Portion level 1..5 for this topic (see MenuPolicy.portionInfo).
      * Controls the target video length the model should surface for the topic.

@@ -177,4 +177,44 @@ class MenuRebuildPolicyTest {
         )
         assertEquals(3, untouched.profile.totalEats)
     }
+
+    @Test
+    fun `support carries over and grows for the same interest`() {
+        val current = StoredUserProfile(
+            menuItems = listOf(
+                item("1", "minecraft").copy(support = 3, category = "Gaming"),
+            ),
+        )
+        val plan = MenuRebuildPolicy.plan(
+            current,
+            output(MenuRebuildItem("Minecraft", "Gaming", 3, 0.8)),
+            blacklist(),
+        )
+        assertEquals(4, plan.profile.menuItems.first().support)
+    }
+
+    @Test
+    fun `a topic repeating its subcategory becomes the leaf`() {
+        val plan = MenuRebuildPolicy.plan(
+            StoredUserProfile(),
+            output(MenuRebuildItem("Minecraft parkour", "Gaming", 3, 0.8, "", "Minecraft")),
+            blacklist(),
+        )
+        val item = plan.profile.menuItems.single()
+        assertEquals("parkour", item.topic)
+        assertEquals("Minecraft", item.subcategory)
+    }
+
+    @Test
+    fun `same leaf under different subcategories is not merged`() {
+        val plan = MenuRebuildPolicy.plan(
+            StoredUserProfile(),
+            output(
+                MenuRebuildItem("parkour", "Gaming", 3, 0.8, "", "Minecraft"),
+                MenuRebuildItem("parkour", "Gaming", 3, 0.8, "", "Fortnite"),
+            ),
+            blacklist(),
+        )
+        assertEquals(2, plan.profile.menuItems.size)
+    }
 }

@@ -72,13 +72,16 @@ object PromptRegistry {
     private const val MENU_REBUILD =
         "Task menu_rebuild: write the complete AI-curated menu from the taste digest.\n" +
             "Return one JSON object: {\"task\":\"menu_rebuild\",\"items\":[" +
-            "{\"topic\":short topic,\"category\":group,\"portion\":1-5,\"weight\":0.0-1.0}]}.\n" +
+            "{\"topic\":short leaf,\"subcategory\":theme,\"category\":group," +
+            "\"portion\":1-5,\"weight\":0.0-1.0}]}.\n" +
             "Rules: every item must be supported by the digest; use specific but SHORT " +
             "multi-word topics (the subject, not the format - \"Big Bang Theory\", not " +
             "\"Big Bang Theory bloopers and compilation scenes\"); never a single generic " +
             "word, a language, a platform name, a URL or a field name; at most 20 items; " +
             "use 3 to 8 broad categories such as Gaming, Tech, Music, TV & Film, Animals, " +
-            "Design; assign every item to exactly one category; portion follows the typical " +
+            "Design; subcategory is the theme inside the category (Gaming > Minecraft, Tech > " +
+            "Kotlin) and topic is the leaf (parkour, lets play, coroutines); assign every " +
+            "item to exactly one category; portion follows the typical " +
             "length (1 = under a minute, 5 = over an hour); weight is how central the " +
             "interest is; never propose a topic listed under AVOID; do not repeat a topic."
 
