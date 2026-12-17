@@ -10,7 +10,7 @@ import org.junit.Test
 class CookReviewPolicyTest {
 
     private val output = MenuRebuildOutput(
-        baseGeneration = 1,
+        baseGeneration = 0,
         categories = listOf("Gaming", "Animals"),
         items = listOf(
             MenuRebuildItem("minecraft", "Gaming", 3, 0.8),
@@ -24,20 +24,15 @@ class CookReviewPolicyTest {
         startedAt = 0,
         finishedAt = 10,
         eats = 5,
-        batches = 1,
+        batches = 0,
         modelId = "m",
-        promptIds = listOf("profile-update.v1", "menu-rebuild.v1"),
-        narrative = "You like games.",
-        profileBefore = UserImage(generation = 1, summary = "old"),
-        profileAfter = UserImage(generation = 2, summary = "new"),
-        profileChanges = listOf("Added x"),
-        profileSkipped = emptyList(),
+        promptIds = listOf("menu-rebuild.v2"),
         menuBefore = StoredUserProfile(),
         menuOutput = output,
         menuPlan = MenuRebuildPolicy.plan(
             StoredUserProfile(),
             output,
-            UserImage(),
+            emptyList(),
             nowMs = 10,
         ),
         menuSkipped = emptyList(),
@@ -72,31 +67,12 @@ class CookReviewPolicyTest {
     }
 
     @Test
-    fun reviewedProfileHonorsTheEditedSummary() {
-        assertEquals(
-            proposal.profileAfter,
-            CookReviewPolicy.reviewedProfile(proposal, CookReview()),
-        )
-        val edited = CookReviewPolicy.reviewedProfile(
-            proposal,
-            CookReview(summaryOverride = "  edited summary  "),
-        )
-        assertEquals("edited summary", edited.summary)
-        assertEquals(UserImage.SUMMARY_MODEL, edited.summarySource)
-        assertEquals(2, edited.generation)
-        val tooLong = CookReviewPolicy.reviewedProfile(
-            proposal,
-            CookReview(summaryOverride = "x".repeat(5000)),
-        )
-        assertEquals(UserImagePolicy.MAX_SUMMARY_CHARS, tooLong.summary.length)
-    }
-
-    @Test
-    fun changeFlags() {
-        assertTrue(CookReviewPolicy.profileChanged(proposal))
-        assertFalse(
-            CookReviewPolicy.profileChanged(proposal.copy(profileAfter = proposal.profileBefore)),
-        )
+    fun menuChangedReflectsThePlan() {
         assertTrue(CookReviewPolicy.menuChanged(proposal))
+        assertFalse(
+            CookReviewPolicy.menuChanged(
+                proposal.copy(menuOutput = null, menuPlan = null),
+            ),
+        )
     }
 }

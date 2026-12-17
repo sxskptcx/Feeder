@@ -88,6 +88,12 @@ class ModelOutputValidatorTest {
                 ),
             ).contains("items"),
         )
+        // Missing generation is fine when the caller has none either.
+        val accepted = ModelOutputValidator.validate(
+            AiTask.MenuRebuild,
+            """{"task":"menu_rebuild","items":[{"topic":"minecraft"}]}""",
+        )
+        assertTrue(accepted is ValidationResult.Accepted)
         assertTrue(
             rejected(
                 ModelOutputValidator.validate(

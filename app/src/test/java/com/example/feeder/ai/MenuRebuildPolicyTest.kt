@@ -37,13 +37,7 @@ class MenuRebuildPolicyTest {
         weight: Double = 0.5,
     ) = MenuRebuildItem(topic, category, portion, weight, "why")
 
-    private fun image(vararg suppressed: String): UserImage {
-        var image = UserImage()
-        for (label in suppressed) {
-            image = UserImagePolicy.suppress(image, label, ProfileViewerPolicy.REASON_NOT_INTERESTED)
-        }
-        return image
-    }
+    private fun blacklist(vararg topics: String): List<String> = topics.toList()
 
     @Test
     fun `replaces AI items and keeps USER and locked items`() {
@@ -57,7 +51,7 @@ class MenuRebuildPolicyTest {
         val plan = MenuRebuildPolicy.plan(
             current,
             output(rebuild("new ai", "Gaming")),
-            image(),
+            blacklist(),
             nowMs = 100,
         )
         assertEquals(
@@ -78,7 +72,7 @@ class MenuRebuildPolicyTest {
         val plan = MenuRebuildPolicy.plan(
             StoredUserProfile(),
             output(rebuild("rain world"), rebuild("vulkan")),
-            image("rain world"),
+            blacklist("rain world"),
         )
         assertEquals(listOf("vulkan"), plan.profile.menuItems.map { it.topic })
         assertTrue(plan.skipped.any { it.contains("blacklisted") })
@@ -94,7 +88,7 @@ class MenuRebuildPolicyTest {
                 rebuild("Rain World"),
                 rebuild("rain  world"),
             ),
-            image(),
+            blacklist(),
         )
         assertEquals(listOf("Rain World"), plan.profile.menuItems.map { it.topic })
         assertEquals(2, plan.skipped.size)
@@ -103,7 +97,7 @@ class MenuRebuildPolicyTest {
     @Test
     fun `an empty proposal keeps the current menu`() {
         val current = StoredUserProfile(menuItems = listOf(item("1", "old ai")))
-        val plan = MenuRebuildPolicy.plan(current, output(), image())
+        val plan = MenuRebuildPolicy.plan(current, output(), blacklist())
         assertFalse(plan.changed)
         assertEquals(current.menuItems, plan.profile.menuItems)
         assertTrue(plan.skipped.isNotEmpty())
@@ -112,7 +106,7 @@ class MenuRebuildPolicyTest {
     @Test
     fun `all proposal items filtered keeps the current menu`() {
         val current = StoredUserProfile(menuItems = listOf(item("1", "old ai")))
-        val plan = MenuRebuildPolicy.plan(current, output(rebuild("group")), image())
+        val plan = MenuRebuildPolicy.plan(current, output(rebuild("group")), blacklist())
         assertFalse(plan.changed)
         assertEquals(current.menuItems, plan.profile.menuItems)
     }
@@ -126,7 +120,7 @@ class MenuRebuildPolicyTest {
                 rebuild("b", "b", portion = -1, weight = Double.NaN),
                 rebuild("c", "x".repeat(100), portion = 3, weight = 0.4),
             ),
-            image(),
+            blacklist(),
         )
         val byTopic = plan.profile.menuItems.associateBy { it.topic }
         assertEquals("Game Dev", byTopic["a"]!!.category)
@@ -148,12 +142,12 @@ class MenuRebuildPolicyTest {
         val first = MenuRebuildPolicy.plan(
             StoredUserProfile(),
             output(rebuild("rain world")),
-            image(),
+            blacklist(),
         ).profile.menuItems.single().id
         val second = MenuRebuildPolicy.plan(
             StoredUserProfile(),
             output(rebuild("Rain   World")),
-            image(),
+            blacklist(),
         ).profile.menuItems.single().id
         assertEquals(first, second)
         assertTrue(first.startsWith("ai_"))
@@ -162,7 +156,7 @@ class MenuRebuildPolicyTest {
     @Test
     fun `a kept item is not duplicated by the proposal`() {
         val current = StoredUserProfile(menuItems = listOf(item("1", "rain world", source = "USER")))
-        val plan = MenuRebuildPolicy.plan(current, output(rebuild("rain world")), image())
+        val plan = MenuRebuildPolicy.plan(current, output(rebuild("rain world")), blacklist())
         assertEquals(1, plan.profile.menuItems.size)
         assertTrue(plan.skipped.any { it.contains("already have") })
     }
@@ -172,14 +166,14 @@ class MenuRebuildPolicyTest {
         val plan = MenuRebuildPolicy.plan(
             StoredUserProfile(totalEats = 3),
             output(rebuild("rain world")),
-            image(),
+            blacklist(),
             totalEats = 42,
         )
         assertEquals(42, plan.profile.totalEats)
         val untouched = MenuRebuildPolicy.plan(
             StoredUserProfile(totalEats = 3),
             output(rebuild("rain world")),
-            image(),
+            blacklist(),
         )
         assertEquals(3, untouched.profile.totalEats)
     }

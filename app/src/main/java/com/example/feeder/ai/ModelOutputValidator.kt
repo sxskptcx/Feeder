@@ -230,9 +230,10 @@ object ModelOutputValidator {
         obj: JsonObject,
         expectedGeneration: Long?,
     ): ValidationResult {
-        val base = obj.generation("baseGeneration")
-            ?: expectedGeneration
-            ?: return ValidationResult.Rejected("baseGeneration must be a non-negative number")
+        // 3.1f: the menu no longer depends on a profile generation. The field
+        // is accepted for compatibility but not required; a wrong value is
+        // still rejected when the caller does expect one.
+        val base = obj.generation("baseGeneration") ?: expectedGeneration ?: 0L
         if (expectedGeneration != null && base != expectedGeneration) {
             return ValidationResult.Rejected("stale baseGeneration $base != $expectedGeneration")
         }

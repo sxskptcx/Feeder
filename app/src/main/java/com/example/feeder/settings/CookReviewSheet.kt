@@ -1,7 +1,6 @@
 package com.example.feeder.settings
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -26,13 +24,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -53,16 +49,12 @@ import com.example.feeder.ai.CookReviewPolicy
 import com.example.feeder.ai.MenuRebuildItem
 import com.example.feeder.ai.UserImagePolicy
 import com.example.feeder.menu.MenuPolicy
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * Phase 3.1c - review one finished cook before anything is written.
+ * Phase 3.1f - review one finished cook before it is written.
  *
- * The profile summary can be edited, the profile itself toggled, and each
- * proposed menu item accepted, removed or moved to another category. Accept
- * commits the chosen parts atomically (each with its own Undo).
+ * The cook has no taste profile any more: the only result is the proposed
+ * menu. Each item can be accepted, removed or moved to another category.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,11 +65,6 @@ fun CookReviewSheet(
     onReject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var acceptProfile by remember {
-        mutableStateOf(CookReviewPolicy.profileChanged(proposal))
-    }
-    var summary by remember { mutableStateOf(proposal.narrative) }
-    var editingSummary by remember { mutableStateOf(false) }
     var accepted by remember(proposal.id) {
         mutableStateOf(CookReviewPolicy.allTopics(proposal))
     }
@@ -85,7 +72,6 @@ fun CookReviewSheet(
         mutableStateOf<Map<String, String>>(emptyMap())
     }
     var categoryTarget by remember { mutableStateOf<MenuRebuildItem?>(null) }
-    var showSkipped by remember { mutableStateOf(false) }
 
     val menuItems = proposal.menuOutput?.items.orEmpty()
     val grouped = remember(menuItems, overrides) {
@@ -94,8 +80,6 @@ fun CookReviewSheet(
                 ?: item.category.trim().ifEmpty { MenuPolicy.UNCATEGORIZED_LABEL }
         }.toSortedMap(compareBy { it.lowercase() })
     }
-    val canAccept = (acceptProfile && CookReviewPolicy.profileChanged(proposal)) ||
-        accepted.isNotEmpty()
 
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Scaffold(
@@ -106,8 +90,8 @@ fun CookReviewSheet(
                         Column {
                             Text("Review cook", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                "${proposal.eats} eats · ${proposal.batches} batch(es) · " +
-                                    "${proposal.millis / 1000}s · ${proposal.modelId}",
+                                "${proposal.eats} eats · ${proposal.millis / 1000}s · " +
+                                    proposal.modelId,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -143,15 +127,12 @@ fun CookReviewSheet(
                             onClick = {
                                 onAccept(
                                     CookReview(
-                                        acceptProfile = acceptProfile,
                                         acceptedTopics = accepted,
                                         categoryOverrides = overrides,
-                                        summaryOverride = summary
-                                            .takeIf { it.trim() != proposal.narrative.trim() },
                                     ),
                                 )
                             },
-                            enabled = !busy && canAccept,
+                            enabled = !busy && accepted.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                         ) { Text(if (busy) "Applying…" else "Accept") }
                     }
@@ -163,124 +144,42 @@ fun CookReviewSheet(
                     .fillMaxSize()
                     .padding(innerPadding),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                item(key = "summary") {
+                item(key = "header") {
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ),
-                        shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "Your taste profile",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = { editingSummary = !editingSummary }) {
-                                    Text(if (editingSummary) "Done" else "Edit")
-                                }
-                            }
-                            if (editingSummary) {
-                                OutlinedTextField(
-                                    value = summary,
-                                    onValueChange = { summary = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    minLines = 6,
-                                    supportingText = {
-                                        Text("${summary.length}/${UserImagePolicy.MAX_SUMMARY_CHARS}")
+                            Text(
+                                "Proposed menu (${menuItems.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "Kept: ${proposal.menuPlan?.keptUser ?: 0} of your items · " +
+                                    "${proposal.menuPlan?.keptLocked ?: 0} locked · " +
+                                    "AI items replaced.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        accepted = menuItems.mapTo(LinkedHashSet()) {
+                                            UserImagePolicy.canonicalLabel(it.topic)
+                                        }
                                     },
-                                )
-                            } else {
-                                Text(summary, style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
-                    }
-                }
-
-                item(key = "profile-changes") {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "Apply the profile changes",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Switch(
-                                    checked = acceptProfile,
-                                    onCheckedChange = { acceptProfile = it },
-                                    enabled = CookReviewPolicy.profileChanged(proposal),
-                                )
-                            }
-                            if (!CookReviewPolicy.profileChanged(proposal)) {
-                                Text(
-                                    "The model did not change the profile.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            for (line in proposal.profileChanges.take(12)) {
-                                Text("• $line", style = MaterialTheme.typography.bodySmall)
-                            }
-                            if (proposal.profileSkipped.isNotEmpty()) {
-                                TextButton(onClick = { showSkipped = !showSkipped }) {
-                                    Text(
-                                        if (showSkipped) {
-                                            "Hide skipped"
-                                        } else {
-                                            "Show skipped (${proposal.profileSkipped.size})"
-                                        },
-                                    )
+                                ) { Text("Select all") }
+                                TextButton(onClick = { accepted = emptySet() }) {
+                                    Text("Clear")
                                 }
-                                if (showSkipped) {
-                                    for (line in proposal.profileSkipped.take(12)) {
-                                        Text(
-                                            "– $line",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                item(key = "menu-header") {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            "Proposed menu (${menuItems.size})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            "Kept: ${proposal.menuPlan?.keptUser ?: 0} of your items · " +
-                                "${proposal.menuPlan?.keptLocked ?: 0} locked · " +
-                                "AI items replaced.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(
-                                onClick = {
-                                    accepted = menuItems.mapTo(LinkedHashSet()) {
-                                        UserImagePolicy.canonicalLabel(it.topic)
-                                    }
-                                },
-                            ) { Text("Select all") }
-                            TextButton(onClick = { accepted = emptySet() }) {
-                                Text("Clear")
                             }
                         }
                     }
@@ -297,13 +196,12 @@ fun CookReviewSheet(
                     }
                     items(items, key = { "item:${it.topic.lowercase()}" }) { item ->
                         val canonical = UserImagePolicy.canonicalLabel(item.topic)
-                        val checked = canonical in accepted
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Checkbox(
-                                checked = checked,
+                                checked = canonical in accepted,
                                 onCheckedChange = { value ->
                                     accepted = if (value) {
                                         accepted + canonical
@@ -379,7 +277,7 @@ fun CookReviewSheet(
     }
 }
 
-/** Local copy of the menu category editor (the Menu owns the persisted one). */
+/** Category editor used by the review (the Menu owns the persisted one). */
 @Composable
 private fun CategoryEditDialog(
     item: MenuRebuildItem,
@@ -433,9 +331,3 @@ private fun CategoryEditDialog(
         },
     )
 }
-
-/** Small helper for the review header date, kept local to this screen. */
-private fun cookTime(epochMs: Long): String = SimpleDateFormat(
-    "MMM d, HH:mm",
-    Locale.getDefault(),
-).format(Date(epochMs))

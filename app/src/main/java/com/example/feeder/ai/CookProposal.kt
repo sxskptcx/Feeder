@@ -3,8 +3,12 @@ package com.example.feeder.ai
 import com.example.feeder.storage.StoredUserProfile
 
 /**
- * One finished cook, held in memory until the user accepts or rejects it.
- * Nothing in the profile or menu changes while it is being reviewed.
+ * One finished cook, held in memory until the user applies or reviews it.
+ * Nothing in the menu changes while it is pending.
+ *
+ * 3.1f: the taste profile was removed from the cook. It was meant to be a
+ * cosmetic view of the user, but it cost a whole model call and steered
+ * nothing the user controls - the menu is the algorithm.
  */
 data class CookProposal(
     val id: String,
@@ -15,11 +19,6 @@ data class CookProposal(
     val batches: Int,
     val modelId: String,
     val promptIds: List<String>,
-    val narrative: String,
-    val profileBefore: UserImage,
-    val profileAfter: UserImage,
-    val profileChanges: List<String>,
-    val profileSkipped: List<String>,
     val menuBefore: StoredUserProfile,
     val menuOutput: MenuRebuildOutput?,
     val menuPlan: MenuRebuildPolicy.Result?,
@@ -28,23 +27,19 @@ data class CookProposal(
     val millis: Long get() = (finishedAt - startedAt).coerceAtLeast(0)
 }
 
+/** Result of applying a reviewed cook. */
+data class CookApplyResult(
+    val menu: MenuRebuildPolicy.Result? = null,
+    val message: String = "",
+)
+
 /**
  * What the user chose in the review screen. The defaults accept everything,
  * but only explicitly accepted topics are applied.
  */
 data class CookReview(
-    val acceptProfile: Boolean = true,
     val acceptedTopics: Set<String> = emptySet(),
     val categoryOverrides: Map<String, String> = emptyMap(),
-    val summaryOverride: String? = null,
-)
-
-/** Result of accepting (part of) a reviewed cook. */
-data class CookApplyResult(
-    val profileApplied: Boolean = false,
-    val profileStale: Boolean = false,
-    val menu: MenuRebuildPolicy.Result? = null,
-    val message: String = "",
 )
 
 /** Pure rules turning a reviewed proposal into what gets committed. */
@@ -74,22 +69,6 @@ object CookReviewPolicy {
             .sortedBy { it.lowercase() }
         return output.copy(categories = categories, items = items)
     }
-
-    /** The image to commit, honoring an edited summary. */
-    fun reviewedProfile(proposal: CookProposal, review: CookReview): UserImage {
-        val summary = review.summaryOverride?.trim()
-            ?.take(UserImagePolicy.MAX_SUMMARY_CHARS)
-        if (summary.isNullOrEmpty() || summary == proposal.profileAfter.summary) {
-            return proposal.profileAfter
-        }
-        return proposal.profileAfter.copy(
-            summary = summary,
-            summarySource = UserImage.SUMMARY_MODEL,
-        )
-    }
-
-    fun profileChanged(proposal: CookProposal): Boolean =
-        proposal.profileAfter != proposal.profileBefore
 
     fun menuChanged(proposal: CookProposal): Boolean = proposal.menuPlan?.changed == true
 }

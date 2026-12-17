@@ -31,7 +31,7 @@ data class PromptEvidence(
 
 /** Everything a task view may read. Note: no watch history by type. */
 data class PromptContext(
-    val image: UserImage,
+    val image: UserImage = UserImage(),
     val menu: StoredUserProfile = StoredUserProfile(),
     val evidence: List<PromptEvidence> = emptyList(),
     val topicsToCategorize: List<StoredMenuItem> = emptyList(),
@@ -40,6 +40,8 @@ data class PromptContext(
      * reads the whole eat history through it instead of raw batches.
      */
     val digest: String = "",
+    /** Topics the user blacklisted; a cook must never propose them. */
+    val blacklist: List<String> = emptyList(),
 )
 
 /** The bounded, rendered user view of one task. */
@@ -98,13 +100,11 @@ object PromptViewBuilder {
                 signatureSection(context.image, MAX_SIGNATURES),
                 menuSection(context.menu),
             )
-            AiTask.MenuRebuild -> listOf(
-                summarySection(context.image),
-                menuSection(context.menu),
-                suppressedSection(context.image),
-                facetSection(context.image, MAX_MENU_FACETS),
-                signatureSection(context.image, MAX_SIGNATURES),
-            )
+            AiTask.MenuRebuild -> buildList {
+                if (context.digest.isNotBlank()) add(digestSection(context.digest))
+                add(menuSection(context.menu))
+                if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
+            }
             AiTask.CategorizeTopics -> listOf(
                 summarySection(context.image),
                 topicSection(
@@ -317,18 +317,13 @@ object PromptViewBuilder {
         )
     }
 
-    private fun suppressedSection(image: UserImage): PromptBudget.Section =
+    private fun blacklistSection(blacklist: List<String>): PromptBudget.Section =
         PromptBudget.Section(
             id = "avoid",
             text = buildString {
                 append("AVOID (never propose these)\n")
-                if (image.suppressed.isEmpty()) {
-                    append("(none)")
-                } else {
-                    image.suppressed.take(30).forEach {
-                        append("- ").append(bounded(it.label, 60))
-                        append(" (").append(bounded(it.reason, 30)).append(")\n")
-                    }
+                blacklist.take(30).forEach {
+                    append("- ").append(bounded(it, 60)).append('\n')
                 }
             },
         )

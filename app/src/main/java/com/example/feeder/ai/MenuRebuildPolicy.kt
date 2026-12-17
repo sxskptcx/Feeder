@@ -40,7 +40,7 @@ object MenuRebuildPolicy {
     fun plan(
         current: StoredUserProfile,
         output: MenuRebuildOutput,
-        image: UserImage,
+        blacklist: Collection<String>,
         nowMs: Long = System.currentTimeMillis(),
         totalEats: Int = -1,
     ): Result {
@@ -49,8 +49,8 @@ object MenuRebuildPolicy {
         val keptCanonical = kept.mapTo(HashSet()) {
             UserImagePolicy.canonicalLabel(it.topic)
         }
-        val suppressed = image.suppressed.mapTo(HashSet()) {
-            UserImagePolicy.canonicalLabel(it.label)
+        val suppressed = blacklist.mapTo(HashSet()) {
+            UserImagePolicy.canonicalLabel(it)
         }
         val oldAi = previous.menuItems.filter { it.source != "USER" && !it.locked }
 
@@ -69,16 +69,19 @@ object MenuRebuildPolicy {
 
         for (item in output.items) {
             if (proposed.size >= MAX_ITEMS) break
-            val topic = item.topic.replace(Regex("\\s+"), " ").trim()
+            // 3.1g: the subject, not the video format.
+            val topic = MenuTopicPolicy.canonicalize(item.topic)
             val canonical = UserImagePolicy.canonicalLabel(topic)
             when {
                 topic.isEmpty() -> noteSkip("A blank topic")
                 !AiUpdatePolicy.isPlausibleTopic(topic) ->
                     noteSkip("\"${topic.take(40)}\": not a usable topic")
-                canonical in suppressed ->
+                canonical in suppressed ||
+                    suppressed.any { UserImagePolicy.canonicalLabel(it) == canonical } ->
                     noteSkip("\"${topic.take(40)}\": blacklisted")
-                canonical in keptCanonical ->
+                kept.any { MenuTopicPolicy.sameInterest(it.topic, topic) } ->
                     noteSkip("\"${topic.take(40)}\": you already have it")
+                proposed.any { MenuTopicPolicy.sameInterest(it.topic, topic) } -> Unit
                 !seen.add(canonical) -> Unit
                 else -> {
                     val category = normalizeCategory(item.category, topic)

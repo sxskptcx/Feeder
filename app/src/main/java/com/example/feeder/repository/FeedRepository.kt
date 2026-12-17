@@ -668,7 +668,7 @@ class FeedRepository(
      */
     suspend fun applyMenuRebuild(
         output: MenuRebuildOutput,
-        image: UserImage,
+        blacklist: Collection<String>,
         promptId: String,
     ): MenuRebuildPolicy.Result? = menuEditMutex.withLock {
         StorageBoundary.run(null, ::logStorageError) {
@@ -676,7 +676,7 @@ class FeedRepository(
             val plan = MenuRebuildPolicy.plan(
                 current,
                 output,
-                image,
+                blacklist,
                 System.currentTimeMillis(),
                 totalEats = storage.loadEatEvents().size,
             )
@@ -739,6 +739,12 @@ class FeedRepository(
             saveMenu(MenuPolicy.setLocked(current, itemId, locked))
         }
     }
+
+    /** Labels the user blacklisted (kept in the legacy suppression list). */
+    suspend fun getBlacklistedTopics(): List<String> =
+        StorageBoundary.run(emptyList(), ::logStorageError) {
+            storage.loadUserImage().suppressed.map { it.label }
+        }
 
     /**
      * Vetoes a topic so no future cook can add it again. Stored in the user

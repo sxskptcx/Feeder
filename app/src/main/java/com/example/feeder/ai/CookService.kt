@@ -20,11 +20,10 @@ import kotlinx.coroutines.launch
 /**
  * Phase 3.1c - the cook: one manual, reviewed AI pass over ALL eaten videos.
  *
- * Pipeline:
- *   1. every eat is packed chronologically into context-sized batches;
- *   2. each batch refines the in-memory taste profile (never written yet);
- *   3. one menu_rebuild call turns the finished profile into a complete AI menu;
- *   4. the result is a [CookProposal] the user reviews (accept / edit / reject).
+ * Pipeline (3.1f):
+ *   1. every eat is turned into an embedding-cluster digest;
+ *   2. ONE menu_rebuild call turns the digest into a complete AI menu;
+ *   3. the result is a [CookProposal] the user applies or reviews.
  *
  * Nothing touches storage until the user accepts, so a rejected cook leaves
  * the app exactly as it was. There is no automatic run and no watchtime input.
@@ -81,49 +80,27 @@ class CookService private constructor(
     }
 
     /**
-     * Applies the reviewed parts. Called from the UI; each commit is atomic
-     * with its own Undo (profile revision / AI menu change log).
+     * Applies the reviewed menu. Called from the UI; the commit is atomic and
+     * records one undoable ai_menu_changes entry.
      */
     suspend fun accept(proposal: CookProposal, review: CookReview): CookApplyResult {
-        var profileApplied = false
-        var profileStale = false
-        if (review.acceptProfile && CookReviewPolicy.profileChanged(proposal)) {
-            val image = CookReviewPolicy.reviewedProfile(proposal, review)
-            profileApplied = repository.commitCookProfile(
-                proposal.profileBefore.generation,
-                image,
-            )
-            profileStale = !profileApplied
-        }
         val reviewedMenu = CookReviewPolicy.reviewedMenu(proposal, review)
         val menuResult = if (reviewedMenu == null) {
             null
         } else {
             repository.applyMenuRebuild(
                 reviewedMenu,
-                repository.getUserImage(),
+                repository.getBlacklistedTopics(),
                 proposal.promptIds.lastOrNull() ?: AiTask.MenuRebuild.promptId.toString(),
             )
         }
-        val message = buildString {
-            append(
-                when {
-                    profileApplied -> "Profile updated"
-                    profileStale -> "Profile changed meanwhile; not overwritten"
-                    else -> "Profile kept"
-                },
-            )
-            append(" · ")
-            append(
-                when {
-                    menuResult == null -> "Menu unchanged"
-                    menuResult.changed ->
-                        "Menu updated (${menuResult.added} added, ${menuResult.removed} removed)"
-                    else -> "Menu proposal had nothing applicable"
-                },
-            )
+        val message = when {
+            menuResult == null -> "Menu unchanged"
+            menuResult.changed ->
+                "Menu updated (${menuResult.added} added, ${menuResult.removed} removed)"
+            else -> "Menu proposal had nothing applicable"
         }
-        val result = CookApplyResult(profileApplied, profileStale, menuResult, message)
+        val result = CookApplyResult(menuResult, message)
         // Keep semantic scoring in step with the accepted profile/menu.
         runCatching { EmbeddingService.getInstance(appContext, storage).backfill() }
             .onFailure { Log.w(TAG, "Post-cook embedding backfill failed", it) }
@@ -147,9 +124,6 @@ class CookService private constructor(
                 finishError("Install a language model first")
                 return
             }
-            repository.updateUserImageIfNeeded()
-            var image = repository.getUserImage()
-            val profileBefore = image
             val events = repository.getEatEvents()
             val enrichment = storage.loadEatEnrichment().associateBy { it.key }
             fun evidenceFor(event: StoredEatEvent) =
@@ -159,139 +133,29 @@ class CookService private constructor(
                 finishError("Eat some videos first")
                 return
             }
-            // The hybrid digest: cluster ALL eats with the on-device
-            // embeddings and let the model read one grounded line per
-            // interest. Falls back to raw batches when embeddings are
-            // unavailable.
+            // 3.1f: the taste profile is gone from the cook. All eats are
+            // compressed into the embedding digest and ONE model call writes
+            // the menu - the document the user actually controls.
             val digest = buildDigest(events, ::evidenceFor)
-            val batches = if (digest == null) {
-                CookPolicy.batches(
-                    events = events,
-                    contextTokens = modelStatus.contextTokens,
-                    batchEats = CookPolicy.DEFAULT_BATCH_EATS,
-                    evidenceFor = ::evidenceFor,
-                )
-            } else {
-                emptyList()
-            }
-            val profileSteps = if (digest != null) 1 else batches.size
-            if (profileSteps == 0) {
-                finishError("Eat some videos first")
+            if (digest == null) {
+                finishError("Install the embedding model first (AI models)")
                 return
             }
-            totalSteps = profileSteps + 1
-            val profileChanges = ArrayList<String>()
-            val profileSkipped = ArrayList<String>()
+            val blacklist = repository.getBlacklistedTopics()
+            totalSteps = 1
             val promptIds = ArrayList<String>()
 
-            if (digest != null) {
-                publishProgress("Reading all eats")
-                val newest = AiUpdatePolicy.recentEvidence(events, 10).map {
-                    PromptEvidence.from(it, evidenceFor(it))
-                }
-                val view = PromptViewBuilder.build(
-                    AiTask.ProfileUpdate,
-                    PromptContext(image = image, evidence = newest, digest = digest),
-                    budgetChars = viewBudget(modelStatus.contextTokens, AiTask.ProfileUpdate),
-                )
-                when (val result = runTask(view, expectedGeneration = image.generation)) {
-                    is TaskResult.Success -> {
-                        promptIds += view.promptId.toString()
-                        val output = result.output as? ProfileUpdateOutput
-                        if (output == null) {
-                            profileSkipped += "Digest: unexpected output"
-                        } else {
-                            val applied = ProfileUpdatePolicy.apply(
-                                image,
-                                output,
-                                System.currentTimeMillis(),
-                            )
-                            if (applied.stale) {
-                                profileSkipped += "Digest: the profile changed meanwhile"
-                            } else {
-                                image = applied.image
-                                profileChanges += applied.changes
-                                profileSkipped += applied.skipped
-                            }
-                        }
-                    }
-                    is TaskResult.Failure -> profileSkipped += "Digest: ${result.reason}"
-                }
-                doneSteps++
-                publishProgress("Read all eats")
-            } else {
-                for (batch in batches) {
-                    if (abortRequested) {
-                        finishCancelled()
-                        return
-                    }
-                    publishProgress("Reading eats ${batch.index + 1}/${batches.size}")
-                    val evidence = batch.eats.map {
-                        PromptEvidence.from(it, evidenceFor(it))
-                    }
-                    val view = PromptViewBuilder.build(
-                        AiTask.ProfileUpdate,
-                        PromptContext(image = image, evidence = evidence),
-                        budgetChars = viewBudget(
-                            modelStatus.contextTokens,
-                            AiTask.ProfileUpdate,
-                        ),
-                    )
-                    when (val result = runTask(view, expectedGeneration = image.generation)) {
-                        is TaskResult.Success -> {
-                            promptIds += view.promptId.toString()
-                            val output = result.output as? ProfileUpdateOutput
-                            if (output == null) {
-                                profileSkipped += "Batch ${batch.index + 1}: unexpected output"
-                            } else {
-                                val applied = ProfileUpdatePolicy.apply(
-                                    image,
-                                    output,
-                                    System.currentTimeMillis(),
-                                )
-                                if (applied.stale) {
-                                    // Do NOT reload from storage: it would
-                                    // discard the profile built by earlier
-                                    // batches (nothing is committed yet).
-                                    profileSkipped +=
-                                        "Batch ${batch.index + 1}: the profile changed meanwhile"
-                                } else {
-                                    image = applied.image
-                                    profileChanges += applied.changes
-                                    profileSkipped += applied.skipped
-                                }
-                            }
-                        }
-                        is TaskResult.Failure -> profileSkipped +=
-                            "Batch ${batch.index + 1}: ${result.reason}"
-                    }
-                    doneSteps++
-                    publishProgress("Read ${doneSteps}/${totalSteps}")
-                }
-            }
-
-            if (abortRequested) {
-                finishCancelled()
-                return
-            }
-            // One cleanup pass: the heuristic's one-off n-grams must not follow
-            // the model's narrative into the next prompt.
-            val cleanup = ProfileCleanupPolicy.afterCook(image, System.currentTimeMillis())
-            image = cleanup.image
-            if (cleanup.dropped > 0) {
-                profileChanges += "Cleaned ${cleanup.dropped} noisy topic(s), kept ${cleanup.kept}"
-            }
             publishProgress("Building your menu")
             val menuBefore = repository.getUserProfile()
             val menuView = PromptViewBuilder.build(
                 AiTask.MenuRebuild,
-                PromptContext(image = image, menu = menuBefore),
+                PromptContext(menu = menuBefore, digest = digest, blacklist = blacklist),
                 budgetChars = viewBudget(modelStatus.contextTokens, AiTask.MenuRebuild),
             )
             val menuSkipped = ArrayList<String>()
             var menuOutput: MenuRebuildOutput? = null
             var menuPlan: MenuRebuildPolicy.Result? = null
-            when (val result = runTask(menuView, expectedGeneration = image.generation)) {
+            when (val result = runTask(menuView, expectedGeneration = null)) {
                 is TaskResult.Success -> {
                     promptIds += menuView.promptId.toString()
                     val output = result.output as? MenuRebuildOutput
@@ -302,7 +166,7 @@ class CookService private constructor(
                         menuPlan = MenuRebuildPolicy.plan(
                             menuBefore,
                             output,
-                            image,
+                            blacklist,
                             System.currentTimeMillis(),
                         )
                         menuSkipped += menuPlan.skipped
@@ -319,28 +183,14 @@ class CookService private constructor(
             }
 
             val proposal = CookProposal(
-                id = StableHash.short(
-                    "cook|${System.currentTimeMillis()}|${image.generation}|${events.size}",
-                    12,
-                ),
+                id = StableHash.short("cook|${System.currentTimeMillis()}|${events.size}", 12),
                 trigger = "manual",
                 startedAt = startedAt,
                 finishedAt = System.currentTimeMillis(),
                 eats = events.size,
-                batches = batches.size,
+                batches = 0,
                 modelId = modelStatus.activeModelId,
                 promptIds = promptIds.distinct(),
-                narrative = image.summary,
-                profileBefore = profileBefore,
-                profileAfter = image,
-                profileChanges = profileChanges
-                    .map { it.take(160) }
-                    .distinct()
-                    .take(30),
-                profileSkipped = profileSkipped
-                    .map { it.take(160) }
-                    .distinct()
-                    .take(30),
                 menuBefore = menuBefore,
                 menuOutput = menuOutput,
                 menuPlan = menuPlan,
@@ -358,9 +208,8 @@ class CookService private constructor(
             )
             Log.i(
                 TAG,
-                "Cook finished in ${proposal.millis}ms: ${proposal.batches} batch(es), " +
-                    "${proposal.profileChanges.size} profile change(s), " +
-                    "${menuPlan?.added ?: 0} menu item(s)",
+                "Cook finished in ${proposal.millis}ms: " +
+                    "${menuPlan?.added ?: 0} menu item(s), ${menuPlan?.removed ?: 0} removed",
             )
         } catch (cancelled: CancellationException) {
             finishCancelled()

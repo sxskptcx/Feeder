@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (624 JVM tests across 67 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (630 JVM tests across 68 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  624/624 across 67 classes after 3.1e (section 14.21):
+  630/630 across 68 classes after 3.1g (section 14.21):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  624/624 across 67 classes after 3.1e (section 14.21):
+  630/630 across 68 classes after 3.1g (section 14.21):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  624/624 JVM tests across 67 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 0 failures/errors/skipped):
+  630/630 JVM tests across 68 classes (50 at 3.1b, 48 at 3.1c, 7 at 3.1d, 12 at 3.1e, 6 at 3.1f, 7 at 3.1g, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  624/624 JVM tests across 67 classes (67 new since 3.1b, 0 failures/errors/
+  630/630 JVM tests across 68 classes (73 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3774,7 +3774,7 @@ segments by default.
 Verification and workflow notes
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  624/624 JVM tests across 67 classes (DeviceBackendPolicy and the hybrid digest added).
+  630/630 JVM tests across 68 classes (NPU engine, hybrid digest and menu naming added).
 * Instrumented test app/src/androidTest/.../NativeLlamaTest.kt: in-app HTP
   generation passed on the Fold 6 ("Loaded ... on htp1"), and the CPU path is
   the fallback.
@@ -3853,7 +3853,7 @@ Bounds
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  624/624 JVM tests across 67 classes (12 new):
+  630/630 JVM tests across 68 classes:
   - CookDigestTest (11): similar eats join, different topics split, cap keeps
     every eat, near-duplicate merge, metadata aggregation, render header/lines,
     no-vector counting, empty input, text bound, determinism, hostile vectors.
@@ -3874,3 +3874,243 @@ Limitations
   drill-down yet.
 * No incremental cook: every cook re-embeds and re-clusters the full log (the
   embeddings themselves are cheap: ~1 s for 51 eats).
+
+# ================================================================================
+17. AUTOMATIC COOKING - RESEARCH AND POLICY (Dec 2026)
+
+The problem: a cook is now ~72 s on the 4B NPU, but asking the user to press
+Cook every N eats is bad UX, and running the LLM after every eat would heat the
+phone and drain the battery for no benefit. The menu only needs to change when
+there is enough new evidence.
+
+17.1 What the platform offers
+
+* PowerManager.getCurrentThermalStatus() (API 29+): NONE, LIGHT, MODERATE,
+  SEVERE, CRITICAL, EMERGENCY, SHUTDOWN, plus addThermalStatusListener and
+  getThermalHeadroom(seconds) (API 30+).
+* BatteryManager / ACTION_BATTERY_CHANGED: battery temperature (tenths of C),
+  level and charging state.
+* WorkManager with Constraints (requiresCharging, requiresDeviceIdle,
+  requiresBatteryNotLow) is the documented way to defer heavy inference to a
+  charging/idle window; a long-running worker can use a foreground service
+  (with a notification) when it must survive leaving the app.
+* The NPU is separate from the hardware video decoder, so a cook can run while
+  a video plays - the user should not notice except for some heat and battery.
+
+17.2 The options
+
+A. Manual only (today): no heat, worst UX.
+B. Cook on app start when due (threshold + cooldown): simple, no service; the
+   user sees a chip "Menu updated - Undo".
+C. Debounced cook after N eats while the app is open: same as B but the trigger
+   is an eat; the NPU works in the background during playback.
+D. Nightly cook while charging + device idle (WorkManager): the coolest and
+   cheapest, but needs a foreground service/notification and the menu waits
+   until the next charge.
+E. Incremental cook: only new eats go into a short profile call; the full menu
+   rebuild runs less often. Cuts each run substantially.
+F. Notification-driven: a background cook finishes and asks "Review / Apply".
+   Extra friction but full control.
+G. Cook while the user is already in Menu/Settings (idle UI): zero playback
+   interference.
+
+17.3 Recommended policy (layered)
+
+1. Eating only appends evidence - never an LLM call.
+2. An automatic cook becomes eligible when ALL hold:
+   - at least 20 new eats since the last accepted cook (user setting: 10/25/50),
+   - at least 12 h since the last cook,
+   - thermal status <= LIGHT and battery temperature < 38 C,
+   - battery >= 30% or charging.
+3. Two execution windows:
+   - while the app is open and cool: run in the background on the NPU
+     (options B/C), auto-apply with a compact "Menu updated - Undo" entry in the
+     existing change log; playback continues;
+   - while charging and idle (option D): a full cook and apply, so the menu is
+     fresh in the morning.
+4. Stop at MODERATE thermal status or 42 C: cancel the cook (nothing is written
+   until accept), retry in the next eligible window. The NPU power mode is
+   sustained_high_performance for automatic runs, burst only for manual ones.
+5. Settings: "Cook automatically" (default on), frequency, "only while
+   charging", and the manual Cook button stays.
+6. Incremental cook (option E) is the next optimization: the digest already
+   makes a full run cheap; incremental runs will make the common case ~20-30 s.
+
+17.4 What we will NOT do
+
+* No LLM call per eat, and no cook while the thermal state is elevated.
+* No hidden engagement signal: the trigger counts explicit eats only.
+* No silent overwrite of USER or locked menu items (the rebuild policy keeps
+  them), and every automatic change stays undoable.
+* No background cook without a visible notification if it outlives the app.
+
+17.5 Roadmap
+
+* 3.2a Thermal/charging guard + eligibility policy (pure JVM) and the Settings
+  toggles.
+* 3.2b Automatic cook on app start (option B/C) with auto-apply + Undo.
+* 3.2c Nightly WorkManager cook (option D, foreground service + notification).
+* 3.2d Incremental cook (option E) and cook history.
+* 3.2e Measure heat/battery/time on the Fold across a day of realistic use.
+
+# ================================================================================
+18. INCREMENTAL AUTOMATIC COOKING AND MENU HYGIENE - PLAN (Dec 2026)
+
+18.1 User decisions
+
+* Automatic cooking only while the app is open - no nightly/background service.
+* No battery-percentage restriction (a thermal guard is still wanted so
+  low-end phones do not overheat).
+* Incremental cooking plus merging of similar menu items.
+* The profile may be dropped entirely ("no value for the user").
+* After N new eats the cook runs in the background without touching playback,
+  shows a small top overlay ("cooking in progress..."), and when done asks
+  "apply" or "review".
+* The menu must not get cluttered. Item names are currently too long and
+  specific ("big bang theory bloopers and compilation scenes" instead of
+  "Big Bang Theory"; "Kotlin coroutines programming tutorials" instead of
+  "Kotlin"). Multiple eats of the same topic should outrank one-off topics.
+
+18.2 What the profile is still used for (before deleting it)
+
+user_image.json currently feeds: the menu prompt's summary, discovery query
+seeds, semantic interests, and the blacklist (suppressed topics). If it is
+removed, the digest becomes ephemeral prompt input, discovery seeds come from
+menu topics, and the blacklist needs a new home (user_settings.json or a small
+menu_blacklist document). Recommended: remove the profile from the user-facing
+flow and storage, keep the ephemeral digest, move the blacklist into
+user_settings. This deletes the ProfileViewer, the profile revision log and the
+profile_update task.
+
+18.3 Incremental cook
+
+* A cursor records the newest cooked eat (timestamp|pageUrl).
+* New eats -> embeddings -> clusters (the existing CookDigest) -> match each
+  cluster against the existing menu by embedding cosine (>= 0.82) and token
+  containment. A match increments that item's support; only unmatched clusters
+  go to the LLM for a name + category.
+* The LLM answer is small (a few items), so the call is seconds, not a minute.
+* A full rebuild runs every N cooks (default 5) or on demand, to clean up.
+* Nothing else in the app changes: USER items and locked items are untouched.
+
+18.4 Topic naming rules
+
+The topic is the SUBJECT, not the format or the lesson:
+* strip generic descriptors: tutorial(s), clips, compilation, scenes, bloopers,
+  stories, tales, analysis, explained, deep dive, gameplay, highlights,
+  moments, series, videos, content;
+* 1-3 words, <= 32 chars, title case, singular where natural;
+* reuse an existing label when the cluster matches one (the prompt lists the
+  existing menu and says to reuse it - the standard tag-dedup pattern);
+* keep one qualifier only when it is a real distinction with enough support
+  ("Minecraft redstone" vs "Minecraft building");
+* examples: "big bang theory bloopers and compilation scenes" -> "Big Bang
+  Theory"; "Kotlin coroutines programming tutorials" -> "Kotlin";
+  "hippo-tortoise friendship animal tales" -> "Hippo & Tortoise".
+
+18.5 Support, merging and priority
+
+* Every AI item gets `support` (matching eats/clusters), `lastReinforced` and
+  `weight`.
+* Before adding an item, merge it into an existing one when embedding cosine
+  >= 0.82 or one canonical name contains the other as whole words; keep the
+  stronger label, sum support, keep aliases.
+* Sort and group by support: Core (>= 3), Regular (2), Occasional (1).
+* Cap the AI menu (proposal: 40 visible). Occasional items beyond the cap stay
+  collapsed under "More", never silently lost.
+
+18.6 Menu UX
+
+* Collapsible category sections, "Core interests" first, support shown on each
+  card ("from 7 eats").
+* "More" section collapsed by default for support-1 items.
+* Search field once the menu exceeds ~50 items.
+* The existing lock, delete/blacklist and category edit stay.
+
+18.7 The threshold test
+
+Trigger candidates: 5, 10, 25, 50 new eats. For each, on one fixed corpus,
+measure: incremental cook time, items added/removed/merged per cook, duplicate
+rate, and whether the menu is stable (a topic should not appear/disappear/
+reappear). Hypothesis: 25 is the smallest threshold with low churn and a
+call under ~30 s.
+
+18.8 Cook UI
+
+* Top overlay chip while cooking: "Cooking... 40%" (non-blocking, no dialog).
+* On finish: a compact card with "Apply", "Review" and "Dismiss". Apply writes
+  the menu (with the existing Undo entry); Review opens the cook sheet;
+  Dismiss keeps the proposal in Settings.
+* Cancel is available from the chip.
+
+18.9 Roadmap
+
+* 3.3a MenuTopicPolicy: canonicalize, merge, support (pure JVM + tests).
+* 3.3b Incremental cook cursor + menu matching.
+* 3.3c Trigger policy, overlay chip, apply/review card.
+* 3.3d Menu UI grouping, cap, core-first, search.
+* 3.3e Threshold measurement on the Fold (5/10/25/50).
+* 3.3f Profile removal + blacklist relocation (if confirmed).
+* 3.3g Thermal guard and a final battery/heat pass.
+
+================================================================================
+14.22 3.1g IMPLEMENTATION STATE (PROFILE REMOVED FROM THE COOK, MENU-ONLY,
+      TOPIC NAMING) - IMPLEMENTED, DEVICE VERIFIED ON THE Z FOLD 6
+
+Goal: the profile was meant to be a cosmetic view of the user, but it cost a
+whole model call, influenced discovery and semantics, and the user does not
+want it. The menu is the algorithm the user controls. Cooking should be one
+short call.
+
+What changed
+
+* The cook no longer builds or writes a taste profile:
+  - no profile_update call, no ProfileUpdatePolicy apply, no profile cleanup,
+    no profile revision, no profile section in the review;
+  - the review shows only the proposed menu (items, categories, per-item
+    checkbox, category edit, accept/reject);
+  - CookProposal carries the menu only.
+* The menu prompt reads the embedding digest directly (PromptContext.digest)
+  plus the current menu and the blacklist (PromptContext.blacklist).
+  MenuRebuildPolicy takes the blacklist as a list instead of a user image.
+* MenuRebuild no longer requires a baseGeneration (the menu does not depend on
+  a profile generation); a wrong value is still rejected when one is expected.
+* Prompt 3.1g: the menu answer asks for items only (topic, category, portion,
+  weight), at most 20 items, no redundant categories/why fields, and short
+  subject-first names.
+* ai/MenuTopicPolicy.kt (new, pure JVM): canonicalize() strips trailing format
+  descriptors ("bloopers and compilation scenes", "tutorial", "gameplay",
+  "from scratch", ...), is idempotent, bounds on a word boundary and keeps the
+  subject; sameInterest() compares whole-word names so near-duplicates are
+  skipped without embeddings.
+* MenuRebuildPolicy applies the canonical name and uses sameInterest for kept
+  and already-proposed items.
+
+Measured on the Fold 6 (51 eats, 4B abliterated, Hexagon NPU)
+
+| Build | Calls | Time | Menu |
+|-------|-------|-----:|------|
+| Profile + menu (3.1e) | 2 | 72 s | 11 items |
+| Menu only, verbose answer (3.1f first try) | 1 | 145 s | 33 items |
+| Menu only, trimmed answer (3.1g) | 1 | 71 s | 24 items, 9 removed |
+
+The one call is now the whole cook, ~63 s of generation for 552 tokens at
+~8.8 tok/s plus digest and model load. The profile removal and the output
+trimming together bring a full cook to about one minute on the phone.
+
+Verification
+
+* ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
+  630/630 JVM tests across 68 classes (MenuTopicPolicyTest 7 new; the
+  CookReview and MenuRebuild tests were rewritten for the menu-only API).
+* Phone: the three cooks above ran on the Fold 6 with the 4B on the NPU; the
+  review opened with no profile card and the menu-only proposal. Accept and
+  Undo were verified in 14.20/14.21.
+
+Still to do (documented in section 18)
+
+* Incremental cooking (only new eats) and support-based merging/priority.
+* Subcategory grouping inside categories (Minecraft -> parkour, lets play, ...).
+* LLM-generated random discovery queries replacing the word bank.
+* The remaining profile retirement outside the cook: ProfileViewer, the
+  Settings taste card, discovery/semantic facet inputs and the blacklist home.
