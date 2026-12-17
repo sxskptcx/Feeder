@@ -224,6 +224,13 @@ class CookService private constructor(
                 finishCancelled()
                 return
             }
+            // One cleanup pass: the heuristic's one-off n-grams must not follow
+            // the model's narrative into the next prompt.
+            val cleanup = ProfileCleanupPolicy.afterCook(image, System.currentTimeMillis())
+            image = cleanup.image
+            if (cleanup.dropped > 0) {
+                profileChanges += "Cleaned ${cleanup.dropped} noisy topic(s), kept ${cleanup.kept}"
+            }
             publishProgress("Building your menu")
             val menuBefore = repository.getUserProfile()
             val menuView = PromptViewBuilder.build(

@@ -501,6 +501,7 @@ object UserImagePolicy {
             state = raw.state.takeIf { it in FacetState.all } ?: FacetState.ACTIVE,
             exemplars = sanitizeLabels(raw.exemplars, MAX_EXEMPLARS, 120),
             embeddingKey = cleanToken(raw.embeddingKey, 120),
+            userEdited = raw.userEdited,
         )
     }
 

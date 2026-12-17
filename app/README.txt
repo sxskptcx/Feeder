@@ -812,7 +812,7 @@ original 2.5b label inside section 7 and is now tracked as 2.6 here.
   navigation resources.
 * Build / test / verify:
   - ./gradlew :app:testDebugUnitTest :app:assembleDebug
-    (601 JVM tests across 64 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
+    (605 JVM tests across 65 classes in app/src/test/java/com/example/feeder/: discovery parser/policy/query-policy,
      feed ordering/validation/metadata/downloader/feed-memory, storage candidate-pool/saved-link/eat-evidence policy,
      AI eat-enrichment sidecar/user-image/revision-log/heuristic engines,
      AI contracts/prompt-budget/output-validator/eval harness,
@@ -2777,7 +2777,7 @@ Verification
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   482/482 JVM tests across 52 classes (25 new, 0 failures/errors/skipped) at 3.0d;
   507/507 across 54 classes after 3.1a (section 14.15);
-  601/601 across 64 classes after 3.1c (section 14.17):
+  605/605 across 65 classes after 3.1c (section 14.17):
   - DiscoveryQueryPolicyTest (25): empty-taste full batches on every platform,
     non-positive counts, 50-seed batch-size property, menu topic -> YouTube
     query, one seed never duplicated in a batch, higher weight drawn more often,
@@ -2885,7 +2885,7 @@ Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
   507/507 JVM tests across 54 classes (25 new, 0 failures/errors/skipped);
-  601/601 across 64 classes after 3.1c (section 14.17):
+  605/605 across 65 classes after 3.1c (section 14.17):
   - Qwen3PromptTest (11): non-thinking prefill, thinking prefix, blank system,
     control-token injection, unknown role, multi-turn order, user truncation,
     zero budget, surrogate safety, idempotent sanitize, hostile caps.
@@ -3077,7 +3077,7 @@ Research findings and rejected approaches
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  601/601 JVM tests across 64 classes (50 new at 3.1b, 44 more at 3.1c, 0 failures/errors/skipped):
+  605/605 JVM tests across 65 classes (50 new at 3.1b, 48 more at 3.1c, 0 failures/errors/skipped):
   - ProfileUpdatePolicyTest (12): model facet bounds, alias/parent refinement,
     merge + signature re-pointing, rename when the target is new, suppression
     wins, stale generation, low confidence, model summary, hostile values,
@@ -3341,7 +3341,7 @@ Bounds and invariants
 Verification
 
 * ./gradlew :app:testDebugUnitTest :app:assembleDebug -> BUILD SUCCESSFUL,
-  601/601 JVM tests across 64 classes (44 new since 3.1b, 0 failures/errors/
+  605/605 JVM tests across 65 classes (48 new since 3.1b, 0 failures/errors/
   skipped). New coverage: ModelSelectionPolicyTest (6), ChatPromptPolicyTest
   (8), MenuRebuildPolicyTest (9), CookPolicyTest (10), CookReviewPolicyTest
   (4), PromptSchemaTest extended for menu_rebuild, ModelOutputValidatorTest
@@ -3539,3 +3539,78 @@ Still unverified
 Note: the emulator's data partition is still 10 GB, so the 8B was removed from
 the emulator after it was copied to the development host; the phone keeps its
 own copy. The 1B (0.8 GB), 0.6B (0.4 GB) and both model manifests remain.
+
+================================================================================
+14.19 COHERENT EVAL AND MODEL-RESEARCH UPDATE (Dec 2026)
+
+14.19.1 The coherent cook result
+
+The random 50-eat corpus could only produce a broad average, so a second
+corpus was hand-built with a real taste structure: 51 eats across gaming
+(Minecraft/Fortnite/Rain World/Isaac), cross-species animal videos, music edits
+and FL Studio, sitcoms (Simpsons / Big Bang Theory) and tech (AI, chips, Rust,
+Kotlin, vector art, sound design), including German, Spanish and Japanese
+titles. It was cooked on the host 8B through the developer server in 176 s
+(one batch + one menu rebuild, no repair retry):
+
+  Narrative:
+  "You like gaming, specifically Minecraft tutorials and Fortnite challenges.
+   You enjoy content about the Simpsons and Big Bang Theory. You are interested
+   in tech topics like Rust programming and Kotlin coroutines. You like
+   animal-related videos such as rescue dogs meeting cats and octopus escapes.
+   You also watch documentary-style content on graphic design trends and
+   semiconductor manufacturing."
+
+  Menu (10):
+    Minecraft tutorials            [Gaming]       85%  portion 3
+    Fortnite challenges            [Gaming]       66%  portion 2
+    Big Bang Theory                [TV & Film]    69%  portion 2
+    The Simpsons                   [TV & Film]    65%  portion 2
+    Rust programming               [Tech]         58%  portion 3
+    Kotlin coroutines              [Tech]         58%  portion 3
+    Rescue dogs meeting cats       [Animals]      57%  portion 2
+    Octopus escapes                [Animals]      57%  portion 2
+    Graphic design trends          [Documentary]  47%  portion 3
+    Semiconductor manufacturing    [Documentary]  47%  portion 3
+
+After the cook the image had 22 facets instead of ~160 heuristic ones, and the
+non-English titles did not become topics (one "deutsch" facet survived the
+cleanup - a known wart). The narrative misses the music cluster even though the
+kept facets contain phonk and FL Studio; that is the next prompt-tuning item.
+
+This is the first result that matches the vision rather than just valid JSON.
+
+14.19.2 Abliterated / uncensored models (research)
+
+What abliteration is: remove the model's refusal direction from the weights.
+Measured effects in 2026 comparisons are usually small on general benchmarks
+(roughly 0.1-1 point), but instruction following and structured output can
+degrade more, depending on the base model and the tool. Some abliterations are
+much worse than the original; there is no single quality guarantee.
+
+What exists now (examples, all GGUF):
+* Qwen3.5-9B Uncensored (HauhauCS "Aggressive") - the popular 2026 pick, ~5-6 GB
+  Q4, fits a 12 GB phone.
+* Qwen3-8B abliterated builds (DuoNeural, huihui-ai, mradermacher, heretic).
+  Some Q4 files are 6-8 GB, so check the exact file before pinning one.
+* Qwen3.8-27B abliterated - too big for a phone.
+* Gemma 4 and Llama 3.x "heretic"/abliterated variants.
+
+Recommendation:
+* Keep the stock model as the default. We have not seen a refusal in the cook
+  yet; the model summarizes what the user ate, it does not generate the content.
+* Offer abliterated variants as an OPTIONAL, clearly labeled model in the
+  catalog, with the base model, license and a quality warning. Add one only
+  when a real refusal appears (or when the user asks), after the same cook
+  eval as the stock model.
+* Licenses are inherited from the base model (Llama Community License, Gemma
+  Terms, Apache-2.0), so the catalog entry must record them.
+
+14.19.3 Development host memory
+
+The dev model files now live on the SSD at ~/.cache/feeder-dev (never /tmp,
+which is tmpfs/RAM on this machine). llama-server runs from the CPU-only build
+with mmap (the weights stay file-backed; resident pages are reclaimable), 8192
+context and 12 threads. The emulator was lowered to 4 GB, so the 8B is only run
+through the host server there. RSS includes reclaimable mmap pages; no model
+bytes are copied into anonymous RAM.

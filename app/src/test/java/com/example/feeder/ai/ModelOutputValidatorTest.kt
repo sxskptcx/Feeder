@@ -159,10 +159,10 @@ class ModelOutputValidatorTest {
             {"task":"profile_update","baseGeneration":0,
              "merges":[{"from":"a","into":"b"},{"from":"b","into":"a"}]}
         """.trimIndent()
-        assertTrue(
-            rejected(ModelOutputValidator.validate(AiTask.ProfileUpdate, cycle))
-                .contains("cycle"),
-        )
+        val cycleOutput = accepted(ModelOutputValidator.validate(AiTask.ProfileUpdate, cycle))
+            as ProfileUpdateOutput
+        assertEquals(1, cycleOutput.merges.size)
+        assertEquals("a", cycleOutput.merges.single().from)
     }
 
     @Test

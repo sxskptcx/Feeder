@@ -46,7 +46,10 @@ object PromptRegistry {
             "profile data in the user message. NEVER infer preferences from watchtime, " +
             "completion, scroll depth, skips or view counts. Return ONE JSON object and " +
             "nothing else: no prose, no markdown fences. The schema shows field shapes: " +
-            "never copy its descriptive words (topic, group, why, label, id) as values."
+            "never copy its descriptive words (topic, group, why, label, id) as values. " +
+            "Titles may be in another language: translate them for topics and the " +
+            "summary, and record the language as a language preference - a language is " +
+            "never a topic by itself."
 
     private const val PROFILE_UPDATE =
         "Task profile_update: refine the bounded user image using the new eats.\n" +
@@ -63,8 +66,8 @@ object PromptRegistry {
             "animals, formats and languages you can actually see - never generic praise; " +
             "never turn a language, platform name, URL or generic word into a topic; prefer " +
             "specific multi-word labels; merge near-duplicates; never invent a topic without " +
-            "evidence; return at most 10 NEW or REFINED facets and 6 merges (do not repeat " +
-            "unchanged facets)."
+            "evidence; return the summary plus at most 3 NEW facets and 2 merges; set " +
+            "aliases to []; keep the whole JSON short (under about 500 tokens)."
 
     private const val MENU_REBUILD =
         "Task menu_rebuild: write the complete AI-curated menu from the taste profile.\n" +

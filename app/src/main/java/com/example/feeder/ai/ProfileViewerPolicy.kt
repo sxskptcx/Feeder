@@ -161,6 +161,7 @@ object ProfileViewerPolicy {
                             .filterNot { UserImagePolicy.canonicalLabel(it) == canonical }
                             .distinctBy { UserImagePolicy.canonicalLabel(it) }
                             .take(UserImagePolicy.MAX_ALIASES),
+                        userEdited = true,
                     )
                 }
             },

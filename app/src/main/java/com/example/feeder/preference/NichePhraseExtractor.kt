@@ -26,6 +26,18 @@ object NichePhraseExtractor {
         "few", "more", "most", "other", "some", "any", "such", "no", "nor",
         "not", "only", "own", "same", "so", "than", "too", "very", "just",
         "part", "episode", "video", "full", "hd", "official",
+        // Languages and platforms are metadata, not topics. The model records
+        // the language as a preference; the heuristic must never make
+        // "german" or "instagram" a menu item.
+        "german", "english", "spanish", "french", "italian", "portuguese",
+        "russian", "japanese", "korean", "chinese", "hindi", "arabic",
+        "turkish", "polish", "dutch", "swedish", "indonesian", "vietnamese",
+        "thai", "filipino", "ukrainian", "romanian", "greek", "czech",
+        "hungarian", "hebrew", "persian", "urdu", "bengali", "tamil", "telugu",
+        "malay", "norwegian", "danish", "finnish", "bulgarian", "serbian",
+        "croatian", "slovak", "lithuanian", "latvian", "estonian",
+        "youtube", "instagram", "tiktok", "reddit", "twitter", "facebook",
+        "shorts", "reels", "https", "http", "www", "subscribe",
     )
 
     fun extract(title: String, creator: String, limit: Int = 8): List<String> {

@@ -36,8 +36,12 @@ object AiUpdatePolicy {
     /** Category assignments (<=100) + menu proposal (<=30) combined. */
     const val MAX_MERGED_OPERATIONS: Int = 130
 
-    /** One model call may not block the subsystem longer than this. */
-    const val TASK_TIMEOUT_MS: Long = 180_000L
+    /**
+     * One model call may not block the subsystem longer than this. An 8B on a
+     * phone CPU can legitimately spend several minutes on prefill + 1500
+     * output tokens; the user can always cancel sooner.
+     */
+    const val TASK_TIMEOUT_MS: Long = 600_000L
 
     data class Gate(
         val modelInstalled: Boolean,
@@ -258,6 +262,8 @@ object AiUpdatePolicy {
             "merges a label into itself" in lower || "merges into itself" in lower ->
                 " A merge must have different from and into values."
             "duplicates" in lower -> " Remove the repeated operation."
+            "cycle" in lower ->
+                " Each label may appear at most once across merges - no chains or cycles."
             "no operations" in lower || "no assignments" in lower ->
                 " Return at least one useful operation or assignment."
             else -> ""

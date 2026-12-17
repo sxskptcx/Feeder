@@ -30,7 +30,7 @@ sealed class AiTask(
     data object ProfileUpdate : AiTask(
         id = "profile_update",
         promptId = PromptId("profile-update", 2),
-        maxOutputTokens = 1024,
+        maxOutputTokens = 1536,
     )
 
     data object MenuProposal : AiTask(

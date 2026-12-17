@@ -84,6 +84,11 @@ data class UserFacet(
     val exemplars: List<String> = emptyList(),
     /** Key into feed_embeddings.json once embeddings exist. */
     val embeddingKey: String = "",
+    /**
+     * Set when the user explicitly edits this facet (rename, alias). A cook
+     * rebuild keeps it even when no model weight backs it (3.1d).
+     */
+    val userEdited: Boolean = false,
 )
 
 /**

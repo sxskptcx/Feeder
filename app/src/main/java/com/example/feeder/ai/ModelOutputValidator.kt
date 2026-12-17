@@ -113,10 +113,13 @@ object ModelOutputValidator {
             val into = merge.requiredString("into", MAX_LABEL_CHARS)
                 ?: return ValidationResult.Rejected("merges[$index].into is required")
             if (UserImagePolicy.canonicalLabel(from) == UserImagePolicy.canonicalLabel(into)) {
-                return ValidationResult.Rejected("merges[$index] merges a label into itself")
+                // A no-op merge is dropped, not a reason to throw the whole
+                // (otherwise useful) answer away. A small model repeats this.
+                continue
             }
             if (createsMergeCycle(merges, from, into)) {
-                return ValidationResult.Rejected("merges[$index] creates a cycle")
+                // Keep the merges that are safe; the cycle edge is dropped.
+                continue
             }
             if (merges.none { it.from.equals(from, true) && it.into.equals(into, true) }) {
                 merges += FacetMergeSuggestion(from, into)
