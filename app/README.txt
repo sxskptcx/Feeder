@@ -4639,3 +4639,9 @@ stalls on an empty page.
   returned none. extractTikTokUrls() now parses both literal and
   percent-encoded redirect URLs (normalized, deduped, tested). Next: the Brave
   query fetcher plus yt-dlp resolution, then the creator snowball.
+
+* 3.5r C5 Brave query path verified on the Fold 6: TIKTOK endpoint=tiktok-websearch
+  ran the quoted dorks and inserted 1 TikTok candidate; two queries got HTTP
+  429, so a 429 now stops the query loop and lets the endpoint budget back
+  off. More engines/queries and the creator snowball are the next capacity
+  steps toward the 20% share.

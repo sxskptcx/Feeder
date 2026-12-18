@@ -216,7 +216,14 @@ class DiscoveryWorker(
                     fetchPlatform("X", allocation["X"] ?: 0, taste, routedQueries["X"].orEmpty())
                 }
                 val ig = async { fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0, taste) }
-                val tt = async { fetchPlatform("TIKTOK", allocation["TIKTOK"] ?: 0, taste) }
+                val tt = async {
+                    fetchPlatform(
+                        "TIKTOK",
+                        allocation["TIKTOK"] ?: 0,
+                        taste,
+                        routedQueries["TIKTOK"].orEmpty(),
+                    )
+                }
                 DiscoveryResult(
                     youtube = yt.await(),
                     reddit = reddit.await(),
@@ -319,7 +326,7 @@ class DiscoveryWorker(
             "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste, queries)
             "X" -> PlatformFetchers.fetchX(limit, taste, queries)
             "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste)
-            "TIKTOK" -> PlatformFetchers.fetchTikTok(limit, taste)
+            "TIKTOK" -> PlatformFetchers.fetchTikTok(limit, taste, queries)
             else -> emptyList()
         }
 

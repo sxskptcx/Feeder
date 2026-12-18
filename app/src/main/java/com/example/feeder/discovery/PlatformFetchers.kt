@@ -366,7 +366,9 @@ object PlatformFetchers {
     suspend fun fetchTikTok(
         limit: Int,
         taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+        queries: List<String> = emptyList(),
     ): List<FeedItem> {
+        if (queries.isNotEmpty()) return fetchTikTokByQueries(limit, queries)
         if (limit <= 0) return emptyList()
         val count = limit.coerceAtMost(TikTokCooldown.MAX_PER_BATCH)
         return try {
@@ -432,6 +434,61 @@ object PlatformFetchers {
                 "queries=${queries.take(3).joinToString(" | ")})",
         )
         return all.values.shuffled(Random).take(limit)
+    }
+
+
+    /**
+     * C5 query path: quoted dorks on Brave Search (the one engine that returned
+     * real TikTok URLs in the probe), URL extraction, then just-in-time
+     * resolution at playback. Never derives anything from a creator.
+     */
+    private suspend fun fetchTikTokByQueries(
+        limit: Int,
+        queries: List<String>,
+    ): List<FeedItem> {
+        val all = LinkedHashMap<String, FeedItem>()
+        for (query in queries.take(3)) {
+            if (all.size >= limit) break
+            try {
+                val dork = "\"tiktok.com/@\" \"video/\" $query"
+                val html = httpGetString(
+                    url = "https://search.brave.com/search?q=" + dork.encodeQuery(),
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 15_000,
+                )
+                for (url in extractTikTokUrls(html)) {
+                    if (all.size >= limit) break
+                    val handle = Regex("@([A-Za-z0-9_.]+)")
+                        .find(url)
+                        ?.groupValues
+                        ?.get(1)
+                        .orEmpty()
+                    all.putIfAbsent(
+                        url,
+                        FeedItem(
+                            id = 0L,
+                            pageUrl = url,
+                            source = "TIKTOK",
+                            title = if (handle.isEmpty()) "TikTok video" else "TikTok by @$handle",
+                            creator = if (handle.isEmpty()) "" else "@$handle",
+                            durationSec = 0,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "TikTok dork \"$query\" failed (${e.message})")
+                // A 429 is the engine's own backoff signal: stop this run
+                // instead of hammering it with the next query.
+                if (e.message?.contains("429") == true) break
+            }
+            delay(400)
+        }
+        Log.i(
+            TAG,
+            "TikTok discovered ${all.size} (asked $limit, " +
+                "queries=${queries.take(3).joinToString(" | ")})",
+        )
+        return all.values.take(limit)
     }
 
 }
