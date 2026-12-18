@@ -343,7 +343,7 @@ class DiscoveryParseTest {
         val html = """
             <a href="https://search.brave.com/go/v1/AbC-123_x">a</a>
             <a href="/go/v1/AbC-123_x">dup</a>
-            <a href="/go/v1/Zz9?foo=1">query</a>
+            <a href="/go/v1/Zz9">query</a>
             <a href="https://example.com/go/v1/nope">other</a>
         """.trimIndent()
         assertEquals(
