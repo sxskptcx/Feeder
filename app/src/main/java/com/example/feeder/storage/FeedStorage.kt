@@ -15,6 +15,8 @@ import com.example.feeder.ai.StoredEnrichmentEntry
 import com.example.feeder.ai.StoredProfileRevisions
 import com.example.feeder.ai.UserImage
 import com.example.feeder.ai.UserImagePolicy
+import com.example.feeder.discovery.StoredTikTokGraph
+import com.example.feeder.discovery.TikTokSnowballPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -280,6 +282,7 @@ class FeedStorage private constructor(
     private var userImageCache: UserImage? = null
     private var profileRevisionsCache: List<ProfileRevision>? = null
     private var aiMenuChangesCache: List<AiMenuChange>? = null
+    private var tiktokGraphCache: StoredTikTokGraph? = null
     private var aiModelsCache: StoredAiModels? = null
     private var eatSearchIndex: SearchIndex? = null
     private var menuSearchIndex: SearchIndex? = null
@@ -985,6 +988,34 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
+    // TikTok snowball graph (C5)
+    // ------------------------------------------------------------------
+
+    suspend fun loadTikTokGraph(): TikTokSnowballPolicy.Graph = io {
+        val cached = tiktokGraphCache
+        if (cached != null) return@io cached.toGraph()
+        val text = readPayload(StorageFiles.TIKTOK_GRAPH)
+        val stored = if (text == null) {
+            StoredTikTokGraph()
+        } else {
+            try {
+                json.decodeFromString<StoredTikTokGraph>(text)
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Corrupt TikTok graph; ignoring", error)
+                StoredTikTokGraph()
+            }
+        }
+        tiktokGraphCache = stored
+        stored.toGraph()
+    }
+
+    suspend fun saveTikTokGraph(graph: TikTokSnowballPolicy.Graph) = io {
+        val stored = StoredTikTokGraph.from(graph)
+        writePayload(StorageFiles.TIKTOK_GRAPH, fullJson.encodeToString(stored))
+        tiktokGraphCache = stored
+    }
+
+    // ------------------------------------------------------------------
     // AI model manifest (Phase 3.0a)
     // ------------------------------------------------------------------
 
@@ -1378,6 +1409,7 @@ class FeedStorage private constructor(
         userImageCache = null
         profileRevisionsCache = null
         aiMenuChangesCache = null
+        tiktokGraphCache = null
         aiModelsCache = null
         eatSearchIndex = null
         menuSearchIndex = null

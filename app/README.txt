@@ -4672,3 +4672,8 @@ stalls on an empty page.
   order by hits then least-recently-polled (NEVER watchtime), poll health, and
   hostile-data repair. 7 JVM tests. Persistence and wiring into discovery are
   the next step.
+
+* 3.5w C5 snowball persistence: tiktok_graph.json is a first-class Feeder
+  document (enveloped, cached, sanitized on read) with FeedStorage
+  loadTikTokGraph/saveTikTokGraph. Recording discovered handles and polling the
+  queue is the next step.
