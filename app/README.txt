@@ -4473,37 +4473,42 @@ honest per-platform yield.
 
 20.6 Roadmap (each step is testable)
 
-Phase A - contracts and weights
- A1 QuerySource + PlatformAdapter contracts; StoredAppSettings.sourceWeights;
-    a Sources tab in the Menu with five sliders (0-100, normalized) and an
-    "equal" button; strict mode when one is 100. Default equal.
- A2 DiscoveryPolicy uses the user weights instead of the fixed table; the
-    allocator reports asked vs delivered per source.
+Phase A - contracts and weights [DONE]
+ A1 [DONE] sourceWeights in settings, Sources tab (5 sliders, Equal, strict
+    label), verified on the Fold 6.
+ A2 [DONE] DiscoveryWorker allocates by the user weights (equal = 24/24/24/24/24
+    of a 120 batch).
 
-Phase B - query engine
- B1 AI seed generator (prompt random-queries v2 with the menu + comfort mix;
-    validator; cache document; 5-10 s budget). Test on the phone.
- B2 Deterministic expander from seeds to ~100 queries (pure JVM tests).
- B3 "Refeed" action: clear unplayed candidates, regenerate, enqueue discovery,
-    show a top chip. The current page keeps playing.
- B4 Immediate menu effect: on Menu close, rescore the unplayed queue and drop
-    pre-resolved pages beyond the current one; the next swipe reflects the
-    edit. Verify in the "Why this video" panel.
- B5 Cold-start ordering (bank first, AI seeds when ready).
+Phase B - query engine [DONE]
+ B1 [DONE] AI seed generation (random-queries task) on the NPU, stored in
+    feed_interests (8 queries in ~5-8 s).
+ B2 [DONE] QueryMixPolicy: menu / adjacent / AI / chaos with a chaos floor.
+ B3 [DONE] Refeed: clear unplayed, rebuild the mix, enqueue discovery, force AI
+    seeds (176 freed, 100 queries, 8 seeds on device).
+ B4 [DONE] Immediate effect: source/language filter and ahead-page trimming on
+    Menu close (strict YouTube/TikTok verified on device).
+ B5 [DONE] Cold start uses the deterministic bank until AI seeds arrive.
+ Query Lab [DONE] weighted list with reasons + per-platform routing, on device.
 
-Phase C - platform adapters (one per step, each with a device test)
- C1 YouTube (direct query search, multi-instance).
- C2 Reddit (query -> subreddit/title windows).
- C3 X (query -> account/tag mapping, filter by keyword/embedding).
- C4 Instagram (query -> web-search reel discovery).
- C5 TikTok (query -> creator/tag + web-search URL discovery).
- C6 Per-endpoint budgets, rotation and cooldowns; a shared HTTP cache.
+Phase C - platform adapters [IN PROGRESS - current position: C5]
+ C1 [DONE] YouTube consumes the routed queries (device log verified).
+ C2 [DONE-CODE] Reddit query over Arctic Shift with rotating broad scopes;
+    endpoint engaged on device, queries= log not captured yet.
+ C3 [DONE-CODE] X web-search discovery + FxTwitter parser (unit-tested);
+    device log pending the endpoint budgets.
+ C4 [TODO] Instagram adapter.
+ C5 [IN PROGRESS] TikTok: Brave quoted-dork discovery (device-verified, 1
+    candidate inserted), URL extractor, Brave /go/v1 wrapper extractor.
+    Remaining: Arctic Shift mirror, /go/v1 HEAD resolver, player/v1 embed
+    fallback, creator snowball graph.
+ C6 [PARTIAL] Per-endpoint budgets live; a shared HTTP cache is not built.
 
-Phase D - feed behavior
- D1 Dynamic ring buffer (small, ephemeral, Refeed-cleared).
- D2 Weighted selection with strict mode and actual-share accounting.
- D3 Seamless scrolling: prefetch ahead 8, parallel resolution, skeleton pages.
- D4 Menu/dial effect visible and immediate.
+Phase D - feed behavior [PARTIAL]
+ D1 [TODO] Dynamic ring buffer (the pool is still the disk catalog).
+ D2 [PARTIAL] Strict source filtering works; weighted selection across
+    sources for non-strict mixes is not implemented.
+ D3 [TODO] Prefetch 8 + skeleton pages.
+ D4 [DONE] Menu/Source/Language edits trim ahead pages immediately.
 
 Phase E - later
  E1 Background query top-up while scrolling (thermal-guarded).
