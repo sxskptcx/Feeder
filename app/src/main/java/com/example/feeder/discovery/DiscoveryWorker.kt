@@ -64,33 +64,39 @@ object TikTokCooldown {
 class PlatformCooldowns(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val memory = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    /** Minimum ms between polls for each platform. */
-    private fun minIntervalMs(source: String): Long = when (source) {
-        "TIKTOK" -> TikTokCooldown.MIN_INTERVAL_MS
-        "INSTAGRAM" -> 30L * 60L * 1000L // 30 min
-        "X" -> 15L * 60L * 1000L // 15 min
-        "REDDIT" -> 10L * 60L * 1000L // 10 min
-        "YOUTUBE" -> 5L * 60L * 1000L // 5 min
-        else -> 5L * 60L * 1000L
+    /** Current endpoints for a platform, including persisted health. */
+    fun endpoints(source: String): List<EndpointBudgetPolicy.Endpoint> =
+        EndpointBudgetPolicy.DEFAULT_POOLS[source].orEmpty().map { base ->
+            val k = key(source, base.id)
+            base.copy(
+                lastUsedAt = prefs.getLong("last_$k", 0L),
+                cooldownMs = prefs.getLong("cool_$k", base.cooldownMs),
+                consecutiveFailures = prefs.getInt("fail_$k", 0),
+                disabled = prefs.getBoolean("off_$k", false),
+            )
+        }
+
+    /** Least-recently-used ready endpoint, or the soonest wait. */
+    fun choose(source: String): EndpointBudgetPolicy.Decision =
+        EndpointBudgetPolicy.choose(source, endpoints(source), System.currentTimeMillis())
+
+    fun hasReadyEndpoint(source: String): Boolean = choose(source).endpoint != null
+
+    /** Records one endpoint use; failures grow only that endpoint's backoff. */
+    fun record(source: String, endpointId: String, success: Boolean) {
+        val current = endpoints(source).firstOrNull { it.id == endpointId } ?: return
+        val updated = EndpointBudgetPolicy.record(current, success, System.currentTimeMillis())
+        val k = key(source, endpointId)
+        prefs.edit()
+            .putLong("last_$k", updated.lastUsedAt)
+            .putLong("cool_$k", updated.cooldownMs)
+            .putInt("fail_$k", updated.consecutiveFailures)
+            .putBoolean("off_$k", updated.disabled)
+            .apply()
     }
 
-    private fun lastPolled(source: String): Long {
-        memory[source]?.let { return it }
-        return prefs.getLong(key(source), 0L).also { memory[source] = it }
-    }
-
-    fun canPoll(source: String): Boolean =
-        System.currentTimeMillis() - lastPolled(source) >= minIntervalMs(source)
-
-    fun markPolled(source: String) {
-        val now = System.currentTimeMillis()
-        memory[source] = now
-        prefs.edit().putLong(key(source), now).apply()
-    }
-
-    private fun key(source: String) = "last_polled_$source"
+    private fun key(source: String, endpointId: String) = "${source}_$endpointId"
 
     companion object {
         private const val PREFS_NAME = "discovery_cooldowns"
@@ -289,10 +295,15 @@ class DiscoveryWorker(
         queries: List<String> = emptyList(),
     ): Int {
         if (limit <= 0) return 0
-        if (!cooldowns.canPoll(source)) {
-            android.util.Log.i(WORKER_TAG, "$source skipped (cooldown active)")
+        // 3.5j: budget per ENDPOINT. Many endpoints = more capacity, each
+        // still politely throttled.
+        val decision = cooldowns.choose(source)
+        val endpoint = decision.endpoint
+        if (endpoint == null) {
+            android.util.Log.i(WORKER_TAG, "$source skipped (${decision.reason})")
             return 0
         }
+        android.util.Log.d(WORKER_TAG, "$source endpoint=${endpoint.id}")
 
         val candidates = when (source) {
             "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste, queries)
@@ -303,7 +314,7 @@ class DiscoveryWorker(
             else -> emptyList()
         }
 
-        cooldowns.markPolled(source)
+        cooldowns.record(source, endpoint.id, success = candidates.isNotEmpty())
         if (candidates.isEmpty()) return 0
 
         // Atomically assigns ids + appends to the existing pool — never
@@ -331,7 +342,7 @@ class DiscoveryWorker(
          */
         fun hasReadySource(context: Context): Boolean {
             val cooldowns = PlatformCooldowns(context)
-            return SourceWeights.all.keys.any { cooldowns.canPoll(it) }
+            return SourceWeights.all.keys.any { cooldowns.hasReadyEndpoint(it) }
         }
 
         /**

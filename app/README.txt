@@ -4589,7 +4589,16 @@ stalls on an empty page.
   engines, creators, FxTwitter, ...) raises capacity without hammering any
   single service - the thing that gets an IP banned. DEFAULT_POOLS lists the
   endpoint families for all five platforms; failures double the cooldown up to
-  1 h and six failures disable an endpoint. 9 JVM tests. Wiring the fetchers to
-  the per-endpoint budgets is the next step.
+  1 h and six failures disable an endpoint. 9 JVM tests.
+* 3.5k Fetchers wired to the per-endpoint budgets: PlatformCooldowns persists
+  each endpoint's last use, cooldown, failure count and disabled flag;
+  fetchPlatform chooses the LRU ready endpoint, logs it, and records success
+  or failure on that endpoint only. hasReadySource now means "any endpoint of
+  any platform is ready".
+  Verified on the Fold 6: within 30 s of runs, YOUTUBE rotated to
+  ytdlp-search, TIKTOK fetched through tiktok-websearch (5 candidates - it was
+  previously locked out for 3 h by the single platform cooldown), and
+  REDDIT/X/INSTAGRAM logged "All N endpoints cooling down" instead of a
+  blanket skip.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.
