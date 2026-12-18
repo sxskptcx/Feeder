@@ -485,11 +485,16 @@ internal fun extractTikTokUrls(html: String): List<String> {
  * wrappers so the fetcher can do that; it never tries to decode them.
  */
 internal fun extractBraveGoLinks(html: String): List<String> {
-    val regex = Regex(
-        """(?:https?://search\.brave\.com)?(/go/v1/[A-Za-z0-9_\-=%]+)""",
-    )
-    return regex.findAll(html)
-        .map { "https://search.brave.com" + it.groupValues[1] }
+    val href = Regex("""href=["']([^"']*?/go/v1/[A-Za-z0-9_\-=%]+)["']""")
+    return href.findAll(html)
+        .map { it.groupValues[1] }
+        .filter {
+            it.startsWith("/go/v1/") || it.contains("search.brave.com/go/v1/")
+        }
+        .map {
+            if (it.startsWith("/")) "https://search.brave.com$it"
+            else "https://search.brave.com" + it.substringAfter("search.brave.com")
+        }
         .distinct()
         .toList()
 }

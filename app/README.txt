@@ -4650,3 +4650,7 @@ stalls on an empty page.
   opaque wrappers (absolute or relative) so a HEAD with the exact SERP Referer
   can read the Location later; tokens are never decoded. Unit-tested. Next:
   the HEAD resolver and the split brave endpoint slots.
+
+* 3.5s fix: extractBraveGoLinks only accepts href wrappers from Brave itself
+  (a foreign /go/v1/ path is ignored); the initial commit was amended by this
+  follow-up.
