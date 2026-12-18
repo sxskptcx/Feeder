@@ -4659,3 +4659,8 @@ stalls on an empty page.
 * 3.5s fix: extractBraveGoLinks only accepts href wrappers from Brave itself
   (a foreign /go/v1/ path is ignored); the initial commit was amended by this
   follow-up.
+
+* 3.5t C5 Arctic Shift mirror (Mode A): TikTok clips re-posted on
+  r/TikTokCringe+r/TikTok are fetched from the archive, tagged TIKTOK and played
+  through the existing Reddit resolver (zero TikTok requests).
+  Device log:  

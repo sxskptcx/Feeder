@@ -447,6 +447,16 @@ object PlatformFetchers {
         queries: List<String>,
     ): List<FeedItem> {
         val all = LinkedHashMap<String, FeedItem>()
+        // Arctic Shift mirror first: TikTok content hosted natively on Reddit
+        // costs zero TikTok requests and always plays through the Reddit path.
+        var mirrored = 0
+        try {
+            for (item in fetchTikTokMirror(limit)) {
+                if (all.putIfAbsent(item.pageUrl, item) == null) mirrored++
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "TikTok mirror failed (${e.message})")
+        }
         for (query in queries.take(3)) {
             if (all.size >= limit) break
             try {
@@ -485,9 +495,36 @@ object PlatformFetchers {
         }
         Log.i(
             TAG,
-            "TikTok discovered ${all.size} (asked $limit, " +
+            "TikTok discovered ${all.size} (asked $limit, mirror=$mirrored, " +
                 "queries=${queries.take(3).joinToString(" | ")})",
         )
+        return all.values.take(limit)
+    }
+
+
+    /**
+     * C5 Arctic Shift mirror: TikTok clips re-posted to Reddit, played as
+     * native Reddit video. The rows are tagged TIKTOK for the feed share while
+     * the Reddit resolver handles playback. No creator/profile is searched.
+     */
+    private suspend fun fetchTikTokMirror(limit: Int): List<FeedItem> {
+        val all = LinkedHashMap<String, FeedItem>()
+        val nowSec = System.currentTimeMillis() / 1000L
+        for (sub in listOf("TikTokCringe", "TikTok")) {
+            if (all.size >= limit) break
+            val (after, before) = DiscoveryPolicy.randomArchiveWindow(nowSec, Random)
+            val body = httpGetString(
+                url = "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
+                    sub + "&limit=100&sort_type=created_utc&sort=desc" +
+                    "&after=$after&before=$before",
+                connectTimeoutMs = 8_000,
+                readTimeoutMs = 15_000,
+            )
+            for (item in parseArcticShiftPosts(body)) {
+                all.putIfAbsent(item.pageUrl, item.copy(source = "TIKTOK"))
+            }
+            delay(300)
+        }
         return all.values.take(limit)
     }
 
