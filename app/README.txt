@@ -4664,3 +4664,5 @@ stalls on an empty page.
   r/TikTokCringe+r/TikTok are fetched from the archive, tagged TIKTOK and played
   through the existing Reddit resolver (zero TikTok requests).
   Device log:  
+
+* 3.5u C5 mirror re-check: 12-18 21:36:52.600 31819 31912 I DiscoveryWorker: TIKTOK inserted 24 candidates (fetched 24) 12-18 21:37:24.330 31819 31847 D DiscoveryWorker: TIKTOK endpoint=tiktok-tag 12-18 21:37:26.361 31819 31875 I PlatformFetchers: TikTok discovered 24 (asked 24, mirror=24, queries=dancing in rain | underwater
