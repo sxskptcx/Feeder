@@ -365,6 +365,25 @@ class FeedRepository(
         }
     }
 
+    /** Per-platform discovery weights (empty = equal). */
+    suspend fun sourceWeights(): Map<String, Double> =
+        StorageBoundary.run(emptyMap(), ::logStorageError) {
+            storage.loadAppSettings().sourceWeights
+        }
+
+    /** Saves the Sources tab sliders (0..1 per platform). */
+    suspend fun updateSourceWeights(weights: Map<String, Double>) {
+        StorageBoundary.run(Unit, ::logStorageError) {
+            val current = storage.loadAppSettings()
+            storage.saveAppSettings(
+                current.copy(
+                    sourceWeights = com.example.feeder.discovery.SourceWeightPolicy.sanitize(weights),
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
     /** Persists AI-invented exploration queries for discovery. */
     suspend fun saveDiscoveryQueries(queries: List<String>) {
         StorageBoundary.run(Unit, ::logStorageError) {

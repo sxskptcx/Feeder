@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.AiMenuChange
+import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageCatalog
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
@@ -128,6 +129,7 @@ fun MenuScreen(
     var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
+    var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.EQUAL) }
     var categoryEditItem by remember { mutableStateOf<StoredMenuItem?>(null) }
     // 3.1c: delete asks whether to blacklist the topic as well.
     var removeTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
@@ -158,6 +160,13 @@ fun MenuScreen(
         } catch (error: Exception) {
             Log.w(MENU_TAG, "Failed to load languages", error)
             emptyList()
+        }
+        sourceWeights = try {
+            withContext(Dispatchers.IO) { repository.sourceWeights() }
+                .let { if (it.isEmpty()) SourceWeightPolicy.EQUAL else SourceWeightPolicy.sanitize(it) }
+        } catch (error: Exception) {
+            Log.w(MENU_TAG, "Failed to load source weights", error)
+            SourceWeightPolicy.EQUAL
         }
     }
 
@@ -366,6 +375,11 @@ fun MenuScreen(
                         onClick = { tab = 1 },
                         text = { Text("Languages") },
                     )
+                    Tab(
+                        selected = tab == 2,
+                        onClick = { tab = 2 },
+                        text = { Text("Sources") },
+                    )
                 }
                 if (current == null) {
                     Box(
@@ -411,12 +425,21 @@ fun MenuScreen(
                                     .fillMaxHeight(),
                             )
                     }
-                } else {
+                } else if (tab == 1) {
                     LanguageList(
                         allowed = allowedLanguages,
                         onSet = { codes ->
                             allowedLanguages = codes
                             scope.launch { repository.updateLanguageFilter(codes) }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    SourcesList(
+                        weights = sourceWeights,
+                        onCommit = { weights ->
+                            sourceWeights = weights
+                            scope.launch { repository.updateSourceWeights(weights) }
                         },
                         modifier = Modifier.weight(1f),
                     )
@@ -1379,4 +1402,92 @@ private fun LanguageList(
             }
         }
     }
+}
+
+
+/** Per-platform discovery weights: 100% means only that platform. */
+@Composable
+private fun SourcesList(
+    weights: Map<String, Double>,
+    onCommit: (Map<String, Double>) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var local by remember(weights) { mutableStateOf(weights) }
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        item(key = "sources-header") {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "Sources",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "How much of each platform you want. The app targets this mix; a " +
+                            "platform that cannot deliver is shown honestly instead of " +
+                            "being replaced by another. 100% on one platform shows only it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                local = SourceWeightPolicy.EQUAL
+                                onCommit(local)
+                            },
+                        ) { Text("Equal (20% each)") }
+                        val strict = SourceWeightPolicy.strictSource(local)
+                        Text(
+                            if (strict == null) {
+                                "Mixed"
+                            } else {
+                                "Only ${sourceLabel(strict)}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                    }
+                }
+            }
+        }
+        items(SourceWeightPolicy.SOURCES, key = { "source:$it" }) { source ->
+            val value = (local[source] ?: 0.0).coerceIn(0.0, 1.0)
+            Column(modifier = Modifier.padding(horizontal = 8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(sourceLabel(source), style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "${(value * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Slider(
+                    value = value.toFloat(),
+                    onValueChange = { local = local + (source to it.toDouble()) },
+                    onValueChangeFinished = { onCommit(local) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+private fun sourceLabel(source: String): String = when (source.uppercase()) {
+    "YOUTUBE" -> "YouTube"
+    "REDDIT" -> "Reddit"
+    "X" -> "X"
+    "INSTAGRAM" -> "Instagram"
+    "TIKTOK" -> "TikTok"
+    else -> source
 }

@@ -4538,5 +4538,10 @@ stalls on an empty page.
 * 3.5b SourceWeightPolicy + DiscoveryWorker user weights - committed 0035388.
 * 3.5c QueryLabReport (the text the Query Lab screen shows: sorted weighted
   queries with reasons, shares, reason counts, explicit truncation).
+* 3.5d Sources tab in the Menu: five sliders (YouTube, Reddit, X, Instagram,
+  TikTok), an "Equal (20% each)" button and a strict-mode label ("Only TikTok"
+  at 100%). Values persist to user_settings.json and the discovery worker uses
+  them. Verified on the Fold 6: moving the YouTube slider saved 0.158, Equal
+  restored all five to 0.2.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.
