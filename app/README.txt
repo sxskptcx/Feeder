@@ -4566,5 +4566,12 @@ stalls on an empty page.
   batch. Verified on the Fold 6: freed 176 candidates, 100 queries, then 8
   refreshed AI seeds in ~8 s. The current video keeps playing; new pages come
   from the new queries.
+* 3.5h SourceQueryRouter (C1 foundation): routes the weighted mix to the five
+  platforms by the user weights - equal = 20 each, 0% gets nothing, one 100%
+  platform is strict mode (capped at 30 per platform), available-source
+  renormalization, deterministic, deduped. The Query Lab now prints the
+  routing (placed / dropped / strict) with sample queries per platform.
+  Verified on the Fold 6: "ROUTING (100 placed, 0 over cap)" with 20 queries
+  for each of YOUTUBE, REDDIT, X, INSTAGRAM and TIKTOK.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.

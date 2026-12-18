@@ -952,8 +952,23 @@ fun SettingsSheet(
                                                 queryLabSeed.toIntOrNull() ?: 1,
                                             ),
                                         )
+                                        val plan =
+                                            com.example.feeder.discovery.SourceQueryRouter.route(
+                                                mix.queries,
+                                                repository.sourceWeights(),
+                                            )
+                                        val routing = plan.routes
+                                            .filterValues { it.isNotEmpty() }
+                                            .entries
+                                            .joinToString("\n") { (source, list) ->
+                                                "${source.padEnd(10)} ${list.size.toString().padStart(3)}  " +
+                                                    list.take(2).joinToString(" | ")
+                                            }
                                         queryLabText =
-                                            com.example.feeder.discovery.QueryLabReport.of(mix).text
+                                            com.example.feeder.discovery.QueryLabReport.of(mix).text +
+                                                "\n\nROUTING (${plan.total} placed, ${plan.dropped} over cap)" +
+                                                (plan.strictSource?.let { " - strict $it" } ?: "") +
+                                                "\n" + routing
                                     } finally {
                                         queryLabBusy = false
                                     }
