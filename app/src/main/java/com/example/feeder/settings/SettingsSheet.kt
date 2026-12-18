@@ -152,6 +152,10 @@ fun SettingsSheet(
     val cookService = remember { CookService.getInstance(context, storage, repository) }
     val cookStatus by cookService.state.collectAsState()
     var ignoreThermal by remember { mutableStateOf(cookService.ignoreThermal()) }
+    // Query Lab: inspect the weighted mix instead of scrolling.
+    var queryLabText by remember { mutableStateOf("") }
+    var queryLabSeed by remember { mutableStateOf("1") }
+    var queryLabBusy by remember { mutableStateOf(false) }
     var cookReviewOpen by remember { mutableStateOf(false) }
 
     // Which action the next folder pick feeds into.
@@ -917,6 +921,42 @@ fun SettingsSheet(
                                 scope.launch {
                                     refresh()
                                     notify("Using the on-device model")
+                                }
+                            },
+                        )
+                    }
+                    item {
+                        QueryLabCard(
+                            text = queryLabText,
+                            seed = queryLabSeed,
+                            busy = queryLabBusy,
+                            onSeedChange = { queryLabSeed = it },
+                            onPreview = {
+                                scope.launch {
+                                    queryLabBusy = true
+                                    try {
+                                        val menu = repository.getUserProfile()
+                                        val mix = com.example.feeder.discovery.QueryMixPolicy.mix(
+                                            menu = menu.menuItems.map {
+                                                com.example.feeder.discovery.QueryMixPolicy.MenuSeed(
+                                                    topic = it.topic,
+                                                    weight = it.weight,
+                                                    category = it.category,
+                                                )
+                                            },
+                                            comfort = menu.comfortMix,
+                                            formatMix = menu.formatMix,
+                                            blacklist = repository.getBlacklistedTopics(),
+                                            aiSeeds = repository.discoveryQueries(),
+                                            random = kotlin.random.Random(
+                                                queryLabSeed.toIntOrNull() ?: 1,
+                                            ),
+                                        )
+                                        queryLabText =
+                                            com.example.feeder.discovery.QueryLabReport.of(mix).text
+                                    } finally {
+                                        queryLabBusy = false
+                                    }
                                 }
                             },
                         )

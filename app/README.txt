@@ -4543,5 +4543,12 @@ stalls on an empty page.
   at 100%). Values persist to user_settings.json and the discovery worker uses
   them. Verified on the Fold 6: moving the YouTube slider saved 0.158, Equal
   restored all five to 0.2.
+* 3.5e Query Lab card (Settings -> Developer): a seed field and "Preview query
+  mix" render the weighted queries for the CURRENT menu and dials with their
+  reasons. Verified on the Fold 6: with comfortMix 0.5 it showed
+  "menu 36% · chaos 16% · total 100 · adjacent 16 ai 8 chaos 44 menu 32",
+  the 8 stored AI seeds (alien language, cyberpunk romance, ...), adjacent
+  variants and chaos entries - the first time the query system is inspectable
+  instead of inferred from scrolling.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.
