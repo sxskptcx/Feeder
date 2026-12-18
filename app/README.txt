@@ -4600,5 +4600,13 @@ stalls on an empty page.
   previously locked out for 3 h by the single platform cooldown), and
   REDDIT/X/INSTAGRAM logged "All N endpoints cooling down" instead of a
   blanket skip.
+* 3.5l C2 Reddit adapter: fetchReddit accepts the routed queries. Arctic Shift
+  refuses query= without a subreddit scope (verified live), so broad video-heavy
+  scopes are rotated and the QUERY does the selection - the scope is never
+  derived from the query. The per-endpoint budget picks arctic-shift when ready;
+  the log reports queries= when in query mode. Compiles and is covered by the
+  existing Reddit parser tests; the on-device query-path log was not captured in
+  the last run window (the worker did not start before the check), so it is not
+  claimed as device-verified yet.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.

@@ -43,6 +43,12 @@ import kotlin.random.Random
 object PlatformFetchers {
     private const val TAG = "PlatformFetchers"
 
+    /** Broad scopes for query-driven Reddit search (never query-derived). */
+    private val REDDIT_QUERY_SCOPES = listOf(
+        "mealtimevideos", "videos", "Documentaries", "interestingasfuck",
+        "nextfuckinglevel", "BeAmazed", "ArtisanVideos", "SmarterEveryDay",
+    )
+
     // ------------------------------------------------------------------
     // YouTube
     // ------------------------------------------------------------------
@@ -137,6 +143,7 @@ object PlatformFetchers {
     suspend fun fetchReddit(
         limit: Int,
         taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+        queries: List<String> = emptyList(),
     ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
@@ -156,7 +163,19 @@ object PlatformFetchers {
             // subreddits/windows until a batch is collected.
             var requests = 0
             val maxRequests = 6
-            for (sub in subs) {
+
+            // C2: query-driven search. Arctic Shift rejects query= without a
+            // subreddit scope, so broad video-heavy scopes are rotated and the
+            // QUERY does the selection. The scope is never derived from the query.
+            val jobs: List<Pair<String, String?>> = if (queries.isNotEmpty()) {
+                val scopes = REDDIT_QUERY_SCOPES
+                queries.take(4).mapIndexed { index, query ->
+                    scopes[(index + Random.nextInt(scopes.size)) % scopes.size] to query
+                }
+            } else {
+                subs.map { it to null }
+            }
+            for ((sub, query) in jobs) {
                 if (all.size >= limit || requests >= maxRequests) break
                 var requestsForSub = 0
                 while (requestsForSub < 2 && requests < maxRequests && all.size < limit) {
@@ -167,6 +186,7 @@ object PlatformFetchers {
                         val body = httpGetString(
                             url = "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
                                 sub.encodeQuery() +
+                                (query?.let { "&query=" + it.encodeQuery() } ?: "") +
                                 "&limit=100&sort_type=created_utc&sort=desc" +
                                 "&after=$after&before=$before",
                             connectTimeoutMs = 8_000,
@@ -180,7 +200,11 @@ object PlatformFetchers {
                             break
                         }
                     } catch (e: Exception) {
-                        Log.w(TAG, "Reddit r/$sub attempt $requestsForSub failed (${e.message})")
+                        Log.w(
+                        TAG,
+                        "Reddit r/$sub${query?.let { " q=\"$it\"" } ?: ""} attempt " +
+                            "$requestsForSub failed (${e.message})",
+                    )
                         delay(700)
                     }
                     delay(250)
@@ -189,7 +213,12 @@ object PlatformFetchers {
             all.values.shuffled(Random).take(limit).also {
                 Log.i(
                     TAG,
-                    "Reddit discovered ${it.size} candidates (asked $limit, subs=${subs.joinToString(",") { "r/$it" }})",
+                    "Reddit discovered ${it.size} candidates (asked $limit, " +
+                        if (queries.isNotEmpty()) {
+                            "queries=${queries.take(4).joinToString(" | ")}"
+                        } else {
+                            "subs=${subs.joinToString(",") { "r/$it" }}"
+                        } + ")",
                 )
             }
         } catch (e: Exception) {
