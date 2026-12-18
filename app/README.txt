@@ -4625,3 +4625,11 @@ stalls on an empty page.
   Cloudflare challenge and the ProxiTok instance returned no video URLs.
   Bing `site:tiktok.com` discovery returned 0 unique video URL(s).  The search-engine strategy is the one worth building; the others stay
   as optional endpoints if an instance comes back.
+
+* 3.5p C5: davidteather/TikTok-Api assessed from its README - it needs
+  Python 3.9+, Playwright/Chromium, an ms_token cookie and often paid
+  residential proxies, so it cannot ship in a zero-backend, no-login Android
+  app (it could only be a desktop research tool). The shipping candidates stay:
+  search-engine URL discovery and server-rendered tag frontends, then yt-dlp
+  resolution. Next probe: raw Bing/DDG/Brave markup for tiktok.com links with
+  several queries before concluding the strategy is dead.
