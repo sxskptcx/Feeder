@@ -153,6 +153,11 @@ data class StoredAppSettings(
      * User-owned: a cook never writes it.
      */
     val allowedLanguages: List<String> = emptyList(),
+    /**
+     * Per-platform discovery weights (0..1). Empty = equal.
+     * User-owned: a cook never writes it.
+     */
+    val sourceWeights: Map<String, Double> = emptyMap(),
     val updatedAt: Long = 0,
 )
 

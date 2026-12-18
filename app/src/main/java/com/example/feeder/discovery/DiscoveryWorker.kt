@@ -211,8 +211,21 @@ class DiscoveryWorker(
      * weights, rounded to integers. Remainder goes to the highest-weight
      * platforms first.
      */
-    private fun allocateSlots(totalNeeded: Int): Map<String, Int> =
-        DiscoveryPolicy.allocateSlots(totalNeeded, SourceWeights.all)
+    /**
+     * The user's per-platform weights (Menu -> Sources), defaulting to equal.
+     * Read from user_settings.json so a slider change applies to the next run.
+     */
+    private suspend fun userWeights(): Map<String, Double> = try {
+        SourceWeightPolicy.sanitize(storage.loadAppSettings().sourceWeights)
+    } catch (error: Exception) {
+        SourceWeightPolicy.EQUAL
+    }
+
+    private suspend fun allocateSlots(totalNeeded: Int): Map<String, Int> =
+        DiscoveryPolicy.allocateSlots(
+            totalNeeded,
+            SourceWeightPolicy.toIntWeights(userWeights()),
+        )
 
     /**
      * Reads the explicit preference snapshot for this run: menu, user image
