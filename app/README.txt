@@ -4550,5 +4550,14 @@ stalls on an empty page.
   the 8 stored AI seeds (alien language, cyberpunk romance, ...), adjacent
   variants and chaos entries - the first time the query system is inspectable
   instead of inferred from scrolling.
+* 3.5f Immediate effect of Menu/Sources/Languages edits:
+  - active sources filter the feed queue (zero-weight platforms are skipped;
+    100% on one platform is strict mode);
+  - filters load BEFORE the first pick (a race fixed after testing);
+  - closing the Menu trims the pre-resolved pages ahead of the current one,
+    so the next swipe reflects the edit instead of four stale pages later.
+  - Verified on the Fold 6: YouTube at 100% logged only YOUTUBE picks;
+    TikTok at 100% (nothing in the pool) showed only
+    "Finding available videos…", never another platform.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.

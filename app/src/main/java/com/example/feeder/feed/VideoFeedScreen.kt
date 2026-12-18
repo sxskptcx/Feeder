@@ -137,6 +137,7 @@ import com.example.feeder.preference.CurationBreakdown
 import com.example.feeder.preference.CurationContext
 import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
+import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageDetector
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
@@ -317,6 +318,8 @@ fun VideoFeedScreen(
     val eatenUrls = remember { mutableSetOf<String>() }
     // 3.2: user language filter (empty = all) + per-URL detection cache.
     var allowedLanguages by remember { mutableStateOf<List<String>>(emptyList()) }
+    // 3.5f: platforms the user kept above 0% (all by default, one in strict mode).
+    var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     val languageCache = remember { mutableMapOf<String, String>() }
     val playedIds = remember { mutableSetOf<Long>() }
     var unplayedCount by remember { mutableIntStateOf(0) }
@@ -401,10 +404,25 @@ fun VideoFeedScreen(
 
     // Menu edits happen behind the Menu/Settings sheets; refresh the interest
     // index when they close so the dials/topics apply without an app restart.
+    // 3.5f: a Menu/Settings edit must act IMMEDIATELY. Keep the pages up to
+    // the current one, drop the pre-resolved ones ahead (they were selected
+    // under the old menu/languages/sources), then reload the filters so the
+    // next swipe reflects the edit.
     LaunchedEffect(menuOpen, settingsOpen) {
         if (!menuOpen && !settingsOpen) {
             semanticMatcher.setInterests(repository.semanticInterests())
             allowedLanguages = repository.languageFilter()
+            activeSources = SourceWeightPolicy.activeSources(repository.sourceWeights())
+            val keep = (pagerState.currentPage + 1).coerceAtLeast(1)
+            if (feedItems.size > keep) {
+                val dropped = feedItems.drop(keep)
+                feedItems = feedItems.take(keep)
+                dropped.forEach {
+                    resolvedStreams.remove(it.pageUrl)
+                    curationBreakdowns.remove(it.pageUrl)
+                    attemptedUrls.remove(it.pageUrl)
+                }
+            }
         }
     }
 
@@ -412,6 +430,10 @@ fun VideoFeedScreen(
     // page. Successes append to feedItems (randomized source-balanced order);
     // failures are quarantined and skipped WITHOUT ever touching the UI.
     LaunchedEffect(Unit) {
+        // Filters must be ready before the first pick, or the first pages
+        // ignore strict source/language choices.
+        allowedLanguages = repository.languageFilter()
+        activeSources = SourceWeightPolicy.activeSources(repository.sourceWeights())
         while (isActive) {
             val targetSize = pagerState.currentPage + 1 + PREFETCH_AHEAD
             if (feedItems.size >= targetSize) {
@@ -441,6 +463,7 @@ fun VideoFeedScreen(
                 it.pageUrl !in attemptedUrls &&
                     it.pageUrl !in rejectedUrls &&
                     it.pageUrl !in eatenUrls &&
+                    it.source.uppercase() in activeSources &&
                     LanguagePolicy.allows(
                         languageCache.getOrPut(it.pageUrl) {
                             LanguageDetector.detect("${it.title} ${it.description}")
