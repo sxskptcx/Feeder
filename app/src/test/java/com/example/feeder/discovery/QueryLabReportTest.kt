@@ -40,10 +40,11 @@ class QueryLabReportTest {
     }
 
     @Test
-    fun limitZeroOnlyShowsTheHeader() {
+    fun limitZeroShowsTheHeaderAndTheTruncationNote() {
         val report = QueryLabReport.of(mix(), limit = 0)
-        assertEquals(1, report.lines.size)
+        assertEquals(2, report.lines.size)
         assertTrue(report.lines.first().startsWith("menu "))
+        assertTrue(report.lines.last().startsWith("... "))
     }
 
     @Test
