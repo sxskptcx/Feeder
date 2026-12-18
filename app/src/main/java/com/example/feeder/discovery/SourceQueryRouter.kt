@@ -51,35 +51,33 @@ object SourceQueryRouter {
         }
 
         val shares = SourceWeightPolicy.effective(weights, available)
-        val slots = ArrayList<String>()
-        for ((source, share) in shares.entries.sortedWith(
-            compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key },
-        )) {
-            val count = (share * ordered.size).roundToInt().coerceIn(0, cap)
-            repeat(count) { slots += source }
+        val sources = shares.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key },
+            )
+            .map { it.key }
+        val remaining = LinkedHashMap<String, Int>()
+        for (source in sources) {
+            remaining[source] = (shares[source]!! * ordered.size)
+                .roundToInt()
+                .coerceIn(0, cap)
         }
-        // Rounding can leave too many or too few slots; trim or top up the
-        // strongest source that is still under its cap.
-        while (slots.size > ordered.size) slots.removeAt(slots.lastIndex)
-        var index = 0
-        while (slots.size < ordered.size) {
-            val source = shares.entries
-                .sortedByDescending { it.value }
-                .map { it.key }
-                .getOrNull(index % shares.size)
-                ?: break
-            if (routes[source].orEmpty().size + slots.count { it == source } < cap) {
-                slots += source
+        // Deal round-robin in weight order: every platform receives a
+        // representative slice of the whole mix (menu, adjacent, AI, chaos)
+        // instead of an arbitrary contiguous block.
+        var cursor = 0
+        for (query in ordered) {
+            var tries = 0
+            while (tries < sources.size && (remaining[sources[cursor]] ?: 0) <= 0) {
+                cursor = (cursor + 1) % sources.size
+                tries++
             }
-            index++
-            if (index > ordered.size * 2) break
+            val source = sources[cursor]
+            if ((remaining[source] ?: 0) <= 0) break
+            routes[source] = routes[source].orEmpty() + query.text
+            remaining[source] = remaining[source]!! - 1
+            cursor = (cursor + 1) % sources.size
         }
-        val grouped = LinkedHashMap<String, MutableList<String>>()
-        for ((i, query) in ordered.withIndex()) {
-            val source = slots.getOrNull(i) ?: continue
-            grouped.getOrPut(source) { ArrayList() } += query.text
-        }
-        for ((source, list) in grouped) routes[source] = list
-        return Plan(routes, null, ordered.size - slots.size)
+        return Plan(routes, null, ordered.size - routes.values.sumOf { it.size })
     }
 }

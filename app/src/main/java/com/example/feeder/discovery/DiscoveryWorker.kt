@@ -173,6 +173,14 @@ class DiscoveryWorker(
             // Phase 3.0d: one immutable snapshot of explicit preferences for
             // this run. Empty on first run, so discovery stays fully random.
             val taste = loadTaste()
+            // C1: route the weighted query mix to the platforms. Each adapter
+            // receives only its own queries.
+            val routedQueries = try {
+                routedQueries()
+            } catch (error: Exception) {
+                android.util.Log.w(WORKER_TAG, "Query routing unavailable; using taste", error)
+                emptyMap()
+            }
             android.util.Log.i(
                 WORKER_TAG,
                 "discovery run: unplayed=$unplayed batch=$needed allocation=$allocation " +
@@ -182,7 +190,14 @@ class DiscoveryWorker(
             // insert each complete batch atomically. Weights still determine
             // how many candidates each source contributes per run.
             val result = kotlinx.coroutines.coroutineScope {
-                val yt = async { fetchPlatform("YOUTUBE", allocation["YOUTUBE"] ?: 0, taste) }
+                val yt = async {
+                    fetchPlatform(
+                        "YOUTUBE",
+                        allocation["YOUTUBE"] ?: 0,
+                        taste,
+                        routedQueries["YOUTUBE"].orEmpty(),
+                    )
+                }
                 val reddit = async { fetchPlatform("REDDIT", allocation["REDDIT"] ?: 0, taste) }
                 val x = async { fetchPlatform("X", allocation["X"] ?: 0, taste) }
                 val ig = async { fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0, taste) }
@@ -232,6 +247,25 @@ class DiscoveryWorker(
      * and eat log. Never throws - discovery must keep working with an empty
      * (fully random) taste.
      */
+    /** The weighted query mix routed to each platform (C1). */
+    private suspend fun routedQueries(): Map<String, List<String>> {
+        val menu = storage.loadUserProfile()
+        val image = storage.loadUserImage()
+        val mix = QueryMixPolicy.mix(
+            menu = menu.menuItems.map {
+                QueryMixPolicy.MenuSeed(it.topic, it.weight, it.category)
+            },
+            comfort = menu.comfortMix,
+            formatMix = menu.formatMix,
+            blacklist = image.suppressed.map { it.label },
+            aiSeeds = storage.loadInterests().map { it.topic },
+        )
+        return SourceQueryRouter.route(
+            mix.queries,
+            SourceWeightPolicy.sanitize(storage.loadAppSettings().sourceWeights),
+        ).routes
+    }
+
     private suspend fun loadTaste(): DiscoveryTaste = try {
         DiscoveryTaste.from(
             profile = storage.loadUserProfile(),
@@ -252,6 +286,7 @@ class DiscoveryWorker(
         source: String,
         limit: Int,
         taste: DiscoveryTaste,
+        queries: List<String> = emptyList(),
     ): Int {
         if (limit <= 0) return 0
         if (!cooldowns.canPoll(source)) {
@@ -260,7 +295,7 @@ class DiscoveryWorker(
         }
 
         val candidates = when (source) {
-            "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste)
+            "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste, queries)
             "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste)
             "X" -> PlatformFetchers.fetchX(limit, taste)
             "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste)

@@ -50,6 +50,7 @@ object PlatformFetchers {
     suspend fun fetchYouTube(
         limit: Int,
         taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+        queries: List<String> = emptyList(),
     ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
@@ -57,9 +58,22 @@ object PlatformFetchers {
             // Phase 3.0d: preference-aware once the user has eaten something;
             // the first run (empty taste) stays fully random, and one slot is
             // always reserved for exploration.
-            val queries = DiscoveryQueryPolicy.youtubeQueries(taste, 3, Random)
+            // C1: the routed query mix is searched directly when present
+            // (it already covers menu, adjacent, AI and chaos); the taste
+            // policy stays as the fallback for callers without a mix.
+            val searchTerms = if (queries.isNotEmpty()) {
+                // A balanced sample of this platform's routed slice, not the
+                // top four (which could all be chaos).
+                queries.shuffled(Random).take(4)
+            } else {
+                DiscoveryQueryPolicy.youtubeQueries(taste, 3, Random)
+            }
+            android.util.Log.d(
+                "PlatformFetchers",
+                "YouTube queries: " + searchTerms.joinToString(" | "),
+            )
             var lastError: Exception? = null
-            for (query in queries) {
+            for (query in searchTerms) {
                 if (all.size >= limit) break
                 val duration = listOf("short", "medium", "long", "").random(Random)
                 // Invidious /api/v1/search accepts sort=relevance,

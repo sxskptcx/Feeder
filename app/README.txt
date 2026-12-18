@@ -4573,5 +4573,15 @@ stalls on an empty page.
   routing (placed / dropped / strict) with sample queries per platform.
   Verified on the Fold 6: "ROUTING (100 placed, 0 over cap)" with 20 queries
   for each of YOUTUBE, REDDIT, X, INSTAGRAM and TIKTOK.
+* 3.5i C1 wiring: DiscoveryWorker builds the weighted mix per run (menu,
+  dials, blacklist, AI seeds), routes it, and passes only the platform's own
+  queries to the YouTube fetcher, which searches them directly on Invidious
+  (taste hints stay as the fallback). Verified on the Fold 6:
+  "YouTube queries: q # | q q | q x | q z" - the routed mix really reaches
+  Invidious - but that log also showed the first slice was all chaos, so the
+  router now deals the mix ROUND-ROBIN across platforms and the fetcher takes a
+  balanced random sample instead of the top four. Both are covered by JVM
+  tests; the on-device re-check is pending because YouTube stayed inside its
+  persisted cooldown.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.
