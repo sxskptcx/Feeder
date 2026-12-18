@@ -4583,5 +4583,13 @@ stalls on an empty page.
   balanced random sample instead of the top four. Both are covered by JVM
   tests; the on-device re-check is pending because YouTube stayed inside its
   persisted cooldown.
+* 3.5j EndpointBudgetPolicy: per-ENDPOINT cooldowns, health and exponential
+  backoff instead of one clock per platform. A platform is pollable while any
+  of its endpoints is ready, so adding endpoints (Invidious instances, search
+  engines, creators, FxTwitter, ...) raises capacity without hammering any
+  single service - the thing that gets an IP banned. DEFAULT_POOLS lists the
+  endpoint families for all five platforms; failures double the cooldown up to
+  1 h and six failures disable an endpoint. 9 JVM tests. Wiring the fetchers to
+  the per-endpoint budgets is the next step.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.
