@@ -417,3 +417,39 @@ internal fun extractTweetUrls(html: String): List<String> {
         .distinct()
         .toList()
 }
+
+
+/**
+ * C3 - one FxTwitter answer as a FeedItem (video tweets only). Uses kotlinx
+ * JSON so it is testable on the JVM.
+ */
+internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedItem? {
+    return try {
+    val root = kotlinx.serialization.json.Json.parseToJsonElement(body)
+        as? kotlinx.serialization.json.JsonObject ?: return null
+    val tweet = root["tweet"] as? kotlinx.serialization.json.JsonObject ?: return null
+    val media = tweet["media"] as? kotlinx.serialization.json.JsonObject ?: return null
+    val videos = media["videos"] as? kotlinx.serialization.json.JsonArray ?: return null
+    val video = videos.firstOrNull() as? kotlinx.serialization.json.JsonObject ?: return null
+    fun str(obj: kotlinx.serialization.json.JsonObject, key: String): String =
+        (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+    val mediaUrl = str(video, "url")
+    if (mediaUrl.isBlank()) return null
+    val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
+    val text = str(tweet, "text")
+    FeedItem(
+        id = 0L,
+        pageUrl = str(tweet, "url").ifBlank { fallbackUrl },
+        source = "X",
+        title = text.take(180),
+        creator = author?.let { str(it, "screen_name") }?.takeIf { it.isNotBlank() }
+            ?.let { "@$it" }.orEmpty(),
+        durationSec = (video["duration"] as? kotlinx.serialization.json.JsonPrimitive)
+            ?.content?.toDoubleOrNull()?.toInt() ?: 0,
+        thumbnailUrl = str(video, "thumbnail_url"),
+        description = text,
+    )
+} catch (_: Exception) {
+    null
+}
+}

@@ -238,8 +238,10 @@ object PlatformFetchers {
     suspend fun fetchX(
         limit: Int,
         taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
+        queries: List<String> = emptyList(),
     ): List<FeedItem> {
         if (limit <= 0) return emptyList()
+        if (queries.isNotEmpty()) return fetchXByQueries(limit, queries)
         return try {
             // Phase 3.0d: eaten handles first, then curated matches, with at
             // least one exploratory account per run.
@@ -392,4 +394,44 @@ object PlatformFetchers {
             emptyList()
         }
     }
+
+    /**
+     * C3 query path: no public X search exists, so the query goes through a web
+     * search (`site:x.com`), and each tweet URL is resolved with FxTwitter.
+     * Never derives anything from an account.
+     */
+    private suspend fun fetchXByQueries(limit: Int, queries: List<String>): List<FeedItem> {
+        val all = linkedMapOf<String, FeedItem>()
+        for (query in queries.take(3)) {
+            if (all.size >= limit) break
+            try {
+                val html = httpGetString(
+                    url = "https://www.bing.com/search?q=" +
+                        ("site:x.com $query").encodeQuery(),
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 15_000,
+                )
+                for (tweetUrl in extractTweetUrls(html).take(4)) {
+                    if (all.size >= limit) break
+                    val body = httpGetString(
+                        url = tweetUrl.replace("x.com", "api.fxtwitter.com"),
+                        connectTimeoutMs = 8_000,
+                        readTimeoutMs = 12_000,
+                    )
+                    parseFxTwitterPost(body, tweetUrl)?.let { all.putIfAbsent(it.pageUrl, it) }
+                    delay(300)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "X query \"$query\" failed (${e.message})")
+            }
+            delay(400)
+        }
+        Log.i(
+            TAG,
+            "X discovered ${all.size} candidates (asked $limit, " +
+                "queries=${queries.take(3).joinToString(" | ")})",
+        )
+        return all.values.shuffled(Random).take(limit)
+    }
+
 }

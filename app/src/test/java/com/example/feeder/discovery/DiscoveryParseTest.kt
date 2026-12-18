@@ -305,4 +305,17 @@ class DiscoveryParseTest {
         assertTrue(extractTweetUrls("").isEmpty())
         assertTrue(extractTweetUrls("<html>no tweets</html>").isEmpty())
     }
+
+    @Test
+    fun `parses a fxtwitter video tweet and rejects the rest`() {
+        val json = """{"code":200,"tweet":{"url":"https://x.com/a/status/1","text":"A dog and a cat","author":{"screen_name":"someone"},"media":{"videos":[{"url":"https://video.twimg.com/x.mp4","thumbnail_url":"https://pbs.twimg.com/t.jpg","duration":12.5}]}}}"""
+        val item = parseFxTwitterPost(json, "https://x.com/fallback/status/1")
+        assertTrue(item != null)
+        assertEquals("X", item!!.source)
+        assertEquals("@someone", item.creator)
+        assertEquals(12, item.durationSec)
+        assertEquals("https://x.com/a/status/1", item.pageUrl)
+        assertTrue(parseFxTwitterPost("""{"code":404}""", "x") == null)
+        assertTrue(parseFxTwitterPost("not json", "x") == null)
+    }
 }

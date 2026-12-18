@@ -4615,3 +4615,8 @@ stalls on an empty page.
   search-engine HTML (X has no public search; queries go through web search and
   resolve with FxTwitter), deduped and tested. The query-driven fetchX wiring
   is the next step.
+
+* 3.5n C3 wiring: fetchX(queries) searches the web for site:x.com, resolves each
+  tweet through FxTwitter (parseFxTwitterPost, video only, kotlinx JSON) and
+  reports queries= like Reddit. DiscoveryWorker passes X its routed slice.
+  Unit-tested parser; device log pending.
