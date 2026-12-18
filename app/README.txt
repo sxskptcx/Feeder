@@ -4531,3 +4531,12 @@ stalls on an empty page.
   shares, empty menu still fills, blacklist, AI seeds, hostile inputs, bounds.
 * Next: the Query Lab (a debug screen that shows this mix and fetches one
   query through a real adapter) and the Sources weights UI.
+
+20.8 PROGRESS LOG
+
+* 3.5a QueryMixPolicy (weighted mix, chaos floor) - committed 4733fa1.
+* 3.5b SourceWeightPolicy + DiscoveryWorker user weights - committed 0035388.
+* 3.5c QueryLabReport (the text the Query Lab screen shows: sorted weighted
+  queries with reasons, shares, reason counts, explicit truncation).
+* Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
+  menu layer, then the five platform adapters.
