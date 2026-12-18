@@ -337,4 +337,22 @@ class DiscoveryParseTest {
         )
         assertTrue(extractTikTokUrls("").isEmpty())
     }
+
+    @Test
+    fun `extracts brave go wrappers without decoding them`() {
+        val html = """
+            <a href="https://search.brave.com/go/v1/AbC-123_x">a</a>
+            <a href="/go/v1/AbC-123_x">dup</a>
+            <a href="/go/v1/Zz9?foo=1">query</a>
+            <a href="https://example.com/go/v1/nope">other</a>
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                "https://search.brave.com/go/v1/AbC-123_x",
+                "https://search.brave.com/go/v1/Zz9",
+            ),
+            extractBraveGoLinks(html),
+        )
+        assertTrue(extractBraveGoLinks("").isEmpty())
+    }
 }

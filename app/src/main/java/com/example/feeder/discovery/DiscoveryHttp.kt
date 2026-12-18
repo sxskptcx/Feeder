@@ -476,3 +476,20 @@ internal fun extractTikTokUrls(html: String): List<String> {
     }
     return found.distinct()
 }
+
+
+/**
+ * Brave wraps organic destinations in `search.brave.com/go/v1/...` tokens
+ * (Nov 2026 change). The token is opaque: the resolver must send a HEAD with
+ * the exact SERP Referer and read the Location header. This extracts the
+ * wrappers so the fetcher can do that; it never tries to decode them.
+ */
+internal fun extractBraveGoLinks(html: String): List<String> {
+    val regex = Regex(
+        """(?:https?://search\.brave\.com)?(/go/v1/[A-Za-z0-9_\-=%]+)""",
+    )
+    return regex.findAll(html)
+        .map { "https://search.brave.com" + it.groupValues[1] }
+        .distinct()
+        .toList()
+}

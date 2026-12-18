@@ -4645,3 +4645,8 @@ stalls on an empty page.
   429, so a 429 now stops the query loop and lets the endpoint budget back
   off. More engines/queries and the creator snowball are the next capacity
   steps toward the 20% share.
+
+* 3.5s C5 Brave /go/v1 wrapping (Nov 2026): extractBraveGoLinks() collects the
+  opaque wrappers (absolute or relative) so a HEAD with the exact SERP Referer
+  can read the Location later; tokens are never decoded. Unit-tested. Next:
+  the HEAD resolver and the split brave endpoint slots.
