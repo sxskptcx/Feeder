@@ -384,6 +384,19 @@ class FeedRepository(
         }
     }
 
+    /**
+     * Refeed: free the unplayed pool and replace the discovery seeds with
+     * [queries] (the instant layer). Played history and the quarantine stay.
+     * Returns how many candidate rows were freed.
+     */
+    suspend fun refeed(queries: List<String>): Int {
+        val freed = StorageBoundary.run(0, ::logStorageError) {
+            storage.clearUnplayedCandidates()
+        }
+        saveDiscoveryQueries(queries)
+        return freed
+    }
+
     /** Persists AI-invented exploration queries for discovery. */
     suspend fun saveDiscoveryQueries(queries: List<String>) {
         StorageBoundary.run(Unit, ::logStorageError) {

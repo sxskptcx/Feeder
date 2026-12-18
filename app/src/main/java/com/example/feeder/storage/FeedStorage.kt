@@ -533,6 +533,24 @@ class FeedStorage private constructor(
     }
 
     /** All unplayed, non-rejected candidates (the only rows the feed may show). */
+    /**
+     * Drops every unplayed candidate (a Refeed), keeping played history and the
+     * rejected quarantine. The journal is folded first so no queued operation
+     * can resurrect a removed row. Returns how many rows were freed.
+     */
+    suspend fun clearUnplayedCandidates(): Int = io {
+        flushPendingFlagsUnlocked()
+        maybeCompactCandidatesUnlocked(force = true)
+        val all = loadCandidatesUnlocked(applyPending = false)
+        val kept = all.filter { it.played || it.rejected }
+        val removed = all.size - kept.size
+        if (removed > 0) {
+            saveCandidatesUnlocked(kept)
+            Log.i(STORAGE_TAG, "Refeed freed $removed unplayed candidates")
+        }
+        removed
+    }
+
     suspend fun loadUnplayedCandidates(): List<FeedItem> = io {
         loadCandidatesUnlocked().filter { !it.played && !it.rejected }
     }

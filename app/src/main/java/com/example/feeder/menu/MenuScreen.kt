@@ -118,6 +118,7 @@ private const val MENU_TAG = "FeederMenu"
 fun MenuScreen(
     repository: FeedRepository,
     onClose: () -> Unit,
+    onRefeed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -441,6 +442,7 @@ fun MenuScreen(
                             sourceWeights = weights
                             scope.launch { repository.updateSourceWeights(weights) }
                         },
+                        onRefeed = onRefeed,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1410,6 +1412,7 @@ private fun LanguageList(
 private fun SourcesList(
     weights: Map<String, Double>,
     onCommit: (Map<String, Double>) -> Unit,
+    onRefeed: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var local by remember(weights) { mutableStateOf(weights) }
@@ -1457,6 +1460,12 @@ private fun SourcesList(
                     }
                 }
             }
+        }
+        item(key = "refeed") {
+            Button(
+                onClick = onRefeed,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Refeed now (clear pool + new queries)") }
         }
         items(SourceWeightPolicy.SOURCES, key = { "source:$it" }) { source ->
             val value = (local[source] ?: 0.0).coerceIn(0.0, 1.0)

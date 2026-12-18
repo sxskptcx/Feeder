@@ -4559,5 +4559,12 @@ stalls on an empty page.
   - Verified on the Fold 6: YouTube at 100% logged only YOUTUBE picks;
     TikTok at 100% (nothing in the pool) showed only
     "Finding available videos…", never another platform.
+* 3.5g Refeed (Menu -> Sources): folds the journal, drops every unplayed
+  candidate (played history and quarantine stay), builds a fresh 100-query mix
+  from the menu + comfort/format dials + blacklist + AI seeds, stores it as the
+  discovery seed set, enqueues discovery and asks the model for a new AI seed
+  batch. Verified on the Fold 6: freed 176 candidates, 100 queries, then 8
+  refreshed AI seeds in ~8 s. The current video keeps playing; new pages come
+  from the new queries.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.

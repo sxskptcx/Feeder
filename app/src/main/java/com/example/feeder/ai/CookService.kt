@@ -110,10 +110,10 @@ class CookService private constructor(
      * Keeps the AI-invented discovery queries fresh (6 h cooldown). Runs on the
      * same single-flight model, so it never overlaps a cook's generation.
      */
-    fun maybeRefreshDiscoveryQueries() {
+    fun maybeRefreshDiscoveryQueries(force: Boolean = false) {
         if (queryJob?.isActive == true) return
         val last = prefs.getLong(KEY_QUERIES_AT, 0)
-        if (last > 0 && System.currentTimeMillis() - last < QUERY_REFRESH_MS) return
+        if (!force && last > 0 && System.currentTimeMillis() - last < QUERY_REFRESH_MS) return
         queryJob = scope.launch {
             // Same heat limit as the cook: never spin up the model on a hot phone.
             if (thermalStatus() >= CookTriggerPolicy.MAX_THERMAL_STATUS ||

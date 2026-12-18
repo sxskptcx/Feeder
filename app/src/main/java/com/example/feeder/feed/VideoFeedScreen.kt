@@ -137,6 +137,7 @@ import com.example.feeder.preference.CurationBreakdown
 import com.example.feeder.preference.CurationContext
 import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
+import com.example.feeder.discovery.QueryMixPolicy
 import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageDetector
 import com.example.feeder.language.LanguagePolicy
@@ -873,6 +874,33 @@ fun VideoFeedScreen(
             MenuScreen(
                 repository = repository,
                 onClose = { menuOpen = false },
+                onRefeed = {
+                    scope.launch {
+                        val menu = repository.getUserProfile()
+                        val mix = QueryMixPolicy.mix(
+                            menu = menu.menuItems.map {
+                                QueryMixPolicy.MenuSeed(it.topic, it.weight, it.category)
+                            },
+                            comfort = menu.comfortMix,
+                            formatMix = menu.formatMix,
+                            blacklist = repository.getBlacklistedTopics(),
+                            aiSeeds = repository.discoveryQueries(),
+                            random = kotlin.random.Random.Default,
+                        )
+                        // Instant layer: the menu-derived queries go out now.
+                        val freed = repository.refeed(
+                            mix.queries.take(30).map { it.text },
+                        )
+                        DiscoveryWorker.enqueue(context)
+                        // AI layer: richer seeds replace/augment them shortly.
+                        cookService.maybeRefreshDiscoveryQueries(force = true)
+                        menuOpen = false
+                        Log.i(
+                            "FeederFeed",
+                            "Refeed freed $freed candidates, ${mix.queries.size} queries",
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
