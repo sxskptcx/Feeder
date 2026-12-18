@@ -1,0 +1,142 @@
+# ================================================================================
+21. TIKTOK 20% FEED SHARE — DEEP RESEARCH & IMPLEMENTATION PLAYBOOK (Dec 2026)
+
+Goal: Sustain TikTok at a real ~20% share of the unified vertical feed under
+Feeder's non-negotiable constraints:
+* Zero central servers, zero paid APIs, zero user logins/burner accounts.
+* Runs locally on Android (Kotlin + Coroutines + Media3 + youtubedl-android).
+* Zero-error pipeline (silent preflight + quarantine) and explicit eat signals only.
+* Respects per-endpoint cooldowns/backoff (EndpointBudgetPolicy, 3.5j/3.5k).
+
+Why 20% fails today:
+In 3.5o/3.5p, single creator `--flat-playlist` runs hit the 3h wall, TikWM search
+hit Cloudflare, ProxiTok returned empty lists, and `site:tiktok.com` on Bing
+returned 0 URLs. To sustain 20% (e.g., ~24–30 fresh candidates per 120-item
+batch, or 1 in every 5 scrolled videos), discovery must be decoupled from a
+single endpoint and combined with local graph/snowball expansion.
+
+# ================================================================================
+21.1 VIABLE OPTIONS RANKED BY REAL-WORLD YIELD (ZERO-BACKEND ANDROID)
+
+1. Local Snowball / Creator Graph Expansion (HIGHEST YIELD, ZERO EXTRA APIs)
+   * What it is: Every time a TikTok video is discovered or eaten, save its
+     `@creator` handle and extracted `#hashtags` into a local rolling ring
+     (e.g., `tiktok_graph.json`, bounded to ~500 creators and ~500 tags).
+   * Why it works for 20%: Cold web search is hard, but known public creator
+     URLs (`https://www.tiktok.com/@{user}`) work reliably with
+     `yt-dlp --flat-playlist --playlist-end 15`. One good seed video yields
+     15–30 more videos from that creator, and related creators discovered via
+     mentions/duets/sounds keep the graph growing.
+   * How to make it fit 20%: Rotate across 30–50 cached creators per hour using
+     per-creator (not per-platform) cooldowns in `EndpointBudgetPolicy`.
+
+2. Multi-Engine Quoted Path Dorks (FIX FOR 3.5o's 0-RESULT BING QUERY)
+   * Why 3.5o got 0 results: Search engines heavily filter `site:tiktok.com`
+     with raw operators on mobile/datacenter user agents.
+   * What works better: Quoted literal path strings (the exact pattern already
+     working for Instagram in PlatformFetchers.kt):
+       "tiktok.com/@" "video/" <query>
+       "vm.tiktok.com/" <query>
+       "vt.tiktok.com/" <query>
+   * Engines to rotate (each gets its own endpoint budget):
+     - Bing HTML (`&setlang=en-US&cc=US&mkt=en-US`)
+     - DuckDuckGo Lite / HTML (`html.duckduckgo.com/html/`)
+     - Brave Search HTML (`search.brave.com/search?q=...`)
+     - Mojeek / Startpage HTML (lower anti-bot sensitivity than Google)
+   * Parsing tip: Regex-extract both literal `tiktok.com/@[^/]+/video/\d+` and
+     percent-encoded `%2Fvideo%2F\d+` inside redirect URLs (`uddg=`, `u=`).
+
+3. Third-Party Public Aggregators & Cross-Platform Mirrors (BYPASSES TIKTOK)
+   * Reddit Cross-Post Mining (Arctic Shift — already in your app!):
+     - Query Arctic Shift for subreddits that mirror TikTok directly:
+       `r/TikTokCringe`, `r/TikTok`, `r/Tiktokhelp`, `r/TikToksucks`, etc.
+     - Keep posts whose `url` contains `tiktok.com/@` or `vm.tiktok.com`, OR
+       play the `reddit_video` mirror directly while tagging the source/metadata.
+     - Yield: Very high, zero TikTok rate-limit cost.
+   * YouTube Shorts Cross-Posts (Invidious — already in your app!):
+     - Many TikTok creators mirror identical vertical clips with `#tiktok` in
+       titles/tags on YouTube Shorts. Useful as a fallback only if strict-mode
+       TikTok isn't active.
+
+4. Rehydration HTML Parsing (`__UNIVERSAL_DATA_FOR_REHYDRATION__`)
+   * What it is: Standard HTTP GET (OkHttp with a clean mobile/desktop browser
+     User-Agent) to a public creator page (`tiktok.com/@user`), challenge/tag
+     page (`tiktok.com/tag/<tag>`), or music page (`tiktok.com/music/<id>`).
+   * What to extract: Do NOT try to execute TikTok's JS. Instead, regex-extract
+     `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">`
+     and parse the initial JSON payload (`__DEFAULT_SCOPE__["webapp.user-detail"]`
+     or `itemList`).
+   * Caveat: TikTok sometimes serves an empty shell or JS challenge depending on
+     IP reputation, so treat this as one endpoint in `EndpointBudgetPolicy` that
+     backs off automatically on empty/challenge HTML.
+
+5. OEmbed / Embed Player v1 Fallback (GUARANTEED PLAYBACK)
+   * If `TikWM` hits Cloudflare and `yt-dlp` hits a 403/timeout on a specific
+     video ID, TikTok's official embed iframe URL:
+       `https://www.tiktok.com/player/v1/{post_id}`
+     requires NO API key, NO OAuth, and NO request signing.
+   * Android integration: For quarantined/unresolvable IDs *only*, optionally
+     render a lazy-mounted `WebView` pointing at `player/v1/{post_id}` with
+     `controls=0&autoplay=1&rel=0`.
+   * Trade-off: Heavier than ExoPlayer (80+ web requests per load), so keep
+     TikWM + `yt-dlp` as primary and `player/v1` only as a last-resort fallback.
+
+6. Public RSS / RSSHub Community Instances
+   * RSSHub exposes `/tiktok/user/:user` and `/tiktok/tag/:tag` routes.
+   * Keep a small rotating list of public instances in `EndpointBudgetPolicy`.
+     Individual instances frequently rate-limit, so give each its own cooldown
+     and disable after 6 failures (already built into 3.5j).
+
+7. Embedded `yt-dlp` Optimization (REDUCING FAILURE & LATENCY)
+   * Use `--flat-playlist --playlist-end 15 --no-warnings --ignore-config` for
+     creator discovery (fast metadata-only, no stream resolution).
+   * Keep `YoutubeDL.updateYoutubeDL()` on the weekly STABLE cadence (already
+     implemented in Section 5.2).
+   * Never resolve all discovered TikTok links up front—keep just-in-time
+     `PREFETCH_AHEAD = 4` resolution so TikTok only sees requests for videos
+     the user is actually about to watch.
+
+8. Multi-Endpoint `EndpointBudgetPolicy` Tuning for 20% Share
+   * Why 3h cooldown starved TikTok: One global 3h lock killed all TikTok
+     discovery after a single run.
+   * Fix: Split `TIKTOK` into separate endpoint keys so failures are isolated:
+     - `tiktok-snowball-creator:<bucket>` (15–30 min cooldown per bucket)
+     - `tiktok-dork-bing` (15 min cooldown)
+     - `tiktok-dork-ddg` (20 min cooldown)
+     - `tiktok-dork-brave` (20 min cooldown)
+     - `tiktok-reddit-mirror` (10 min cooldown via Arctic Shift)
+     - `tiktok-rehydration` (30 min cooldown)
+     - `tiktok-tikwm-resolve` (playback only, per-video)
+   * Pool-level guarantee: If `SourceWeights.TIKTOK = 0.20` and the TikTok
+     unplayed count drops below `20% * LOW_WATER_MARK` (~24 items), prioritize
+     ready TikTok endpoints on the next DiscoveryWorker tick.
+
+# ================================================================================
+21.2 RULED-OUT APPROACHES (DO NOT SHIP IN FEEDER)
+
+* `davidteather/TikTok-Api` (assessed in 3.5p): Requires Python 3.9+,
+  Playwright/Chromium, `ms_token` cookies, and often paid residential proxies.
+  Violates zero-login and lightweight Android constraints.
+* Forging `X-Bogus` / `X-Gnarly` / `X-Argus` / `X-Gorgon` / `X-Ladon`:
+  ByteDance rotates VM opcodes and `webmssdk` keys frequently. Without a
+  central server updating signatures, an open-source APK breaks every few weeks.
+* Caching raw direct `.mp4` CDN URLs: TikTok CDN links are cryptographically
+  signed and short-lived. Always store only the canonical `pageUrl` / `videoId`
+  and resolve at playback time.
+* Paid third-party APIs (TikWM Pro, Apify, RapidAPI): Violates the 100% free,
+  zero-API-key, open-source principle.
+
+# ================================================================================
+21.3 RECOMMENDED ACTION PLAN TO HIT 20% IN FEEDER
+
+Step 1 (Quickest win): Update `PlatformFetchers.kt` TikTok web search from
+  `site:tiktok.com` to quoted `"tiktok.com/@" "video/" <query>` across Bing,
+  DDG, and Brave, with literal + percent-encoded regex extraction.
+Step 2 (Sustained volume): Add a local `tiktok_creators` snowball queue fed by
+  every discovered/eaten TikTok video, and split `EndpointBudgetPolicy` cooldowns
+  by endpoint/bucket instead of one global 3h TikTok lock.
+Step 3 (Zero-rate-limit boost): Add an Arctic Shift mirror query
+  (`r/TikTokCringe` / `r/TikTok`) that extracts outbound `tiktok.com` links.
+Step 4 (Playback resilience): Keep `TikWM` -> `yt-dlp` as the primary ExoPlayer
+  resolvers, and add an optional `player/v1/{id}` WebView fallback only for
+  strict-TikTok mode or when both resolvers fail.

@@ -318,4 +318,23 @@ class DiscoveryParseTest {
         assertTrue(parseFxTwitterPost("""{"code":404}""", "x") == null)
         assertTrue(parseFxTwitterPost("not json", "x") == null)
     }
+
+    @Test
+    fun `extracts literal and percent-encoded tiktok urls`() {
+        val html = """
+            <a href="https://www.tiktok.com/@minecraft/video/7418621174009105694">a</a>
+            <a href="https://www.tiktok.com/@minecraft/video/7418621174009105694">dup</a>
+            <a href="https://search.brave.com/redirect?u=https%3A%2F%2Fwww.tiktok.com%2F%40colonallive%2Fvideo%2F7370397033221442859">r</a>
+            <a href="https://www.tiktok.com/@x/video/123">too short</a>
+            <a href="https://example.com/@x/video/1234567890123456789">other host</a>
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                "https://www.tiktok.com/@minecraft/video/7418621174009105694",
+                "https://www.tiktok.com/@colonallive/video/7370397033221442859",
+            ),
+            extractTikTokUrls(html),
+        )
+        assertTrue(extractTikTokUrls("").isEmpty())
+    }
 }

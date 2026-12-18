@@ -453,3 +453,26 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
     null
 }
 }
+
+
+/**
+ * C5 - TikTok video URLs from search-engine HTML. Handles both literal links
+ * and percent-encoded ones inside redirect parameters, and normalizes.
+ */
+internal fun extractTikTokUrls(html: String): List<String> {
+    val literal = Regex(
+        """tiktok\.com/@([A-Za-z0-9_.]{1,30})/video/(\d{10,25})""",
+    )
+    val encoded = Regex(
+        """tiktok\.com%2F%40([A-Za-z0-9_.]{1,30})%2Fvideo%2F(\d{10,25})""",
+        RegexOption.IGNORE_CASE,
+    )
+    val found = ArrayList<String>()
+    literal.findAll(html).forEach {
+        found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
+    }
+    encoded.findAll(html).forEach {
+        found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
+    }
+    return found.distinct()
+}

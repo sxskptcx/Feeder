@@ -4633,3 +4633,9 @@ stalls on an empty page.
   search-engine URL discovery and server-rendered tag frontends, then yt-dlp
   resolution. Next probe: raw Bing/DDG/Brave markup for tiktok.com links with
   several queries before concluding the strategy is dead.
+
+* 3.5q C5 dork probe: with the quoted pattern `"tiktok.com/@" "video/" minecraft`,
+  Brave Search HTML returned real TikTok video URLs; Bing and DuckDuckGo
+  returned none. extractTikTokUrls() now parses both literal and
+  percent-encoded redirect URLs (normalized, deduped, tested). Next: the Brave
+  query fetcher plus yt-dlp resolution, then the creator snowball.
