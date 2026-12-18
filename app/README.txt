@@ -4620,3 +4620,8 @@ stalls on an empty page.
   tweet through FxTwitter (parseFxTwitterPost, video only, kotlinx JSON) and
   reports queries= like Reddit. DiscoveryWorker passes X its routed slice.
   Unit-tested parser; device log pending.
+
+* 3.5o C5 surface probe: TikTok tag HTML is JS-only, TikWM search hit a
+  Cloudflare challenge and the ProxiTok instance returned no video URLs.
+  Bing `site:tiktok.com` discovery returned 0 unique video URL(s).  The search-engine strategy is the one worth building; the others stay
+  as optional endpoints if an instance comes back.
