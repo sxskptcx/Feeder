@@ -285,4 +285,24 @@ class DiscoveryParseTest {
         assertEquals(1, items.size)
         assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", items[0].pageUrl)
     }
+
+    @Test
+    fun `extracts normalized deduped tweet urls from search html`() {
+        val html = """
+            <a href="https://x.com/SpaceX/status/2104595426099728734">one</a>
+            <a href="https://twitter.com/SpaceX/status/2104595426099728734">dup</a>
+            <a href="https://www.x.com/NASA/status/1234567890123456789">two</a>
+            <a href="https://x.com/i/status/999">too short</a>
+            <a href="https://example.com/SpaceX/status/123">other host</a>
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                "https://x.com/SpaceX/status/2104595426099728734",
+                "https://x.com/NASA/status/1234567890123456789",
+            ),
+            extractTweetUrls(html),
+        )
+        assertTrue(extractTweetUrls("").isEmpty())
+        assertTrue(extractTweetUrls("<html>no tweets</html>").isEmpty())
+    }
 }

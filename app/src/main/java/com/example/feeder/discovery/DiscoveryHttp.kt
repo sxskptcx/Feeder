@@ -401,3 +401,19 @@ internal fun parseDuckDuckGoReelLinks(body: String, limit: Int): List<FeedItem> 
             )
         }
         .toList()
+
+
+/**
+ * C3 - tweet URLs found by a web search (`site:x.com <query>`). X has no
+ * public search, so the query goes through search engines and each result is
+ * resolved later with FxTwitter. Returns normalized, deduped URLs.
+ */
+internal fun extractTweetUrls(html: String): List<String> {
+    val regex = Regex(
+        """https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/(\d{5,25})""",
+    )
+    return regex.findAll(html)
+        .map { "https://x.com/${it.groupValues[1]}/status/${it.groupValues[2]}" }
+        .distinct()
+        .toList()
+}

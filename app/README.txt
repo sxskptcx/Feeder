@@ -4610,3 +4610,8 @@ stalls on an empty page.
   claimed as device-verified yet.
 * Next in 20.6: the Sources tab UI, the Query Lab screen, Refeed, the instant
   menu layer, then the five platform adapters.
+
+* 3.5m C3 foundation: extractTweetUrls() parses and normalizes tweet URLs from
+  search-engine HTML (X has no public search; queries go through web search and
+  resolve with FxTwitter), deduped and tested. The query-driven fetchX wiring
+  is the next step.
