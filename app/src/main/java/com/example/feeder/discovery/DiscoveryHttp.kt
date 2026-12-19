@@ -31,6 +31,10 @@ import java.net.URLEncoder
 private const val DISCOVERY_UA =
     "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
 
+/** Desktop UA for engines that serve richer HTML to desktop clients (Bing videos). */
+internal const val DESKTOP_SEARCH_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 internal val discoveryJson = Json { ignoreUnknownKeys = true }
 
 /** GET [url] and return the body as a string. Throws IOException on non-2xx. */
@@ -41,6 +45,13 @@ internal fun httpGetString(
     readTimeoutMs: Int = 12_000,
     userAgent: String = DISCOVERY_UA,
 ): String {
+    // C6: a repeated idempotent GET (same URL and client) is served from the
+    // shared cache. Errors are never cached.
+    val cacheKey = DiscoveryHttpCache.key(url, userAgent)
+    DiscoveryHttpCache.get(cacheKey)?.let { cached ->
+        android.util.Log.d("DiscoveryHttp", "cache hit ${url.take(120)}")
+        return cached
+    }
     val conn = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
         connectTimeout = connectTimeoutMs
@@ -52,13 +63,137 @@ internal fun httpGetString(
     try {
         val code = conn.responseCode
         if (code !in 200..299) throw IOException("HTTP $code for $url")
-        return conn.inputStream.use { it.bufferedReader().readText() }
+        val body = conn.inputStream.use { it.bufferedReader().readText() }
+        DiscoveryHttpCache.put(cacheKey, body)
+        return body
+    } finally {
+        conn.disconnect()
+    }
+}
+
+/**
+ * HEAD [url] without following redirects and return the Location header.
+ *
+ * Used for Brave's opaque `/go/v1` wrappers: the token is never decoded, only
+ * resolved, and the EXACT SERP URL must be the Referer - a bare
+ * `https://search.brave.com/` gets a 200 cloak page with no Location.
+ * Returns null when there is no redirect.
+ */
+internal fun httpHeadLocation(
+    url: String,
+    referer: String,
+    connectTimeoutMs: Int = 8_000,
+    readTimeoutMs: Int = 12_000,
+    userAgent: String = DISCOVERY_UA,
+): String? {
+    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "HEAD"
+        connectTimeout = connectTimeoutMs
+        readTimeout = readTimeoutMs
+        instanceFollowRedirects = false
+        setRequestProperty("User-Agent", userAgent)
+        setRequestProperty("Referer", referer)
+        setRequestProperty("Accept", "text/html")
+    }
+    try {
+        conn.responseCode
+        return conn.getHeaderField("Location")?.takeIf { it.startsWith("http") }
     } finally {
         conn.disconnect()
     }
 }
 
 internal fun String.encodeQuery(): String = URLEncoder.encode(this, "UTF-8")
+
+/** POST a form body and return the response text. Throws IOException on non-2xx. */
+internal fun httpPostForm(
+    url: String,
+    form: String,
+    connectTimeoutMs: Int = 8_000,
+    readTimeoutMs: Int = 12_000,
+    userAgent: String = DISCOVERY_UA,
+): String {
+    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        connectTimeout = connectTimeoutMs
+        readTimeout = readTimeoutMs
+        instanceFollowRedirects = true
+        setRequestProperty("User-Agent", userAgent)
+        setRequestProperty("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+        setRequestProperty("Accept", "*/*")
+    }
+    try {
+        conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        if (code !in 200..299) throw IOException("HTTP $code for $url")
+        return conn.inputStream.use { it.bufferedReader().readText() }
+    } finally {
+        conn.disconnect()
+    }
+}
+
+// ----------------------------------------------------------------------
+// Google News RSS -> X post URLs.
+//
+// Google News indexes x.com posts and its RSS is server-rendered (verified
+// Dec 2026: 7 of 8 items decoded to real /status/ URLs). The item link is a
+// Google redirect, so the original URL is recovered through Google's own
+// batchexecute endpoint - the same two-step the web player does.
+// ----------------------------------------------------------------------
+
+/** Item links of a Google News RSS page, deduped and bounded. */
+internal fun parseGoogleNewsLinks(rss: String, limit: Int = 12): List<String> =
+    Regex("""<link>(https://news\.google\.com/rss/articles/[^<]+)</link>""")
+        .findAll(rss)
+        .map { it.groupValues[1].trim() }
+        .distinct()
+        .take(limit.coerceAtLeast(0))
+        .toList()
+
+/**
+ * The `f.req` form value that decodes one Google News article id. The three
+ * inputs come from the article page itself and are whitelisted, so hostile
+ * text cannot break the JSON.
+ */
+internal fun googleNewsDecodeFreq(
+    articleId: String,
+    timestamp: String,
+    signature: String,
+): String {
+    val safeId = articleId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+    val safeTs = timestamp.filter { it.isDigit() }
+    val safeSig = signature.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+    val payload = """["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,""" +
+        """180,null,null,null,null,null,0,null,null,[1608992183,723341000]],""" +
+        """"X","X",1,[2,3,4,8],1,0,"655000234",0,0,null,0],""" +
+        """"$safeId","$safeTs","$safeSig"]"""
+    // JsonPrimitive.toString() is the JSON string literal (quoted + escaped).
+    val escaped = kotlinx.serialization.json.JsonPrimitive(payload).toString()
+    return """[[["Fbv4je",$escaped]]]"""
+}
+
+/** The original URL from a batchexecute answer, or null. */
+internal fun parseBatchExecuteUrl(body: String): String? {
+    val marker = body.indexOf("garturlres")
+    if (marker < 0) return null
+    val start = body.indexOf("http", marker)
+    if (start < 0) return null
+    val end = body.indexOf('\\', start).takeIf { it > start }
+        ?: body.indexOf('"', start).takeIf { it > start }
+        ?: body.length
+    return body.substring(start, end)
+        .replace("\\/", "/")
+        .trimEnd('"', ',', ']')
+        .takeIf { it.startsWith("http") && !it.contains("news.google.com") }
+}
+
+/**
+ * True when [query] is usable as a literal web search: at least one word of
+ * three or more letters. Chaos-mix entries ("🐢", "# z", "a a", "123 !") fail.
+ */
+internal fun isSearchableQuery(query: String): Boolean =
+    Regex("[\\p{L}]{3,}").containsMatchIn(query)
 
 private fun JsonElement.obj(): JsonObject? = runCatching { jsonObject }.getOrNull()
 private fun JsonElement.arr(): JsonArray? = runCatching { jsonArray }.getOrNull()
@@ -375,32 +510,43 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
 }
 
 // ----------------------------------------------------------------------
-// Instagram discovery — yt-dlp profile pages are login-gated/broken in
-// 2026, so reel URLs are discovered via web search HTML (Bing first,
-// DuckDuckGo lite/html fallback) and resolved later, one by one, through the
-// working yt-dlp single-reel path at playback time.
+// Instagram discovery - profile pages are login-gated/broken in 2026, so
+// post URLs are discovered via web search HTML and resolved later, one by
+// one, through the yt-dlp single-post path at playback time.
 // ----------------------------------------------------------------------
 
-private val REEL_URL_REGEX = Regex("""instagram\.com/reel/([A-Za-z0-9_-]+)""")
+// Every post shape resolves the same way; /p/ can be a photo and is then
+// silently quarantined by the zero-error pipeline.
+private val IG_URL_REGEX = Regex("""instagram\.com/(reel|p|tv)/([A-Za-z0-9_-]+)""")
 // DDG result hrefs are often percent-encoded: instagram.com%2Freel%2F<code>
-private val REEL_URL_ENCODED_REGEX = Regex("""instagram\\?\\.com%2Freel%2F([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+private val IG_URL_ENCODED_REGEX = Regex(
+    """instagram\\?\\.com%2F(reel|p|tv)%2F([A-Za-z0-9_-]+)""",
+    RegexOption.IGNORE_CASE,
+)
 
-internal fun parseDuckDuckGoReelLinks(body: String, limit: Int): List<FeedItem> =
-    (REEL_URL_REGEX.findAll(body).map { it.groupValues[1] } +
-        REEL_URL_ENCODED_REGEX.findAll(body).map { it.groupValues[1] })
-        .distinct()
-        .take(limit)
-        .map { "https://www.instagram.com/reel/$it/" }
+internal fun parseInstagramLinks(body: String, limit: Int): List<FeedItem> {
+    val reel = LinkedHashSet<String>()
+    val other = LinkedHashSet<String>()
+    fun add(shape: String, code: String) {
+        val url = "https://www.instagram.com/${shape.lowercase()}/$code/"
+        // Reels are videos and public far more often than /p/ posts (which are
+        // frequently photos or login-gated), so they fill the batch first.
+        if (shape.equals("reel", ignoreCase = true)) reel += url else other += url
+    }
+    IG_URL_REGEX.findAll(body).forEach { add(it.groupValues[1], it.groupValues[2]) }
+    IG_URL_ENCODED_REGEX.findAll(body).forEach { add(it.groupValues[1], it.groupValues[2]) }
+    return (reel + other).take(limit)
         .mapNotNull { url ->
             feedItem(
                 pageUrl = url,
                 source = "INSTAGRAM",
-                title = "Instagram reel",
+                title = "Instagram post",
                 creator = "Instagram",
                 durationSec = 0,
             )
         }
         .toList()
+}
 
 
 /**
@@ -475,6 +621,13 @@ internal fun extractTikTokUrls(html: String): List<String> {
         found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
     }
     return found.distinct()
+}
+
+/** Normalizes any text containing a TikTok video URL, or null. */
+internal fun tiktokVideoUrl(raw: String): String? {
+    val match = Regex("""tiktok\.com/@([A-Za-z0-9_.]{1,30})/video/(\d{10,25})""").find(raw)
+        ?: return null
+    return "https://www.tiktok.com/@${match.groupValues[1]}/video/${match.groupValues[2]}"
 }
 
 

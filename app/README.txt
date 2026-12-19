@@ -30,11 +30,11 @@ Decouple content discovery, stream validation, and video playback so scrolling f
 
 Step 1: Background Rolling Discovery + Weighted Source Mix (WorkManager) — WIRED (section 8)
 
-* WorkManager maintains a rolling local pool of unplayed candidates in JSON storage. It is NOT capped at 100 videos:
-  - DiscoveryPolicy.LOW_WATER_MARK = 120: the UI requests a refill whenever unplayed items drop below this.
-  - DiscoveryPolicy.HIGH_WATER_MARK = 500: one run never pushes the buffered unplayed pool above this.
-  - DiscoveryPolicy.BATCH_SIZE = 120: maximum new candidates requested per worker run.
-  - Played and rejected rows stay on disk for session-index stability/pruning, but are excluded from the unplayed count, so discovery can keep refilling an unbounded feed indefinitely.
+* WorkManager maintains a small, ephemeral ring buffer of unplayed candidates in JSON storage (section 20.5; the feed itself is unbounded):
+  - DiscoveryPolicy.LOW_WATER_MARK = 60: the UI requests a refill whenever unplayed items drop below this.
+  - DiscoveryPolicy.HIGH_WATER_MARK = 100: one run never pushes the buffered unplayed pool above this.
+  - DiscoveryPolicy.BATCH_SIZE = 60: maximum new candidates requested per worker run.
+  - Played and rejected rows stay on disk for session-index stability/pruning, but are excluded from the unplayed count; Refeed clears the unplayed ring so it is refilled from the current query set.
 * Weights per run (SourceWeights): YouTube 38%, Reddit 22%, X 20%, Instagram 12%, TikTok 8%, with strict PERSISTED per-platform cooldowns.
 * YouTube (~38% of pool): Invidious /api/v1/search with 3 random queries per run x random duration filter (short/medium/long/none) x random date filter x random valid sort (relevance/upload_date/view_count) x random page 1-5 — surfaces shorts through multi-hour documentaries, old uploads, and low-view videos.
 * Reddit (~22% of pool): Arctic Shift archive /api/posts/search over 4 random video-heavy subreddits (max 6 requests/run, retries on 422/timeouts), sort_type=created_utc&sort=desc, with random archive windows: half in the recent 30 days, half in the deep 2018->30d archive, each 6h-7d wide. Only posts with actual playable reddit_video media URLs are kept; removed/deleted posts and external-link "is_video" posts are skipped.
@@ -225,10 +225,13 @@ Single source of truth bridging storage + StreamResolver:
 CoroutineWorker with rolling pool policy, weighted source allocation, and strict
 persisted per-platform cooldowns — WIRED (section 8):
 
-* Pool targets: LOW_WATER=120, HIGH_WATER=500, BATCH_SIZE=120 (DiscoveryPolicy).
+* Pool targets: LOW_WATER=60, HIGH_WATER=100, BATCH_SIZE=60 (DiscoveryPolicy).
   needed = batchSizeFor(countUnplayed()); zero when at/above high-water.
 * Weights: YouTube 38%, Reddit 22%, X 20%, Instagram 12%, TikTok 8%.
   allocateSlots() distributes the batch proportionally, remainder to highest weight.
+  With the user's own weights (equal by default) allocateByDeficit() chases the
+  pool's actual per-source deficit instead, so equal weights converge to equal
+  shares even when one platform keeps failing.
 * Cooldowns: TikTok 3h, Instagram 30m, X 15m, Reddit 10m, YouTube 5m — PERSISTED in
   SharedPreferences (discovery_cooldowns.xml, key last_polled_<SOURCE>) so process
   restarts do not reset them.
@@ -298,7 +301,7 @@ feedItems is the live session list over the validated rolling pool (refined 2.5b
 * Played marking: when a validated item becomes the settled page, repository.markPlayed()
   runs once (playedIds guard). Resolution failures are never marked played.
 * Rolling refill loop (every 4s): reloads unplayed count + per-source stats; when
-  unplayed < LOW_WATER_MARK(120), requests a background refill (15s gate + hasReadySource()).
+  unplayed < LOW_WATER_MARK(60), requests a background refill (15s gate + hasReadySource()).
   Feed appends remain append-only so pager indices stay stable while indices grow forever.
 * No PageState.Failed and no error text anywhere. While the feed is empty the UI shows
   only a spinner + "Finding available videos…"; buffering or retrying shows only a spinner
@@ -578,7 +581,7 @@ Old pipeline (Phase 2.5b first cut):
   appendMixed keeps existing session prefix indices stable and rotates fresh order away
   from the session tail source.
 * discovery/DiscoveryPolicy.kt — pure rolling-buffer + allocation + archive-window policy:
-  LOW_WATER_MARK=120, HIGH_WATER_MARK=500, BATCH_SIZE=120, weighted allocation, random
+  LOW_WATER_MARK=60, HIGH_WATER_MARK=100, BATCH_SIZE=60, weighted allocation, random
   Reddit archive windows (recent 30d / deep archive since 2018).
 * feed/StreamValidation.kt — pure preflight response rules: accept 200/206 only; reject
   HTML/JSON/XML/text-plain error pages (HLS text/plain allowed); safe HTTP URL checks.
@@ -4416,9 +4419,10 @@ Verification
 
 20.2 What the code does today
 
-* discovery/DiscoveryWorker: rolling pool (LOW 120 / HIGH 500 / BATCH 120),
-  all five fetchers concurrently, persisted per-source cooldowns, atomic
-  appends. The pool is a disk catalog, not a session queue.
+* discovery/DiscoveryWorker: small ephemeral ring buffer (LOW 60 / HIGH 100 /
+  BATCH 60, section 20.5), all five fetchers concurrently, persisted
+  per-source cooldowns, atomic appends. The ring is refilled from the current
+  query set, not kept as a big stale catalog.
 * discovery/PlatformFetchers: YouTube Invidious search (3 queries); Reddit
   Arctic Shift (4 subreddits, time windows); X syndication timelines (3
   accounts); Instagram Bing/DDG (2 tags); TikTok yt-dlp creator pages
@@ -4496,12 +4500,88 @@ Phase C - platform adapters [IN PROGRESS - current position: C5]
     endpoint engaged on device, queries= log not captured yet.
  C3 [DONE-CODE] X web-search discovery + FxTwitter parser (unit-tested);
     device log pending the endpoint budgets.
- C4 [TODO] Instagram adapter.
- C5 [IN PROGRESS] TikTok: Brave quoted-dork discovery (device-verified, 1
-    candidate inserted), URL extractor, Brave /go/v1 wrapper extractor.
-    Remaining: Arctic Shift mirror, /go/v1 HEAD resolver, player/v1 embed
-    fallback, creator snowball graph.
- C6 [PARTIAL] Per-endpoint budgets live; a shared HTTP cache is not built.
+ C4 [DONE-CODE] Instagram adapter: the fetcher consumes its routed query
+    slice (two queries per run, shuffled) with the taste tags as fallback, and
+    logs queries= like the other adapters. Device log verified; yield still
+    depends on the Bing/DDG endpoint that the budget rotates to.
+ C5 [IN PROGRESS] TikTok: Brave quoted-dork discovery (device-verified), URL
+    extractor, /go/v1 HEAD resolver (host-verified; device pending a Brave
+    cooldown), Bing video-search backup (device-verified), creator-embed
+    polling from content-discovered handles only with fair LRU rotation
+    (device-verified), Wayback CDX backfill (host-verified; slow), snowball
+    graph (device-verified: 20 creators). Reddit-hosted clips are no longer
+    relabeled TikTok. player/v1 embed: origin fixed (2001 -> 2005), throttled.
+ C5 finish line:
+   [DONE] Brave dorks, Bing video backup, Arctic Shift mirror, creator-embed
+          polling, fair snowball rotation, Wayback backfill, graph persistence,
+          playAddr resolver tier (device-verified playback).
+   [THROTTLE] player/v1: origin fixed, evidence 2001 -> 2005 (the player now
+          initializes and reaches its API). The embed surfaces are correct and
+          fully instrumented; the gating is endpoint-scoped and either
+          session- or IP-scoped (a warm browser session still got 2005; the
+          cellular-IP test is not possible here) - both are non-product causes
+          a normal user may never hit. /embed/v2 is the second surface and the
+          tier backs off through EndpointBudgetPolicy.
+   [WAIT-BRAVE] /go/v1 resolver device check; OR-chained handles and
+          count/offset probes when a Brave window reopens.
+   [MEASURE] sustained ~20% TikTok share of the pool over normal use.
+          Baseline Dec 19 2026 (newest 300 candidate rows): YOUTUBE 49%,
+          TIKTOK 45% (real tiktok.com 17%, Reddit mirror 28%), INSTAGRAM 6%,
+          REDDIT 0%, X 0%. Real TikTok is near the 20% target; the tagged
+          share runs high because the mirror is cheap, and Reddit/X delivery
+          is currently starved by endpoint failures, so the sliders set the
+          request allocation, not the guaranteed yield.
+ C5 TikTok conquest roadmap (from the Dec 2026 deep research, one step at a
+ time, each device-tested):
+   T1 [DONE-DEVICE] Embed origin fix: the player now loads as the TOP-LEVEL
+      document (relay injected on page finish, lang=en-US) instead of a
+      localhost iframe. The error changed from 2001 SERVER_ERROR to
+      2005 TOO_MANY_REQUESTS, so the foreign-origin shape WAS the 2001 cause;
+      the remaining blocker is TikTok's per-IP rate limit.
+   T2 [DONE-CODE] Cookie priming: one home-page GET (the passport ttwid
+      endpoint is gone) sets ttwid / tt_csrf_token in CookieManager before the
+      player or the page tier loads. Device retest pends the rate-limit reset.
+   T3 [DONE-CODE] Alternative official surface: /embed/v2/<id> as the second
+      stage when player/v1 sends nothing usable; its message protocol is
+      undocumented, so a loaded v2 page is accepted with autoplay, the eat
+      gesture and NO scrub bar (omit dead controls) instead of quarantining.
+   T4 [DONE-CODE] playAddr armor: cookie priming before the page fetch, one
+      retry with a different UA and a fresh signed URL, preflight unchanged.
+      api/item/detail was probed and is dead (HTTP 200, empty body).
+   T5 Extra resolver tiers only if still needed: HTML downloader scrape,
+      public Cobalt instances, then request signing (last resort, rotates).
+ C5 handoff (end of session, Dec 19 2026):
+   Working: TikTok (embed polling, fair rotation, Bing backup, playAddr tier),
+   Instagram discovery and playback for public posts (the app's yt-dlp was
+   stale - updated to 2026.12.12 on device), Reddit, YouTube. The ring is 100
+   and allocation is deficit-based.
+   X: query-only. Google News RSS is the one alive surface (implemented; the
+   decode was verified on the host, a device run needs good AI seeds).
+   Open for tomorrow: AI seed generation quality (it runs only in the
+   foreground; the 4B on the NPU takes minutes), the Brave-window probes
+   (/go/v1 device check, OR-chained handles, count/offset), and the sustained
+   share measurement.
+   T6 [DONE-CODE] Embed tier under EndpointBudgetPolicy: a 2005 throttle
+      records a TRANSIENT failure on the persisted "embed-player" endpoint
+      (exponential backoff, success-decay) instead of retrying on every TikTok
+      page. Transient failures are capped below the disable threshold, so a
+      throttle can never permanently kill the tier; hard failures still can.
+      A cooling budget quarantines the page as before.
+   T7 [DONE] Cross-check: a plain Chrome page on the phone (same IP, same
+      minutes, iframe embed) also got onPlayerReady then 2005, so the throttle
+      is not WebView-specific. The player is ready; only the item API is
+      throttled.
+   T8 [DONE] Warm-session + cellular tests: Chrome on the phone visited the
+      full tiktok.com homepage (their JS runs, msToken can land), then reloaded
+      the embed page - still onPlayerError 2005. With mobile data on (Wi-Fi
+      off, ~61 ms RTT) the app's forced embed also answered 2005, so the home
+      IP's reputation is not the cause either. Remaining caveat: the WebView
+      cookie jar (ttwid) persisted across both networks, so an identity-keyed
+      throttle cannot be fully excluded - but every scoped cause is now
+      non-product, and the embed stays opportunistic with correct backoff.
+ C6 [DONE-CODE] Per-endpoint budgets + a shared HTTP cache: one process-wide
+    bounded TTL cache (URL + User-Agent keyed, 10 min, 64 entries, 512 KB per
+    body, LRU) in front of every discovery GET; successful bodies only.
 
 Phase D - feed behavior [PARTIAL]
  D1 [TODO] Dynamic ring buffer (the pool is still the disk catalog).
@@ -4677,3 +4757,426 @@ stalls on an empty page.
   document (enveloped, cached, sanitized on read) with FeedStorage
   loadTikTokGraph/saveTikTokGraph. Recording discovered handles and polling the
   queue is the next step.
+
+* 3.5x C5 snowball recording + polling: DiscoveryWorker records creator
+  handles and #hashtags from every discovered TikTok URL into
+  tiktok_graph.json (derived data - never watchtime, completion or skips) and
+  the two new tiktok-snowball endpoint slots poll the graph through Brave
+  creator dorks ("tiktok.com/@<creator>" "video/") on their own 15-min
+  clocks. An empty graph bootstraps from the curated creator list;
+  poll health (playable count, consecutive empty runs) is recorded only for
+  requests that actually completed, so a 429 never demotes a creator.
+  TikTokSnowballPolicy gained creatorOf() (real tiktok.com URLs only - a
+  Reddit-mirror row is tagged TIKTOK but is not a creator) and tagsIn();
+  2 new JVM tests (712/712 across 71 classes). Device (Fold 6): the snowball
+  slot is selected and a Brave 429 stops the poll cleanly with polled= empty;
+  the successful-poll graph write is pending a Brave cooldown (the web
+  surface has been rate-limiting this IP since the dork tests; 3.5y below adds
+  the Bing video-search fallback).
+
+* 3.5y C5 Brave rate-limit mitigation (Brave is a rolling-window per-IP limit:
+  a quiet period allows a short burst, then 429 - no Retry-After header, and it
+  is not UA-specific; DDG/Mojeek/Startpage/Ecosia/RSSHub/TikTok hydration all
+  returned no usable video URLs):
+  - /go/v1 HEAD resolver: braveTikTokUrls() resolves up to 8 opaque wrappers
+    per SERP with a HEAD carrying the exact SERP URL as Referer (a bare
+    Referer gets a 200 cloak page, never a Location) and keeps only real
+    tiktok.com video destinations. One successful Brave page had 2 literal
+    TikTok URLs but 11 wrappers, so this is where the yield is. Unit-tested
+    and host-verified; the on-device check waits for a Brave cooldown.
+  - Bing video-search backup: bingVideoTikTokUrls() queries
+    bing.com/videos/search with a desktop UA (the mobile page carries a
+    fraction of the links) and yields 13-21 literal TikTok URLs per topic
+    query. It does not honor a creator handle, so it is general-discovery
+    fallback only and never counts as polling a creator.
+  - At most 2 Brave dorks per run and 2 creators polled per snowball run; on a
+    Brave 429 the remaining Brave asks are skipped while Bing still runs. New
+    TIKTOK endpoint slot "bing-videos".
+  Device (Fold 6): with Brave 429ing, the Bing fallback discovered 13-21
+  TikTok candidates per run (8 inserted after pool dedupe) and
+  tiktok_graph.json grew 17 -> 18 creators with polled= empty, so a Brave
+  outage never decays creator health.
+
+* 3.5z C5 zero-Brave creator polling + adaptive cooldowns:
+  - tiktok.com/embed/@handle is server-rendered: up to ten recent videos per
+    public creator as plain anchors (verified for large and small handles).
+    fetchTikTokCreatorEmbed() parses it with the existing URL extractor and
+    the tiktok-embed-1/2 endpoint slots poll two creators per run with zero
+    search-engine requests. Device (Fold 6): "TikTok embed discovered 7 ...
+    polled=mathclips5", and the graph recorded playable=7 + lastPolledAt.
+  - No profile is ever chosen from a list or a menu word: the graph only holds
+    handles from videos the AI/menu query mix actually surfaced, and an empty
+    graph runs the normal query path instead of polling a profile (the
+    curated-list bootstrap was removed). Rotation is least-recently-polled
+    first with hits only breaking ties, so one busy profile cannot starve the
+    rest (verified on device: the next run polled crazyracer90, not the
+    hits-heavy mathclips5), and embed results are shuffled because the page
+    order is stable - taking the same first N every poll would never reach
+    older videos once the newest were in the pool.
+  - Wayback CDX backfill (fetchTikTokWayback): archived TikTok video URLs per
+    creator via a key-free prefix query, on a slow endpoint slot. It is
+    historical, so it never counts as a poll and never moves creator health.
+    The host probe listed real rows; on device two small handles yielded 0
+    (one CDX timeout - now a 30 s read timeout and one creator per run).
+  - Provenance: a creator's own embed poll does not count as a discovery hit
+    (merge(countExisting = false)); Wayback and Bing results still grow the
+    graph but never the poll counters.
+  - Adaptive Brave cooldown: Endpoint.baseCooldownMs; a success now halves a
+    grown cooldown back toward the base instead of keeping the 429 penalty
+    forever. A Brave video/image surface answering 200 never resets it.
+  - SerpCache: bounded 32-entry, 30-minute TTL LRU for successful SERP
+    extractions only (a 429 or an error is never cached), so a repeated
+    query never spends a second Brave request.
+  - Not implemented (blocked or next): OR-chained handles and count/offset
+    probes need an open Brave window; the player/v1 WebView fallback is the
+    remaining C5 item. Host and phone share one public IP, so only one of
+    them should poll Brave at a time (deployment note, not app code).
+  Tests: SerpCacheTest (4), EndpointBudgetPolicyTest (success-decay case),
+  TikTokSnowballPolicyTest (fair rotation, countExisting), DiscoveryParseTest
+  (CDX rows) - 719/719 JVM tests pass.
+
+* 3.5aa C5 player/v1 WebView fallback (the last C5 item): a TikTok page that
+  neither TikWM nor yt-dlp can resolve is no longer quarantined - it opens
+  TikTok's official embed player in a WebView instead.
+  - feed/TikTokEmbedPolicy.kt (pure JVM): post-id parsing (digits only, so the
+    id can never break out of the HTML), the player URL, the localhost wrapper
+    HTML (iframe + postMessage relay into a JS bridge), whitelisted
+    host->player JS commands with clamped seconds, and defensive event parsing
+    (unknown shapes ignored, hostile numbers repaired).
+  - feed/TikTokEmbedPlayer.kt: one lazy-mounted WebView for the active page
+    only (third-party cookies on, mediaPlaybackRequiresUserGesture=false, plain
+    Chrome UA, console errors logged as FeederEmbed), destroyed on dispose and
+    paused on ON_STOP.
+  - VideoFeedScreen: a failed TikTok resolution registers an embed page instead
+    of a quarantine; the settled page hides the SurfaceView (it would draw
+    over the WebView), stops ExoPlayer and marks the page played; a transparent
+    gesture layer above the WebView routes single-tap to play/pause and
+    double-tap to the normal eat; the scrub bar reads the player's reported
+    position (scrub bar ONLY - never a learning signal); an 8 s ready watchdog
+    quarantines and advances exactly like any dead source.
+  - Debug-only "Force TikTok embed player" switch in the Dev card makes the
+    path testable on a real phone (removed again after the test).
+  Device (Fold 6): the embed mounted on real TikTok pages, the bridge relayed
+  events and the watchdog quarantined cleanly, no crash. Playback itself
+  currently FAILS inside TikTok's player: its own /player/api/v1/items request
+  is answered 403 in every normal browser (independently confirmed by a
+  StackOverflow report with the same onPlayerError 2001 SERVER_ERROR and no
+  answer). The fallback is correct but TikTok-side blocked.
+  A better fallback was found while investigating: the TikTok video page
+  hydration contains itemStruct.video.playAddr (a direct signed CDN MP4), so a
+  fourth StreamResolver tier that parses and preflights it is the next step.
+  Tests: TikTokEmbedPolicyTest (6) - 725/725 JVM tests pass.
+
+* 3.5ab C5 playAddr resolver tier (device-verified): the fourth TikTok tier.
+  When TikWM fails, StreamResolver fetches the video page itself and parses
+  the first balanced itemStruct object from its hydration JSON
+  (TikTokPagePolicy, pure JVM: string-aware brace counting, bounded scan,
+  playAddr with downloadAddr fallback, title/author/duration/stats, hostile
+  values repaired). The page's own Set-Cookie values plus a tiktok.com Referer
+  are forwarded to the CDN: measured Dec 2026, the signed playAddr answers 403
+  without them and 206 video/mp4 with them (the User-Agent does not matter).
+  createResolvedStream preflights the URL like every other candidate.
+  yt-dlp stays out of the TikTok chain (its extractor needs browser
+  impersonation unavailable on Android).
+  Device (Fold 6, forced through the new debug switch): "TikTok page tier
+  forced for @mrjackdoro/video/..." resolved with no quarantine; the overlay
+  showed the real page metadata (Mr. Jack Doro, 36.3K views, 0:14) and
+  playbackState=3 isPlaying=true. The two debug switches now live in
+  FeedDebug (embed + page tier), both debug-only.
+  Tests: TikTokPagePolicyTest (5) - 730/730 JVM tests pass.
+
+* 3.5ac C5 embed origin fix (T1 of the conquest roadmap): the player now loads
+  as the TOP-LEVEL WebView document (loadUrl) instead of inside a localhost
+  iframe; the message relay is injected on every page finish (idempotent) and
+  the URL carries lang=en-US. Device (Fold 6, forced embed): the previous
+  onPlayerError 2001 SERVER_ERROR became 2005 TOO_MANY_REQUESTS - the foreign
+  origin WAS the 2001 cause and the player now initializes and reaches its API
+  (it also emitted state events before the error). The remaining blocker is
+  TikTok's rate limit on this IP after a day of probing; it clears with time,
+  not code, so the embed stays a documented last resort behind the playAddr
+  tier. Tests: TikTokEmbedPolicyTest updated (relay idempotence, hostile id).
+
+* 3.5ad C5 cookie priming + playAddr armor (T2/T4): TikTokCookiePrimer does one
+  home-page GET per process and seeds ttwid / tt_csrf_token / tt_chain_token
+  into CookieManager (the passport ttwid endpoint is dead: it answers an
+  internal server error). The page tier now primes first and retries once with
+  a different UA so a stale page or an expired signed URL gets a fresh fetch;
+  both attempts stay preflight-validated. api/item/detail was probed and is
+  dead (HTTP 200, empty body), so it is not used. Device retest of the embed
+  pends TikTok's rate-limit reset (2005 TOO_MANY_REQUESTS); the playAddr tier
+  is unaffected in normal use because it runs only when TikWM fails.
+  Tests: 730/730 JVM tests pass (the policy suite is unchanged).
+
+* 3.5ae C5 embed tier hardening (T3/T6): /embed/v2 is the second embed surface
+  (TikTokEmbedPolicy.embedV2Url, same WebView, navigated via the handle) and
+  the embed tier now runs on a persisted "embed-player" endpoint budget
+  (PlatformCooldowns.standaloneEndpoint/recordStandalone). A 2005 throttle
+  records a failure and the page is quarantined at once; the next TikTok page
+  inside the backoff window does not mount the embed at all. Error codes are
+  carried through the bridge (EmbedEvent.errorCode) so 2005 backs off while
+  other player errors move to the /embed/v2 stage. embed/v2 has no documented
+  protocol: a loaded page is accepted (autoplay, eat gesture) and the scrub bar
+  is omitted when no duration is reported - a page that plays without a scrub
+  bar beats a quarantined page. Device (Fold 6, forced embed): stage 0 -> 1 on
+  silence, /embed/v2 also answered 2005 (both surfaces share the API), the
+  budget recorded fail=1 / 60 s cooldown, and the page was skipped without an
+  error card. Tests: TikTokEmbedPolicyTest (embed/v2 id rules, error codes) -
+  731/731 JVM tests pass.
+
+* 3.5af C5 throttle scoping + transient failure class:
+  - Scoping evidence on the Fold 6: while both embed surfaces answered
+    2005 TOO_MANY_REQUESTS, the forced page tier resolved
+    @livwithgoodenergy/video/7717785197311266087 with no error. The HTML page
+    and its signed CDN stay allowed, so the throttle is scoped to the player
+    API/session, not the IP.
+  - Cookie-store question checked: TikTokCookiePrimer already writes into
+    android.webkit.CookieManager (setCookie + flush), i.e. the WebView store
+    the embed mounts with - there is no separate OkHttp jar to sync.
+  - EndpointBudgetPolicy.record(transient = true): a semantic throttle backs
+    off but is capped one below MAX_FAILURES, so it can never disable a
+    working surface; hard failures still do. PlatformCooldowns and the embed
+    tier pass the flag through (2005 = transient).
+  - Quarantine caveat documented: a TikTok page quarantined on a 2005 may be
+    a healthy video, so quarantine counts from a throttled period overstate
+    dead-link rates.
+  Tests: EndpointBudgetPolicyTest (+1 transient case) - 732/732 JVM tests pass.
+
+* 3.5ag C5 WebView inspect flag + Chrome cross-check: debug builds call
+  WebView.setWebContentsDebuggingEnabled(true) (release never does), so the
+  embed WebView is inspectable from chrome://inspect. The cross-check settled
+  the remaining hypothesis space: a plain HTML page served from the laptop
+  and opened in CHROME ON THE PHONE (same IP, same minutes, stock player/v1
+  iframe, app stopped) received [tea-sdk]ready, onPlayerReady, then
+  onPlayerError 2005 TOO_MANY_REQUESTS - identical to the app's WebView. So
+  the throttle is not WebView-specific and not a headers/cookie gap: the
+  player initializes and only its item API is gated. Missing music_id is not
+  the blocker either (the player is ready without it). The laptop comparison
+  would share the same public IP, so it adds nothing further. Conclusion:
+  the embed is opportunistic until TikTok's window clears; the playAddr tier
+  carries TikTok playback meanwhile. One budget failure is recorded per
+  embed mount (a 2005 at either stage stops immediately), so stage-level
+  accounting already matches what TikTok sees.
+
+* 3.5ah C5 warm-session test + embed evidence counters: Chrome on the phone
+  loaded the full tiktok.com homepage (their JS executes, so a JS-planted
+  msToken could land) and then the embed test page again - still
+  onPlayerError 2005 TOO_MANY_REQUESTS. Session warming alone therefore does
+  not unlock the item API in this environment; the IP-reputation half cannot
+  be tested here because the phone has no mobile data. FeedDebug now keeps
+  persisted embed counters (ready / throttled / failed) in debug builds, with
+  a log line per outcome, so the tier can eventually be judged from
+  real-world installs outside this IP instead of inferred from it.
+  Follow-up: with mobile data on (Wi-Fi off) the forced embed still answered
+  2005, so the home IP's reputation is not the cause either. The WebView
+  cookie jar (ttwid) persisted across both networks, so an identity-keyed
+  throttle cannot be fully excluded, but no scoped cause is left that a
+  product change could fix. Build green, installed on the Fold 6; no JVM test
+  count change.
+
+* 3.5ai C5 share measurement baseline (Dec 19 2026): the rolling pool is a
+  buffer, and the swipe tests drained its front, so the measurement uses the
+  newest rows by storage id (recent discovery output, unaffected by playback).
+  Newest 300 rows: YOUTUBE 49%, TIKTOK 45%, INSTAGRAM 6%, REDDIT 0%, X 0%;
+  within TIKTOK, 52 are real tiktok.com pages and 84 are Arctic Shift mirror
+  rows (Reddit-hosted, tagged TIKTOK). So real-TikTok delivery is ~17% of
+  recent discoveries, near the 20% target, while the tagged share is high
+  because the mirror costs no TikTok requests. Reddit and X are at 0% because
+  their endpoints are failing/backing off (Arctic Shift 422/429, X yield 0),
+  which is the honest gap: source sliders allocate requests, not yield. The
+  pool indicator and Query Lab remain the runtime view; this baseline is the
+  comparison point for the next measurement.
+
+* 3.5aj C4 Instagram adapter: fetchInstagram(limit, taste, queries) now uses
+  the routed query slice when present (two shuffled queries per run) and keeps
+  the taste tags as the fallback; DiscoveryWorker passes the INSTAGRAM slice
+  of the weighted mix and the fetcher logs queries= like Reddit/X/TikTok.
+  Fixed while verifying on the Fold 6: the worker's fetchPlatform branch had
+  dropped the queries (it still called fetchInstagram(limit, taste)), while
+  the router log showed mix=100 {YOUTUBE=20, REDDIT=20, X=20, INSTAGRAM=20,
+  TIKTOK=20}. After the fix the device log reads "Instagram discovered 0
+  candidates (asked 2, queries=# z,a a)" - the adapter is wired; the yield
+  depends on which Bing/DDG endpoint the budget rotates to (DDG often
+  challenges, so a run can honestly return 0). No new JVM test: the query
+  selection reuses tested policy code; the extraction parser is already
+  covered.
+
+* 3.5ak C6 shared HTTP cache: DiscoveryHttpCache is one process-wide bounded
+  TTL cache (64 entries, 10-minute TTL, 512 KB body cap, access-ordered LRU)
+  keyed by URL + User-Agent, used by httpGetString for every discovery GET.
+  Only successful bodies are stored - a 429 or an error is never cached, so
+  endpoint backoff still sees the real answer - and the key keeps engines that
+  serve different HTML per client apart. It removes duplicate requests within
+  a session (a creator embed polled again, the same CDX prefix, a repeated
+  dork); the Brave SERP cache in PlatformFetchers stays separate because it
+  caches the extracted URL list, not the page. Device (Fold 6): discovery runs
+  normally with the cache in the path, no FATAL. Tests:
+  DiscoveryHttpCacheTest (5: round-trip, UA in the key, TTL expiry, oversized
+  body rejected, LRU eviction) - 737/737 JVM tests pass.
+
+* 3.5al Equal-split yield fixes (Reddit/X): the newest-300 measurement showed
+  YOUTUBE 49 / TIKTOK 45 / INSTAGRAM 6 / REDDIT 0 / X 0, and the unplayed pool
+  had no Reddit or X rows at all. Cause: once a query mix exists, both
+  adapters used ONLY their query paths - Arctic Shift full-text search
+  (repeated HTTP 422 timeouts) and Bing site:x.com (0 results) - while their
+  working non-query paths never ran.
+  - X: when the web-search slice yields nothing the fetcher now falls back to
+    the syndication timelines. Device: "X query search yielded nothing;
+    falling back to syndication timelines" -> 3 candidates inserted (1 in a
+    later run).
+  - Reddit: two of the six per-run requests are reserved for scope-only
+    searches whenever query jobs run (the path the TikTok mirror uses
+    successfully). Device: four query attempts all 422, then the scope
+    fallback delivered 1 candidate; the log now says "+ scope fallback".
+  - The pool shares will be re-measured once it refills; Reddit endpoint
+    backoff (3 failures, 32 min) still limits Reddit between windows.
+
+* 3.5am Small ephemeral ring + Reddit restored: DiscoveryPolicy is now
+  LOW 60 / HIGH 120 / BATCH 60 (section 20.5's ~60-page ring) instead of
+  120/500/120. The 500-row catalog was the wrong architecture: the ring is
+  meant to be small, ephemeral and refilled from the current query set, while
+  played/rejected history stays on disk. DiscoveryPolicyTest updated.
+  Reddit: the first Arctic Shift text-search failure now abandons the query
+  phase (the 422 is systemic), and the remaining budget rotates the
+  video-heavy subreddit pool - measured on the host, 100 recent posts of
+  r/nextfuckinglevel held 77 native reddit videos and r/TikTokCringe 52, while
+  r/videos and r/Documentaries held none. Device: one 422, then "Reddit
+  discovered 5 candidates ... + scope fallback". X keeps its syndication
+  fallback (device: 9 inserted in one run, 0 in another - timeline variance).
+  Measurement caveat: the on-disk base document lags behind the journal, so
+  adb share counts undercount until compaction; the in-app pool indicator is
+  the accurate view. 737/737 JVM tests pass.
+
+* 3.5an Deficit-based source allocation: equal weights were only equal on
+  paper - every run re-split the batch 20/20/20/20/20 no matter what the pool
+  already held, so a platform that failed (or was cooling down) kept falling
+  behind while the always-delivering ones kept winning (reported: IG 1 and
+  Reddit 7 of 120). DiscoveryPolicy.allocateByDeficit(needed, weights,
+  current) now targets weight x (pool + needed) and hands each source only
+  its gap, with the weighted split as the fallback when there is no data or
+  no deficit. The worker feeds it the real unplayed per-source counts.
+  Device (Fold 6): with the ring at 116/120 and 4 slots free, the allocation
+  was {YOUTUBE=0, REDDIT=1, X=0, INSTAGRAM=3, TIKTOK=0}; Instagram inserted 2
+  and Reddit 1. As the ring drains, the laggards get the large batches, so
+  the pool converges to the equal shares instead of drifting.
+  Tests: DiscoveryPolicyTest (+3 deficit cases) - 740/740 JVM tests pass.
+
+* 3.5ao Source honesty and Instagram repair:
+  - Template seeds retired: the Phase 1 test videos kept coming back after
+    "Reset data" because app start re-seeded them whenever the pool was empty
+    (seedTestVideosIfEmpty is now deprecated and no longer called), and any
+    template row still in the pool is quarantined at feed start
+    (retireTestVideoSeeds). Device: no template URL remains in the pool.
+  - Reddit mirror removed from TikTok: Reddit-hosted clips are Reddit videos,
+    not TikToks, so every TIKTOK row is now a real tiktok.com URL from a
+    content query or a creator embed. (Old mirror rows already in a pool stay
+    until played or a reset.)
+  - Instagram: the routed slice is filtered to searchable queries (a chaos
+    entry like "🐢" can never return a post) with the menu-derived tags as
+    fallback, and Bing's VIDEO search is a new source - verified Dec 2026, it
+    indexes far more IG post URLs than Bing web (14 for "instagram reels cats",
+    5 for minecraft, 0 for documentaries). parseInstagramLinks now accepts
+    /reel/, /p/ and /tv/ (a /p/ photo is silently quarantined later). Device:
+    Instagram discovered 1 with a nearly-empty post-reset menu - the query
+    quality follows the menu, which only a few eats have rebuilt.
+  Tests: DiscoveryParseTest (Instagram shapes, searchable-query filter) -
+  741/741 JVM tests pass.
+
+* 3.5ap First-launch query mix: with an empty menu and no AI seeds the mix fill
+  dumped every unfilled slot into CHAOS (100 nonsense queries like "123 !",
+  "# x"), so every platform searched junk on a fresh install. QueryMixPolicy
+  now has a RANDOM reason filled from DiscoveryKeywordGenerator (48 word-bank
+  queries + 16 community hints) BEFORE chaos: first launch is random-driven
+  while chaos keeps its floor share. Instagram also puts its menu/random tag
+  pool first (3 tags when the batch is >= 10), so a chaos slice can no longer
+  crowd out usable tags. Device (Fold 6): YouTube searched "night tape | sour
+  candy taste | archive view | exploring experiment" and Instagram discovered
+  13 of 19 asked (was 1 of 20) with tags "salty ocean breeze, oily fried food
+  texture, coffee".
+  Tests: QueryMixPolicyTest (empty menu is random-driven, chaos floor kept) -
+  741/741 JVM tests pass. (The word-bank fill was superseded by 3.5aq.)
+
+* 3.5aq AI-only query mix, 100-query batch, exact comfort share:
+  - QueryMixPolicy generates nothing from a word bank: the model's seeds
+    (AiTask.RandomQueries) are the only random filler, and chaos exists only
+    toward the random end of the dial (30% * (1 - comfort), no floor).
+  - The comfort dial IS the menu share: 0 = as if there were no menu, 50 =
+    half of the queries carry menu content, 100 = every query does. The free
+    share is split only among reasons that exist, so a missing reason can
+    never inflate the menu share.
+  - Prompt and validator: up to 100 queries; the prompt no longer tells the
+    model to avoid the menu (it is asked to grow about half of the queries
+    from it when one is given); the validator accepts 100.
+  - The ring target is 100 unplayed (LOW 60 / HIGH 100 / BATCH 60).
+  - Device: the routed mix stays 20 per platform (mix=100
+    {YOUTUBE=20, REDDIT=20, X=20, INSTAGRAM=20, TIKTOK=20}).
+  Tests: QueryMixPolicyTest (comfort equals the menu share at 0/25/50/75/100%,
+  full comfort is all menu, chaos at the random end, empty menu still fills) -
+  743/743 JVM tests pass.
+
+* 3.5ar Instagram investigation: discovery inserts IG rows now (13 of 19 in
+  one run), but every IG row in the pool was rejected. The resolver's exact
+  error is "[Instagram] ...: Requested content is not available, rate-limit
+  reached or login required" - Instagram gates many posts behind a login.
+  A host comparison proved it is per post, not global: one post resolved
+  ("Video by asheejhingree") while the failing post also failed on the host
+  with an empty media response. So the adapter works; some IG content simply
+  cannot play without cookies. parseInstagramLinks now orders /reel/ URLs
+  before /p/ and /tv/ (reels are videos and public far more often).
+
+* 3.5as X is query-only (never account-driven) + the stale yt-dlp fix:
+  - fetchX no longer walks accounts: with no query mix it returns nothing,
+    and every query goes through web search (Bing `site:x.com` first, Brave
+    quoted dork + /go/v1 second) with FxTwitter validating each tweet. The
+    syndication-by-account path was removed per the rule: never fetch by
+    account, always by AI/menu queries.
+  - Why Instagram could not play: the app's yt-dlp was still 2025.11.12
+    (pulled from no_backup and run with --version). That exact zipapp, run on
+    the host against a public IG post the host yt-dlp resolves, answers
+    "login required" - the app's extractor was stale, not Instagram. The
+    current release (2026.12.12) was installed into the app's yt-dlp payload
+    and one IG video then played on the Fold 6. The weekly updater had left
+    the old version in place: follow-up to investigate.
+  - Device: the Brave X searches answered 429 and X discovered 0 (the path is
+    correct but still depends on engine capacity); Instagram inserted 5.
+
+* 3.5at X endpoint revamp (query-only, TikTok-style): the X pool is now
+  bing-search, brave-search, ddg-search and fxtwitter, each with its own
+  persisted budget; fetchXByQueries walks the engines per query (Bing, then
+  Brave with /go/v1 wrapper resolution, then DuckDuckGo HTML) and resolves
+  every found tweet through FxTwitter. The account/syndication path is gone.
+  The syndication tweet-result endpoint was probed as a second resolver and
+  answers 403 now, so FxTwitter stays the only one. Yandex (captcha), Seznam
+  (JS-rendered) and Startpage (no results) were probed as extra engines and
+  rejected. Device: the new path runs (endpoint=bing-search, Brave 429) and X
+  yields 0 while every engine is empty or throttled - the architecture is in
+  place, engine capacity is the remaining dependency.
+
+* 3.5au X discovery surface exhaustion (probes, Dec 2026): Google returns a
+  JS redirect shell (no results), Nitter instances are bot-walled (Gandalf
+  challenge) or return empty search pages, anonymous X viewers (sotwe,
+  twstalker) answer Cloudflare 403, xcancel answers 451, Yandex shows a
+  captcha, Seznam renders results in JS with nothing for site:x.com, and
+  cdn.syndication.twimg.com/tweet-result answers 403. Without a login or an
+  account-scoped timeline there is no remaining anonymous QUERY surface for X;
+  the only historically working source is the account syndication timeline,
+  which the product rule now forbids.
+
+* 3.5av X Google News surface + AI seed reliability:
+  - Google News RSS with site:x.com really indexes X posts: 7 of 8 items
+    decoded to real /status/ URLs (verified Dec 2026). It is now X's first
+    engine: fetch the RSS, decode each item link through Google's own
+    batchexecute endpoint (parseGoogleNewsLinks / googleNewsDecodeFreq /
+    parseBatchExecuteUrl, pure and tested; bounded to 4 decodes per query),
+    then resolve the tweets through FxTwitter. Endpoint slot "google-news".
+    X queries are ordered searchable-first, since a chaos entry can never
+    return a tweet.
+  - AI seeds were failing for three compounding reasons: AiTask.RandomQueries
+    had a 256-token output cap (a 100-query answer was truncated and failed
+    validation), FeedRepository stored at most 16 seeds, and each attempt
+    REPLACED the list, so a cancelled run lost the previous one. Now: 1,200
+    output tokens, up to 100 stored, mergeDiscoveryQueries accumulates across
+    attempts, and the 6 h cooldown only starts once 60 seeds exist. The prompt
+    asks for mostly real 2-4 word phrases while staying wild.
+  - Honest limit: generation only runs in the foreground (a background cook
+    is the known 19.1 issue), so it needs a few uninterrupted minutes on a
+    cool phone; the model load and ~9 tok/s NPU speed are the cost.

@@ -77,6 +77,7 @@ import com.example.feeder.ai.ModelStore
 import com.example.feeder.ai.ModelStorePolicy
 import com.example.feeder.ai.UserImage
 import com.example.feeder.ai.VerifyResult
+import com.example.feeder.feed.FeedDebug
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoragePreview
@@ -152,6 +153,8 @@ fun SettingsSheet(
     val cookService = remember { CookService.getInstance(context, storage, repository) }
     val cookStatus by cookService.state.collectAsState()
     var ignoreThermal by remember { mutableStateOf(cookService.ignoreThermal()) }
+    var forceTikTokEmbed by remember { mutableStateOf(FeedDebug.forceTikTokEmbed(context)) }
+    var forceTikTokPage by remember { mutableStateOf(FeedDebug.forceTikTokPage(context)) }
     // Query Lab: inspect the weighted mix instead of scrolling.
     var queryLabText by remember { mutableStateOf("") }
     var queryLabSeed by remember { mutableStateOf("1") }
@@ -905,9 +908,19 @@ fun SettingsSheet(
                             currentUrl = textStatus?.devServerUrl.orEmpty(),
                             busy = busy != null,
                             ignoreThermal = ignoreThermal,
+                            forceTikTokEmbed = forceTikTokEmbed,
                             onIgnoreThermal = {
                                 ignoreThermal = it
                                 cookService.setIgnoreThermal(it)
+                            },
+                            onForceTikTokEmbed = {
+                                forceTikTokEmbed = it
+                                FeedDebug.setForceTikTokEmbed(context, it)
+                            },
+                            forceTikTokPage = forceTikTokPage,
+                            onForceTikTokPage = {
+                                forceTikTokPage = it
+                                FeedDebug.setForceTikTokPage(context, it)
                             },
                             onApply = { url ->
                                 textService.setDevServerUrl(url)

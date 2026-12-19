@@ -10,8 +10,12 @@ import kotlin.random.Random
  *  - MENU queries come from menu items, weighted by item weight and the comfort dial;
  *  - ADJACENT queries twist a menu topic;
  *  - AI queries are the model's own seeds (any subject, including nonsense);
- *  - CHAOS queries are single letters, symbols, emoji or nonsense, with a FLOOR
- *    that never reaches zero, so one rare query always has a chance.
+ *  - CHAOS queries are single letters, symbols, emoji or nonsense, only at the
+ *    random end of the comfort dial.
+ *
+ * The comfort dial IS the menu share (0 = no menu influence, 1 = every query is
+ * menu-derived); the rest is AI seeds, adjacent twists and chaos. No word bank
+ * is involved: on a fresh install the AI seeds are the only filler.
  *
  * Pure JVM and deterministic for a given seed. The Query Lab displays the
  * output; nothing here touches the network.
@@ -21,14 +25,8 @@ object QueryMixPolicy {
     const val MAX_QUERIES: Int = 100
     const val MAX_QUERY_CHARS: Int = 80
 
-    /** Chaos share at 100% comfort: small but never zero. */
-    const val CHAOS_FLOOR: Double = 0.02
-
-    /** Chaos share at 100% "chef's speciality" (pure randomness). */
+    /** Chaos share at 100% "chef's speciality" (pure randomness); 0 at full comfort. */
     const val CHAOS_AT_RANDOM: Double = 0.30
-
-    /** Menu share at 100% comfort. The rest is adjacent + chaos + AI. */
-    const val MAX_MENU_SHARE: Double = 0.70
 
     const val REASON_MENU: String = "menu"
     const val REASON_ADJACENT: String = "adjacent"
@@ -121,10 +119,14 @@ object QueryMixPolicy {
             ).filter { allowed(it) }.distinct()
 
         // --- allocation --------------------------------------------------
-        val chaosShare = CHAOS_FLOOR + (CHAOS_AT_RANDOM - CHAOS_FLOOR) * (1.0 - c)
-        val menuShare = MAX_MENU_SHARE * c
-        val chaosCount = maxOf(1, (chaosShare * total).roundToInt())
-            .coerceAtMost(total)
+        // The comfort dial is the menu share exactly (the user's contract:
+        // 0% = as if there were no menu, 100% = every query is menu-derived).
+        // Chaos only exists toward the random end.
+        val chaosShare = CHAOS_AT_RANDOM * (1.0 - c)
+        val menuShare = c
+        val chaosCount = (chaosShare * total)
+            .roundToInt()
+            .coerceIn(0, total)
         val menuCount = (menuShare * total)
             .roundToInt()
             .coerceIn(0, total - chaosCount)
@@ -172,7 +174,7 @@ object QueryMixPolicy {
         val chaosMut = chaosPool.toMutableList()
         var chaosAdded = pickPlain(chaosMut, REASON_CHAOS, chaosCount)
 
-        // Fill any shortfall, keeping at least one chaos query.
+        // Fill any shortfall: menu, adjacent, AI seeds, then chaos.
         var missing = total - picked.size
         if (missing > 0) {
             val menuExtra = pickMenu(missing)
@@ -181,12 +183,13 @@ object QueryMixPolicy {
                 val adjExtra = pickPlain(adjMut, REASON_ADJACENT, missing)
                 missing = total - picked.size
                 if (missing > 0) {
+                    pickPlain(aiMut, REASON_AI, missing)
+                    missing = total - picked.size
+                }
+                if (missing > 0) {
                     chaosAdded += pickPlain(chaosMut, REASON_CHAOS, missing)
                 }
                 adjAdded += adjExtra
-            }
-            if (chaosAdded == 0 && chaosMut.isNotEmpty()) {
-                chaosAdded += pickPlain(chaosMut, REASON_CHAOS, 1)
             }
             if (menuExtra == 0 && picked.isEmpty()) {
                 picked += Query("random", 0.0, REASON_CHAOS)
@@ -194,12 +197,17 @@ object QueryMixPolicy {
         }
 
         // Reasons decide the mass; queries inside one reason share it equally.
-        val reasonShare = mapOf(
-            REASON_MENU to menuShare,
-            REASON_AI to if (aiAdded > 0) (1.0 - chaosShare - menuShare) * 0.5 else 0.0,
-            REASON_ADJACENT to if (adjAdded > 0) (1.0 - chaosShare - menuShare) * 0.5 else 0.0,
-            REASON_CHAOS to chaosShare,
-        )
+        // The free share is split only among the reasons that exist, so a
+        // missing one never inflates the menu share (comfort stays exact).
+        val freeShare = (1.0 - chaosShare - menuShare).coerceAtLeast(0.0)
+        val extraReasons = listOf(REASON_AI to aiAdded, REASON_ADJACENT to adjAdded)
+            .filter { it.second > 0 }
+            .map { it.first }
+        val reasonShare = buildMap {
+            put(REASON_MENU, menuShare)
+            put(REASON_CHAOS, chaosShare)
+            for (reason in extraReasons) put(reason, freeShare / extraReasons.size)
+        }
         val counts = picked.groupingBy { it.reason }.eachCount()
         val raw = picked.map { query ->
             val share = reasonShare[query.reason] ?: 0.0

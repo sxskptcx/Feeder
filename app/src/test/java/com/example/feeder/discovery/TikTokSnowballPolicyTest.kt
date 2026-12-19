@@ -29,12 +29,54 @@ class TikTokSnowballPolicyTest {
     }
 
     @Test
+    fun creatorOfOnlyAcceptsRealTikTokUrls() {
+        assertEquals(
+            "user",
+            TikTokSnowballPolicy.creatorOf("https://www.tiktok.com/@user/video/7418621174009105694"),
+        )
+        // A Reddit-mirror row is tagged TIKTOK in the feed but is not a creator.
+        assertNull(
+            TikTokSnowballPolicy.creatorOf(
+                "https://www.reddit.com/r/TikTokCringe/comments/abc/clip/",
+            ),
+        )
+        assertNull(TikTokSnowballPolicy.creatorOf("https://vm.tiktok.com/ZMabc/"))
+        assertNull(TikTokSnowballPolicy.creatorOf(""))
+    }
+
+    @Test
+    fun tagsInExtractsHashtags() {
+        assertEquals(
+            listOf("minecraft", "shorts"),
+            TikTokSnowballPolicy.tagsIn("Castle build #Minecraft #shorts #Minecraft"),
+        )
+        assertEquals(emptyList<String>(), TikTokSnowballPolicy.tagsIn("no tags here"))
+        // Punctuation terminates a hashtag; the valid token is kept.
+        assertEquals(listOf("minecraft", "shorts"), TikTokSnowballPolicy.tagsIn("#minecraft, #shorts!"))
+    }
+
+    @Test
     fun mergeCountsHitsAndDedupes() {
         var graph = TikTokSnowballPolicy.Graph()
         graph = TikTokSnowballPolicy.merge(graph, listOf("@a", "b", "A"), listOf("#x", "y", "x"))
         assertEquals(listOf("a", "b"), graph.creators.map { it.handle })
         assertEquals(2, graph.creators.first { it.handle == "a" }.hits)
         assertEquals(listOf("x", "y"), graph.tags)
+    }
+
+    @Test
+    fun mergeCanStopCountingExistingHandles() {
+        var graph = TikTokSnowballPolicy.merge(
+            TikTokSnowballPolicy.Graph(),
+            listOf("a"),
+            emptyList(),
+        )
+        graph = TikTokSnowballPolicy.merge(graph, listOf("a", "a", "new"), emptyList(), countExisting = false)
+        assertEquals(1, graph.creators.first { it.handle == "a" }.hits)
+        assertEquals(1, graph.creators.first { it.handle == "new" }.hits)
+        // Default still counts every occurrence.
+        val counted = TikTokSnowballPolicy.merge(graph, listOf("a"), emptyList())
+        assertEquals(2, counted.creators.first { it.handle == "a" }.hits)
     }
 
     @Test
@@ -50,7 +92,7 @@ class TikTokSnowballPolicyTest {
     }
 
     @Test
-    fun nextCreatorsPrefersHitsThenLeastRecentlyPolled() {
+    fun nextCreatorsRotatesLeastRecentlyPolledFirst() {
         val graph = TikTokSnowballPolicy.Graph(
             creators = listOf(
                 TikTokSnowballPolicy.Creator("a", hits = 1, lastPolledAt = 10),
@@ -59,7 +101,15 @@ class TikTokSnowballPolicyTest {
                 TikTokSnowballPolicy.Creator("dead", hits = 9, consecutiveEmpty = 6),
             ),
         )
-        assertEquals(listOf("b", "c", "a"), TikTokSnowballPolicy.nextCreators(graph, 3).map { it.handle })
+        assertEquals(listOf("c", "a", "b"), TikTokSnowballPolicy.nextCreators(graph, 3).map { it.handle })
+        // Among never-polled creators the higher hit count leads.
+        val fresh = TikTokSnowballPolicy.Graph(
+            creators = listOf(
+                TikTokSnowballPolicy.Creator("low", hits = 1),
+                TikTokSnowballPolicy.Creator("high", hits = 7),
+            ),
+        )
+        assertEquals("high", TikTokSnowballPolicy.nextCreators(fresh, 1).first().handle)
     }
 
     @Test

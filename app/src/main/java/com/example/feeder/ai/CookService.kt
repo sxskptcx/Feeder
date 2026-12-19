@@ -136,11 +136,16 @@ class CookService private constructor(
                 is TaskResult.Success -> {
                     val output = result.output as? RandomQueriesOutput
                     if (output != null) {
-                        repository.saveDiscoveryQueries(output.queries)
-                        prefs.edit()
-                            .putLong(KEY_QUERIES_AT, System.currentTimeMillis())
-                            .apply()
-                        Log.i(TAG, "Discovery queries refreshed: ${output.queries.size}")
+                        // Merge: a cancelled later attempt must not lose what
+                        // an earlier one produced. The 6 h cooldown only
+                        // starts once enough seeds exist to route a full mix.
+                        val total = repository.mergeDiscoveryQueries(output.queries)
+                        if (total >= MIN_SEED_QUERIES) {
+                            prefs.edit()
+                                .putLong(KEY_QUERIES_AT, System.currentTimeMillis())
+                                .apply()
+                        }
+                        Log.i(TAG, "Discovery queries merged: ${output.queries.size} (total $total)")
                     }
                 }
                 is TaskResult.Failure ->
@@ -654,6 +659,9 @@ class CookService private constructor(
         private const val KEY_LAST_COOK_AT = "last_cook_at"
         private const val KEY_QUERIES_AT = "last_queries_at"
         private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
+
+        /** Seeds needed before the 6 h cooldown starts (one full routed mix). */
+        private const val MIN_SEED_QUERIES = 60
         private const val KEY_IGNORE_THERMAL = "ignore_thermal"
 
         @Volatile

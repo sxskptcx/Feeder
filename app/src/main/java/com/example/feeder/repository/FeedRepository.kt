@@ -68,6 +68,8 @@ private const val COOK_PROFILE_REASON = "AI cook"
  * disk, revoked folder grant or corrupt document can never crash the feed -
  * it is logged and the caller gets a safe fallback.
  */
+private const val MAX_DISCOVERY_QUERIES = 100
+
 class FeedRepository(
     private val storage: FeedStorage,
     private val scope: CoroutineScope,
@@ -120,11 +122,12 @@ class FeedRepository(
         StorageBoundary.run(0, ::logStorageError) { storage.countUnplayed() }
 
     /**
-     * First-run seeding: when the pool is completely empty (fresh install,
-     * offline), insert the Phase 1 test videos so the feed always has
-     * something to show while the first discovery cycle runs.
-     * Returns true if seeds were inserted.
+     * First-run seeding is RETIRED: the Phase 1 template videos kept coming
+     * back after a data reset because this ran whenever the pool was empty.
+     * Kept only so old call sites/tests can see the documented removal - the
+     * feed no longer calls it.
      */
+    @Deprecated("Template seeds are retired; discovery fills the ring.")
     suspend fun seedTestVideosIfEmpty(): Boolean =
         StorageBoundary.run(false, ::logStorageError) {
             val seeds = com.example.feeder.feed.TestVideos.videos.map { tv ->
@@ -139,6 +142,18 @@ class FeedRepository(
             }
             storage.seedIfEmpty(seeds)
         }
+
+    /**
+     * Retires the Phase 1 template videos for good: any row still in the pool
+     * for a template URL is quarantined (invisible, never served again).
+     * Returns how many rows were retired.
+     */
+    suspend fun retireTestVideoSeeds(): Int = StorageBoundary.run(0, ::logStorageError) {
+        val urls = com.example.feeder.feed.TestVideos.videos.mapTo(HashSet()) { it.pageUrl }
+        val rows = storage.loadCandidates().filter { it.pageUrl in urls }
+        for (row in rows) storage.markRejected(row.id)
+        rows.size
+    }
 
     /**
      * Insert a batch of discovered candidates (called by the discovery worker).
@@ -397,19 +412,32 @@ class FeedRepository(
         return freed
     }
 
-    /** Persists AI-invented exploration queries for discovery. */
+    /** Persists AI-invented exploration queries for discovery (replaces). */
     suspend fun saveDiscoveryQueries(queries: List<String>) {
         StorageBoundary.run(Unit, ::logStorageError) {
-            storage.saveInterests(
-                queries
-                    .map { it.trim().take(80) }
-                    .filter { it.isNotEmpty() }
-                    .distinctBy { it.lowercase() }
-                    .take(16)
-                    .map { StoredInterest(it, 1.0) },
-            )
+            storage.saveInterests(toInterests(queries))
         }
     }
+
+    /**
+     * Merges new AI queries into the stored seeds (a cancelled generation must
+     * never lose an earlier one). Returns the total stored.
+     */
+    suspend fun mergeDiscoveryQueries(queries: List<String>): Int =
+        StorageBoundary.run(0, ::logStorageError) {
+            val existing = storage.loadInterests().map { it.topic }
+            val merged = toInterests(existing + queries)
+            storage.saveInterests(merged)
+            merged.size
+        }
+
+    private fun toInterests(queries: List<String>): List<StoredInterest> =
+        queries
+            .map { it.trim().take(80) }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .take(MAX_DISCOVERY_QUERIES)
+            .map { StoredInterest(it, 1.0) }
 
     /** The AI-invented exploration queries currently in use. */
     suspend fun discoveryQueries(): List<String> =

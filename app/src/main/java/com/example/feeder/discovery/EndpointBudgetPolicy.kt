@@ -31,6 +31,13 @@ object EndpointBudgetPolicy {
         val lastUsedAt: Long = 0,
         val consecutiveFailures: Int = 0,
         val disabled: Boolean = false,
+        /**
+         * The configured cooldown. A cooldown grown by failures decays back
+         * toward this value after successful uses; it is never reset by an
+         * unrelated surface answering (Brave video/image returning 200 says
+         * nothing about the web-search window).
+         */
+        val baseCooldownMs: Long = cooldownMs,
     ) {
         val isReady: Boolean get() = !disabled
     }
@@ -58,18 +65,33 @@ object EndpointBudgetPolicy {
         return Decision(null, wait, "All ${usable.size} endpoints cooling down")
     }
 
-    /** Records a use; failures grow the cooldown (exponential, capped). */
+    /**
+     * Records a use. A failure grows the cooldown (exponential, capped); a
+     * success clears the failure count and halves a grown cooldown back toward
+     * its configured base, so capacity returns only after successful windows.
+     *
+     * [transient] marks a semantic throttle (HTTP 429 / player error 2005): the
+     * surface works, the service is gating. It still backs off, but it can
+     * never reach the failure count that disables the endpoint - a throttle
+     * must not permanently kill a working surface for the process lifetime.
+     */
     fun record(
         endpoint: Endpoint,
         success: Boolean,
         nowMs: Long,
+        transient: Boolean = false,
     ): Endpoint {
-        val failures = if (success) 0 else (endpoint.consecutiveFailures + 1).coerceAtMost(MAX_FAILURES)
+        val ceiling = if (transient) MAX_FAILURES - 1 else MAX_FAILURES
+        val failures = if (success) {
+            0
+        } else {
+            (endpoint.consecutiveFailures + 1).coerceAtMost(ceiling)
+        }
         return endpoint.copy(
             lastUsedAt = nowMs.coerceAtLeast(0),
             consecutiveFailures = failures,
             cooldownMs = if (success) {
-                endpoint.cooldownMs
+                maxOf(endpoint.baseCooldownMs.coerceAtLeast(1_000L), endpoint.cooldownMs / 2)
             } else {
                 backoff(endpoint.cooldownMs, failures)
             },
@@ -110,8 +132,12 @@ object EndpointBudgetPolicy {
             Endpoint("rxddit", "REDDIT", COOLDOWN_SEARCH),
         ),
         "X" to listOf(
-            Endpoint("syndication-1", "X", COOLDOWN_ACCOUNT),
-            Endpoint("syndication-2", "X", COOLDOWN_ACCOUNT),
+            // Query-driven only: each search engine is its own budget, and
+            // FxTwitter validates the tweets they find.
+            Endpoint("google-news", "X", COOLDOWN_SEARCH),
+            Endpoint("bing-search", "X", COOLDOWN_SEARCH),
+            Endpoint("brave-search", "X", COOLDOWN_SEARCH),
+            Endpoint("ddg-search", "X", COOLDOWN_SEARCH),
             Endpoint("fxtwitter", "X", COOLDOWN_SEARCH),
         ),
         "INSTAGRAM" to listOf(
@@ -120,10 +146,21 @@ object EndpointBudgetPolicy {
             Endpoint("ytdlp-reel", "INSTAGRAM", COOLDOWN_SLOW),
         ),
         "TIKTOK" to listOf(
+            // Creator embed polling (tiktok.com/embed/@handle): up to ten
+            // recent videos per creator, zero search-engine requests. Listed
+            // first so a fresh install polls creators before anything else.
+            Endpoint("tiktok-embed-1", "TIKTOK", COOLDOWN_ACCOUNT),
+            Endpoint("tiktok-embed-2", "TIKTOK", COOLDOWN_ACCOUNT),
+            // Historical backfill from the Wayback CDX index: slow on purpose,
+            // it is not a freshness source.
+            Endpoint("tiktok-wayback", "TIKTOK", COOLDOWN_SLOW),
             Endpoint("tiktok-creator-1", "TIKTOK", COOLDOWN_CREATOR),
             Endpoint("tiktok-creator-2", "TIKTOK", COOLDOWN_CREATOR),
             Endpoint("tiktok-tag", "TIKTOK", COOLDOWN_SEARCH),
             Endpoint("tiktok-websearch", "TIKTOK", COOLDOWN_SEARCH),
+            // Bing video search: the Brave backup (many literal TikTok URLs
+            // per topic query), throttled on its own clock.
+            Endpoint("bing-videos", "TIKTOK", COOLDOWN_SEARCH),
         ),
     )
 }

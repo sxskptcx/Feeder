@@ -26,7 +26,7 @@ object ModelOutputValidator {
     const val MAX_REBUILD_CATEGORIES: Int = 20
     const val MAX_ASSIGNMENTS: Int = 100
     const val MAX_QUERIES: Int = 12
-    const val MAX_RANDOM_QUERIES: Int = 16
+    const val MAX_RANDOM_QUERIES: Int = 100
     const val MAX_SUMMARY_CHARS: Int = 1200
     const val MAX_LABEL_CHARS: Int = 60
     const val MAX_CATEGORY_CHARS: Int = 40

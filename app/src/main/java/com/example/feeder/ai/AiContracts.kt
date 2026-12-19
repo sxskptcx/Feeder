@@ -54,7 +54,9 @@ sealed class AiTask(
     data object RandomQueries : AiTask(
         id = "random_queries",
         promptId = PromptId("random-queries", 1),
-        maxOutputTokens = 256,
+        // Up to 100 short queries need room; 256 truncated the JSON and made
+        // every large generation fail validation.
+        maxOutputTokens = 1_200,
     )
 
     data object GenerateQueries : AiTask(

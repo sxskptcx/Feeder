@@ -1,6 +1,7 @@
 package com.example.feeder
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import com.example.feeder.ai.EvidenceEnrichmentWorker
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.feed.StreamResolver
@@ -13,6 +14,11 @@ import com.example.feeder.feed.StreamResolver
 class FeederApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Debug builds: the embed WebView is inspectable via chrome://inspect
+        // from the development computer. Release builds never enable it.
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+        }
         StreamResolver.initialize(this)
         DiscoveryWorker.enqueuePeriodic(this)
         DiscoveryWorker.enqueue(this)

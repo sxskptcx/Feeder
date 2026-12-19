@@ -1,6 +1,7 @@
 package com.example.feeder.discovery
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -196,19 +197,23 @@ class DiscoveryParseTest {
     }
 
     @Test
-    fun `duckduckgo lite reel links are extracted`() {
+    fun `instagram links are extracted in every post shape`() {
         val html = """
             <a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.instagram.com%2Freel%2FDfrnryxvGcK%2F">reel</a>
             <a href="https://www.instagram.com/reel/DfuetMrCEud/">x</a>
+            <a href="https://www.instagram.com/p/C65aP5srgwn/">post</a>
+            <a href="https://www.instagram.com/tv/AbCdEf/">igtv</a>
             <a href="https://www.instagram.com/reel/DfrnryxvGcK/">dup</a>
-            <a href="https://example.com/reel/nope">not ig host in path ok but regex still matches path</a>
         """.trimIndent()
-        val items = parseDuckDuckGoReelLinks(html, 10)
-        assertEquals(2, items.size)
+        val items = parseInstagramLinks(html, 10)
+        assertEquals(4, items.size)
         assertTrue(items.all { it.source == "INSTAGRAM" })
+        // Reels fill the batch before /p/ and /tv/ posts.
+        assertEquals("https://www.instagram.com/reel/DfuetMrCEud/", items[0].pageUrl)
         val urls = items.map { it.pageUrl }.toSet()
-        assertTrue(urls.contains("https://www.instagram.com/reel/DfrnryxvGcK/"))
         assertTrue(urls.contains("https://www.instagram.com/reel/DfuetMrCEud/"))
+        assertTrue(urls.contains("https://www.instagram.com/p/C65aP5srgwn/"))
+        assertTrue(urls.contains("https://www.instagram.com/tv/AbCdEf/"))
     }
 
     @Test
@@ -354,5 +359,90 @@ class DiscoveryParseTest {
             extractBraveGoLinks(html),
         )
         assertTrue(extractBraveGoLinks("").isEmpty())
+    }
+
+    @Test
+    fun `normalizes a resolved tiktok location and rejects other destinations`() {
+        assertEquals(
+            "https://www.tiktok.com/@nasa/video/7675478347278863629",
+            tiktokVideoUrl("https://www.tiktok.com/@nasa/video/7675478347278863629?is_from_webapp=1"),
+        )
+        assertEquals(
+            "https://www.tiktok.com/@minecraft/video/7418621174009105694",
+            tiktokVideoUrl("https://m.tiktok.com/@minecraft/video/7418621174009105694"),
+        )
+        // Real /go/v1 destinations from the Brave probe: ads and scraper pages.
+        assertNull(tiktokVideoUrl("https://socq.ai/apis/tiktok/videos"))
+        assertNull(tiktokVideoUrl("https://apify.com/steadyfetch/tiktok-comments-scraper"))
+        // A creator page is not a video.
+        assertNull(tiktokVideoUrl("https://www.tiktok.com/@nasa"))
+        assertNull(tiktokVideoUrl(""))
+    }
+
+    @Test
+    fun `searchable query filters chaos entries`() {
+        assertTrue(isSearchableQuery("minecraft castle"))
+        assertTrue(isSearchableQuery("1990s television"))
+        assertTrue(!isSearchableQuery("🐢"))
+        assertTrue(!isSearchableQuery("# z"))
+        assertTrue(!isSearchableQuery("a a"))
+        assertTrue(!isSearchableQuery("123 !"))
+        assertTrue(!isSearchableQuery(""))
+    }
+
+    @Test
+    fun `batch execute answer yields the original url`() {
+        val body = """)]}'
+
+            87
+            [["wrb.fr","Fbv4je","[\"garturlres\",\"https://x.com/notch\",1]",null,null,null,"generic"]]"""
+        assertEquals("https://x.com/notch", parseBatchExecuteUrl(body))
+        assertNull(parseBatchExecuteUrl("no marker"))
+        assertNull(parseBatchExecuteUrl("""["garturlres","https://news.google.com/rss"]"""))
+    }
+
+    @Test
+    fun `extracts tiktok urls from wayback cdx rows`() {
+        val cdx = """
+            com,tiktok)/@nasa/video/7665358680627399966?_r=1&_t=zs-99 20261009080617 https://www.tiktok.com/@nasa/video/7665358680627399966?_r=1&_t=ZS-99 text/html 200 ABC 83817
+            com,tiktok)/@nasa/video/7665725247332601118 20260730131206 https://www.tiktok.com/@nasa/video/7665725247332601118 text/html 200 DEF 92193
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                "https://www.tiktok.com/@nasa/video/7665358680627399966",
+                "https://www.tiktok.com/@nasa/video/7665725247332601118",
+            ),
+            extractTikTokUrls(cdx),
+        )
+    }
+
+    @Test
+    fun `google news rss links are extracted`() {
+        val rss = """
+            <rss><channel>
+            <item><title>a</title><link>https://news.google.com/rss/articles/ABC123?oc=5</link></item>
+            <item><title>b</title><link>https://news.google.com/rss/articles/DEF456</link></item>
+            <item><title>dup</title><link>https://news.google.com/rss/articles/ABC123?oc=5</link></item>
+            <item><title>c</title><link>https://example.com/x</link></item>
+            </channel></rss>
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                "https://news.google.com/rss/articles/ABC123?oc=5",
+                "https://news.google.com/rss/articles/DEF456",
+            ),
+            parseGoogleNewsLinks(rss),
+        )
+        assertTrue(parseGoogleNewsLinks("").isEmpty())
+    }
+
+    @Test
+    fun `google news decode request is sanitized`() {
+        val freq = googleNewsDecodeFreq("""AB"C_D-E""", "12345", """sg_'x""")
+        assertTrue(freq.startsWith("""[[["Fbv4je","""))
+        assertTrue(freq.contains("ABC_D-E"))
+        assertTrue(freq.contains("12345"))
+        assertTrue(freq.contains("sg_x"))
+        assertTrue(!freq.contains("""AB"C"""))
     }
 }

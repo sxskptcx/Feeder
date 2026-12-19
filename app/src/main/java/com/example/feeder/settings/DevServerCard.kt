@@ -33,9 +33,13 @@ fun DevServerCard(
     currentUrl: String,
     busy: Boolean,
     ignoreThermal: Boolean,
+    forceTikTokEmbed: Boolean,
+    forceTikTokPage: Boolean,
     onApply: (String) -> Unit,
     onClear: () -> Unit,
     onIgnoreThermal: (Boolean) -> Unit,
+    onForceTikTokEmbed: (Boolean) -> Unit,
+    onForceTikTokPage: (Boolean) -> Unit,
 ) {
     var url by remember(currentUrl) {
         mutableStateOf(currentUrl.ifBlank { "http://10.0.2.2:8080" })
@@ -87,6 +91,42 @@ fun DevServerCard(
                     )
                 }
                 Switch(checked = ignoreThermal, onCheckedChange = onIgnoreThermal)
+            }
+            Row(
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Force TikTok embed player",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Testing only, applies on next launch. Every TikTok page uses " +
+                            "the player/v1 WebView instead of the direct stream.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = forceTikTokEmbed, onCheckedChange = onForceTikTokEmbed)
+            }
+            Row(
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Force TikTok page resolver",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Testing only, applies immediately. Skips TikWM and resolves " +
+                            "TikTok through the video page's own playAddr.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = forceTikTokPage, onCheckedChange = onForceTikTokPage)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(

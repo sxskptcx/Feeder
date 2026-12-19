@@ -47,23 +47,51 @@ object TikTokSnowballPolicy {
         return text
     }
 
-    /** Adds discovered handles/tags, bounded and deduplicated. */
+    /**
+     * The creator of a real TikTok video URL, or null for anything else.
+     * Reddit-mirror rows are tagged TIKTOK in the feed but are NOT TikTok
+     * creators, so the host is checked before the handle is parsed.
+     */
+    fun creatorOf(pageUrl: String): String? {
+        if (!pageUrl.contains("tiktok.com/", ignoreCase = true)) return null
+        return handle(pageUrl)
+    }
+
+    /** #hashtags in a title/description, normalized and deduped. */
+    fun tagsIn(text: String): List<String> = Regex("#([\\p{L}\\p{N}_]{1,40})")
+        .findAll(text)
+        .mapNotNull { tag(it.groupValues[1]) }
+        .distinct()
+        .toList()
+
+    /**
+     * Adds discovered handles/tags, bounded and deduplicated. With
+     * [countExisting] false a known handle keeps its hits (a creator's own
+     * embed poll must not inflate its queue priority); a new handle starts at 1.
+     */
     fun merge(
         graph: Graph,
         handles: Collection<String>,
         tags: Collection<String>,
+        countExisting: Boolean = true,
     ): Graph {
         val creators = LinkedHashMap<String, Creator>()
         for (creator in graph.creators) creators[creator.handle] = creator
         for (raw in handles) {
             val handle = handle(raw) ?: continue
             val existing = creators[handle]
-            creators[handle] = (existing ?: Creator(handle)).copy(hits = (existing?.hits ?: 0) + 1)
+            creators[handle] = when {
+                existing == null -> Creator(handle, hits = 1)
+                countExisting -> existing.copy(hits = existing.hits + 1)
+                else -> existing
+            }
         }
         val mergedCreators = creators.values
             .sortedWith(
+                // Same order as sanitize(), so a no-op merge is an equal graph
+                // and never rewrites the document. Queue order is decided by
+                // nextCreators(), not by the stored order.
                 compareByDescending<Creator> { it.hits }
-                    .thenBy { it.lastPolledAt }
                     .thenBy { it.handle },
             )
             .take(MAX_CREATORS)
@@ -73,12 +101,17 @@ object TikTokSnowballPolicy {
         return Graph(mergedCreators, mergedTags)
     }
 
-    /** Creators to poll next: highest hits first, then least recently polled. */
+    /**
+     * Creators to poll next: least recently polled first (never-polled rows
+     * lead), with discovered hits only breaking ties. Fair rotation is
+     * deliberate: a hits-first order would keep polling the same profile and
+     * starve the rest. A creator with six consecutive empty polls is parked.
+     */
     fun nextCreators(graph: Graph, count: Int): List<Creator> = graph.creators
         .filter { it.consecutiveEmpty < 6 }
         .sortedWith(
-            compareByDescending<Creator> { it.hits }
-                .thenBy { it.lastPolledAt }
+            compareBy<Creator> { it.lastPolledAt }
+                .thenByDescending { it.hits }
                 .thenBy { it.handle },
         )
         .take(count.coerceAtLeast(0))

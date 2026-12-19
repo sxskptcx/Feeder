@@ -266,8 +266,8 @@ object StreamResolver {
                     val xStatus = XUrl.parse(pageUrl)
                     val youtube = YoutubeUrl.parse(pageUrl)
                     when {
-                        // TikTok bypasses yt-dlp entirely and uses the direct API.
-                        isTikTokUrl(pageUrl) -> resolveTikTokViaTikwm(pageUrl)
+                        // TikTok: TikWM first, then the video page itself.
+                        isTikTokUrl(pageUrl) -> resolveTikTok(pageUrl)
                         // YouTube uses a fast public metadata API first, with
                         // yt-dlp as the offline/fallback extractor.
                         youtube is YoutubeUrl.Video -> resolveYouTube(pageUrl, youtube.videoId)
@@ -300,8 +300,7 @@ object StreamResolver {
     }
 
     /** Resolves TikTok directly through TikWM without invoking yt-dlp. */
-    private fun resolveTikTokViaTikwm(pageUrl: String): ResolvedStream {
-        val encodedUrl = URLEncoder.encode(pageUrl, "UTF-8")
+    private fun resolveTikTokViaTikwm(pageUrl: String): ResolvedStream {        val encodedUrl = URLEncoder.encode(pageUrl, "UTF-8")
         val apiUrl = "https://www.tikwm.com/api/?url=$encodedUrl&hd=1"
         val responseBody = fetchTikwmJson(apiUrl)
         val root = try {
@@ -353,6 +352,114 @@ object StreamResolver {
             creatorSubscribers = data.optJSONObject("author")
                 ?.optLong("follower_count", 0L) ?: 0L,
         )
+    }
+
+    /**
+     * TikTok: TikWM first, then the video page's own signed playAddr, both
+     * preflight-validated. yt-dlp is deliberately not used: its TikTok
+     * extractor needs browser impersonation that is unavailable on Android.
+     */
+    private fun resolveTikTok(pageUrl: String): ResolvedStream {
+        if (forcedTikTokPage()) {
+            Log.i(RESOLVER_TAG, "TikTok page tier forced for $pageUrl")
+            return resolveTikTokVideoPage(pageUrl)
+        }
+        try {
+            return resolveTikTokViaTikwm(pageUrl)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (fastError: Exception) {
+            Log.w(RESOLVER_TAG, "TikWM failed for $pageUrl; trying the video page", fastError)
+        }
+        return resolveTikTokVideoPage(pageUrl)
+    }
+
+    /**
+     * The video page's own itemStruct.playAddr, preflight-validated and
+     * armored: cookies are primed first, and one retry with a different
+     * browser identity covers a stale page or an expired signed URL (the
+     * URL is short-lived by design, so a retry re-reads a fresh one).
+     */
+    private fun resolveTikTokVideoPage(pageUrl: String): ResolvedStream {
+        TikTokCookiePrimer.primeIfNeeded()
+        var lastError: Exception? = null
+        for (attempt in 0 until 2) {
+            try {
+                val (html, headers) = fetchTikTokPageWithCookies(
+                    pageUrl,
+                    userAgent = if (attempt == 0) DEFAULT_HTTP_UA else TIKTOK_DESKTOP_USER_AGENT,
+                )
+                val parsed = TikTokPagePolicy.parseVideoPage(html)
+                    ?: throw IOException("TikTok page exposes no playable video for $pageUrl")
+                return createResolvedStream(
+                    pageUrl = pageUrl,
+                    streamUrl = parsed.playUrl,
+                    title = parsed.title.ifBlank { "(untitled)" },
+                    creator = parsed.creator.ifBlank { "TikTok" },
+                    durationSec = parsed.durationSec,
+                    httpHeaders = headers,
+                    viewCount = parsed.viewCount,
+                    likeCount = parsed.likeCount,
+                    description = parsed.description,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastError = error
+                Log.w(
+                    RESOLVER_TAG,
+                    "TikTok page attempt ${attempt + 1} failed for $pageUrl: ${error.message}",
+                )
+            }
+        }
+        throw lastError ?: IOException("TikTok page resolution failed for $pageUrl")
+    }
+
+    /**
+     * Fetches a TikTok video page and keeps the cookies its CDN requires.
+     * Measured Dec 2026: the signed playAddr answers 403 without them and
+     * 206 video/mp4 with the page's cookies plus a tiktok.com Referer (the
+     * User-Agent does not matter for playback).
+     */
+    private fun fetchTikTokPageWithCookies(
+        pageUrl: String,
+        userAgent: String,
+    ): Pair<String, Map<String, String>> {
+        val conn = openConnection(
+            url = pageUrl,
+            accept = "text/html",
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 20_000,
+            headers = mapOf("User-Agent" to userAgent),
+        )
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code for $pageUrl")
+            val body = conn.inputStream.use { it.bufferedReader().readText() }
+            val cookies = conn.headerFields
+                ?.filterKeys { it?.equals("Set-Cookie", ignoreCase = true) == true }
+                ?.values
+                ?.flatten()
+                .orEmpty()
+                .map { it.substringBefore(';').trim() }
+                .filter { it.contains('=') && it.none { c -> c == '\r' || c == '\n' } }
+                .distinct()
+                .joinToString("; ")
+                .take(MAX_COOKIE_CHARS)
+            val headers = buildMap {
+                put("Referer", "https://www.tiktok.com/")
+                if (cookies.isNotBlank()) put("Cookie", cookies)
+            }
+            return body to headers
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** Debug-only test switch; a release build always returns false. */
+    private fun forcedTikTokPage(): Boolean {
+        val context = appContext ?: return false
+        return FeedDebug.forceTikTokPage(context)
     }
 
     private fun fetchTikwmJson(url: String): String {
@@ -1306,6 +1413,9 @@ object StreamResolver {
     private const val TIKTOK_DESKTOP_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    /** Bound for the forwarded TikTok page cookies. */
+    private const val MAX_COOKIE_CHARS = 4_096
 
     private fun isTikTokUrl(url: String): Boolean =
         url.contains("tiktok.com", ignoreCase = true)

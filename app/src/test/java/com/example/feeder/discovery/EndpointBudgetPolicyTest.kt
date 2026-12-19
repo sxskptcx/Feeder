@@ -11,6 +11,7 @@ class EndpointBudgetPolicyTest {
         id: String,
         source: String = "YOUTUBE",
         cooldown: Long = EndpointBudgetPolicy.COOLDOWN_SEARCH,
+        base: Long? = null,
         lastUsed: Long = 0,
         failures: Int = 0,
         disabled: Boolean = false,
@@ -21,6 +22,7 @@ class EndpointBudgetPolicyTest {
         lastUsedAt = lastUsed,
         consecutiveFailures = failures,
         disabled = disabled,
+        baseCooldownMs = base ?: cooldown,
     )
 
     @Test
@@ -89,12 +91,19 @@ class EndpointBudgetPolicyTest {
     }
 
     @Test
-    fun successResetsFailuresAndKeepsTheCooldown() {
-        val failed = endpoint("a", failures = 3, cooldown = 240_000)
-        val recovered = EndpointBudgetPolicy.record(failed, success = true, nowMs = 99)
-        assertEquals(0, recovered.consecutiveFailures)
-        assertEquals(240_000L, recovered.cooldownMs)
-        assertTrue(!recovered.disabled)
+    fun successHalvesTheGrownCooldownTowardItsBase() {
+        val failed = endpoint("a", failures = 3, cooldown = 240_000, base = 30_000)
+        val once = EndpointBudgetPolicy.record(failed, success = true, nowMs = 99)
+        assertEquals(0, once.consecutiveFailures)
+        assertEquals(120_000L, once.cooldownMs)
+        val twice = EndpointBudgetPolicy.record(once, success = true, nowMs = 100)
+        assertEquals(60_000L, twice.cooldownMs)
+        val thrice = EndpointBudgetPolicy.record(twice, success = true, nowMs = 101)
+        assertEquals(30_000L, thrice.cooldownMs)
+        // Never below the configured base, even after more successes.
+        val atBase = EndpointBudgetPolicy.record(thrice, success = true, nowMs = 102)
+        assertEquals(30_000L, atBase.cooldownMs)
+        assertTrue(!atBase.disabled)
     }
 
     @Test
@@ -109,6 +118,23 @@ class EndpointBudgetPolicyTest {
             EndpointBudgetPolicy.MAX_BACKOFF_MS,
             EndpointBudgetPolicy.backoff(Long.MAX_VALUE, 2),
         )
+    }
+
+    @Test
+    fun transientFailuresBackOffButNeverDisable() {
+        var e = endpoint("a", base = 30_000)
+        repeat(12) {
+            e = EndpointBudgetPolicy.record(e, success = false, nowMs = 10L * it, transient = true)
+        }
+        assertTrue(!e.disabled)
+        assertEquals(EndpointBudgetPolicy.MAX_BACKOFF_MS, e.cooldownMs)
+        // A hard failure still reaches the disable threshold.
+        e = EndpointBudgetPolicy.record(e, success = false, nowMs = 300)
+        assertTrue(e.disabled)
+        // Success clears both the count and the disabled flag.
+        val recovered = EndpointBudgetPolicy.record(e, success = true, nowMs = 400)
+        assertTrue(!recovered.disabled)
+        assertEquals(0, recovered.consecutiveFailures)
     }
 
     @Test

@@ -49,16 +49,35 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun chaosAlwaysExistsEvenAtFullComfort() {
-        val result = mix(comfort = 1.0)
+    fun chaosExistsAtTheRandomEnd() {
+        val result = mix(comfort = 0.0)
         assertTrue(result.chaosShare > 0.0)
         assertTrue(result.byReason(QueryMixPolicy.REASON_CHAOS).isNotEmpty())
         // The bank contains single characters and nonsense on purpose.
         assertTrue(
-            QueryMixPolicy.mix(menu, 1.0, 0.5, count = 100, random = Random(3))
-                .byReason(QueryMixPolicy.REASON_CHAOS)
-                .any { it.text.length <= 3 },
+            result.byReason(QueryMixPolicy.REASON_CHAOS).any { it.text.length <= 3 },
         )
+    }
+
+    @Test
+    fun fullComfortIsAllMenu() {
+        // A realistic menu has enough topic forms to fill the mix.
+        val bigMenu = (1..40).map { QueryMixPolicy.MenuSeed("topic$it", 0.5, "cat$it") }
+        val result = mix(comfort = 1.0, menuItems = bigMenu)
+        assertEquals(1.0, result.menuShare, 1e-6)
+        assertTrue(result.byReason(QueryMixPolicy.REASON_CHAOS).isEmpty())
+        // An empty menu still fills the mix (chaos is then the only pool).
+        val empty = mix(comfort = 1.0, menuItems = emptyList())
+        assertEquals(QueryMixPolicy.MAX_QUERIES, empty.queries.size)
+    }
+
+    @Test
+    fun comfortIsExactlyTheMenuShare() {
+        val bigMenu = (1..40).map { QueryMixPolicy.MenuSeed("topic$it", 0.5, "cat$it") }
+        for (comfort in listOf(0.0, 0.25, 0.5, 0.75, 1.0)) {
+            val result = mix(comfort = comfort, menuItems = bigMenu)
+            assertEquals("comfort=$comfort", comfort, result.menuShare, 0.01)
+        }
     }
 
     @Test
@@ -75,6 +94,9 @@ class QueryMixPolicyTest {
         val result = mix(menuItems = emptyList())
         assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
         assertEquals(0.0, result.menuShare, 1e-9)
+        // No word bank: with no menu and no AI seeds the mix is chaos-filled
+        // until the model has generated its seed queries.
+        assertTrue(result.byReason(QueryMixPolicy.REASON_CHAOS).isNotEmpty())
     }
 
     @Test

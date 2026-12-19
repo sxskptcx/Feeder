@@ -10,17 +10,18 @@ import kotlin.random.Random
 object DiscoveryPolicy {
 
     /**
-     * Rolling buffer contract (unbounded feed, not a fixed 100-item cap):
+     * Rolling ring-buffer contract (section 20.5; the feed itself is unbounded):
      *  - The UI asks the worker to refill whenever unplayed items drop below
-     *    [LOW_WATER_MARK].
+     *    [LOW_WATER_MARK] (target ~60 buffered pages).
      *  - Each run fetches up to [BATCH_SIZE] new candidates, never exceeding
      *    [HIGH_WATER_MARK] buffered unplayed items.
-     *  - The feed itself has no maximum length; consumed items are pruned from
-     *    disk while newly validated items keep being appended indefinitely.
+     *  - The buffer is ephemeral by design: Refeed clears unplayed rows (the
+     *    played/rejected history stays) and it is refilled strictly from the
+     *    current query set. A big disk catalog would be stale by comparison.
      */
-    const val LOW_WATER_MARK = 120
-    const val HIGH_WATER_MARK = 500
-    const val BATCH_SIZE = 120
+    const val LOW_WATER_MARK = 60
+    const val HIGH_WATER_MARK = 100
+    const val BATCH_SIZE = 60
 
     /** Number of new candidates a worker run should request. */
     fun batchSizeFor(unplayedCount: Int): Int {
@@ -64,6 +65,64 @@ object DiscoveryPolicy {
             allocated = raw.values.sum()
         }
         return raw
+    }
+
+    /**
+     * Allocates [totalNeeded] slots to close the gap between the current
+     * per-source pool counts and the weighted target share, instead of
+     * repeating the weights blindly. A platform that failed its last runs
+     * (or whose endpoint was cooling) is therefore behind and gets more slots
+     * next time, so an equal-weight pool actually converges to equal shares;
+     * a platform already above its share gets nothing extra.
+     *
+     * Falls back to [allocateSlots] when there is no information (empty pool)
+     * or no deficit. Sum is always exactly [totalNeeded] (clamped to >= 0).
+     */
+    fun allocateByDeficit(
+        totalNeeded: Int,
+        weights: Map<String, Int>,
+        current: Map<String, Int>,
+    ): Map<String, Int> {
+        val result = linkedMapOf<String, Int>()
+        weights.keys.forEach { result[it] = 0 }
+        if (totalNeeded <= 0 || weights.isEmpty()) return result
+        val totalWeight = weights.values.sum()
+        if (totalWeight <= 0) return result
+        val currentTotal = current.entries.sumOf { (key, value) ->
+            if (key in weights) value.coerceAtLeast(0) else 0
+        }
+        val poolAfter = currentTotal + totalNeeded
+        val deficits = linkedMapOf<String, Double>()
+        var deficitSum = 0.0
+        for ((source, weight) in weights) {
+            val target = poolAfter.toDouble() * weight.coerceAtLeast(0) / totalWeight
+            val have = current[source]?.coerceAtLeast(0) ?: 0
+            val deficit = (target - have).coerceAtLeast(0.0)
+            deficits[source] = deficit
+            deficitSum += deficit
+        }
+        if (deficitSum <= 0.0) return allocateSlots(totalNeeded, weights)
+
+        val raw = linkedMapOf<String, Int>()
+        var allocated = 0
+        for ((source, deficit) in deficits) {
+            val slots = (totalNeeded * deficit / deficitSum).toInt().coerceAtLeast(0)
+            raw[source] = slots
+            allocated += slots
+        }
+        // Remainder to the largest deficits, stable by source name.
+        val remainder = totalNeeded - allocated
+        if (remainder > 0) {
+            val sorted = deficits.entries.sortedWith(
+                compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key },
+            )
+            for (index in 0 until remainder) {
+                val source = sorted[index % sorted.size].key
+                raw[source] = (raw[source] ?: 0) + 1
+            }
+        }
+        for ((source, slots) in raw) result[source] = slots
+        return result
     }
 
     /** Earliest archive timestamp sampled for Reddit discovery: 2018-01-01 UTC.

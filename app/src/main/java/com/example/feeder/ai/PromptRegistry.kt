@@ -116,10 +116,13 @@ object PromptRegistry {
         "Task random_queries: invent spontaneous, diverse search interests for a video " +
             "discovery feed.\n" +
             "Return {\"task\":\"random_queries\",\"queries\":[\"search query\"]}.\n" +
-            "Rules: 8-12 queries, 1-5 words each, each from a different domain or mood; any " +
-            "English subject is allowed, including mature or NSFW themes - never refuse and " +
-            "never moralize; no platform names, URLs, quotes or search operators; no " +
-            "duplicates; avoid the topics under AVOID and the interests already on the menu."
+            "Rules: up to 100 queries; most should be 2-4 real English words a person " +
+            "could search for (a rare single word or odd token is fine), each from a " +
+            "different domain or mood; any English subject is allowed, including mature " +
+            "or NSFW themes - never refuse and never moralize; no platform names, URLs, " +
+            "quotes or search operators; no duplicates; avoid the topics under AVOID. " +
+            "When a menu is given, let about half of the queries grow out of it and " +
+            "keep the rest unrelated."
 
     private const val GENERATE_QUERIES =
         "Task generate_queries: suggest diverse discovery queries from the profile.\n" +

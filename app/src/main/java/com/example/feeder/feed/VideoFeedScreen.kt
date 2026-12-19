@@ -311,6 +311,26 @@ fun VideoFeedScreen(
     //  - failed candidates are quarantined in storage and never enter feedItems.
     var feedItems by remember { mutableStateOf<List<FeedItem>>(emptyList()) }
     val resolvedStreams = remember { mutableStateMapOf<String, ResolvedStream>() }
+    // C5: TikTok pages whose direct stream failed, shown through the official
+    // embed player instead (pageUrl -> numeric post id). Playback only.
+    val embedPages = remember { mutableStateMapOf<String, String>() }
+    // Debug-only force switch so the embed path is testable on a real phone.
+    val forceEmbed = remember { FeedDebug.forceTikTokEmbed(context) }
+    // C5: the embed tier is an endpoint too - a throttle (2005) backs it off
+    // with the same exponential policy as every discovery endpoint instead of
+    // being retried on every TikTok page.
+    val embedBudget = remember { com.example.feeder.discovery.PlatformCooldowns(context) }
+    fun embedBudgetEndpoint(): com.example.feeder.discovery.EndpointBudgetPolicy.Endpoint =
+        embedBudget.standaloneEndpoint(
+            "TIKTOK",
+            "embed-player",
+            com.example.feeder.discovery.EndpointBudgetPolicy.COOLDOWN_SEARCH,
+        )
+    fun embedAllowed(): Boolean {
+        val endpoint = embedBudgetEndpoint()
+        return !endpoint.disabled &&
+            System.currentTimeMillis() - endpoint.lastUsedAt >= endpoint.cooldownMs
+    }
     // Phase 2.9e: the breakdown that decided each page's position, kept for
     // the explainability panel (session-only, like resolvedStreams).
     val curationBreakdowns = remember { mutableStateMapOf<String, CurationBreakdown>() }
@@ -361,7 +381,9 @@ fun VideoFeedScreen(
             // Phase 2.8: apply retention, fold journals and archive eats once
             // per start before the pool is read.
             repository.runStorageMaintenance()
-            repository.seedTestVideosIfEmpty()
+            // Template seeds from early development are retired for good:
+            // never seeded again, and any row still in the pool is hidden.
+            repository.retireTestVideoSeeds()
             repository.savedPageUrls()
         }
         if (discoveryGate.compareAndSet(0L, System.currentTimeMillis())) {
@@ -553,6 +575,23 @@ fun VideoFeedScreen(
                             null
                         }
                         if (stream == null) {
+                            // C5: a TikTok page neither TikWM nor yt-dlp could
+                            // resolve still plays through the official embed
+                            // player. Playback only - never a preference signal.
+                            val embedPostId = if (isNetworkAvailable(context)) {
+                                TikTokEmbedPolicy.postId(candidate.pageUrl)
+                            } else {
+                                null
+                            }
+                            if (embedPostId != null && embedAllowed()) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    embedPages[candidate.pageUrl] = embedPostId
+                                    if (feedItems.none { it.pageUrl == candidate.pageUrl }) {
+                                        feedItems = feedItems + candidate
+                                    }
+                                }
+                                return@launch
+                            }
                             if (isNetworkAvailable(context)) {
                                 withContext(Dispatchers.Main.immediate) {
                                     rejectedUrls.add(candidate.pageUrl)
@@ -615,11 +654,25 @@ fun VideoFeedScreen(
     )
     val settledItem = feedItems.getOrNull(settledPage)
     val settledStream = settledItem?.let { resolvedStreams[it.pageUrl] }
+    // C5: the settled page's TikTok embed (a real fallback or the debug force).
+    val settledEmbed = settledItem?.let { item ->
+        embedPages[item.pageUrl] ?: if (forceEmbed && item.source == "TIKTOK") {
+            TikTokEmbedPolicy.postId(item.pageUrl)
+        } else {
+            null
+        }
+    }
 
     // Feed the settled page's already-validated stream into the shared player.
-    LaunchedEffect(settledPage, settledItem?.id, settledStream?.streamUrl) {
-        if (settledItem != null && settledStream != null) {
+    LaunchedEffect(settledPage, settledItem?.id, settledStream?.streamUrl, settledEmbed) {
+        // A SurfaceView draws over other views: hide it on embed pages.
+        feed.setSurfaceVisible(settledEmbed == null)
+        if (settledItem != null && settledStream != null && settledEmbed == null) {
             feed.play(settledPage, settledStream)
+        } else {
+            feed.stopAndClear()
+        }
+        if (settledItem != null && (settledStream != null || settledEmbed != null)) {
             if (playedIds.add(settledItem.id)) {
                 withContext(Dispatchers.IO) {
                     try {
@@ -629,8 +682,33 @@ fun VideoFeedScreen(
                     }
                 }
             }
-        } else {
-            feed.stopAndClear()
+        }
+    }
+
+    // Silently quarantines one page and advances to the next (runtime playback
+    // error or an embed that never became ready). Never shows an error.
+    suspend fun removePage(item: FeedItem) {
+        rejectedUrls.add(item.pageUrl)
+        resolvedStreams.remove(item.pageUrl)
+        embedPages.remove(item.pageUrl)
+        curationBreakdowns.remove(item.pageUrl)
+        withContext(Dispatchers.IO) {
+            try {
+                repository.rejectCandidate(item.id)
+            } catch (error: Exception) {
+                Log.w(FEED_TAG, "Could not quarantine ${item.pageUrl}", error)
+            }
+        }
+        val index = feedItems.indexOfFirst { it.pageUrl == item.pageUrl }
+        if (index >= 0) {
+            val updated = feedItems.toMutableList().also { it.removeAt(index) }
+            feedItems = updated
+            val target = index.coerceAtMost((updated.size - 1).coerceAtLeast(0))
+            try {
+                pagerState.scrollToPage(target)
+            } catch (_: Exception) {
+                // Pager may be leaving composition; next frame clamps itself.
+            }
         }
     }
 
@@ -651,26 +729,7 @@ fun VideoFeedScreen(
         }
         Log.w(FEED_TAG, "Runtime playback error; skipping ${item.pageUrl}: $error")
         feed.stopAndClear()
-        rejectedUrls.add(item.pageUrl)
-        resolvedStreams.remove(item.pageUrl)
-        scope.launch(Dispatchers.IO) {
-            try {
-                repository.rejectCandidate(item.id)
-            } catch (error: Exception) {
-                Log.w(FEED_TAG, "Could not quarantine ${item.pageUrl}", error)
-            }
-        }
-        val index = feedItems.indexOfFirst { it.pageUrl == item.pageUrl }
-        if (index >= 0) {
-            val updated = feedItems.toMutableList().also { it.removeAt(index) }
-            feedItems = updated
-            val target = index.coerceAtMost((updated.size - 1).coerceAtLeast(0))
-            try {
-                pagerState.scrollToPage(target)
-            } catch (_: Exception) {
-                // Pager may be leaving composition; next frame clamps itself.
-            }
-        }
+        removePage(item)
     }
 
     // Phase 2.7.1: bound session memory. Pages far behind the settled one are
@@ -760,6 +819,8 @@ fun VideoFeedScreen(
                 pagerState = pagerState,
                 items = feedItems,
                 resolvedStreams = resolvedStreams,
+                embedPostIds = embedPages,
+                forceEmbed = forceEmbed,
                 breakdowns = curationBreakdowns,
                 repository = repository,
                 showOverlay = true,
@@ -768,6 +829,18 @@ fun VideoFeedScreen(
                 eatenUrls = eatenUrls,
                 onLongPress = { actionItem = it },
                 onEaten = { cookService.onEatRecorded() },
+                onEmbedOutcome = { success, transient ->
+                    embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
+                    FeedDebug.recordEmbedOutcome(
+                        context,
+                        when {
+                            success -> "ready"
+                            transient -> "throttled"
+                            else -> "failed"
+                        },
+                    )
+                },
+                onEmbedFailed = { failed -> scope.launch { removePage(failed) } },
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -777,6 +850,8 @@ fun VideoFeedScreen(
                     pagerState = pagerState,
                     items = feedItems,
                     resolvedStreams = resolvedStreams,
+                    embedPostIds = embedPages,
+                    forceEmbed = forceEmbed,
                     breakdowns = curationBreakdowns,
                     repository = repository,
                     showOverlay = false,
@@ -785,6 +860,18 @@ fun VideoFeedScreen(
                     eatenUrls = eatenUrls,
                     onLongPress = { actionItem = it },
                     onEaten = { cookService.onEatRecorded() },
+                    onEmbedOutcome = { success, transient ->
+                        embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
+                        FeedDebug.recordEmbedOutcome(
+                            context,
+                            when {
+                                success -> "ready"
+                                transient -> "throttled"
+                                else -> "failed"
+                            },
+                        )
+                    },
+                    onEmbedFailed = { failed -> scope.launch { removePage(failed) } },
                     modifier = Modifier.weight(0.6f),
                 )
                 InfoPanel(
@@ -1163,6 +1250,19 @@ private class FeedController(context: Context) {
         }
     }
 
+    /**
+     * Hides the shared SurfaceView while a WebView page (the TikTok embed
+     * fallback) is on top of it: a SurfaceView draws in its own layer and
+     * would otherwise cover the WebView regardless of view order.
+     */
+    fun setSurfaceVisible(visible: Boolean) {
+        activePlayerView?.visibility = if (visible) {
+            android.view.View.VISIBLE
+        } else {
+            android.view.View.INVISIBLE
+        }
+    }
+
     fun play(page: Int, stream: ResolvedStream) {
         // Sanitize every header before it can reach HttpURLConnection. This
         // prevents CR/LF injection and malformed yt-dlp headers from crashing
@@ -1267,6 +1367,8 @@ private fun FeedPager(
     pagerState: PagerState,
     items: List<FeedItem>,
     resolvedStreams: Map<String, ResolvedStream>,
+    embedPostIds: Map<String, String>,
+    forceEmbed: Boolean,
     breakdowns: Map<String, CurationBreakdown>,
     repository: FeedRepository,
     showOverlay: Boolean,
@@ -1275,6 +1377,8 @@ private fun FeedPager(
     eatenUrls: MutableSet<String>,
     onLongPress: (FeedItem) -> Unit,
     onEaten: () -> Unit,
+    onEmbedFailed: (FeedItem) -> Unit,
+    onEmbedOutcome: (success: Boolean, transient: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -1337,6 +1441,12 @@ private fun FeedPager(
             VideoPage(
                 item = item,
                 stream = resolvedStreams[item.pageUrl],
+                embedPostId = embedPostIds[item.pageUrl]
+                    ?: if (forceEmbed && item.source == "TIKTOK") {
+                        TikTokEmbedPolicy.postId(item.pageUrl)
+                    } else {
+                        null
+                    },
                 breakdown = breakdowns[item.pageUrl],
                 isActive = page == pagerState.settledPage,
                 feed = feed,
@@ -1347,6 +1457,8 @@ private fun FeedPager(
                 eatenUrls = eatenUrls,
                 onLongPress = onLongPress,
                 onEaten = onEaten,
+                onEmbedFailed = onEmbedFailed,
+                onEmbedOutcome = onEmbedOutcome,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -1381,8 +1493,9 @@ private fun PlayerSurface(
 /** Seekable scrub bar for the active page. Users can drag to skip through the video. */
 @Composable
 private fun SeekableScrubBar(
-    feed: FeedController,
     progress: Float,
+    durationMs: Long,
+    onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var isSeeking by remember { mutableStateOf(false) }
@@ -1393,27 +1506,47 @@ private fun SeekableScrubBar(
         onValueChange = { value ->
             isSeeking = true
             seekValue = value
-            val positionMs = (value * feed.player.duration.toFloat()).toLong()
-                .coerceIn(0L, feed.player.duration)
-            feed.seekTo(positionMs)
+            onSeek((value * durationMs.toFloat()).toLong().coerceIn(0L, durationMs))
         },
         onValueChangeFinished = {
             isSeeking = false
-            val positionMs = (seekValue * feed.player.duration.toFloat()).toLong()
-                .coerceIn(0L, feed.player.duration)
-            feed.seekTo(positionMs)
+            onSeek((seekValue * durationMs.toFloat()).toLong().coerceIn(0L, durationMs))
         },
-        enabled = feed.player.duration > 0,
+        enabled = durationMs > 0,
         modifier = modifier
             .fillMaxWidth()
             .padding(top = 8.dp),
     )
 }
 
+/** The centered "paused" triangle shared by the ExoPlayer and embed paths. */
+@Composable
+private fun PlayAffordance(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .size(72.dp)
+            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.size(36.dp)) {
+            drawPath(
+                Path().apply {
+                    moveTo(size.width * 0.25f, size.height * 0.15f)
+                    lineTo(size.width * 0.25f, size.height * 0.85f)
+                    lineTo(size.width * 0.9f, size.height * 0.5f)
+                    close()
+                },
+                Color.White,
+            )
+        }
+    }
+}
+
 @Composable
 private fun VideoPage(
     item: FeedItem,
     stream: ResolvedStream?,
+    embedPostId: String?,
     breakdown: CurationBreakdown?,
     isActive: Boolean,
     feed: FeedController,
@@ -1424,6 +1557,8 @@ private fun VideoPage(
     eatenUrls: MutableSet<String>,
     onLongPress: (FeedItem) -> Unit,
     onEaten: () -> Unit,
+    onEmbedFailed: (FeedItem) -> Unit,
+    onEmbedOutcome: (success: Boolean, transient: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1434,6 +1569,44 @@ private fun VideoPage(
     // read the latest active state through rememberUpdatedState instead of a
     // stale captured Boolean.
     val currentIsActive by rememberUpdatedState(isActive)
+
+    // C5 embed fallback state. The WebView exists only while this page is
+    // active; the reported position feeds the scrub bar only.
+    // Stages: 0 = player/v1, 1 = embed/v2 (protocol undocumented),
+    // 2 = embed/v2 loaded (shown without events, no scrub bar).
+    var embedReady by remember(embedPostId) { mutableStateOf(false) }
+    var embedStage by remember(embedPostId) { mutableStateOf(0) }
+    var embedPlaying by remember(embedPostId) { mutableStateOf(false) }
+    var embedPositionMs by remember(embedPostId) { mutableStateOf(0L) }
+    var embedDurationMs by remember(embedPostId) { mutableStateOf(0L) }
+    val embedHandle = remember(embedPostId) { mutableStateOf<TikTokEmbedHandle?>(null) }
+    val currentEmbedPostId by rememberUpdatedState(embedPostId)
+    val currentEmbedPlaying by rememberUpdatedState(embedPlaying)
+    val currentEmbedHandle by rememberUpdatedState(embedHandle.value)
+
+    // player/v1 promises a ready event; embed/v2 does not, so it only needs the
+    // page to load. A dead surface is quarantined, never shown as an error.
+    LaunchedEffect(embedPostId, isActive, embedStage) {
+        if (embedPostId == null || !isActive) return@LaunchedEffect
+        when (embedStage) {
+            0 -> {
+                delay(8_000)
+                if (!embedReady) {
+                    Log.w(FEED_TAG, "player/v1 not ready; trying embed/v2 for ${item.pageUrl}")
+                    embedStage = 1
+                    embedHandle.value?.load(TikTokEmbedPolicy.embedV2Url(embedPostId))
+                }
+            }
+            1 -> {
+                delay(15_000)
+                if (embedStage == 1) {
+                    Log.w(FEED_TAG, "TikTok embeds never loaded; skipping ${item.pageUrl}")
+                    onEmbedOutcome(false, false)
+                    onEmbedFailed(item)
+                }
+            }
+        }
+    }
 
     // Only the active page polls playback progress, so off-screen pages do no
     // periodic recomposition while the user scrolls.
@@ -1577,54 +1750,58 @@ private fun VideoPage(
     Box(
         modifier = modifier
             // Track page height so particles can fall past the bottom edge.
-            .onGloballyPositioned { containerHeightPx = it.size.height }
-            // Tap-to-pause on single tap, eat on double-tap, actions on long
-            // press (active page only). Stable key (Unit) so the pointer session
-            // never restarts on recomposition; currentIsActive carries the
-            // latest active state without restarting the session.
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    // onTap receives the exact tap Offset in this Compose version.
-                    onTap = { offset ->
-                        if (currentIsActive) {
-                            val now = System.currentTimeMillis()
-                            val timeSinceLastTap = now - lastTapTime
-                            lastTapTime = now
-                            lastTapPosition = offset
-
-                            // Cancel any pending single-tap (pause) action.
-                            pendingTapJob?.cancel()
-
-                            if (timeSinceLastTap > 0 && timeSinceLastTap <= DOUBLE_TAP_WINDOW_MS) {
-                                // Double-tap detected → eat exactly where tapped.
-                                val emoji = FOOD_EMOJI_POOL.random(Random)
-                                handleEat(emoji, lastTapPosition)
-                            } else {
-                                // Wait to see if a second tap arrives before
-                                // treating this as a single tap (pause/play).
-                                pendingTapJob = scope.launch {
-                                    delay(DOUBLE_TAP_WINDOW_MS)
-                                    pendingTapJob = null
-                                    if (currentIsActive) {
-                                        feed.player.playWhenReady = !feed.player.playWhenReady
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    onLongPress = {
-                        if (currentIsActive) {
-                            // A pending single tap must not pause the video
-                            // underneath the action sheet.
-                            pendingTapJob?.cancel()
-                            pendingTapJob = null
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onLongPress(item)
-                        }
-                    },
-                )
-            },
+            .onGloballyPositioned { containerHeightPx = it.size.height },
     ) {
+        // C5: the embed WebView renders only for the active page (one at a time).
+        // It sits under every Compose control; the gesture layer below handles
+        // taps because a WebView would consume touches first.
+        if (embedPostId != null && isActive) {
+            TikTokEmbedPlayer(
+                postId = embedPostId,
+                onReady = {
+                    if (!embedReady) {
+                        embedReady = true
+                        onEmbedOutcome(true, false)
+                        Log.i(FEED_TAG, "TikTok embed ready ${item.pageUrl}")
+                    }
+                },
+                onState = { state ->
+                    embedPlaying = state == 1
+                    if (state == 0) embedPlaying = false
+                },
+                onTime = { position, duration ->
+                    // Scrub bar only - never a preference signal.
+                    embedPositionMs = position
+                    if (duration > 0) embedDurationMs = duration
+                },
+                onError = { code, detail ->
+                    Log.w(FEED_TAG, "TikTok embed error $code for ${item.pageUrl}: $detail")
+                    if (code == 2005) {
+                        // Throttled: both surfaces share the same API, so back
+                        // the whole embed tier off instead of retrying per page.
+                        // Transient: it may back off but never disables the tier.
+                        onEmbedOutcome(false, true)
+                        onEmbedFailed(item)
+                    } else if (embedStage == 0) {
+                        // Any other player failure: try the embed/v2 surface.
+                        embedStage = 1
+                        embedHandle.value?.load(TikTokEmbedPolicy.embedV2Url(embedPostId))
+                    }
+                },
+                onPageLoaded = { url ->
+                    // embed/v2 has no documented message protocol: a loaded
+                    // page is accepted as-is (autoplay, eat gesture, no scrub).
+                    if (url.contains("/embed/v2/") && embedStage == 1) {
+                        embedStage = 2
+                        onEmbedOutcome(true, false)
+                        Log.i(FEED_TAG, "TikTok embed/v2 loaded ${item.pageUrl}")
+                    }
+                },
+                onHandle = { embedHandle.value = it },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
         // Emoji particles render regardless of overlay/active state, so a
         // double-tap emoji is always visible — even if the user swipes to the
         // next page mid-animation or the split layout hides the overlay.
@@ -1700,7 +1877,80 @@ private fun VideoPage(
 
         if (!isActive) return@Box
 
-        if (stream == null) {
+        // Transparent gesture layer: above the WebView (which would consume
+        // touches itself) and below the interactive overlay controls.
+        // Tap-to-pause on single tap, eat on double-tap, actions on long press.
+        // Stable key (Unit) so the pointer session never restarts on
+        // recomposition; rememberUpdatedState carries the latest values.
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        // onTap receives the exact tap Offset in this Compose version.
+                        onTap = { offset ->
+                            if (currentIsActive) {
+                                val now = System.currentTimeMillis()
+                                val timeSinceLastTap = now - lastTapTime
+                                lastTapTime = now
+                                lastTapPosition = offset
+
+                                // Cancel any pending single-tap (pause) action.
+                                pendingTapJob?.cancel()
+
+                                if (timeSinceLastTap > 0 && timeSinceLastTap <= DOUBLE_TAP_WINDOW_MS) {
+                                    // Double-tap detected → eat exactly where tapped.
+                                    val emoji = FOOD_EMOJI_POOL.random(Random)
+                                    handleEat(emoji, lastTapPosition)
+                                } else {
+                                    // Wait to see if a second tap arrives before
+                                    // treating this as a single tap (pause/play).
+                                    pendingTapJob = scope.launch {
+                                        delay(DOUBLE_TAP_WINDOW_MS)
+                                        pendingTapJob = null
+                                        if (currentIsActive) {
+                                            if (currentEmbedPostId != null) {
+                                                val handle = currentEmbedHandle
+                                                if (currentEmbedPlaying) {
+                                                    handle?.send("pause")
+                                                } else {
+                                                    handle?.send("play")
+                                                }
+                                            } else {
+                                                feed.player.playWhenReady =
+                                                    !feed.player.playWhenReady
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onLongPress = {
+                            if (currentIsActive) {
+                                // A pending single tap must not pause the video
+                                // underneath the action sheet.
+                                pendingTapJob?.cancel()
+                                pendingTapJob = null
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onLongPress(item)
+                            }
+                        },
+                    )
+                },
+        )
+
+        if (embedPostId != null) {
+            if (!embedReady) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(36.dp),
+                )
+            } else if (!embedPlaying) {
+                PlayAffordance(Modifier.align(Alignment.Center))
+            }
+        } else if (stream == null) {
             // Only shown transiently while the next validated item resolves.
             CircularProgressIndicator(
                 color = Color.White,
@@ -1721,25 +1971,7 @@ private fun VideoPage(
             // screen silently quarantines + skips the item.
             if (!feed.isPlaying && !feed.isBuffering && feed.playbackError == null) {
                 // Paused: play affordance in the center.
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(72.dp)
-                        .background(Color.Black.copy(alpha = 0.55f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Canvas(modifier = Modifier.size(36.dp)) {
-                        drawPath(
-                            Path().apply {
-                                moveTo(size.width * 0.25f, size.height * 0.15f)
-                                lineTo(size.width * 0.25f, size.height * 0.85f)
-                                lineTo(size.width * 0.9f, size.height * 0.5f)
-                                close()
-                            },
-                            Color.White,
-                        )
-                    }
-                }
+                PlayAffordance(Modifier.align(Alignment.Center))
             }
         }
 
@@ -1767,7 +1999,7 @@ private fun VideoPage(
                     .navigationBarsPadding()
                     .padding(16.dp),
             ) {
-                if (stream != null) {
+                if (stream != null || embedPostId != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = displayTitle,
@@ -1827,11 +2059,25 @@ private fun VideoPage(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                SeekableScrubBar(
-                    feed = feed,
-                    progress = progress,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (embedPostId != null) {
+                    // No events means no duration: omit the scrub bar rather
+                    // than show a dead control (embed/v2 has no protocol).
+                    if (embedDurationMs > 0) {
+                        SeekableScrubBar(
+                            progress = embedPositionMs.toFloat() / embedDurationMs,
+                            durationMs = embedDurationMs,
+                            onSeek = { ms -> embedHandle.value?.send("seekTo", ms / 1000.0) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                } else {
+                    SeekableScrubBar(
+                        progress = progress,
+                        durationMs = feed.player.duration,
+                        onSeek = { feed.seekTo(it) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 // Discovery pool indicator (verification aid): how many
                 // unplayed random candidates are loaded from the 5 platforms.
                 Text(

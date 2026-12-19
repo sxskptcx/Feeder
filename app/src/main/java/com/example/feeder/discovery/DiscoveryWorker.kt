@@ -86,8 +86,46 @@ class PlatformCooldowns(context: Context) {
     /** Records one endpoint use; failures grow only that endpoint's backoff. */
     fun record(source: String, endpointId: String, success: Boolean) {
         val current = endpoints(source).firstOrNull { it.id == endpointId } ?: return
-        val updated = EndpointBudgetPolicy.record(current, success, System.currentTimeMillis())
-        val k = key(source, endpointId)
+        // Discovery failures are treated as transient (throttles, archive
+        // timeouts): the endpoint backs off up to 1 h but is never disabled
+        // for the process lifetime, so a cooled-down X/Brave/Arctic Shift
+        // comes back by itself.
+        recordStandalone(current, success, transient = true)
+    }
+
+    /**
+     * A standalone persisted budget outside the platform pools - the feed's
+     * embed player is effectively an endpoint too (it can succeed, throttle
+     * with 2005 or fail hard), so it gets the same exponential backoff and
+     * success-decay instead of a hardcoded retry.
+     */
+    fun standaloneEndpoint(
+        source: String,
+        id: String,
+        baseCooldownMs: Long,
+    ): EndpointBudgetPolicy.Endpoint {
+        val k = key(source, id)
+        return EndpointBudgetPolicy.Endpoint(id, source, baseCooldownMs).copy(
+            lastUsedAt = prefs.getLong("last_$k", 0L),
+            cooldownMs = prefs.getLong("cool_$k", baseCooldownMs),
+            consecutiveFailures = prefs.getInt("fail_$k", 0),
+            disabled = prefs.getBoolean("off_$k", false),
+        )
+    }
+
+    /** Records one use of a standalone endpoint with the same persistence. */
+    fun recordStandalone(
+        endpoint: EndpointBudgetPolicy.Endpoint,
+        success: Boolean,
+        transient: Boolean = false,
+    ) {
+        val updated = EndpointBudgetPolicy.record(
+            endpoint,
+            success,
+            System.currentTimeMillis(),
+            transient,
+        )
+        val k = key(updated.source, updated.id)
         prefs.edit()
             .putLong("last_$k", updated.lastUsedAt)
             .putLong("cool_$k", updated.cooldownMs)
@@ -215,7 +253,14 @@ class DiscoveryWorker(
                 val x = async {
                     fetchPlatform("X", allocation["X"] ?: 0, taste, routedQueries["X"].orEmpty())
                 }
-                val ig = async { fetchPlatform("INSTAGRAM", allocation["INSTAGRAM"] ?: 0, taste) }
+                val ig = async {
+                    fetchPlatform(
+                        "INSTAGRAM",
+                        allocation["INSTAGRAM"] ?: 0,
+                        taste,
+                        routedQueries["INSTAGRAM"].orEmpty(),
+                    )
+                }
                 val tt = async {
                     fetchPlatform(
                         "TIKTOK",
@@ -258,11 +303,21 @@ class DiscoveryWorker(
         SourceWeightPolicy.EQUAL
     }
 
-    private suspend fun allocateSlots(totalNeeded: Int): Map<String, Int> =
-        DiscoveryPolicy.allocateSlots(
-            totalNeeded,
-            SourceWeightPolicy.toIntWeights(userWeights()),
-        )
+    private suspend fun allocateSlots(totalNeeded: Int): Map<String, Int> {
+        val weights = SourceWeightPolicy.toIntWeights(userWeights())
+        // Equal weights only mean equal shares if the allocation chases the
+        // pool's actual deficit - otherwise the platforms that always deliver
+        // keep winning and a failing one can never catch up.
+        val current = try {
+            storage.loadUnplayedCandidates()
+                .groupingBy { it.source.uppercase() }
+                .eachCount()
+        } catch (error: Exception) {
+            android.util.Log.w(WORKER_TAG, "Pool counts unavailable; allocating by weight", error)
+            emptyMap()
+        }
+        return DiscoveryPolicy.allocateByDeficit(totalNeeded, weights, current)
+    }
 
     /**
      * Reads the explicit preference snapshot for this run: menu, user image
@@ -285,7 +340,13 @@ class DiscoveryWorker(
         return SourceQueryRouter.route(
             mix.queries,
             SourceWeightPolicy.sanitize(storage.loadAppSettings().sourceWeights),
-        ).routes
+        ).routes.also { routes ->
+            android.util.Log.d(
+                WORKER_TAG,
+                "routed queries: mix=${mix.queries.size} " +
+                    routes.mapValues { it.value.size },
+            )
+        }
     }
 
     private suspend fun loadTaste(): DiscoveryTaste = try {
@@ -325,8 +386,8 @@ class DiscoveryWorker(
             "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste, queries)
             "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste, queries)
             "X" -> PlatformFetchers.fetchX(limit, taste, queries)
-            "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste)
-            "TIKTOK" -> PlatformFetchers.fetchTikTok(limit, taste, queries)
+            "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste, queries)
+            "TIKTOK" -> fetchTikTokCandidates(limit, taste, queries, endpoint.id)
             else -> emptyList()
         }
 
@@ -338,6 +399,95 @@ class DiscoveryWorker(
         val inserted = storage.appendWithNewIds(candidates)
         android.util.Log.i(WORKER_TAG, "$source inserted $inserted candidates (fetched ${candidates.size})")
         return inserted
+    }
+
+    /**
+     * C5: TikTok discovery plus snowball bookkeeping. Creators are NEVER
+     * picked from a profile list or a menu word: the graph only records
+     * handles from videos that AI/menu-driven content search actually
+     * surfaced, and a poll rotates through them least-recently-polled so no
+     * profile or clip dominates. The graph is derived data (never watchtime,
+     * completion or skips).
+     */
+    private suspend fun fetchTikTokCandidates(
+        limit: Int,
+        taste: DiscoveryTaste,
+        queries: List<String>,
+        endpointId: String,
+    ): List<FeedItem> {
+        val graph = try {
+            storage.loadTikTokGraph()
+        } catch (error: Exception) {
+            android.util.Log.w(WORKER_TAG, "TikTok graph unavailable", error)
+            TikTokSnowballPolicy.Graph()
+        }
+        // Rotation order: most hits first, then least recently polled.
+        val creators = TikTokSnowballPolicy.nextCreators(graph, 2).map { it.handle }
+        val embedSlot = endpointId.startsWith("tiktok-embed")
+        val waybackSlot = endpointId.startsWith("tiktok-wayback")
+        val candidates: List<FeedItem>
+        val polledOk: List<String>
+        when {
+            embedSlot && creators.isNotEmpty() -> {
+                val result = PlatformFetchers.fetchTikTokCreatorEmbed(creators, limit)
+                candidates = result.items
+                polledOk = result.polled
+            }
+            waybackSlot && creators.isNotEmpty() -> {
+                // Historical backfill is not freshness: it never counts as a
+                // creator poll and never moves the creator's health. One
+                // creator per run keeps the slow CDX queries bounded.
+                candidates = PlatformFetchers.fetchTikTokWayback(creators.take(1), limit)
+                polledOk = emptyList()
+            }
+            else -> {
+                // Also the empty-graph case for embed/wayback slots: run the
+                // AI/menu query mix through search so the graph is seeded from
+                // real content, never from an official profile of a menu word.
+                candidates = PlatformFetchers.fetchTikTok(limit, taste, queries)
+                polledOk = emptyList()
+            }
+        }
+        try {
+            // Only real TikTok items contribute handles/tags (a Reddit-mirror
+            // row is tagged TIKTOK but carries a Reddit title and URL).
+            val tiktokItems = candidates.filter {
+                TikTokSnowballPolicy.creatorOf(it.pageUrl) != null
+            }
+            val handles = tiktokItems.mapNotNull { TikTokSnowballPolicy.creatorOf(it.pageUrl) }
+            val tags = tiktokItems.flatMap { TikTokSnowballPolicy.tagsIn(it.title) }
+            // An embed poll returns the creator's own known videos: counting
+            // them as hits would keep that creator permanently at the top of
+            // the queue. New handles only for embed results.
+            var updated = TikTokSnowballPolicy.merge(
+                graph,
+                handles,
+                tags,
+                countExisting = !embedSlot,
+            )
+            val now = System.currentTimeMillis()
+            for (handle in polledOk) {
+                updated = TikTokSnowballPolicy.recordPoll(
+                    updated,
+                    handle,
+                    now,
+                    foundVideos = candidates.count {
+                        TikTokSnowballPolicy.creatorOf(it.pageUrl) == handle
+                    },
+                )
+            }
+            if (updated != graph) {
+                storage.saveTikTokGraph(updated)
+                android.util.Log.i(
+                    WORKER_TAG,
+                    "TikTok graph: ${updated.creators.size} creators, ${updated.tags.size} tags" +
+                        if (polledOk.isEmpty()) "" else ", polled=${polledOk.joinToString(",")}",
+                )
+            }
+        } catch (error: Exception) {
+            android.util.Log.w(WORKER_TAG, "TikTok graph update failed", error)
+        }
+        return candidates
     }
 
     companion object {
