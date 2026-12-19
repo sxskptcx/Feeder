@@ -347,6 +347,12 @@ object ModelOutputValidator {
             }
             val query = primitive.content.trim()
             if (query.isEmpty()) continue
+            // Boundary: never nonsensical. A query is searchable when it
+            // carries real words; symbol soup, single characters and emoji-only
+            // entries are rejected so junk can never reach the feed.
+            if (!com.example.feeder.discovery.QueryMixPolicy.isRealQuery(query)) {
+                return ValidationResult.Rejected("queries[$index] is not a real search phrase")
+            }
             val bounded = bound(query, MAX_QUERY_CHARS)
             if (seen.add(bounded.lowercase())) queries += bounded
         }

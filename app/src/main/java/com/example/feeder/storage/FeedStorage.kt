@@ -1485,6 +1485,19 @@ data class FeedItem(
     /** True when resolution/playback failed or the source is unavailable. Never shown again. */
     val rejected: Boolean = false,
     /**
+     * The discovery query that surfaced this video (displayed on the page so
+     * the user sees WHY each video was fetched; "" for legacy rows and
+     * non-query surfaces like creator embeds). Bounded; never a signal.
+     */
+    val discoveryQuery: String = "",
+    /**
+     * The language the resolver metadata declares for the video itself
+     * (yt-dlp language, FxTwitter lang, Arctic Shift language) - the language
+     * IN the video, not the upload region. Empty when unknown; the textual
+     * detector is the fallback at pick time. Never a preference signal.
+     */
+    val videoLanguage: String = "",
+    /**
      * Session-only tombstone: large strings were dropped to bound memory
      * behind the pager ([com.example.feeder.feed.FeedMemoryPolicy]). Never
      * written to storage (defaults to false and is omitted from JSON).

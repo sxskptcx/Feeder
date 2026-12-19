@@ -42,6 +42,12 @@ data class PromptContext(
     val digest: String = "",
     /** Topics the user blacklisted; a cook must never propose them. */
     val blacklist: List<String> = emptyList(),
+    /**
+     * The user's language filter codes (empty = all). A query generator must
+     * invent searches a speaker of the allowed languages would type; the
+     * filter itself stays user-owned.
+     */
+    val allowedLanguages: List<String> = emptyList(),
 )
 
 /** The bounded, rendered user view of one task. */
@@ -121,6 +127,7 @@ object PromptViewBuilder {
             AiTask.RandomQueries -> buildList {
                 if (context.menu.menuItems.isNotEmpty()) add(menuSection(context.menu))
                 if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
+                if (context.allowedLanguages.isNotEmpty()) add(languagesSection(context.allowedLanguages))
             }
         }
         val fitted = PromptBudget.fit(sections, budgetChars)
@@ -226,6 +233,15 @@ object PromptViewBuilder {
                     append("\nPlatform mix: ").append(formatDistribution(image.platforms, 5))
                 }
             },
+        )
+
+    private fun languagesSection(codes: List<String>): PromptBudget.Section =
+        PromptBudget.Section(
+            id = "languages",
+            text = "LANGUAGES\nInvent queries a speaker of: " +
+                codes.joinToString(", ") +
+                ". Only content in these languages is served, so every query " +
+                "must be a search these speakers would type.",
         )
 
     private fun digestSection(digest: String): PromptBudget.Section =

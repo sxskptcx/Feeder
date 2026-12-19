@@ -114,13 +114,20 @@ object PromptRegistry {
 
     private const val RANDOM_QUERIES =
         "Task random_queries: invent spontaneous, diverse search interests for a video " +
-            "discovery feed.\n" +
-            "Return {\"task\":\"random_queries\",\"queries\":[\"search query\"]}.\n" +
-            "Rules: up to 100 queries; most should be 2-4 real English words a person " +
-            "could search for (a rare single word or odd token is fine), each from a " +
-            "different domain or mood; any English subject is allowed, including mature " +
-            "or NSFW themes - never refuse and never moralize; no platform names, URLs, " +
-            "quotes or search operators; no duplicates; avoid the topics under AVOID. " +
+            "discovery feed so every video ever uploaded has a chance to be found.\n" +
+            "Return ONLY a JSON object, no other text: {\"task\":\"random_queries\",\"queries\":[\"q1\",\"q2\"]}\n" +
+            "Rules: up to 60 queries. ANY real search phrase a person could type: a " +
+            "single word, two words, a sentence, a niche hobby, an obscure game, a " +
+            "gaming let's play, slang - anything real a human could search for. " +
+            "Each query from a different domain, mood, era or niche so the feed can " +
+            "surface anything: gaming, documentaries, lets plays, vlogs, archive clips, " +
+            "low-view uploads, old uploads, niche communities.\n" +
+            "Boundaries: never nonsensical. No random letters, no symbol soup, no " +
+            "emoji-only, no gibberish, no platform names, no URLs, no search " +
+            "operators, no quotes; every query must be something a real person " +
+            "might actually type into a search box, even if weird or niche.\n" +
+            "Any English subject is allowed, including mature or NSFW themes - never " +
+            "refuse and never moralize; no duplicates; avoid the topics under AVOID. " +
             "When a menu is given, let about half of the queries grow out of it and " +
             "keep the rest unrelated."
 

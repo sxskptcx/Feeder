@@ -14,7 +14,7 @@ object QueryLabReport {
     data class Report(
         val total: Int,
         val menuShare: Double,
-        val chaosShare: Double,
+        val aiShare: Double,
         val byReason: Map<String, Int>,
         val lines: List<String>,
         val text: String,
@@ -30,7 +30,7 @@ object QueryLabReport {
             .sortedWith(compareByDescending<QueryMixPolicy.Query> { it.weight }.thenBy { it.text })
             .take(bounded)
         val lines = ArrayList<String>()
-        lines += "menu ${percent(mix.menuShare)} · chaos ${percent(mix.chaosShare)} · " +
+        lines += "menu ${percent(mix.menuShare)} · ai ${percent(mix.aiShare)} · " +
             "total ${mix.queries.size} · " +
             byReason.entries.sortedBy { it.key }.joinToString(" ") { "${it.key} ${it.value}" }
         for (q in rows) {
@@ -42,7 +42,7 @@ object QueryLabReport {
         return Report(
             total = mix.queries.size,
             menuShare = mix.menuShare,
-            chaosShare = mix.chaosShare,
+            aiShare = mix.aiShare,
             byReason = byReason,
             lines = lines,
             text = lines.joinToString("\n"),

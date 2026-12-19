@@ -4,8 +4,20 @@ import android.util.Log
 import com.example.feeder.feed.StreamResolver
 import com.example.feeder.preference.HiddenGemPolicy
 import com.example.feeder.storage.FeedItem
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlin.random.Random
+
+/** Result of one query-only X discovery run, including real endpoint health. */
+data class XFetchOutcome(
+    val items: List<FeedItem> = emptyList(),
+    /** Each search endpoint actually tried, mapped to whether it worked. */
+    val endpointOutcomes: Map<String, Boolean> = emptyMap(),
+    val resolverAttempted: Boolean = false,
+    val resolverSuccess: Boolean? = null,
+)
 
 /**
  * Platform fetchers for background discovery (README section 8).
@@ -30,10 +42,9 @@ import kotlin.random.Random
  *               lengthSeconds/viewCount, unlike /trending on some instances.
  *  - Reddit:    Arctic Shift archive /api/posts/search (reddit.com .json is
  *               403 for unauthenticated clients since mid-2026).
- *  - X:         syndication embed-widget profile timeline (Nitter is dead):
- *               syndication.twitter.com/srv/timeline-profile/... HTML with
- *               __NEXT_DATA__, falling back to the cdn JSON variant.
- *               Resolved at playback via the existing FxTwitter path.
+ *  - X:         query-only search surfaces (Bing News first, batched Google
+ *               News RSS fallback, Brave, DuckDuckGo); every found tweet URL
+ *               is validated and resolved via FxTwitter.
  *  - Instagram: web search for public reel links (Bing HTML first, DuckDuckGo
  *               lite/html fallback) over random tags; single reels resolve
  *               via yt-dlp at playback.
@@ -65,11 +76,12 @@ object PlatformFetchers {
             // the first run (empty taste) stays fully random, and one slot is
             // always reserved for exploration.
             // C1: the routed query mix is searched directly when present
-            // (it already covers menu, adjacent, AI and chaos); the taste
+            // (it covers menu, adjacent and AI seeds); the taste
             // policy stays as the fallback for callers without a mix.
             val searchTerms = if (queries.isNotEmpty()) {
-                // A balanced sample of this platform's routed slice, not the
-                // top four (which could all be chaos).
+                // A balanced sample of this platform's routed slice: the mix
+                // already carries count-exact menu/AI shares, so a uniform
+                // sample preserves them (no junk exists to avoid).
                 queries.shuffled(Random).take(4)
             } else {
                 DiscoveryQueryPolicy.youtubeQueries(taste, 3, Random)
@@ -116,7 +128,7 @@ object PlatformFetchers {
                         lastError = e
                     }
                 }
-                for (item in parsed.shuffled(Random)) {
+                for (item in tagDiscoveryQuery(parsed, query).shuffled(Random)) {
                     all.putIfAbsent(item.pageUrl, item)
                 }
             }
@@ -191,7 +203,7 @@ object PlatformFetchers {
                     try {
                         val parsed = arcticShiftSearch(sub, query, after, before)
                         if (parsed.isNotEmpty()) {
-                            for (item in parsed.shuffled(Random)) {
+                            for (item in tagDiscoveryQuery(parsed, query).shuffled(Random)) {
                                 all.putIfAbsent(item.pageUrl, item)
                             }
                             break
@@ -228,7 +240,7 @@ object PlatformFetchers {
                     val (after, before) = DiscoveryPolicy.randomArchiveWindow(nowSec, Random)
                     try {
                         val parsed = arcticShiftSearch(sub, null, after, before)
-                        for (item in parsed.shuffled(Random)) {
+                        for (item in tagDiscoveryQuery(parsed, "r/$sub").shuffled(Random)) {
                             all.putIfAbsent(item.pageUrl, item)
                         }
                     } catch (e: Exception) {
@@ -277,19 +289,59 @@ object PlatformFetchers {
 
     // ------------------------------------------------------------------
     // X - AI/menu queries ONLY, never an account list: X has no public
-    // search, so each query goes through web search (Bing first, Brave as
-    // the second engine) and every found tweet is validated with FxTwitter.
+    // search, so each query goes through query-only web-search surfaces
+    // (Bing News first, Google News batched fallback, Brave, DDG) and every
+    // found tweet is validated through FxTwitter.
     // ------------------------------------------------------------------
 
     suspend fun fetchX(
         limit: Int,
         taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
         queries: List<String> = emptyList(),
-    ): List<FeedItem> {
-        if (limit <= 0) return emptyList()
+        primaryEndpoint: String? = null,
+        readyEndpoints: Set<String>? = null,
+    ): XFetchOutcome {
+        if (limit <= 0) return XFetchOutcome()
         // No query mix means no X discovery: walking accounts is not a source.
-        if (queries.isEmpty()) return emptyList()
-        return fetchXByQueries(limit, queries)
+        if (queries.isEmpty()) return XFetchOutcome()
+        val searchable = XDiscoveryPolicy.searchableQueries(queries)
+        if (searchable.isEmpty()) return XFetchOutcome()
+        val ready = readyEndpoints ?: EndpointBudgetPolicy.X_SEARCH_ENDPOINTS.toSet()
+        val order = XDiscoveryPolicy.engineOrder(primaryEndpoint, ready)
+        if (order.isEmpty()) return XFetchOutcome()
+
+        val run = XDiscoveryRun(limit, searchable.shuffled(Random))
+        val outcomes = LinkedHashMap<String, Boolean>()
+        for (engineId in order) {
+            if (run.done || run.resolveImpossible) break
+            val success = when (engineId) {
+                EndpointBudgetPolicy.X_GOOGLE_NEWS -> run.discoverViaGoogleNews()
+                EndpointBudgetPolicy.X_BING_NEWS -> run.discoverViaBing()
+                EndpointBudgetPolicy.X_BRAVE_SEARCH -> run.discoverViaBrave()
+                EndpointBudgetPolicy.X_DDG_SEARCH -> run.discoverViaDdg()
+                else -> null
+            } ?: continue
+            outcomes[engineId] = success
+            if (!run.done && !run.resolveImpossible) delay(150)
+        }
+        val items = run.items.values.shuffled(Random).take(limit)
+        Log.i(
+            TAG,
+            "X discovered ${items.size} candidates (asked $limit, " +
+                "engines=${outcomes.entries.joinToString(",") { "${it.key}=${if (it.value) "ok" else "fail"}" }}, " +
+                "queries=${searchable.take(6).joinToString(" | ")}, " +
+                "fx=${run.resolverRequests} req/${run.resolverOk} ok)",
+        )
+        return XFetchOutcome(
+            items = items,
+            endpointOutcomes = outcomes,
+            resolverAttempted = run.resolverRequests > 0,
+            resolverSuccess = if (run.resolverRequests == 0) {
+                null
+            } else {
+                !run.resolverThrottled && run.resolverOk > 0
+            },
+        )
     }
 
     // ------------------------------------------------------------------
@@ -307,10 +359,9 @@ object PlatformFetchers {
     ): List<FeedItem> {
         if (limit <= 0) return emptyList()
         return try {
-            // C4: only searchable routed queries (a chaos entry like "🐢" or
-            // "# z" can never return a post). Menu/random tags come FIRST:
-            // on first launch there is no menu, and the routed slice can be
-            // chaos that no search can use.
+            // C4: only searchable routed queries (a nonsense entry can never
+            // return a post). Menu/random tags come FIRST so a fresh install
+            // still has usable tags before the model seeds arrive.
             val tagCount = if (limit >= 10) 3 else 2
             val tagPool = DiscoveryQueryPolicy.instagramTags(taste, tagCount, Random)
             val tags = (tagPool + queries.filter { isSearchableQuery(it) }.shuffled(Random))
@@ -319,6 +370,7 @@ object PlatformFetchers {
             val all = linkedMapOf<String, FeedItem>()
             for (tag in tags) {
                 if (all.size >= limit) break
+                val tagQuery = tag
                 // Bing HTML is the reliable no-login source here (DDG often
                 // answers 202 challenge pages from flagged IPs). Quote the
                 // literal reel path so indexed reel URLs appear in results.
@@ -376,7 +428,7 @@ object PlatformFetchers {
                         items = items.distinctBy { it.pageUrl }
                     }
                 }
-                for (item in items.shuffled(Random)) {
+                for (item in tagDiscoveryQuery(items, tagQuery).shuffled(Random)) {
                     all.putIfAbsent(item.pageUrl, item)
                 }
             }
@@ -436,148 +488,6 @@ object PlatformFetchers {
     }
 
     /**
-     * C3 query path: no public X search exists, so the query goes through web
-     * search (`site:x.com`), and each tweet URL is resolved with FxTwitter.
-     * Never derives anything from an account.
-     */
-    private suspend fun fetchXByQueries(limit: Int, queries: List<String>): List<FeedItem> {
-        val all = linkedMapOf<String, FeedItem>()
-        // A chaos entry ("? !") can never return a tweet: searchable queries
-        // first, the rest only if nothing usable is left.
-        val ordered = queries.filter { isSearchableQuery(it) } + queries.filterNot { isSearchableQuery(it) }
-        for (query in ordered.take(3)) {
-            if (all.size >= limit) break
-            try {
-                for (tweetUrl in searchTweetUrls(query).take(4)) {
-                    if (all.size >= limit) break
-                    val body = httpGetString(
-                        url = tweetUrl.replace("x.com", "api.fxtwitter.com"),
-                        connectTimeoutMs = 8_000,
-                        readTimeoutMs = 12_000,
-                    )
-                    parseFxTwitterPost(body, tweetUrl)?.let { all.putIfAbsent(it.pageUrl, it) }
-                    delay(300)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "X query \"$query\" failed (${e.message})")
-            }
-            delay(400)
-        }
-        Log.i(
-            TAG,
-            "X discovered ${all.size} candidates (asked $limit, " +
-                "queries=${queries.take(3).joinToString(" | ")})",
-        )
-        return all.values.shuffled(Random).take(limit)
-    }
-
-    /**
-     * Tweet URLs for one query from web search: Google News first (the only
-     * engine that still indexes x.com posts), then Bing, Brave (quoted dork
-     * plus /go/v1 wrapper resolution) and DuckDuckGo. Bounded, best-effort.
-     */
-    private suspend fun searchTweetUrls(query: String): List<String> {
-        val found = LinkedHashSet<String>()
-        try {
-            found += googleNewsTweetUrls(query, maxItems = 4)
-        } catch (e: Exception) {
-            Log.w(TAG, "X google news \"$query\" failed (${e.message})")
-        }
-        if (found.isNotEmpty()) return found.toList()
-        try {
-            val html = httpGetString(
-                url = "https://www.bing.com/search?q=" + ("site:x.com $query").encodeQuery(),
-                connectTimeoutMs = 8_000,
-                readTimeoutMs = 15_000,
-            )
-            found += extractTweetUrls(html)
-        } catch (e: Exception) {
-            Log.w(TAG, "X bing search \"$query\" failed (${e.message})")
-        }
-        if (found.isNotEmpty()) return found.toList()
-        try {
-            val serp = braveUrl("site:x.com \"$query\"")
-            val html = httpGetString(
-                url = serp,
-                accept = "text/html",
-                connectTimeoutMs = 8_000,
-                readTimeoutMs = 15_000,
-            )
-            found += extractTweetUrls(html)
-            for (wrapper in extractBraveGoLinks(html).take(MAX_GO_LINKS)) {
-                try {
-                    httpHeadLocation(wrapper, referer = serp)
-                        ?.let { extractTweetUrls(it).firstOrNull() }
-                        ?.let { found += it }
-                } catch (e: Exception) {
-                    Log.w(TAG, "X /go/v1 resolve failed (${e.message})")
-                }
-                delay(250)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "X brave search \"$query\" failed (${e.message})")
-        }
-        if (found.isNotEmpty()) return found.toList()
-        try {
-            val html = httpGetString(
-                url = "https://html.duckduckgo.com/html/?q=" +
-                    ("site:x.com $query").encodeQuery(),
-                connectTimeoutMs = 8_000,
-                readTimeoutMs = 15_000,
-            )
-            found += extractTweetUrls(html)
-        } catch (e: Exception) {
-            Log.w(TAG, "X ddg search \"$query\" failed (${e.message})")
-        }
-        return found.toList()
-    }
-
-    /**
-     * Google News RSS indexes x.com posts and is server-rendered. Each item
-     * link is a Google redirect, decoded through Google's batchexecute
-     * endpoint into the original tweet URL (bounded to [maxItems] decodes).
-     */
-    private suspend fun googleNewsTweetUrls(query: String, maxItems: Int): List<String> {
-        val rss = httpGetString(
-            url = "https://news.google.com/rss/search?q=" + ("site:x.com $query").encodeQuery(),
-            accept = "application/rss+xml, application/xml",
-            connectTimeoutMs = 8_000,
-            readTimeoutMs = 15_000,
-        )
-        val found = LinkedHashSet<String>()
-        for (link in parseGoogleNewsLinks(rss).take(maxItems.coerceAtLeast(0))) {
-            try {
-                val article = httpGetString(
-                    url = link,
-                    accept = "text/html",
-                    connectTimeoutMs = 8_000,
-                    readTimeoutMs = 15_000,
-                )
-                val signature = Regex("""data-n-a-sg="([^"]+)"""")
-                    .find(article)?.groupValues?.get(1)
-                val timestamp = Regex("""data-n-a-ts="([^"]+)"""")
-                    .find(article)?.groupValues?.get(1)
-                val articleId = Regex("""/rss/articles/([^?"]+)""")
-                    .find(link)?.groupValues?.get(1)
-                if (signature == null || timestamp == null || articleId == null) continue
-                val body = httpPostForm(
-                    url = "https://news.google.com/_/DotsSplashUi/data/batchexecute",
-                    form = "f.req=" +
-                        googleNewsDecodeFreq(articleId, timestamp, signature).encodeQuery(),
-                )
-                parseBatchExecuteUrl(body)?.let { decoded ->
-                    extractTweetUrls(decoded).firstOrNull()?.let { found += it }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Google News decode failed (${e.message})")
-            }
-            delay(200)
-        }
-        return found.toList()
-    }
-
-
-    /**
      * C5 query path: quoted dorks on Brave Search (the one engine that returned
      * real TikTok URLs in the probe), URL extraction including the opaque
      * /go/v1 wrappers, then just-in-time resolution at playback. Brave's HTML
@@ -613,7 +523,7 @@ object PlatformFetchers {
             }
             for (url in urls) {
                 if (all.size >= limit) break
-                all.putIfAbsent(url, tiktokItem(url))
+                all.putIfAbsent(url, tagDiscoveryQuery(listOf(tiktokItem(url)), query).first())
             }
             delay(400)
         }
@@ -664,7 +574,7 @@ object PlatformFetchers {
                 // the newest ones are in the pool.
                 for (url in extractTikTokUrls(html).shuffled(Random)) {
                     if (all.size >= limit) break
-                    all.putIfAbsent(url, tiktokItem(url))
+                    all.putIfAbsent(url, tagDiscoveryQuery(listOf(tiktokItem(url)), "@$creator (embed)").first())
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "TikTok embed @$creator failed (${e.message})")
@@ -702,7 +612,7 @@ object PlatformFetchers {
                 )
                 for (url in extractTikTokUrls(body)) {
                     if (all.size >= limit) break
-                    all.putIfAbsent(url, tiktokItem(url))
+                    all.putIfAbsent(url, tagDiscoveryQuery(listOf(tiktokItem(url)), "@$creator (wayback)").first())
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "TikTok wayback @$creator failed (${e.message})")
@@ -789,4 +699,541 @@ object PlatformFetchers {
         )
     }
 
+}
+
+// ----------------------------------------------------------------------
+// X discovery run (C5 follow-up): query-only, multi-surface, batched.
+// ----------------------------------------------------------------------
+
+private const val X_TAG = "PlatformFetchers"
+private const val X_FX_CONCURRENCY = 3
+private const val X_FX_PAUSE_MS = 250L
+private const val X_GN_ARTICLE_CONCURRENCY = 2
+private const val X_GN_ARTICLE_PAUSE_MS = 400L
+private const val X_GN_QUERY_PAUSE_MS = 500L
+private const val X_BING_PAGE_PAUSE_MS = 400L
+private const val X_BING_QUERY_PAUSE_MS = 350L
+private const val X_MAX_GO_LINKS = 8
+private const val X_BATCH_EXECUTE_URL =
+    "https://news.google.com/_/DotsSplashUi/data/batchexecute"
+
+/**
+ * One run's search + validation state. Search surfaces only supply tweet
+ * URLs; every URL is validated through FxTwitter and only actual video tweets
+ * enter [items]. Bounded concurrency + pauses keep each surface polite, and a
+ * 429 stops poking that surface (the worker records its backoff) while other
+ * ready surfaces can still fill the batch.
+ */
+private class XDiscoveryRun(
+    val limit: Int,
+    val queries: List<String>,
+) {
+    val items = LinkedHashMap<String, FeedItem>()
+    private val attemptedTweetUrls = HashSet<String>()
+    private val maxResolves = XDiscoveryPolicy.fxResolveBudget(limit)
+    private val maxGoogleDecodes = XDiscoveryPolicy.googleDecodeBudget(limit)
+
+    var resolverRequests = 0
+        private set
+    var resolverOk = 0
+        private set
+    var resolverErrors = 0
+        private set
+    var resolverThrottled = false
+        private set
+
+    val done: Boolean get() = items.size >= limit
+    val resolveImpossible: Boolean
+        get() = resolverThrottled ||
+            resolverRequests >= maxResolves ||
+            (resolverRequests > 0 && resolverOk == 0 && resolverErrors > 0)
+
+    private data class FxResult(
+        val item: FeedItem? = null,
+        val ok: Boolean = false,
+        val throttled: Boolean = false,
+        val error: Boolean = false,
+    )
+
+    private data class GoogleNewsRef(
+        val articleId: String,
+        val link: String,
+        /** The discovery query whose RSS search surfaced this article. */
+        val query: String = "",
+    )
+
+    private data class ArticleResult(
+        val article: GoogleNewsArticle? = null,
+        val throttled: Boolean = false,
+        val error: Boolean = false,
+    )
+
+    private fun isThrottle(error: Throwable): Boolean =
+        (error as? HttpStatusException)?.status == 429 ||
+            error.message?.contains("HTTP 429") == true
+
+    /** Resolve fresh tweet URLs through FxTwitter; returns videos added. */
+    suspend fun resolve(urls: List<String>, viaQuery: String? = null): Int {
+        val fresh = urls.asSequence()
+            .mapNotNull { extractTweetUrls(it).firstOrNull() ?: it.takeIf { u -> u.startsWith("https://x.com/") } }
+            .distinct()
+            .filter { attemptedTweetUrls.add(it) }
+            .toList()
+        if (fresh.isEmpty()) return 0
+        var added = 0
+        var index = 0
+        while (index < fresh.size && !done && !resolveImpossible) {
+            val budget = maxResolves - resolverRequests
+            if (budget <= 0) break
+            val size = minOf(X_FX_CONCURRENCY, fresh.size - index, budget)
+            val chunk = fresh.subList(index, index + size)
+            index += size
+            val results = coroutineScope {
+                chunk.map { url -> async { resolveOne(url) } }.awaitAll()
+            }
+            resolverRequests += chunk.size
+            for (result in results) {
+                when {
+                    result.throttled -> {
+                        resolverThrottled = true
+                        resolverErrors++
+                    }
+                    result.error -> resolverErrors++
+                    result.ok -> resolverOk++
+                }
+                result.item?.let { item ->
+                    val tagged = tagDiscoveryQuery(listOf(item), viaQuery).first()
+                    if (items.putIfAbsent(tagged.pageUrl, tagged) == null) added++
+                }
+            }
+            if (!done && !resolveImpossible) delay(X_FX_PAUSE_MS)
+        }
+        return added
+    }
+
+    private suspend fun resolveOne(tweetUrl: String): FxResult {
+        return try {
+            val body = httpGetString(
+                url = fxTwitterApiUrl(tweetUrl),
+                accept = "application/json",
+                connectTimeoutMs = 6_000,
+                readTimeoutMs = 10_000,
+            )
+            FxResult(item = parseFxTwitterPost(body, tweetUrl), ok = true)
+        } catch (e: HttpStatusException) {
+            when (e.status) {
+                // Item-level FxTwitter outcomes (private/protected/removed
+                // tweet): the API answered correctly, this URL just is not a
+                // public video. Never counts against endpoint health.
+                401, 403, 404, 410 -> FxResult(ok = true)
+                429 -> {
+                    Log.w(X_TAG, "FxTwitter rate-limited (HTTP 429)")
+                    FxResult(throttled = true)
+                }
+                else -> {
+                    Log.w(X_TAG, "FxTwitter HTTP ${e.status} for $tweetUrl")
+                    FxResult(error = true)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(X_TAG, "FxTwitter failed for $tweetUrl (${e.message})")
+            FxResult(error = true)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Google News: RSS -> article signatures -> batched batchexecute decode
+    // -> FxTwitter validation. This is the only surface that needs a decode
+    // per item, so articles are fetched in paced batches and the batchexecute
+    // POST carries up to GOOGLE_NEWS_DECODE_BATCH signatures at once.
+    // ------------------------------------------------------------------
+
+    suspend fun discoverViaGoogleNews(): Boolean {
+        val googleQueries = queries.take(XDiscoveryPolicy.GOOGLE_NEWS_MAX_QUERIES)
+        val linksByQuery = ArrayList<List<String>>()
+        var throttled = false
+        var rssErrors = 0
+        for ((index, query) in googleQueries.withIndex()) {
+            if (done) break
+            try {
+                val rss = httpGetString(
+                    url = XDiscoveryPolicy.googleNewsRssUrl(query),
+                    accept = "application/rss+xml, application/xml",
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 15_000,
+                )
+                val links = parseGoogleNewsLinks(
+                    rss,
+                    XDiscoveryPolicy.GOOGLE_NEWS_LINKS_PER_QUERY,
+                )
+                if (links.isNotEmpty()) linksByQuery += links
+            } catch (e: Exception) {
+                if (isThrottle(e)) {
+                    throttled = true
+                    break
+                }
+                rssErrors++
+                Log.w(X_TAG, "X google news rss \"$query\" failed (${e.message})")
+            }
+            if (index < googleQueries.lastIndex) delay(X_GN_QUERY_PAUSE_MS)
+        }
+        if (linksByQuery.isEmpty()) {
+            Log.w(
+                X_TAG,
+                "X google news yielded no links (queries=${googleQueries.size}, " +
+                    "rssErrors=$rssErrors, throttled=$throttled)",
+            )
+            return false
+        }
+
+        // Round-robin across queries: broad topic coverage even if only the
+        // first decode batches run. Each link keeps the query it came from so
+        // the resolved tweet can be tagged with its discovery query.
+        data class LinkRef(val link: String, val query: String)
+
+        val orderedLinks = ArrayList<LinkRef>()
+        val seenLinkIds = HashSet<String>()
+        val maxLinks = linksByQuery.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLinks) {
+            for ((qIndex, links) in linksByQuery.withIndex()) {
+                if (i >= links.size) continue
+                val link = links[i]
+                val id = googleNewsArticleId(link) ?: continue
+                if (seenLinkIds.add(id)) orderedLinks += LinkRef(link, googleQueries[qIndex])
+            }
+        }
+
+        val pending = ArrayList<GoogleNewsRef>()
+        val cachedRefs = ArrayList<LinkRef>()
+        val seenArticleIds = HashSet<String>()
+        for (ref in orderedLinks) {
+            val articleId = googleNewsArticleId(ref.link) ?: continue
+            if (!seenArticleIds.add(articleId)) continue
+            val cached = GoogleNewsDecodeCache.get(articleId)
+            if (cached != null) {
+                extractTweetUrls(cached).firstOrNull()?.let { url ->
+                    cachedRefs += LinkRef(url, ref.query)
+                }
+            } else {
+                pending += GoogleNewsRef(articleId, ref.link, ref.query)
+            }
+        }
+
+        var decodedUrls = 0
+        if (cachedRefs.isNotEmpty()) {
+            decodedUrls += cachedRefs.size
+            cachedRefs
+                .groupBy({ it.query }) { it.link }
+                .forEach { (query, urls) -> resolve(urls, query) }
+        }
+        if (done || resolveImpossible || pending.isEmpty()) {
+            return !throttled && decodedUrls > 0
+        }
+
+        var articleAttempts = 0
+        var hardFailures = rssErrors
+        var blocked = false
+        var cursor = 0
+        while (cursor < pending.size &&
+            articleAttempts < maxGoogleDecodes &&
+            !done && !resolveImpossible && !throttled && !blocked
+        ) {
+            val remainingBudget = maxGoogleDecodes - articleAttempts
+            val batchSize = minOf(
+                XDiscoveryPolicy.GOOGLE_NEWS_DECODE_BATCH,
+                remainingBudget,
+                pending.size - cursor,
+            )
+            val batch = pending.subList(cursor, cursor + batchSize)
+            cursor += batchSize
+
+            val articles = ArrayList<GoogleNewsArticle>(batch.size)
+            var sub = 0
+            while (sub < batch.size && !throttled && !blocked) {
+                val chunk = batch.subList(
+                    sub,
+                    minOf(sub + X_GN_ARTICLE_CONCURRENCY, batch.size),
+                )
+                sub += chunk.size
+                articleAttempts += chunk.size
+                val results = coroutineScope {
+                    chunk.map { ref -> async { fetchArticle(ref) } }.awaitAll()
+                }
+                var chunkParsed = 0
+                for (result in results) {
+                    when {
+                        result.throttled -> throttled = true
+                        result.article != null -> {
+                            articles += result.article
+                            chunkParsed++
+                        }
+                        result.error -> hardFailures++
+                    }
+                }
+                // Two consecutive articles with no signature means Google is
+                // serving a soft-blocked/basic page (or has started limiting
+                // us). Stop probing instead of walking the whole candidate
+                // list into a hard 429 - the worker records the backoff and
+                // other ready X surfaces still fill the batch.
+                if (!throttled && chunkParsed == 0) {
+                    blocked = true
+                    Log.w(
+                        X_TAG,
+                        "X google news aborted: no signatures in ${chunk.size} " +
+                            "articles (attempted=$articleAttempts)",
+                    )
+                    break
+                }
+                if (!throttled && sub < batch.size && !done && !resolveImpossible) {
+                    delay(X_GN_ARTICLE_PAUSE_MS)
+                }
+            }
+            // On a Google throttle/soft block do not poke the same service
+            // with a batchexecute POST.
+            if (throttled || blocked) break
+            if (articles.isEmpty()) break
+
+            val decoded = try {
+                parseBatchExecuteUrls(
+                    httpPostForm(
+                        url = X_BATCH_EXECUTE_URL,
+                        form = "f.req=" +
+                            googleNewsDecodeBatchFreq(articles).encodeQuery(),
+                        connectTimeoutMs = 8_000,
+                        readTimeoutMs = 15_000,
+                    ),
+                )
+            } catch (e: Exception) {
+                if (isThrottle(e)) {
+                    throttled = true
+                } else {
+                    hardFailures++
+                }
+                Log.w(X_TAG, "X google news batch decode failed (${e.message})")
+                emptyList()
+            }
+            if (decoded.isNotEmpty()) {
+                // Response entries preserve request order. Only cache mappings
+                // when every article in the batch decoded.
+                if (decoded.size == articles.size) {
+                    for (i in articles.indices) {
+                        val url = decoded[i]
+                        if (extractTweetUrls(url).isNotEmpty()) {
+                            GoogleNewsDecodeCache.put(articles[i].articleId, url)
+                        }
+                    }
+                }
+                val tweetUrls = decoded.mapNotNull { extractTweetUrls(it).firstOrNull() }.distinct()
+                decodedUrls += tweetUrls.size
+                resolve(tweetUrls, pending.firstOrNull()?.query)
+            }
+            if (throttled || blocked || done || resolveImpossible) break
+            delay(X_GN_ARTICLE_PAUSE_MS)
+        }
+
+        Log.d(
+            X_TAG,
+            "X google news: queries=${googleQueries.size} decoded=$decodedUrls " +
+                "articles=$articleAttempts/${pending.size} errors=$hardFailures " +
+                "videos=${items.size} throttled=$throttled blocked=$blocked",
+        )
+        return !throttled && !blocked && decodedUrls > 0
+    }
+
+    private suspend fun fetchArticle(ref: GoogleNewsRef): ArticleResult {
+        return try {
+            val html = httpGetString(
+                url = ref.link,
+                accept = "text/html",
+                connectTimeoutMs = 8_000,
+                readTimeoutMs = 15_000,
+            )
+            val article = parseGoogleNewsArticle(html, ref.articleId)
+            if (article == null) {
+                Log.w(
+                    X_TAG,
+                    "X google news article had no signature (${html.length} chars, " +
+                        "${ref.link.take(80)})",
+                )
+                ArticleResult(error = true)
+            } else {
+                ArticleResult(article = article)
+            }
+        } catch (e: Exception) {
+            if (isThrottle(e)) {
+                Log.w(X_TAG, "X google news article throttled (HTTP 429)")
+                ArticleResult(throttled = true)
+            } else {
+                Log.w(X_TAG, "X google news article failed (${e.message})")
+                ArticleResult(error = true)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Bing News: paginated SERP HTML carries literal x.com/status links (no
+    // decode step). The video-intent query raises the video hit rate.
+    // ------------------------------------------------------------------
+
+    suspend fun discoverViaBing(): Boolean {
+        val bingQueries = queries.take(XDiscoveryPolicy.BING_MAX_QUERIES)
+        val seenUrls = HashSet<String>()
+        var urlsFound = 0
+        var pagesOk = 0
+        var throttled = false
+        var errors = 0
+
+        outer@ for ((qi, query) in bingQueries.withIndex()) {
+            if (done || resolveImpossible) break
+            for (page in 0 until XDiscoveryPolicy.BING_MAX_PAGES) {
+                if (done || resolveImpossible) break@outer
+                val first = 1 + page * 10
+                try {
+                    val html = httpGetString(
+                        url = XDiscoveryPolicy.bingNewsUrl(query, first),
+                        accept = "text/html",
+                        connectTimeoutMs = 6_000,
+                        readTimeoutMs = 12_000,
+                    )
+                    pagesOk++
+                    val urls = extractTweetUrls(html)
+                    if (urls.isEmpty()) break
+                    val fresh = urls.filter { seenUrls.add(it) }
+                    if (fresh.isEmpty()) break
+                    urlsFound += fresh.size
+                    resolve(fresh, query)
+                } catch (e: Exception) {
+                    if (isThrottle(e)) {
+                        throttled = true
+                        break@outer
+                    }
+                    errors++
+                    Log.w(X_TAG, "X bing news \"$query\" first=$first failed (${e.message})")
+                    break
+                }
+                if (page < XDiscoveryPolicy.BING_MAX_PAGES - 1 &&
+                    !done && !resolveImpossible
+                ) {
+                    delay(X_BING_PAGE_PAUSE_MS)
+                }
+            }
+            if (qi < bingQueries.lastIndex && !done && !resolveImpossible && !throttled) {
+                delay(X_BING_QUERY_PAUSE_MS)
+            }
+        }
+        Log.d(
+            X_TAG,
+            "X bing news: queries=${bingQueries.size} pagesOk=$pagesOk urls=$urlsFound " +
+                "errors=$errors videos=${items.size} throttled=$throttled",
+        )
+        return !throttled && pagesOk > 0 && urlsFound > 0
+    }
+
+    // ------------------------------------------------------------------
+    // Brave Search: quoted dork + opaque /go/v1 wrapper resolution.
+    // ------------------------------------------------------------------
+
+    suspend fun discoverViaBrave(): Boolean {
+        val braveQueries = queries.take(XDiscoveryPolicy.BRAVE_MAX_QUERIES)
+        val seenUrls = HashSet<String>()
+        var serpOk = 0
+        var urlsFound = 0
+        var throttled = false
+
+        for ((qi, query) in braveQueries.withIndex()) {
+            if (done || resolveImpossible) break
+            try {
+                val serp = "https://search.brave.com/search?q=" +
+                    ("site:x.com \"$query\"").encodeQuery()
+                val html = httpGetString(
+                    url = serp,
+                    accept = "text/html",
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 15_000,
+                )
+                serpOk++
+                val direct = extractTweetUrls(html).filter { seenUrls.add(it) }
+                if (direct.isNotEmpty()) {
+                    urlsFound += direct.size
+                    resolve(direct, query)
+                }
+                if (!done && !resolveImpossible) {
+                    val wrapperUrls = ArrayList<String>()
+                    for (wrapper in extractBraveGoLinks(html).take(X_MAX_GO_LINKS)) {
+                        if (done || resolveImpossible) break
+                        try {
+                            httpHeadLocation(wrapper, referer = serp)
+                                ?.let { extractTweetUrls(it).firstOrNull() }
+                                ?.takeIf { seenUrls.add(it) }
+                                ?.let { wrapperUrls += it }
+                        } catch (e: Exception) {
+                            Log.w(X_TAG, "X brave /go/v1 resolve failed (${e.message})")
+                        }
+                        delay(250)
+                    }
+                    if (wrapperUrls.isNotEmpty()) {
+                        urlsFound += wrapperUrls.size
+                        resolve(wrapperUrls, query)
+                    }
+                }
+            } catch (e: Exception) {
+                if (isThrottle(e)) {
+                    throttled = true
+                    break
+                }
+                Log.w(X_TAG, "X brave search \"$query\" failed (${e.message})")
+            }
+            if (qi < braveQueries.lastIndex && !done && !resolveImpossible) delay(400)
+        }
+        Log.d(
+            X_TAG,
+            "X brave: queries=${braveQueries.size} serpOk=$serpOk urls=$urlsFound " +
+                "videos=${items.size} throttled=$throttled",
+        )
+        return !throttled && serpOk > 0 && urlsFound > 0
+    }
+
+    // ------------------------------------------------------------------
+    // DuckDuckGo HTML fallback.
+    // ------------------------------------------------------------------
+
+    suspend fun discoverViaDdg(): Boolean {
+        val ddgQueries = queries.take(XDiscoveryPolicy.DDG_MAX_QUERIES)
+        val seenUrls = HashSet<String>()
+        var urlsFound = 0
+        var pagesOk = 0
+        var throttled = false
+
+        for ((qi, query) in ddgQueries.withIndex()) {
+            if (done || resolveImpossible) break
+            try {
+                val html = httpGetString(
+                    url = "https://html.duckduckgo.com/html/?q=" +
+                        ("site:x.com $query").encodeQuery(),
+                    accept = "text/html",
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 15_000,
+                )
+                pagesOk++
+                val fresh = extractTweetUrls(html).filter { seenUrls.add(it) }
+                if (fresh.isNotEmpty()) {
+                    urlsFound += fresh.size
+                    resolve(fresh, query)
+                }
+            } catch (e: Exception) {
+                if (isThrottle(e)) {
+                    throttled = true
+                    break
+                }
+                Log.w(X_TAG, "X ddg search \"$query\" failed (${e.message})")
+            }
+            if (qi < ddgQueries.lastIndex && !done && !resolveImpossible) delay(400)
+        }
+        Log.d(
+            X_TAG,
+            "X ddg: queries=${ddgQueries.size} pagesOk=$pagesOk urls=$urlsFound " +
+                "videos=${items.size} throttled=$throttled",
+        )
+        return !throttled && pagesOk > 0 && urlsFound > 0
+    }
 }

@@ -281,18 +281,20 @@ class FeedRepository(
         }
     }
 
-    /** Seed default interests if none exist (first-run). */
-    suspend fun seedDefaultInterests() {
+    /**
+     * One-time purge of the Phase-2 placeholder interests ("Technology",
+     * "Science", "Documentaries", "Short Clips"). Those were seeded as
+     * defaults and were then consumed as 0.9-weight "AI seeds" by discovery,
+     * so every fresh install searched the same four generic topics instead of
+     * model-generated queries. Real AI/user queries are never touched.
+     */
+    suspend fun retireLegacyInterestSeeds() {
         StorageBoundary.run(Unit, ::logStorageError) {
             val existing = storage.loadInterests()
-            if (existing.isEmpty()) {
-                val defaults = listOf(
-                    StoredInterest(topic = "Technology", interestWeight = 1.0),
-                    StoredInterest(topic = "Science", interestWeight = 1.0),
-                    StoredInterest(topic = "Documentaries", interestWeight = 0.8),
-                    StoredInterest(topic = "Short Clips", interestWeight = 0.6),
-                )
-                storage.saveInterests(defaults)
+            val legacy = setOf("technology", "science", "documentaries", "short clips")
+            val kept = existing.filter { it.topic.trim().lowercase() !in legacy }
+            if (kept.size != existing.size) {
+                storage.saveInterests(kept)
             }
         }
     }
@@ -378,6 +380,45 @@ class FeedRepository(
                 ),
             )
         }
+        // The filter changed: rows already in the pool that now fail it would
+        // keep arriving from behind the pager. Mark disallowed UNPLAYED rows
+        // rejected so the pool cleans itself immediately (played history and
+        // already-rejected quarantine untouched).
+        purgeDisallowedUnplayed(codes)
+    }
+
+    /**
+     * Marks unplayed candidates whose detected language fails the filter as
+     * rejected, so a language edit cleans the pool instead of waiting for
+     * every stale row to be played. Unknown-language rows always pass
+     * (LanguagePolicy.allows), so an empty result can never happen by accident.
+     */
+    suspend fun purgeDisallowedUnplayed(codes: List<String>) {
+        StorageBoundary.run(Unit, ::logStorageError) block@{
+            val allowed = com.example.feeder.language.LanguagePolicy.sanitize(codes)
+            if (allowed.isEmpty()) return@block
+            val unplayed = storage.loadUnplayedCandidates()
+            val disallowed = ArrayList<Long>()
+            for (item in unplayed) {
+                val detected = if (item.videoLanguage.isNotBlank()) {
+                    item.videoLanguage
+                } else {
+                    com.example.feeder.language.LanguageDetector.detect(
+                        listOfNotNull(item.title, item.creator, item.description).joinToString(" "),
+                    )
+                }
+                if (!com.example.feeder.language.LanguagePolicy.allows(detected, allowed)) {
+                    disallowed += item.id
+                }
+            }
+            if (disallowed.isNotEmpty()) {
+                for (id in disallowed) storage.markRejected(id)
+                android.util.Log.i(
+                    "FeederRepository",
+                    "Language filter purged ${disallowed.size} disallowed unplayed rows",
+                )
+            }
+        }
     }
 
     /** Per-platform discovery weights (empty = equal). */
@@ -400,15 +441,16 @@ class FeedRepository(
     }
 
     /**
-     * Refeed: free the unplayed pool and replace the discovery seeds with
-     * [queries] (the instant layer). Played history and the quarantine stay.
-     * Returns how many candidate rows were freed.
+     * Refeed: free the unplayed pool and restart discovery from the CURRENT
+     * query mix (menu + dials + AI seeds). The AI seed store is NEVER touched
+     * here: menu queries must not overwrite model-generated seeds, and a
+     * cancelled generation must never lose an earlier batch. Played history
+     * and the quarantine stay. Returns how many candidate rows were freed.
      */
-    suspend fun refeed(queries: List<String>): Int {
+    suspend fun refeed(): Int {
         val freed = StorageBoundary.run(0, ::logStorageError) {
             storage.clearUnplayedCandidates()
         }
-        saveDiscoveryQueries(queries)
         return freed
     }
 

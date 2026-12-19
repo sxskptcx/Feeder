@@ -37,6 +37,12 @@ internal const val DESKTOP_SEARCH_UA =
 
 internal val discoveryJson = Json { ignoreUnknownKeys = true }
 
+/** Non-2xx HTTP answer; [status] lets callers distinguish throttles (429). */
+internal class HttpStatusException(
+    val status: Int,
+    url: String,
+) : IOException("HTTP $status for $url")
+
 /** GET [url] and return the body as a string. Throws IOException on non-2xx. */
 internal fun httpGetString(
     url: String,
@@ -62,7 +68,7 @@ internal fun httpGetString(
     }
     try {
         val code = conn.responseCode
-        if (code !in 200..299) throw IOException("HTTP $code for $url")
+        if (code !in 200..299) throw HttpStatusException(code, url)
         val body = conn.inputStream.use { it.bufferedReader().readText() }
         DiscoveryHttpCache.put(cacheKey, body)
         return body
@@ -126,7 +132,7 @@ internal fun httpPostForm(
     try {
         conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
-        if (code !in 200..299) throw IOException("HTTP $code for $url")
+        if (code !in 200..299) throw HttpStatusException(code, url)
         return conn.inputStream.use { it.bufferedReader().readText() }
     } finally {
         conn.disconnect()
@@ -152,41 +158,134 @@ internal fun parseGoogleNewsLinks(rss: String, limit: Int = 12): List<String> =
         .toList()
 
 /**
- * The `f.req` form value that decodes one Google News article id. The three
- * inputs come from the article page itself and are whitelisted, so hostile
- * text cannot break the JSON.
+ * The three inputs needed to decode one Google News article id. Extracted
+ * from the article page's `data-n-a-*` attributes.
+ */
+internal data class GoogleNewsArticle(
+    val articleId: String,
+    val timestamp: String,
+    val signature: String,
+)
+
+/** The article id token from a Google News RSS item link, or null. */
+internal fun googleNewsArticleId(link: String): String? =
+    Regex("""/rss/articles/([^?"#]+)""")
+        .find(link)
+        ?.groupValues
+        ?.get(1)
+        ?.takeIf { it.isNotBlank() }
+
+/**
+ * Signature/timestamp/id from a Google News article page. [linkId] (the id
+ * from the RSS link) wins when present; the page's own `data-n-a-id` is the
+ * fallback.
+ */
+internal fun parseGoogleNewsArticle(html: String, linkId: String? = null): GoogleNewsArticle? {
+    val signature = Regex("""data-n-a-sg="([^"]+)"""")
+        .find(html)?.groupValues?.get(1) ?: return null
+    val timestamp = Regex("""data-n-a-ts="([^"]+)"""")
+        .find(html)?.groupValues?.get(1) ?: return null
+    val articleId = linkId?.takeIf { it.isNotBlank() }
+        ?: Regex("""data-n-a-id="([^"]+)"""")
+            .find(html)?.groupValues?.get(1)
+            ?.takeIf { it.isNotBlank() }
+        ?: return null
+    return GoogleNewsArticle(articleId, timestamp, signature)
+}
+
+private fun googleNewsPayload(article: GoogleNewsArticle): String {
+    val safeId = article.articleId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+    val safeTs = article.timestamp.filter { it.isDigit() }
+    val safeSig = article.signature.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+    return """["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,""" +
+        """180,null,null,null,null,null,0,null,null,[1608992183,723341000]],""" +
+        """"X","X",1,[2,3,4,8],1,0,"655000234",0,0,null,0],""" +
+        """"$safeId","$safeTs","$safeSig"]"""
+}
+
+/**
+ * The `f.req` form value that decodes one Google News article id. Kept for
+ * single-item callers/tests; batched decoding uses [googleNewsDecodeBatchFreq].
  */
 internal fun googleNewsDecodeFreq(
     articleId: String,
     timestamp: String,
     signature: String,
-): String {
-    val safeId = articleId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
-    val safeTs = timestamp.filter { it.isDigit() }
-    val safeSig = signature.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
-    val payload = """["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,""" +
-        """180,null,null,null,null,null,0,null,null,[1608992183,723341000]],""" +
-        """"X","X",1,[2,3,4,8],1,0,"655000234",0,0,null,0],""" +
-        """"$safeId","$safeTs","$safeSig"]"""
-    // JsonPrimitive.toString() is the JSON string literal (quoted + escaped).
-    val escaped = kotlinx.serialization.json.JsonPrimitive(payload).toString()
-    return """[[["Fbv4je",$escaped]]]"""
+): String = googleNewsDecodeBatchFreq(listOf(GoogleNewsArticle(articleId, timestamp, signature)))
+
+/**
+ * The `f.req` form value that decodes several Google News articles in ONE
+ * batchexecute POST: `[[["Fbv4je", payload], ...]]`. All inputs are
+ * whitelisted, so hostile text cannot break the JSON.
+ */
+internal fun googleNewsDecodeBatchFreq(articles: List<GoogleNewsArticle>): String {
+    if (articles.isEmpty()) return "[]"
+    val entries = articles.joinToString(",") { article ->
+        val payload = googleNewsPayload(article)
+        // JsonPrimitive.toString() is the JSON string literal (quoted + escaped).
+        val escaped = kotlinx.serialization.json.JsonPrimitive(payload).toString()
+        """["Fbv4je",$escaped]"""
+    }
+    return "[[$entries]]"
 }
 
-/** The original URL from a batchexecute answer, or null. */
-internal fun parseBatchExecuteUrl(body: String): String? {
-    val marker = body.indexOf("garturlres")
-    if (marker < 0) return null
-    val start = body.indexOf("http", marker)
-    if (start < 0) return null
-    val end = body.indexOf('\\', start).takeIf { it > start }
-        ?: body.indexOf('"', start).takeIf { it > start }
-        ?: body.length
-    return body.substring(start, end)
-        .replace("\\/", "/")
-        .trimEnd('"', ',', ']')
-        .takeIf { it.startsWith("http") && !it.contains("news.google.com") }
+/** Every original URL from a batchexecute answer, in response order. */
+internal fun parseBatchExecuteUrls(body: String): List<String> {
+    val urls = LinkedHashSet<String>()
+    var cursor = 0
+    while (cursor < body.length) {
+        val marker = body.indexOf("garturlres", cursor)
+        if (marker < 0) break
+        val start = body.indexOf("http", marker)
+        if (start < 0) break
+        // Scan the (possibly JSON-escaped) string value. Answers can carry
+        // `https:\/\/x.com\/...` inside an escaped inner JSON string; stop at
+        // the closing quote and decode `\/` and \uXXXX as we go.
+        val value = StringBuilder()
+        var i = start
+        while (i < body.length) {
+            val c = body[i]
+            if (c == '"' || c == ',' || c == ']') break
+            if (c == '\\' && i + 1 < body.length) {
+                val next = body[i + 1]
+                when {
+                    next == '/' -> {
+                        value.append('/')
+                        i += 2
+                        continue
+                    }
+                    next == '"' -> break
+                    next == 'u' && i + 5 < body.length -> {
+                        val code = body.substring(i + 2, i + 6).toIntOrNull(16)
+                        if (code != null) {
+                            value.append(code.toChar())
+                            i += 6
+                            continue
+                        }
+                    }
+                    else -> {
+                        value.append(next)
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            value.append(c)
+            i++
+        }
+        val url = value.toString().trimEnd('"', ',', ']')
+        if (url.startsWith("http") && !url.contains("news.google.com")) urls += url
+        cursor = i.coerceAtLeast(marker + 1)
+    }
+    return urls.toList()
 }
+
+/** The first original URL from a batchexecute answer, or null. */
+internal fun parseBatchExecuteUrl(body: String): String? = parseBatchExecuteUrls(body).firstOrNull()
+
+/** FxTwitter API URL for a normalized x.com status URL. */
+internal fun fxTwitterApiUrl(tweetUrl: String): String =
+    tweetUrl.replaceFirst("https://x.com/", "https://api.fxtwitter.com/")
 
 /**
  * True when [query] is usable as a literal web search: at least one word of
@@ -244,6 +343,16 @@ private fun feedItem(
         description = VideoMetadata.cleanDescription(description),
         played = false,
     )
+}
+
+/**
+ * Stamps the discovery query that surfaced these items so the feed can show
+ * WHY each video was served. Bounded; never a preference signal.
+ */
+internal fun tagDiscoveryQuery(items: List<FeedItem>, query: String?): List<FeedItem> {
+    val clean = query?.trim().orEmpty().take(80)
+    if (clean.isEmpty()) return items
+    return items.map { it.copy(discoveryQuery = clean) }
 }
 
 // ----------------------------------------------------------------------

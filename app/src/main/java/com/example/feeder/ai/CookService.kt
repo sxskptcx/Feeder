@@ -115,9 +115,11 @@ class CookService private constructor(
         val last = prefs.getLong(KEY_QUERIES_AT, 0)
         if (!force && last > 0 && System.currentTimeMillis() - last < QUERY_REFRESH_MS) return
         queryJob = scope.launch {
-            // Same heat limit as the cook: never spin up the model on a hot phone.
-            if (thermalStatus() >= CookTriggerPolicy.MAX_THERMAL_STATUS ||
-                batteryTempC() >= CookTriggerPolicy.MAX_BATTERY_TEMP_C
+            // Same heat limit as the cook: never spin up the model on a hot phone
+            // (the debug bypass lets testing force it while warm).
+            if (!ignoreThermal() &&
+                (thermalStatus() >= CookTriggerPolicy.MAX_THERMAL_STATUS ||
+                    batteryTempC() >= CookTriggerPolicy.MAX_BATTERY_TEMP_C)
             ) {
                 Log.d(TAG, "Discovery query refresh skipped: the device is warm")
                 return@launch
@@ -129,6 +131,7 @@ class CookService private constructor(
                 PromptContext(
                     menu = repository.getUserProfile(),
                     blacklist = repository.getBlacklistedTopics(),
+                    allowedLanguages = repository.languageFilter(),
                 ),
                 budgetChars = viewBudget(modelStatus.contextTokens, AiTask.RandomQueries),
             )

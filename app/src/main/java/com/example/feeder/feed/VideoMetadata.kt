@@ -111,6 +111,9 @@ object VideoMetadata {
             likeCount = (if (streamHasCounts) stream.likeCount else candidate.likeCount)
                 .coerceAtLeast(0),
             description = stream.description.ifBlank { candidate.description },
+            // The resolver declares the video's own language (audio/spoken),
+            // which beats title guessing at pick time. Bounded, never a signal.
+            videoLanguage = stream.language.take(16),
         )
     }
 }

@@ -63,7 +63,7 @@ object SourceQueryRouter {
                 .coerceIn(0, cap)
         }
         // Deal round-robin in weight order: every platform receives a
-        // representative slice of the whole mix (menu, adjacent, AI, chaos)
+        // representative slice of the whole mix (menu, adjacent, AI)
         // instead of an arbitrary contiguous block.
         var cursor = 0
         for (query in ordered) {
@@ -74,8 +74,11 @@ object SourceQueryRouter {
             }
             val source = sources[cursor]
             if ((remaining[source] ?: 0) <= 0) break
-            routes[source] = routes[source].orEmpty() + query.text
-            remaining[source] = remaining[source]!! - 1
+            val already = routes[source].orEmpty()
+            if (query.text.lowercase() !in already.map { it.lowercase() }) {
+                routes[source] = already + query.text
+                remaining[source] = remaining[source]!! - 1
+            }
             cursor = (cursor + 1) % sources.size
         }
         return Plan(routes, null, ordered.size - routes.values.sumOf { it.size })

@@ -24,6 +24,23 @@ object EndpointBudgetPolicy {
     const val MAX_BACKOFF_MS: Long = 60L * 60L * 1000L
     const val MAX_FAILURES: Int = 6
 
+    // X is query-only: these are its search surfaces plus the FxTwitter
+    // resolver (health-recorded separately, never used as a search surface).
+    const val X_GOOGLE_NEWS = "google-news"
+    const val X_BING_NEWS = "bing-news"
+    const val X_BRAVE_SEARCH = "brave-search"
+    const val X_DDG_SEARCH = "ddg-search"
+    const val X_RESOLVER = "fxtwitter"
+    val X_SEARCH_ENDPOINTS: List<String> = listOf(
+        // Bing News is the reliable literal-URL surface (first choice on a
+        // fresh install); Google News is the batched fallback because its
+        // article fetches are heavier and rate-limited sooner.
+        X_BING_NEWS,
+        X_GOOGLE_NEWS,
+        X_BRAVE_SEARCH,
+        X_DDG_SEARCH,
+    )
+
     data class Endpoint(
         val id: String,
         val source: String,
@@ -92,8 +109,13 @@ object EndpointBudgetPolicy {
             consecutiveFailures = failures,
             cooldownMs = if (success) {
                 maxOf(endpoint.baseCooldownMs.coerceAtLeast(1_000L), endpoint.cooldownMs / 2)
+            } else if (failures >= MAX_FAILURES) {
+                // Disabled endpoints sit at the full backoff ceiling.
+                MAX_BACKOFF_MS
             } else {
-                backoff(endpoint.cooldownMs, failures)
+                // Scale from the configured base, never from an already-grown
+                // cooldown: compounding produced 60s -> 240s -> 32min.
+                backoff(endpoint.baseCooldownMs, failures)
             },
             disabled = failures >= MAX_FAILURES,
         )
@@ -133,12 +155,12 @@ object EndpointBudgetPolicy {
         ),
         "X" to listOf(
             // Query-driven only: each search engine is its own budget, and
-            // FxTwitter validates the tweets they find.
-            Endpoint("google-news", "X", COOLDOWN_SEARCH),
-            Endpoint("bing-search", "X", COOLDOWN_SEARCH),
-            Endpoint("brave-search", "X", COOLDOWN_SEARCH),
-            Endpoint("ddg-search", "X", COOLDOWN_SEARCH),
-            Endpoint("fxtwitter", "X", COOLDOWN_SEARCH),
+            // FxTwitter validates the tweets they find (resolver budget is
+            // tracked separately, not chosen as a search endpoint).
+            Endpoint(X_BING_NEWS, "X", COOLDOWN_SEARCH),
+            Endpoint(X_GOOGLE_NEWS, "X", COOLDOWN_SEARCH),
+            Endpoint(X_BRAVE_SEARCH, "X", COOLDOWN_SEARCH),
+            Endpoint(X_DDG_SEARCH, "X", COOLDOWN_SEARCH),
         ),
         "INSTAGRAM" to listOf(
             Endpoint("bing", "INSTAGRAM", COOLDOWN_SEARCH),

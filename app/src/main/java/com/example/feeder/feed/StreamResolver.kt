@@ -15,6 +15,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -300,7 +302,8 @@ object StreamResolver {
     }
 
     /** Resolves TikTok directly through TikWM without invoking yt-dlp. */
-    private fun resolveTikTokViaTikwm(pageUrl: String): ResolvedStream {        val encodedUrl = URLEncoder.encode(pageUrl, "UTF-8")
+    private suspend fun resolveTikTokViaTikwm(pageUrl: String): ResolvedStream {
+        val encodedUrl = URLEncoder.encode(pageUrl, "UTF-8")
         val apiUrl = "https://www.tikwm.com/api/?url=$encodedUrl&hd=1"
         val responseBody = fetchTikwmJson(apiUrl)
         val root = try {
@@ -359,7 +362,7 @@ object StreamResolver {
      * preflight-validated. yt-dlp is deliberately not used: its TikTok
      * extractor needs browser impersonation that is unavailable on Android.
      */
-    private fun resolveTikTok(pageUrl: String): ResolvedStream {
+    private suspend fun resolveTikTok(pageUrl: String): ResolvedStream {
         if (forcedTikTokPage()) {
             Log.i(RESOLVER_TAG, "TikTok page tier forced for $pageUrl")
             return resolveTikTokVideoPage(pageUrl)
@@ -380,7 +383,7 @@ object StreamResolver {
      * browser identity covers a stale page or an expired signed URL (the
      * URL is short-lived by design, so a retry re-reads a fresh one).
      */
-    private fun resolveTikTokVideoPage(pageUrl: String): ResolvedStream {
+    private suspend fun resolveTikTokVideoPage(pageUrl: String): ResolvedStream {
         TikTokCookiePrimer.primeIfNeeded()
         var lastError: Exception? = null
         for (attempt in 0 until 2) {
@@ -513,7 +516,7 @@ object StreamResolver {
         }
     }
 
-    private fun resolveYouTubeViaInvidious(
+    private suspend fun resolveYouTubeViaInvidious(
         pageUrl: String,
         videoId: String,
     ): ResolvedStream {
@@ -696,7 +699,7 @@ object StreamResolver {
         }
     }
 
-    private fun resolveXStatus(statusId: String, pageUrl: String): ResolvedStream {
+    private suspend fun resolveXStatus(statusId: String, pageUrl: String): ResolvedStream {
         val body = httpGetString(
             "https://api.fxtwitter.com/status/$statusId",
             accept = "application/json",
@@ -961,7 +964,7 @@ object StreamResolver {
         throw lastError ?: IOException("Arctic Shift returned no post for $postId")
     }
 
-    private fun parseArcticShiftPost(postId: String, body: String): ResolvedStream {
+    private suspend fun parseArcticShiftPost(postId: String, body: String): ResolvedStream {
         val post = parseFirstJsonObject(body)
 
         val video = post.optJSONObject("media")?.optJSONObject("reddit_video")
@@ -1018,7 +1021,7 @@ object StreamResolver {
     }
 
     /** Parse the public rxddit mirror and read its og:video metadata. */
-    private fun resolveRxdditPost(postId: String): ResolvedStream {
+    private suspend fun resolveRxdditPost(postId: String): ResolvedStream {
         val html = httpGetString(
             "https://rxddit.com/comments/$postId",
             accept = "text/html",
@@ -1050,7 +1053,7 @@ object StreamResolver {
     }
 
     /** v.redd.it/<id> serves HLS (with audio) and progressive mp4s directly. */
-    private fun resolveRedditVideo(videoId: String): ResolvedStream {
+    private suspend fun resolveRedditVideo(videoId: String): ResolvedStream {
         val candidates = listOf(
             "HLSPlaylist.m3u8", // includes audio
             "DASH_1080.mp4", "DASH_720.mp4", "DASH_480.mp4",
@@ -1079,7 +1082,7 @@ object StreamResolver {
     // HTTP and metadata helpers (called from the IO dispatcher only)
     // ------------------------------------------------------------------
 
-    private fun createResolvedStream(
+    private suspend fun createResolvedStream(
         pageUrl: String,
         streamUrl: String,
         title: String,
@@ -1108,9 +1111,18 @@ object StreamResolver {
         // Preflight every resolved stream URL before it can reach ExoPlayer.
         // A dead/expired/HTML error URL throws here so the caller can fall
         // through to another mirror or quarantine the candidate silently.
-        probeStream(safeStreamUrl, safeHeaders, "video")
-        if (safeAudioUrl != null) {
-            probeStream(safeAudioUrl, safeHeaders, "audio")
+        // YouTube's separate video/audio probes run in parallel so their
+        // round-trips don't add serially to every resolution.
+        if (safeAudioUrl == null) {
+            probeStream(safeStreamUrl, safeHeaders, "video")
+        } else {
+            coroutineScope {
+                val probes = listOf(
+                    async { runCatching { probeStream(safeStreamUrl, safeHeaders, "video") } },
+                    async { runCatching { probeStream(safeAudioUrl, safeHeaders, "audio") } },
+                )
+                probes.awaitAll().forEach { it.getOrThrow() }
+            }
         }
         return ResolvedStream(
             pageUrl = pageUrl,

@@ -299,9 +299,10 @@ fun VideoFeedScreen(
     // Phase 3.0c: bounded, asynchronous candidate matcher over that runtime.
     val semanticMatcher = remember { SemanticMatcher(embeddingService) }
 
-    // Seed default user interests on first run (Phase 3 will wire the feedback buttons).
+    // One-time: purge the Phase-2 placeholder interests so discovery only
+    // ever searches model-generated or menu-derived queries.
     LaunchedEffect(Unit) {
-        repository.seedDefaultInterests()
+        repository.retireLegacyInterestSeeds()
     }
 
     // Zero-error feed state:
@@ -343,6 +344,17 @@ fun VideoFeedScreen(
     var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     val languageCache = remember { mutableMapOf<String, String>() }
     val playedIds = remember { mutableSetOf<Long>() }
+    // The language IN the video: resolver metadata first (yt-dlp language,
+    // FxTwitter lang, Arctic Shift language describe what is spoken, not where
+    // it was uploaded), textual detection as the fallback.
+    fun languageFor(item: FeedItem): String {
+        if (item.videoLanguage.isNotBlank()) return item.videoLanguage
+        return languageCache.getOrPut(item.pageUrl) {
+            LanguageDetector.detect(
+                listOfNotNull(item.title, item.creator, item.description).joinToString(" "),
+            )
+        }
+    }
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolStats by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val discoveryGate = remember { AtomicLong(0L) }
@@ -367,6 +379,15 @@ fun VideoFeedScreen(
         val last = discoveryGate.get()
         if (now - last < DISCOVERY_REQUEST_GATE_MS) return
         if (!discoveryGate.compareAndSet(last, now)) return
+        // AI-only query engine: the model's seed queries are the only
+        // randomness source. When they are missing (fresh install, or the
+        // manifest was wiped), ask the model for a batch now - the next
+        // worker run will build its mix from them instead of skipping.
+        scope.launch {
+            if (repository.discoveryQueries().isEmpty()) {
+                cookService.maybeRefreshDiscoveryQueries()
+            }
+        }
         // Do not wake WorkManager while every platform is still cooling down;
         // the 4s pool loop will call again once a cooldown expires.
         if (!DiscoveryWorker.hasReadySource(context)) return
@@ -488,9 +509,7 @@ fun VideoFeedScreen(
                     it.pageUrl !in eatenUrls &&
                     it.source.uppercase() in activeSources &&
                     LanguagePolicy.allows(
-                        languageCache.getOrPut(it.pageUrl) {
-                            LanguageDetector.detect("${it.title} ${it.description}")
-                        },
+                        languageFor(it),
                         allowedLanguages,
                     )
             }
@@ -963,28 +982,18 @@ fun VideoFeedScreen(
                 onClose = { menuOpen = false },
                 onRefeed = {
                     scope.launch {
-                        val menu = repository.getUserProfile()
-                        val mix = QueryMixPolicy.mix(
-                            menu = menu.menuItems.map {
-                                QueryMixPolicy.MenuSeed(it.topic, it.weight, it.category)
-                            },
-                            comfort = menu.comfortMix,
-                            formatMix = menu.formatMix,
-                            blacklist = repository.getBlacklistedTopics(),
-                            aiSeeds = repository.discoveryQueries(),
-                            random = kotlin.random.Random.Default,
-                        )
-                        // Instant layer: the menu-derived queries go out now.
-                        val freed = repository.refeed(
-                            mix.queries.take(30).map { it.text },
-                        )
+                        // Refeed regenerates the whole feed from the current
+                        // menu/dials/AI seeds: unplayed rows are dropped, the
+                        // discovery worker rebuilds its mix per run, and the
+                        // model refreshes its seed batch. The AI seed store is
+                        // never overwritten with menu queries.
+                        val freed = repository.refeed()
                         DiscoveryWorker.enqueue(context)
-                        // AI layer: richer seeds replace/augment them shortly.
                         cookService.maybeRefreshDiscoveryQueries(force = true)
                         menuOpen = false
                         Log.i(
                             "FeederFeed",
-                            "Refeed freed $freed candidates, ${mix.queries.size} queries",
+                            "Refeed freed $freed candidates",
                         )
                     }
                 },
@@ -1298,12 +1307,15 @@ private class FeedController(context: Context) {
         try {
             // Build the HTTP factory for this item so User-Agent, Cookie,
             // Referer, and any other yt-dlp headers are scoped to this source.
-            val dataSourceFactory = DefaultHttpDataSource.Factory()
+            // The wrapper keeps ordinary CDNs on plain requests while splitting
+            // YouTube's `rqh=1` adaptive streams into bounded Range chunks.
+            val httpFactory = DefaultHttpDataSource.Factory()
                 .setUserAgent(headers["User-Agent"] ?: defaultUserAgent)
                 .setDefaultRequestProperties(headers)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(10_000)
                 .setReadTimeoutMs(15_000)
+            val dataSourceFactory = BoundedRangeDataSourceFactory(httpFactory)
             val audioUrl = stream.audioStreamUrl
             val mediaSource = if (audioUrl.isNullOrBlank()) {
                 // Let Media3 detect the container from the URL/content type
@@ -2031,6 +2043,18 @@ private fun VideoPage(
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    // The query that surfaced this video: the user asked to
+                    // see WHY every video is in the feed. Always shown when
+                    // known; never a preference signal.
+                    if (item.discoveryQuery.isNotBlank()) {
+                        Text(
+                            text = "🔍 \"${item.discoveryQuery}\"",
+                            color = Color.White.copy(alpha = 0.7f),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     // Phase 2.9e: compact explanation, only when it says
                     // something (a first-run random pick needs no badge).
                     if (breakdown != null &&
@@ -2187,6 +2211,13 @@ private fun InfoPanel(
                 text = "by $displayCreator • ${formatDuration(displayDuration)}",
                 style = MaterialTheme.typography.bodyMedium,
             )
+            if (item.discoveryQuery.isNotBlank()) {
+                Text(
+                    text = "Discovery query: \"${item.discoveryQuery}\"",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
             ExpandableDescription(
                 text = displayDescription,
                 collapsedMaxLines = 3,

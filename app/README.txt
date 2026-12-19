@@ -4498,8 +4498,10 @@ Phase C - platform adapters [IN PROGRESS - current position: C5]
  C1 [DONE] YouTube consumes the routed queries (device log verified).
  C2 [DONE-CODE] Reddit query over Arctic Shift with rotating broad scopes;
     endpoint engaged on device, queries= log not captured yet.
- C3 [DONE-CODE] X web-search discovery + FxTwitter parser (unit-tested);
-    device log pending the endpoint budgets.
+ C3 [DONE] X query-only multi-surface discovery (Bing News first, Google
+    News batched fallback, Brave, DDG) with per-endpoint budgets and a
+    separate FxTwitter resolver budget; device-verified at 20/100 unplayed X
+    and 17/17 direct target fill without rate limits.
  C4 [DONE-CODE] Instagram adapter: the fetcher consumes its routed query
     slice (two queries per run, shuffled) with the taste tags as fallback, and
     logs queries= like the other adapters. Device log verified; yield still
@@ -4555,8 +4557,10 @@ Phase C - platform adapters [IN PROGRESS - current position: C5]
    Instagram discovery and playback for public posts (the app's yt-dlp was
    stale - updated to 2026.12.12 on device), Reddit, YouTube. The ring is 100
    and allocation is deficit-based.
-   X: query-only. Google News RSS is the one alive surface (implemented; the
-   decode was verified on the host, a device run needs good AI seeds).
+   X: query-only. Bing News is the reliable primary surface (literal
+   x.com/status links, paginated, video-intent suffix); Google News RSS is the
+   batched fallback (decode verified on the host; device 429 aborts on the
+   first throttle). Pool reached 20/100 unplayed X on device (3.5aw).
    Open for tomorrow: AI seed generation quality (it runs only in the
    foreground; the 4B on the NPU takes minutes), the Brave-window probes
    (/go/v1 device check, OR-chained handles, count/offset), and the sustained
@@ -5180,3 +5184,41 @@ stalls on an empty page.
   - Honest limit: generation only runs in the foreground (a background cook
     is the known 19.1 issue), so it needs a few uninterrupted minutes on a
     cool phone; the model load and ~9 tok/s NPU speed are the cost.
+
+* 3.5aw X discovery yield fix (C3 finish, device-verified): the low X yield
+  had three causes: only 3 queries x 4 tweets were read per run (~12 raw
+  candidates at ~25% video rate), Google News decoded one article + one
+  batchexecute POST per tweet serially and tripped 429s, and the worker
+  recorded success/failure only against the unrelated budget-chosen endpoint
+  while failure backoff compounded from the already-grown cooldown.
+  - X now feeds the chosen endpoint into fetchX and runs every ready query
+    surface in budget order: Bing News first (6 queries x 4 pages, video-
+    intent query suffix), Google News batched fallback, Brave, DDG. Every
+    engine that actually ran is recorded against its own persisted health;
+    FxTwitter is a separate resolver budget (excluded from the search pool)
+    and hasReadySource checks both. One engine's success never clears
+    another's failure cooldown.
+  - Google News: 4 queries x 20 links round-robin, article pages fetched 2 at
+    a time with 400 ms pacing, then up to 20 article signatures per single
+    batchexecute POST (multi-URL response parser; format verified live).
+    Decoded article IDs are cached (6 h TTL, 512-entry LRU) so repeated RSS
+    top items skip both the page GET and the POST. A soft block (two
+    signature-less pages) or a 429 aborts immediately for endpoint backoff
+    instead of walking the whole candidate list into a hard rate limit.
+  - Bing News (new endpoint "bing-news"): paginated SERP HTML links directly
+    to literal x.com/status URLs, so no decode step; the "video" intent
+    suffix raises the video hit rate. FxTwitter validates URLs with 3 bounded
+    workers and 250 ms pauses; private/removed tweets (401/403/404/410) are
+    item-level outcomes and do not count against resolver health.
+  - EndpointBudgetPolicy.record scales failure backoff from the configured
+    baseCooldownMs (60 s -> 120 s -> 240 s instead of compounding), and a
+    disabled endpoint sits at the 1 h cap. Fresh installs pick bing-news as
+    the primary X surface.
+  - Device (Fold 6): Bing News run 1 found 39 URLs -> 11 videos, run 2 found
+    22 -> 6, taking the unplayed pool to 20/100 X (the 20% share target)
+    with zero 429s from Bing/FxTwitter. Final direct probe with 6
+    science/cute queries: 53 FxTwitter requests -> 17/17 asked, all resolver
+    calls 200. A Google News 429 aborts after the first throttled chunk.
+  - Tests: 761/761 JVM tests pass (backoff base scaling, X query/URL/engine
+    order policy, batched f.req sanitization, multi-URL batchexecute parser,
+    Google News decode cache TTL/LRU).

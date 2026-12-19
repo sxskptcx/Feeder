@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -323,6 +324,20 @@ fun MenuScreen(
                                 imageVector = Icons.Default.Close,
                                 contentDescription = "Close menu",
                             )
+                        }
+                    },
+                    actions = {
+                        Button(
+                            onClick = onRefeed,
+                            enabled = current != null,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = null,
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Refeed")
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(

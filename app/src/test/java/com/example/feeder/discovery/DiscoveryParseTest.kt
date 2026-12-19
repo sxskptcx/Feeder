@@ -445,4 +445,70 @@ class DiscoveryParseTest {
         assertTrue(freq.contains("sg_x"))
         assertTrue(!freq.contains("""AB"C"""))
     }
+
+    @Test
+    fun `google news batch decode request carries multiple sanitized entries`() {
+        val articles = listOf(
+            GoogleNewsArticle("""AB"C_D""", "12345", """sg_'x"""),
+            GoogleNewsArticle("DEF-456", "67890", "sig_y"),
+        )
+        val freq = googleNewsDecodeBatchFreq(articles)
+        assertTrue(freq.startsWith("""[[["Fbv4je","""))
+        assertTrue(freq.contains("""],["Fbv4je","""))
+        assertTrue(freq.contains("ABC_D"))
+        assertTrue(freq.contains("DEF-456"))
+        assertTrue(freq.contains("12345"))
+        assertTrue(freq.contains("67890"))
+        assertTrue(freq.contains("sg_x"))
+        assertTrue(freq.contains("sig_y"))
+        assertTrue(!freq.contains("""AB"C"""))
+        assertEquals("[]", googleNewsDecodeBatchFreq(emptyList()))
+    }
+
+    @Test
+    fun `google news article signature attributes are parsed`() {
+        val html = """
+            <html><body><div data-n-a-id="CBMiABC" data-n-a-ts="1797678758"
+            data-n-a-sg="AcrgZTDwVK-nakkIRk2Er8jB3iKi"></div></body></html>
+        """.trimIndent()
+        val article = parseGoogleNewsArticle(html, "LINK_ID")
+        assertEquals("LINK_ID", article?.articleId)
+        assertEquals("1797678758", article?.timestamp)
+        assertEquals("AcrgZTDwVK-nakkIRk2Er8jB3iKi", article?.signature)
+        assertEquals("CBMiABC", parseGoogleNewsArticle(html)?.articleId)
+        assertNull(parseGoogleNewsArticle("<html>no attrs</html>"))
+        assertEquals(
+            "CBMiYkFVX3lxTFBB",
+            googleNewsArticleId("https://news.google.com/rss/articles/CBMiYkFVX3lxTFBB?oc=5"),
+        )
+        assertNull(googleNewsArticleId("https://example.com/x"))
+    }
+
+    @Test
+    fun `batch execute answer yields all decoded urls in order`() {
+        val body = """)]}'
+
+            [["wrb.fr","Fbv4je","[\"garturlres\",\"https://x.com/ScienceMagazine/status/2133639687965466953\",1]",null,null,null,""],["wrb.fr","Fbv4je","[\"garturlres\",\"https:\/\/x.com\/AnthropicAI\/status\/2133613477864284239\",1]",null,null,null,""],["wrb.fr","Fbv4je","[\"garturlres\",\"https://news.google.com/rss/articles/x\",1]",null,null,null,""],["di",12]]"""
+        assertEquals(
+            listOf(
+                "https://x.com/ScienceMagazine/status/2133639687965466953",
+                "https://x.com/AnthropicAI/status/2133613477864284239",
+            ),
+            parseBatchExecuteUrls(body),
+        )
+        assertEquals(
+            "https://x.com/ScienceMagazine/status/2133639687965466953",
+            parseBatchExecuteUrl(body),
+        )
+        assertTrue(parseBatchExecuteUrls("no marker").isEmpty())
+    }
+
+    @Test
+    fun `fxtwitter api url only rewrites the x status host`() {
+        assertEquals(
+            "https://api.fxtwitter.com/NASA/status/1234567890123456789",
+            fxTwitterApiUrl("https://x.com/NASA/status/1234567890123456789"),
+        )
+        assertEquals("https://example.com/x", fxTwitterApiUrl("https://example.com/x"))
+    }
 }

@@ -84,10 +84,23 @@ class EndpointBudgetPolicyTest {
         assertEquals(1, e.consecutiveFailures)
         assertEquals(60_000L, e.cooldownMs)
         e = EndpointBudgetPolicy.record(e, success = false, nowMs = 20)
-        assertEquals(240_000L, e.cooldownMs) // doubles from the current cooldown
-        repeat(10) { e = EndpointBudgetPolicy.record(e, success = false, nowMs = 30) }
+        assertEquals(120_000L, e.cooldownMs) // base * 2^2, never compounding
+        e = EndpointBudgetPolicy.record(e, success = false, nowMs = 30)
+        assertEquals(240_000L, e.cooldownMs)
+        repeat(10) { e = EndpointBudgetPolicy.record(e, success = false, nowMs = 40) }
         assertTrue(e.disabled)
         assertEquals(EndpointBudgetPolicy.MAX_BACKOFF_MS, e.cooldownMs)
+    }
+
+    @Test
+    fun failureBackoffStartsFromBaseNotFromGrownCooldown() {
+        // A previously grown cooldown (240s) with a 30s base must still use
+        // the base for the next exponential step (30s * 2^3 = 240s), not
+        // compound 240s * 2^3 and jump straight to the cap.
+        val failed = endpoint("a", failures = 2, cooldown = 120_000, base = 30_000)
+        val next = EndpointBudgetPolicy.record(failed, success = false, nowMs = 50)
+        assertEquals(3, next.consecutiveFailures)
+        assertEquals(240_000L, next.cooldownMs)
     }
 
     @Test
@@ -127,7 +140,14 @@ class EndpointBudgetPolicyTest {
             e = EndpointBudgetPolicy.record(e, success = false, nowMs = 10L * it, transient = true)
         }
         assertTrue(!e.disabled)
-        assertEquals(EndpointBudgetPolicy.MAX_BACKOFF_MS, e.cooldownMs)
+        // Transient failures cap one step below the disable threshold.
+        assertEquals(
+            EndpointBudgetPolicy.backoff(
+                30_000,
+                EndpointBudgetPolicy.MAX_FAILURES - 1,
+            ),
+            e.cooldownMs,
+        )
         // A hard failure still reaches the disable threshold.
         e = EndpointBudgetPolicy.record(e, success = false, nowMs = 300)
         assertTrue(e.disabled)
@@ -145,5 +165,12 @@ class EndpointBudgetPolicyTest {
             assertTrue(pool!!.all { it.source == source })
             assertTrue(pool.map { it.id }.distinct().size == pool.size)
         }
+    }
+
+    @Test
+    fun xPoolContainsQuerySurfacesButNotTheResolver() {
+        val ids = EndpointBudgetPolicy.DEFAULT_POOLS.getValue("X").map { it.id }
+        assertEquals(EndpointBudgetPolicy.X_SEARCH_ENDPOINTS, ids)
+        assertTrue(EndpointBudgetPolicy.X_RESOLVER !in ids)
     }
 }

@@ -173,6 +173,8 @@ class DiscoveryWorker(
         kotlinx.coroutines.CoroutineScope(Dispatchers.IO),
     )
     private val cooldowns = PlatformCooldowns(context)
+    /** Per-URL detected language cache for this run (never persisted). */
+    private val languageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     override suspend fun doWork(): Result {
         // Hard guard against concurrent discovery runs (e.g. app-start
@@ -224,6 +226,24 @@ class DiscoveryWorker(
             } catch (error: Exception) {
                 android.util.Log.w(WORKER_TAG, "Query routing unavailable; using taste", error)
                 emptyMap()
+            }
+            // AI-only query engine: with no menu items and no AI seeds yet
+            // (fresh install before the model's first generation finishes),
+            // there is nothing worth searching - junk queries are how the
+            // pool filled with kids/foreign-language content. Wait for the
+            // model instead; X has no non-query surface at all.
+            val hasQueries = routedQueries.values.any { it.isNotEmpty() }
+            if (!hasQueries && taste.isEmpty) {
+                android.util.Log.i(
+                    WORKER_TAG,
+                    "no queries yet (no menu, AI seeds pending); skipping run",
+                )
+                return Result.success(
+                    Data.Builder()
+                        .putInt("candidates_added", 0)
+                        .putString("skipped", "waiting for AI seed queries")
+                        .build(),
+                )
             }
             android.util.Log.i(
                 WORKER_TAG,
@@ -362,6 +382,17 @@ class DiscoveryWorker(
     }
 
     /**
+     * The user's language filter (empty = all languages). Read fresh each run
+     * so a Languages-tab edit applies to the next discovery insert.
+     */
+    private suspend fun languageFilter(): List<String> = try {
+        storage.loadAppSettings().allowedLanguages
+    } catch (error: Exception) {
+        android.util.Log.w(WORKER_TAG, "Language filter unavailable; inserting all", error)
+        emptyList()
+    }
+
+    /**
      * Fetches up to [limit] candidates for [source], respecting cooldowns.
      * Returns the number actually inserted into storage.
      */
@@ -382,23 +413,103 @@ class DiscoveryWorker(
         }
         android.util.Log.d(WORKER_TAG, "$source endpoint=${endpoint.id}")
 
-        val candidates = when (source) {
-            "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste, queries)
-            "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste, queries)
-            "X" -> PlatformFetchers.fetchX(limit, taste, queries)
-            "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste, queries)
-            "TIKTOK" -> fetchTikTokCandidates(limit, taste, queries, endpoint.id)
-            else -> emptyList()
+        val candidates: List<FeedItem> = if (source == "X") {
+            fetchXWithBudget(limit, taste, queries, endpoint.id)
+        } else {
+            val fetched = when (source) {
+                "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste, queries)
+                "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste, queries)
+                "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste, queries)
+                "TIKTOK" -> fetchTikTokCandidates(limit, taste, queries, endpoint.id)
+                else -> emptyList()
+            }
+            cooldowns.record(source, endpoint.id, success = fetched.isNotEmpty())
+            fetched
         }
-
-        cooldowns.record(source, endpoint.id, success = candidates.isNotEmpty())
         if (candidates.isEmpty()) return 0
+        // Language filter at INSERT time (the pick-time filter alone could not
+        // keep the pool clean): drop candidates whose detected language is not
+        // allowed BEFORE they ever reach storage. Unknown-language content
+        // always passes (a filter must not hide items it could not classify),
+        // so a filtered feed stays full while confidently foreign rows never
+        // fill the pool. Only the language IN the video/title matters, never
+        // the region it was uploaded from.
+        val allowed = languageFilter()
+        val toInsert: List<FeedItem> = if (allowed.isEmpty()) {
+            candidates
+        } else {
+            val kept = ArrayList<FeedItem>()
+            var dropped = 0
+            for (item in candidates) {
+                val detected = languageCache.getOrPut(item.pageUrl) {
+                    com.example.feeder.language.LanguageDetector.detect(
+                        listOfNotNull(item.title, item.creator, item.description)
+                            .joinToString(" "),
+                    )
+                }
+                if (com.example.feeder.language.LanguagePolicy.allows(detected, allowed)) {
+                    kept += item
+                } else {
+                    dropped++
+                }
+            }
+            if (dropped > 0) {
+                android.util.Log.i(
+                    WORKER_TAG,
+                    "$source language-filtered $dropped of ${candidates.size} candidates",
+                )
+            }
+            kept
+        }
+        if (toInsert.isEmpty()) return 0
 
         // Atomically assigns ids + appends to the existing pool — never
         // replaces it, and safe if platforms are fetched concurrently.
-        val inserted = storage.appendWithNewIds(candidates)
+        val inserted = storage.appendWithNewIds(toInsert)
         android.util.Log.i(WORKER_TAG, "$source inserted $inserted candidates (fetched ${candidates.size})")
         return inserted
+    }
+
+    /**
+     * X uses several search surfaces in one run (chosen primary first, then
+     * other ready surfaces) and a separate FxTwitter resolver budget. Every
+     * endpoint that actually answered is recorded against its own health;
+     * one surface's success never clears another's failure backoff.
+     */
+    private suspend fun fetchXWithBudget(
+        limit: Int,
+        taste: DiscoveryTaste,
+        queries: List<String>,
+        primaryEndpoint: String,
+    ): List<FeedItem> {
+        val now = System.currentTimeMillis()
+        val resolver = cooldowns.standaloneEndpoint(
+            "X",
+            EndpointBudgetPolicy.X_RESOLVER,
+            EndpointBudgetPolicy.COOLDOWN_SEARCH,
+        )
+        if (resolver.disabled || now - resolver.lastUsedAt < resolver.cooldownMs) {
+            android.util.Log.i(WORKER_TAG, "X skipped (fxtwitter cooling down)")
+            return emptyList()
+        }
+        val ready = cooldowns.endpoints("X")
+            .filter { !it.disabled && now - it.lastUsedAt >= it.cooldownMs }
+            .map { it.id }
+            .toSet()
+        val outcome = PlatformFetchers.fetchX(
+            limit = limit,
+            taste = taste,
+            queries = queries,
+            primaryEndpoint = primaryEndpoint,
+            readyEndpoints = ready,
+        )
+        for ((endpointId, success) in outcome.endpointOutcomes) {
+            cooldowns.record("X", endpointId, success)
+        }
+        outcome.resolverSuccess?.let { success ->
+            cooldowns.recordStandalone(resolver, success, transient = true)
+        }
+        return outcome.items
     }
 
     /**
@@ -508,7 +619,23 @@ class DiscoveryWorker(
          */
         fun hasReadySource(context: Context): Boolean {
             val cooldowns = PlatformCooldowns(context)
-            return SourceWeights.all.keys.any { cooldowns.hasReadyEndpoint(it) }
+            val now = System.currentTimeMillis()
+            return SourceWeights.all.keys.any { source ->
+                val searchReady = cooldowns.endpoints(source).any {
+                    !it.disabled && now - it.lastUsedAt >= it.cooldownMs
+                }
+                if (source != "X") {
+                    searchReady
+                } else {
+                    val resolver = cooldowns.standaloneEndpoint(
+                        "X",
+                        EndpointBudgetPolicy.X_RESOLVER,
+                        EndpointBudgetPolicy.COOLDOWN_SEARCH,
+                    )
+                    searchReady && !resolver.disabled &&
+                        now - resolver.lastUsedAt >= resolver.cooldownMs
+                }
+            }
         }
 
         /**
