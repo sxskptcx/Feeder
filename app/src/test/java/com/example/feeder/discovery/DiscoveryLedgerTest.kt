@@ -20,6 +20,7 @@ class DiscoveryLedgerTest {
                 "bing-news" to SurfaceYieldEntry(attempts = 2, successes = 2, items = 17),
                 "brave-search" to SurfaceYieldEntry(attempts = 3, empties = 2, throttles = 1),
             ),
+            sourceMenuMatch = mapOf("YOUTUBE" to 0.85, "REDDIT" to 0.2, "X" to 0.0),
         )
         val encoded = DiscoveryLedger.encode(state)
         assertEquals(state, DiscoveryLedger.decode(encoded))

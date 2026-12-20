@@ -1,6 +1,8 @@
 package com.example.feeder.discovery
 
+import com.example.feeder.preference.MenuMatcher
 import com.example.feeder.storage.FeedItem
+import com.example.feeder.storage.StoredMenuItem
 
 /**
  * Pure-JVM relevance gate for menu-share results.
@@ -24,6 +26,42 @@ object DiscoveryRelevancePolicy {
         "viral", "trending", "niche", "obscure", "rare", "similar", "more",
         "like", "amateur", "behind", "scenes",
     )
+
+    /**
+     * Explicit menu-match strength for one fetched item (0..1). Only the
+     * video's own title/creator/description are checked against the user's
+     * menu topics with the same token-boundary & specificity weights used by
+     * curation; discovery provenance is never used to self-validate.
+     */
+    fun menuMatchScore(item: FeedItem, menuItems: List<StoredMenuItem>): Double {
+        if (menuItems.isEmpty()) return 0.0
+        val text = listOf(item.title, item.creator, item.description)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        if (text.isBlank()) return 0.0
+        return MenuMatcher.score(text, menuItems).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * How well a platform's fetched batch matches the current menu (0..1).
+     * Combines hit rate (how many items mention a menu topic) with average
+     * match strength. URL-only placeholder metadata naturally scores low until
+     * it can be substantively matched; that is honest, not hidden.
+     */
+    fun menuMatchQuality(items: List<FeedItem>, menuItems: List<StoredMenuItem>): Double {
+        if (items.isEmpty() || menuItems.isEmpty()) return 0.0
+        var matched = 0
+        var total = 0.0
+        for (item in items) {
+            val score = menuMatchScore(item, menuItems)
+            if (score > 0.0) matched++
+            total += score
+        }
+        val count = items.size.coerceAtLeast(1)
+        val rate = matched.toDouble() / count
+        val average = (total / count).coerceIn(0.0, 1.0)
+        return (0.6 * rate + 0.4 * average).coerceIn(0.0, 1.0)
+    }
 
     fun topicTokens(topic: String): List<String> =
         TOKEN_SPLIT.split(topic.lowercase())

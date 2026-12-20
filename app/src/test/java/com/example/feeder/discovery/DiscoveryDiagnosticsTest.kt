@@ -21,6 +21,44 @@ class DiscoveryDiagnosticsTest {
     )
 
     @Test
+    fun bottomFetchSummaryAlwaysListsInstagramAndTikTok() {
+        val state = DiscoveryDiagnosticsPolicy.runStarted(
+            DiscoveryDiagnosticsPolicy.empty(),
+            now = 1L,
+            languageFilter = emptyList(),
+        ).let {
+            DiscoveryDiagnosticsPolicy.platformFinished(
+                state = it,
+                source = "YOUTUBE",
+                fetched = 20,
+                inserted = 20,
+                filteredOut = 0,
+                languageHistogram = emptyMap(),
+                queries = emptyList(),
+                error = null,
+                throttled = false,
+                now = 2L,
+            )
+        }
+        val lines = DiscoveryDiagnosticsPolicy.bottomFetchSummary(
+            state,
+            mapOf("YOUTUBE" to 20, "REDDIT" to 19, "INSTAGRAM" to 0, "TIKTOK" to 12),
+        )
+        val text = lines.joinToString("\n")
+        assertTrue(text.contains("Pool:"))
+        assertTrue(text.contains("YT 20"))
+        assertTrue(text.contains("Reddit 19"))
+        assertTrue(text.contains("X 0"))
+        assertTrue(text.contains("IG 0"))
+        assertTrue(text.contains("TikTok 12"))
+        assertTrue(text.contains("total 51"))
+        assertTrue(text.contains("Last fetch:"))
+        assertTrue(text.contains("YT 20"))
+        assertTrue(text.contains("IG 0"))
+        assertTrue(text.contains("TikTok 0"))
+    }
+
+    @Test
     fun emptyStateAlwaysHasAllFivePlatforms() {
         val state = DiscoveryDiagnosticsPolicy.empty()
         assertEquals(SourceWeightPolicy.SOURCES, state.platforms.keys.toList())

@@ -34,6 +34,10 @@ object QueryMixPolicy {
     /** A query must contain at least this many letters to be searched. */
     const val MIN_QUERY_LETTERS: Int = 2
 
+    /** Model/AI seeds must be short keyword search phrases, never sentences. */
+    const val MIN_KEYWORD_WORDS: Int = 2
+    const val MAX_KEYWORD_WORDS: Int = 4
+
     data class MenuSeed(
         val topic: String,
         val weight: Double = 1.0,
@@ -291,6 +295,104 @@ object QueryMixPolicy {
         return true
     }
 
+    private val KEYWORD_FIRST_WORD_REJECT = setOf(
+        "can", "could", "should", "would", "will", "how", "why", "what",
+        "when", "where", "who", "which", "do", "does", "did", "is", "are",
+        "was", "were", "explain", "tell", "give", "share", "describe",
+        "suggest", "recommend", "please", "help", "list", "find", "show",
+    )
+
+    private val CONVERSATIONAL_MARKERS = listOf(
+        "can you", "could you", "how to", "how do", "how can", "what is",
+        "what are", "why do", "why is", "tips for", "explain", "tell me",
+        "give me", "share some", "suggest", "recommend", "best practices",
+        "difference between", "ways to", "steps to", "guide to", "role of",
+        "impact of", "challenges faced", "showcasing", "discussing",
+        "a quick clip", "a short video", "a deep dive", "an interview",
+        "an archive", "a long-form", "highlighting",
+    )
+
+    private val KEYWORD_PUNCTUATION = setOf(
+        '?', '!', '.', ',', ';', ':', '"', '(', ')', '[', ']', '{', '}',
+        '<', '>', '\\', '|', '/',
+    )
+
+    /**
+     * Strict keyword-search rule for AI/model seeds and cached query seeds.
+     *
+     * Video search engines and TikTok/Instagram tag embeds choke on chatbot
+     * questions ("How to improve your Minecraft skills over time?"). Only
+     * 2-4 word keyword phrases survive: no questions, no conversational
+     * starters/markers, no punctuation or full sentences. Menu topics and the
+     * deterministic fallback pool are separate contracts and may be a single
+     * proper noun (e.g. "Minecraft").
+     */
+    fun isKeywordQuery(text: String): Boolean {
+        val query = cleanQuery(text)
+        if (query.length !in MIN_QUERY_LETTERS..MAX_QUERY_CHARS) return false
+        if (query.any { it in KEYWORD_PUNCTUATION }) return false
+        if (!isPlausibleQuery(query)) return false
+        val lower = query.lowercase()
+        val words = lower.split(Regex("[^\\p{L}\\p{N}']+"))
+            .filter { it.isNotBlank() }
+        if (words.size !in MIN_KEYWORD_WORDS..MAX_KEYWORD_WORDS) return false
+        if (words.first() in KEYWORD_FIRST_WORD_REJECT) return false
+        if (CONVERSATIONAL_MARKERS.any { marker ->
+                lower == marker || lower.startsWith("$marker ") || lower.contains(" $marker ")
+            }
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private val MODEL_KEYWORD_STOP_WORDS = setOf(
+        "a", "an", "the", "of", "on", "in", "for", "and", "or", "with",
+        "without", "using", "about", "from", "that", "this", "your", "you",
+        "my", "me", "we", "they", "is", "are", "was", "were", "be", "been",
+        "being", "can", "could", "should", "would", "will", "do", "does",
+        "did", "how", "why", "what", "when", "where", "who", "which", "to",
+        "into", "by", "at", "as", "it", "its", "their", "our", "quick",
+        "clip", "clips", "short", "shorts", "long", "long-form",
+        "documentary", "documentaries", "exploration", "explore", "vlog",
+        "vlogs", "post", "posts", "archive", "archival", "video", "videos",
+        "online", "platform", "content", "showcasing", "discussing",
+        "highlighting", "interview", "latest", "trends", "trending",
+        "popular", "viral", "modern", "new", "some", "any", "all",
+    )
+
+    /**
+     * Model output boundary: small models sometimes return a whole sentence
+     * ("Quick clip of a documentary on climate change in the 2010s") even
+     * when asked for keywords. Keep the model's topic words but reduce them
+     * to a strict 2-4 word keyword phrase; return null when nothing valid
+     * remains. Still goes through [isKeywordQuery].
+     */
+    fun normalizeModelKeyword(text: String): String? {
+        val cleaned = cleanQuery(text)
+        if (cleaned.isEmpty()) return null
+        if (isKeywordQuery(cleaned)) return cleaned
+        val lower = cleaned.lowercase()
+        if (cleaned.any { it in "{}[]<>\\|\"" } || cleaned.contains("://")) return null
+        if (lower.contains('?') || lower.contains('!')) return null
+        val firstWord = lower.substringBefore(' ')
+        if (firstWord in KEYWORD_FIRST_WORD_REJECT) return null
+        if (CONVERSATIONAL_MARKERS.any { marker ->
+                lower == marker || lower.startsWith("$marker ") || lower.contains(" $marker ")
+            }
+        ) {
+            return null
+        }
+        val words = lower
+            .split(Regex("[^\\p{L}\\p{N}'-]+"))
+            .map { it.trim('\'', '-') }
+            .filter { it.length >= 2 && it.any { ch -> ch.isLetter() } }
+            .filter { it !in MODEL_KEYWORD_STOP_WORDS }
+        if (words.size < MIN_KEYWORD_WORDS) return null
+        val candidate = words.take(MAX_KEYWORD_WORDS).joinToString(" ")
+        return candidate.takeIf { isKeywordQuery(it) }
+    }
+
     private fun looksLikeGibberish(word: String): Boolean {
         if (word in PLACEHOLDER_WORDS) return true
         if (KEYBOARD_RUNS.any { word.contains(it) }) return true
@@ -385,7 +487,7 @@ object QueryMixPolicy {
                     for (angle in MENU_ANGLES.shuffled(random).take(1)) add("$seed $angle")
                 }.distinctBy { it.lowercase() }.take(AI_VARIANTS_PER_SEED)
             }
-            .filter { allowed(it) && allowedLanguage(it) && isPlausibleQuery(it) }
+            .filter { allowed(it) && allowedLanguage(it) && isKeywordQuery(it) }
             .distinctBy { it.lowercase() }
 
         // --- allocation (COUNT-exact, the user contract) -----------------

@@ -134,7 +134,7 @@ fun MenuScreen(
     var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
-    var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.EQUAL) }
+    var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.BALANCED) }
     var blacklistedTopics by remember { mutableStateOf(emptyList<String>()) }
     var categoryEditItem by remember { mutableStateOf<StoredMenuItem?>(null) }
     // 3.1c: delete asks whether to blacklist the topic as well.
@@ -169,10 +169,13 @@ fun MenuScreen(
         }
         sourceWeights = try {
             withContext(Dispatchers.IO) { repository.sourceWeights() }
-                .let { if (it.isEmpty()) SourceWeightPolicy.EQUAL else SourceWeightPolicy.sanitize(it) }
+                .let {
+                    if (it.isEmpty()) SourceWeightPolicy.BALANCED
+                    else SourceWeightPolicy.sanitize(it)
+                }
         } catch (error: Exception) {
             Log.w(MENU_TAG, "Failed to load source weights", error)
-            SourceWeightPolicy.EQUAL
+            SourceWeightPolicy.BALANCED
         }
         blacklistedTopics = try {
             withContext(Dispatchers.IO) { repository.getBlacklistedTopics() }
@@ -1762,19 +1765,21 @@ private fun SourcesList(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "How much of each platform you want. The app targets this mix; a " +
-                            "platform that cannot deliver is shown honestly instead of " +
-                            "being replaced by another. 100% on one platform shows only it.",
+                        "How much of each platform you want. Balanced default: YouTube 25%, " +
+                            "Reddit 25%, X 25%, Instagram 12.5%, TikTok 12.5%. While fetching, " +
+                            "the platform whose videos match your Menu best is preferred with " +
+                            "a bounded boost. A platform that cannot deliver is shown honestly " +
+                            "instead of being replaced by another. 100% on one platform shows only it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(
                             onClick = {
-                                local = SourceWeightPolicy.EQUAL
+                                local = SourceWeightPolicy.BALANCED
                                 onCommit(local)
                             },
-                        ) { Text("Equal (20% each)") }
+                        ) { Text("Balanced (25 / 25 / 25 / 12.5 / 12.5)") }
                         val strict = SourceWeightPolicy.strictSource(local)
                         Text(
                             if (strict == null) {

@@ -35,6 +35,36 @@ internal object CandidatePoolPolicy {
     }
 
     /**
+     * Keeps at most [targets] unplayed rows per source (first rows win),
+     * preserving every played/rejected history row. Used to bring a pool that
+     * was filled under older/equal weights or stale rules back to the current
+     * per-source quota (e.g. IG/TikTok at 13/12, not 20/20 in the balanced
+     * 25/25/25 split). Pure JVM, deterministic.
+     */
+    fun trimUnplayedToTargets(
+        rows: List<FeedItem>,
+        targets: Map<String, Int>,
+    ): List<FeedItem> {
+        val normalized = targets.mapKeys { (source, _) -> source.trim().uppercase() }
+        val keptUnplayed = HashMap<String, Int>()
+        val result = ArrayList<FeedItem>(rows.size)
+        for (row in rows) {
+            if (row.played || row.rejected) {
+                result += row
+                continue
+            }
+            val source = row.source.trim().uppercase()
+            val limit = (normalized[source] ?: 0).coerceAtLeast(0)
+            val current = keptUnplayed[source] ?: 0
+            if (current < limit) {
+                keptUnplayed[source] = current + 1
+                result += row
+            }
+        }
+        return result
+    }
+
+    /**
      * Appends deduplicated [incoming] rows to [existing], then reclaims derived
      * rows. Relative ordering of kept rows is preserved.
      *

@@ -33,29 +33,20 @@ class RefeedUiPolicyTest {
     }
 
     @Test
-    fun pagesAheadDropOnlyAfterTheNewGenerationCommits() {
+    fun pagesAheadDropAsSoonAsAnyHealthyPlatformCommits() {
         assertFalse(
             RefeedUiPolicy.shouldDropPagesAhead(
                 refeedRequested = true,
                 generationBefore = 4,
                 currentGeneration = 4,
-                refeedPending = true,
             ),
         )
-        assertFalse(
-            RefeedUiPolicy.shouldDropPagesAhead(
-                refeedRequested = true,
-                generationBefore = 4,
-                currentGeneration = 4,
-                refeedPending = false,
-            ),
-        )
+        // Progressive commit while the worker is still running on other sources.
         assertTrue(
             RefeedUiPolicy.shouldDropPagesAhead(
                 refeedRequested = true,
                 generationBefore = 4,
                 currentGeneration = 5,
-                refeedPending = false,
             ),
         )
         assertFalse(
@@ -63,8 +54,15 @@ class RefeedUiPolicyTest {
                 refeedRequested = false,
                 generationBefore = 4,
                 currentGeneration = 5,
-                refeedPending = false,
             ),
         )
+    }
+
+    @Test
+    fun updateChipShowsOnlyDuringRequestedRefeed() {
+        assertFalse(RefeedUiPolicy.shouldShowUpdateChip(false, false))
+        assertTrue(RefeedUiPolicy.shouldShowUpdateChip(true, false))
+        assertTrue(RefeedUiPolicy.shouldShowUpdateChip(false, true))
+        assertTrue(RefeedUiPolicy.shouldShowUpdateChip(true, true))
     }
 }

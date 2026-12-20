@@ -66,15 +66,19 @@ object PromptRegistry {
             "discovery feed so any video can be found.\n" +
             "Return ONLY one JSON object starting exactly with " +
             "{\"task\":\"random_queries\",\"queries\":[ and ending with ]}.\n" +
-            "The queries array must hold 10 to 20 distinct plain JSON strings - " +
-            "never nested arrays, objects or numbers; never placeholder or meta " +
+            "The queries array must hold 10 to 20 distinct plain JSON strings ONLY - " +
+            "never objects like {\"query\":...}, nested arrays or numbers; " +
+            "never placeholder or meta " +
             "words like query1, example, topic or search query; never copy CURRENT " +
             "MENU or RECENT EATS lines.\n" +
-            "Each query is a real phrase a person would type (a niche hobby, obscure " +
-            "game, let's play, documentary, vlog, archive clip, slang) from a different " +
-            "domain, era or niche. No random letters, keyboard mash, repeated letters, " +
-            "symbol soup, emoji-only, gibberish, platform names, URLs, operators, quotes " +
-            "or JSON field names.\n" +
+            "Each query MUST be a short keyword search phrase of 2 to 4 lowercase " +
+            "words (a niche hobby, obscure game, let's play, documentary, vlog, archive " +
+            "clip, slang) from a different domain, era or niche. NEVER write questions, " +
+            "sentences or conversational requests: reject/avoid '?', 'can you', " +
+            "'how to', 'why', 'what', 'tips for', 'explain', 'share some', 'suggest', " +
+            "'tell me', punctuation or personal pronouns. No random letters, keyboard " +
+            "mash, repeated letters, symbol soup, emoji-only, gibberish, platform names, " +
+            "URLs, operators, quotes or JSON field names.\n" +
             "Follow QUERY MIX DIALS: comfort splits menu/eat-derived queries (weighted " +
             "toward heavier menu items) from unrelated discoveries; format picks quick " +
             "clips versus long documentaries; popularity favors mainstream viral topics " +

@@ -226,45 +226,31 @@ class DiscoveryFillPolicyTest {
     }
 
     @Test
-    fun refeedCommitsCompleteOrEmptyPoolBalancedPartialOnly() {
-        // Existing visible pool: an incomplete refeed must not replace it.
-        assertFalse(
-            RefeedCommitPolicy.shouldCommit(
-                refeed = true,
-                oldUnplayed = 40,
-                fillComplete = false,
-                balancedPartial = true,
-            ),
+    fun progressiveHookFiresPerSourceWithoutWaitingForSlowSources() = runBlocking {
+        val delivered = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val result = DiscoveryFillPolicy.fill(
+            weights = equal,
+            currentCounts = emptyMap(),
+            overallDeadlineMs = 3_000L,
+            perSourceDeadlineMs = 1_000L,
+            maxRounds = 1,
+            nowMs = { System.currentTimeMillis() },
+            onSourceResult = { r -> delivered += r.source.uppercase() },
+            fetch = { source, quota, _ ->
+                if (source == "INSTAGRAM") {
+                    delay(10_000L)
+                    FetchResult(source = source, items = (1..quota).map { item(source, it) })
+                } else {
+                    FetchResult(
+                        source = source,
+                        items = (1..quota).map { item(source, it) },
+                        requested = quota,
+                    )
+                }
+            },
         )
-        assertTrue(
-            RefeedCommitPolicy.shouldCommit(
-                refeed = true,
-                oldUnplayed = 40,
-                fillComplete = true,
-                balancedPartial = false,
-            ),
-        )
-        // Empty pool (e.g. right after Reset): commit a balanced partial so the
-        // feed becomes usable and background retries top up the rest.
-        assertTrue(
-            RefeedCommitPolicy.shouldCommit(
-                refeed = true,
-                oldUnplayed = 0,
-                fillComplete = false,
-                balancedPartial = true,
-            ),
-        )
-        assertFalse(
-            RefeedCommitPolicy.shouldCommit(
-                refeed = true,
-                oldUnplayed = 0,
-                fillComplete = false,
-                balancedPartial = false,
-            ),
-        )
-        // Normal fills commit complete or balanced partial regardless of pool size.
-        assertTrue(RefeedCommitPolicy.shouldCommit(false, 0, false, true))
-        assertTrue(RefeedCommitPolicy.shouldCommit(false, 50, true, false))
-        assertFalse(RefeedCommitPolicy.shouldCommit(false, 50, false, false))
+        // The four healthy sources callbacks land well before Instagram times out.
+        assertTrue(delivered.containsAll(listOf("YOUTUBE", "REDDIT", "X", "TIKTOK")))
+        assertEquals("source deadline exceeded", result.sourceResults.getValue("INSTAGRAM").single().error)
     }
 }

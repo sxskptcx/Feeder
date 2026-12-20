@@ -1,10 +1,11 @@
 package com.example.feeder.feed
 
 /**
- * Pure-JVM UI state contract for the normal feed and transactional Refeed.
+ * Pure-JVM UI state contract for the normal feed and progressive Refeed.
  *
- * Refeed is silent: the current video keeps playing, the visible feed stays
- * scrollable and non-empty, and no progress/status/skeleton surface appears.
+ * Refeed updates per platform: the current video keeps playing, the visible
+ * feed stays non-empty, pages ahead drop on each generation bump, and a small
+ * update chip is shown while the Refeed is pending.
  */
 object RefeedUiPolicy {
 
@@ -26,13 +27,23 @@ object RefeedUiPolicy {
     fun showPoolStatusInNormalFeed(): Boolean = false
 
     /**
-     * Drop pages ahead of the pager only after the staged generation commits,
-     * never on the Refeed button press.
+     * A lightweight status chip is allowed ONLY while a manual Refeed or
+     * Menu-change regeneration is in progress; the normal feed stays clean.
+     */
+    fun shouldShowUpdateChip(
+        refeedRequested: Boolean,
+        refeedPending: Boolean,
+    ): Boolean = refeedRequested || refeedPending
+
+    /**
+     * Drop pages ahead of the pager as soon as ANY healthy platform commits a
+     * new generation, not only after every platform finishes. Each progressive
+     * commit bumps the generation, so edited Menu settings become visible
+     * immediately without waiting for slow platforms.
      */
     fun shouldDropPagesAhead(
         refeedRequested: Boolean,
         generationBefore: Long,
         currentGeneration: Long,
-        refeedPending: Boolean,
-    ): Boolean = refeedRequested && !refeedPending && currentGeneration > generationBefore
+    ): Boolean = refeedRequested && currentGeneration > generationBefore
 }

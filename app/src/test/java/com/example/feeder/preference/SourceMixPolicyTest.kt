@@ -37,13 +37,17 @@ class SourceMixPolicyTest {
     }
 
     @Test
-    fun `empty weights default to equal mixing`() {
+    fun `empty weights default to balanced 25 25 25 12_5 12_5 mixing`() {
         val input = pool(perSource = 20)
         val mixed = SourceMixPolicy.mix(input, emptyMap()) { it.source }
         val counts = sourcesOf(mixed.take(20)).groupingBy { it }.eachCount()
-        SourceWeightPolicy.SOURCES.forEach { source ->
-            assertEquals(4, counts[source])
-        }
+        assertEquals(5, counts["YOUTUBE"])
+        assertEquals(5, counts["REDDIT"])
+        assertEquals(5, counts["X"])
+        val tail = (counts["INSTAGRAM"] ?: 0) + (counts["TIKTOK"] ?: 0)
+        assertEquals(5, tail)
+        assertTrue((counts["INSTAGRAM"] ?: 0) >= 2)
+        assertTrue((counts["TIKTOK"] ?: 0) >= 2)
     }
 
     @Test
@@ -104,6 +108,58 @@ class SourceMixPolicyTest {
         val mixed = SourceMixPolicy.mix(input, weights) { it.source }
         assertEquals(8, mixed.size)
         assertTrue(mixed.none { it.source == "TIKTOK" || it.source == "OTHER" })
+    }
+
+    @Test
+    fun `batch picker rotates all five platforms including instagram and tiktok`() {
+        val input = pool(perSource = 10)
+        val scheduled = LinkedHashMap<String, Int>()
+        val picked = ArrayList<Entry>()
+        repeat(15) {
+            val batch = SourceMixPolicy.pickBatch(
+                items = input.filter { entry -> entry !in picked },
+                weights = SourceWeightPolicy.BALANCED,
+                sourceOf = { it.source },
+                scheduledCounts = scheduled,
+                count = 3,
+            )
+            picked += batch
+            batch.forEach { entry ->
+                val key = entry.source.uppercase()
+                scheduled[key] = (scheduled[key] ?: 0) + 1
+            }
+        }
+        val firstFive = picked.take(5).map { it.source }.toSet()
+        assertTrue("first5=$firstFive", firstFive.containsAll(SourceWeightPolicy.SOURCES))
+        val counts = picked.groupingBy { it.source }.eachCount()
+        SourceWeightPolicy.SOURCES.forEach { source ->
+            assertTrue("source=$source counts=$counts", (counts[source] ?: 0) >= 1)
+        }
+        // Balanced weights: the three 25% core sources should be picked more
+        // often than the two 12.5% tail sources, while all five are present.
+        val core = (counts["YOUTUBE"] ?: 0) + (counts["REDDIT"] ?: 0) + (counts["X"] ?: 0)
+        val tail = (counts["INSTAGRAM"] ?: 0) + (counts["TIKTOK"] ?: 0)
+        assertTrue("core=$core tail=$tail", core > tail)
+        // Zero-weight and strict settings still behave.
+        val strict = mapOf("TIKTOK" to 1.0)
+        val strictPicked = SourceMixPolicy.pickBatch(
+            input,
+            strict,
+            { it.source },
+            emptyMap(),
+            5,
+        )
+        assertEquals(5, strictPicked.size)
+        assertTrue(strictPicked.all { it.source == "TIKTOK" })
+        val zeroed = mapOf("YOUTUBE" to 1.0, "INSTAGRAM" to 0.0, "TIKTOK" to 0.0)
+        val zeroPicked = SourceMixPolicy.pickBatch(
+            input,
+            zeroed,
+            { it.source },
+            emptyMap(),
+            5,
+        )
+        assertTrue(zeroPicked.all { it.source == "YOUTUBE" })
     }
 
     @Test

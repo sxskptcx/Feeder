@@ -47,6 +47,12 @@ data class DiscoveryLedgerState(
     val stagedItems: List<FeedItem> = emptyList(),
     /** Measured per-endpoint search yield used to prefer productive surfaces. */
     val surfaceYield: Map<String, SurfaceYieldEntry> = emptyMap(),
+    /**
+     * Per-platform menu-match quality measured from fetched candidates (0..1).
+     * Used only to boundedly prefer the platform serving the user's menu
+     * topics best; never derived from watchtime or engagement.
+     */
+    val sourceMenuMatch: Map<String, Double> = emptyMap(),
 )
 
 object DiscoveryLedger {
@@ -91,6 +97,8 @@ object DiscoveryLedger {
                 updatedAt = now,
                 // A fresh manual Refeed starts a brand-new staged generation.
                 stagedItems = emptyList(),
+                // Menu/dials may have changed; old match scores are stale.
+                sourceMenuMatch = emptyMap(),
             )
         }
     }
@@ -126,6 +134,60 @@ object DiscoveryLedger {
                 pendingDeficits = deficits.filterValues { v -> v > 0 },
                 round = round,
                 updatedAt = now,
+            )
+        }
+    }
+
+    /**
+     * Bumps the generation as soon as ONE healthy platform has replaced its
+     * unplayed share during a progressive Refeed. The UI sees this immediately
+     * and drops pages ahead of the pager without waiting for slow platforms.
+     */
+    fun recordProgressiveCommit(
+        context: Context,
+        source: String,
+        stagedItems: List<FeedItem>,
+        deficits: Map<String, Int>,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                generation = it.generation + 1L,
+                refeedPending = true,
+                stagedItems = stagedItems.take(200),
+                pendingDeficits = deficits.filterValues { v -> v > 0 },
+                updatedAt = now,
+                lastCommitAt = now,
+            )
+        }
+        // Keep source in the log so device verification can correlate commits.
+        android.util.Log.i(
+            "DiscoveryLedger",
+            "progressive refeed commit source=${source.uppercase()} generation=${current().generation}",
+        )
+    }
+
+    /**
+     * Ends a progressive Refeed run: deficits stay recorded for normal
+     * background fills, the update chip clears, and the generation advances so
+     * the UI discards any remaining pages from the old generation.
+     */
+    fun recordRefeedFinished(
+        context: Context,
+        deficits: Map<String, Int>,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                generation = it.generation + 1L,
+                refeedPending = false,
+                pendingDeficits = deficits.filterValues { v -> v > 0 },
+                round = 0,
+                updatedAt = now,
+                lastCommitAt = now,
+                stagedItems = emptyList(),
             )
         }
     }
@@ -194,6 +256,29 @@ object DiscoveryLedger {
                 surfaceYield = state.surfaceYield + (key to next),
                 updatedAt = now,
             )
+        }
+    }
+
+    /**
+     * Persists measured menu-match quality for one or more platforms so the
+     * resolver/prefetch loop can prefer the platform that actually matches the
+     * menu best while a Refeed/fill is running and after it completes.
+     */
+    fun recordSourceMenuMatches(
+        context: Context,
+        scores: Map<String, Double>,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        if (scores.isEmpty()) return
+        init(context)
+        update { state ->
+            val next = state.sourceMenuMatch.toMutableMap()
+            for ((source, score) in scores) {
+                val key = source.trim().uppercase()
+                if (key.isEmpty()) continue
+                next[key] = if (score.isFinite()) score.coerceIn(0.0, 1.0) else 0.0
+            }
+            state.copy(sourceMenuMatch = next, updatedAt = now)
         }
     }
 

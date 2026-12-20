@@ -32,6 +32,41 @@ import com.example.feeder.discovery.EndpointRegistry
 import kotlinx.coroutines.launch
 
 /**
+ * Always-on debug-build bottom strip: how many fetched videos are in the pool
+ * and how many each platform fetched on the last run. Instagram and TikTok are
+ * always listed even at 0 so missing platforms are obvious immediately.
+ */
+@Composable
+fun DebugFetchBottomBar(
+    lines: List<String>,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = Color.Black.copy(alpha = 0.82f),
+        shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                "DEBUG · FETCHED VIDEOS",
+                color = Color.White.copy(alpha = 0.75f),
+                fontSize = 9.sp,
+            )
+            Text(
+                text = lines.joinToString("\n"),
+                color = Color.White,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                lineHeight = 12.sp,
+            )
+        }
+    }
+}
+
+/**
  * Compact debug-only feed overlay. It renders the shared [DiscoveryDiagnostics]
  * snapshot without touching the feed's zero-error UI: toggled from the Dev card
  * in Settings, hidden in release builds by the caller's debug flag.

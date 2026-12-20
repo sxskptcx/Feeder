@@ -140,9 +140,11 @@ import com.example.feeder.R
 import com.example.feeder.ai.CookService
 import com.example.feeder.ai.EmbeddingService
 import com.example.feeder.ai.SemanticMatcher
+import com.example.feeder.discovery.DiscoveryDiagnosticsPolicy
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker
+import com.example.feeder.discovery.PoolQuotaPolicy
 import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.menu.MenuScreen
 import com.example.feeder.preference.CurationBreakdown
@@ -150,7 +152,6 @@ import com.example.feeder.preference.CurationContext
 import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.preference.SourceMixPolicy
-import com.example.feeder.discovery.QueryMixPolicy
 import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageDetector
 import com.example.feeder.language.LanguagePolicy
@@ -324,10 +325,13 @@ fun VideoFeedScreen(
     // Phase 3.0c: bounded, asynchronous candidate matcher over that runtime.
     val semanticMatcher = remember { SemanticMatcher(embeddingService) }
 
-    // One-time: purge the Phase-2 placeholder interests so discovery only
-    // ever searches model-generated or menu-derived queries.
+    // One-time: purge the Phase-2 placeholder interests and any cached
+    // conversational/chatbot seeds left by the 0.6B query model.
     LaunchedEffect(Unit) {
-        repository.retireLegacyInterestSeeds()
+        scope.launch(Dispatchers.IO) {
+            repository.retireLegacyInterestSeeds()
+            repository.sanitizeDiscoveryQueries()
+        }
     }
 
     // Zero-error feed state:
@@ -372,7 +376,10 @@ fun VideoFeedScreen(
     // 3.5f: platforms the user kept above 0% (all by default, one in strict mode).
     var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     // Slice 8: full weights for weighted cross-source served-order mixing.
-    var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.EQUAL) }
+    var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.BALANCED) }
+    // Persistent weighted pick counts so resolver batches continue the source
+    // rotation instead of restarting at the same prefix and starving IG/TikTok.
+    val sourceScheduleCounts = remember { mutableMapOf<String, Int>() }
     val languageCache = remember { mutableMapOf<String, String>() }
     val playedIds = remember { mutableSetOf<Long>() }
     // The language IN the video: resolver metadata first (yt-dlp language,
@@ -387,9 +394,18 @@ fun VideoFeedScreen(
         }
     }
     var unplayedCount by remember { mutableIntStateOf(0) }
+    var poolCountsBySource by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val discoveryLedger by DiscoveryLedger.state.collectAsState()
     var refeedRequested by remember { mutableStateOf(false) }
     var refeedGenerationBefore by remember { mutableStateOf(0L) }
+    // Adopt a refeed that was already pending when the process restarted so
+    // the update chip and page-ahead trimming stay consistent.
+    LaunchedEffect(discoveryLedger.refeedPending) {
+        if (discoveryLedger.refeedPending && !refeedRequested) {
+            refeedRequested = true
+            refeedGenerationBefore = discoveryLedger.generation
+        }
+    }
     val discoveryGate = remember { AtomicLong(0L) }
     // rememberSaveable: folding/unfolding or rotating keeps the menu open.
     var menuOpen by rememberSaveable { mutableStateOf(false) }
@@ -398,6 +414,8 @@ fun VideoFeedScreen(
     // Fullscreen overlay target (page URL); null = normal feed.
     var fullscreenUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var sheetsWereOpen by remember { mutableStateOf(false) }
+    var settingsWasOpen by remember { mutableStateOf(false) }
+    var menuConfigDirty by remember { mutableStateOf(false) }
     // Long-press action sheet target + links already saved on device.
     var actionItem by remember { mutableStateOf<FeedItem?>(null) }
     var savedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -411,8 +429,7 @@ fun VideoFeedScreen(
     }
 
     fun requestDiscoveryIfStale() {
-        // A transactional Refeed generation is already enqueued; never replace
-        // it with a background refill or race its swap.
+        // A Refeed is already enqueued; never replace it with a background fill.
         if (refeedRequested) return
         // Offline: the resolver/pool loops wait and retry; never spawn extra
         // discovery or seed-generation work while there is no network.
@@ -421,10 +438,9 @@ fun VideoFeedScreen(
         val last = discoveryGate.get()
         if (now - last < DISCOVERY_REQUEST_GATE_MS) return
         if (!discoveryGate.compareAndSet(last, now)) return
-        // AI-only query engine: the model's seed queries are the only
-        // randomness source. When they are missing (fresh install, or the
-        // manifest was wiped), ask the model for a batch now - the next
-        // worker run will build its mix from them instead of skipping.
+        // When AI seeds are missing (fresh install / no batch yet), ask the
+        // model for a batch if a text model is installed; FallbackQueryPolicy
+        // still keeps discovery alive without one.
         scope.launch {
             if (repository.discoveryQueries().isEmpty()) {
                 cookService.maybeRefreshDiscoveryQueries()
@@ -453,10 +469,12 @@ fun VideoFeedScreen(
                 attemptedUrls.remove(it.pageUrl)
             }
         }
+        sourceScheduleCounts.clear()
     }
 
-    // Transactional Refeed: old pages/video stay until the new generation is
-    // committed in storage; only then drop pages ahead of the current one.
+    // Progressive Refeed: every healthy platform bumps the generation as soon
+    // as its own unplayed share commits. Drop pages ahead immediately on each
+    // bump; clear the update chip when the worker finishes this bounded run.
     LaunchedEffect(
         discoveryLedger.generation,
         discoveryLedger.refeedPending,
@@ -466,25 +484,32 @@ fun VideoFeedScreen(
                 refeedRequested = refeedRequested,
                 generationBefore = refeedGenerationBefore,
                 currentGeneration = discoveryLedger.generation,
-                refeedPending = discoveryLedger.refeedPending,
             )
         ) {
             val visibleBefore = feedItems.size
             dropPagesAheadOfPager()
-            refeedRequested = false
+            refeedGenerationBefore = discoveryLedger.generation
             if (!RefeedUiPolicy.feedStaysVisibleAfterRefeed(visibleBefore, feedItems.size)) {
                 Log.e("FeederFeed", "Refeed dropped the visible feed unexpectedly")
             }
             Log.i(
                 "FeederFeed",
-                "Refeed generation ${discoveryLedger.generation} committed; " +
+                "Refeed generation ${discoveryLedger.generation} committed progressively; " +
                     "kept ${feedItems.size} visible page(s), current=${pagerState.currentPage}",
+            )
+        }
+        if (refeedRequested && !discoveryLedger.refeedPending) {
+            refeedRequested = false
+            Log.i(
+                "FeederFeed",
+                "Refeed update finished at generation ${discoveryLedger.generation}",
             )
         }
     }
 
     suspend fun refreshFeedFilters(
         requireReadySource: Boolean = true,
+        enqueueDiscovery: Boolean = true,
     ) {
         semanticMatcher.setInterests(repository.semanticInterests())
         val languages = repository.languageFilter()
@@ -493,7 +518,9 @@ fun VideoFeedScreen(
         allowedLanguages = languages
         activeSources = sources
         sourceWeights = weights
-        if (!requireReadySource || DiscoveryWorker.hasReadySource(context, sources)) {
+        if (enqueueDiscovery && !refeedRequested &&
+            (!requireReadySource || DiscoveryWorker.hasReadySource(context, sources))
+        ) {
             DiscoveryWorker.enqueueImmediate(context)
         }
     }
@@ -504,6 +531,20 @@ fun VideoFeedScreen(
         // follow without a save race.
         dropPagesAheadOfPager()
         scope.launch { refreshFeedFilters() }
+    }
+
+    fun startProgressiveRegeneration() {
+        // Menu-change regeneration uses the same progressive per-platform
+        // commit as the Refeed button: healthy platforms update immediately.
+        refeedGenerationBefore = discoveryLedger.generation
+        refeedRequested = true
+        DiscoveryWorker.enqueueRefeed(context)
+        dropPagesAheadOfPager()
+        scope.launch { refreshFeedFilters(requireReadySource = false, enqueueDiscovery = false) }
+        Log.i(
+            "FeederFeed",
+            "Progressive regeneration requested at generation $refeedGenerationBefore",
+        )
     }
 
     // First-run seeding + initial discovery, then continuous background refill.
@@ -570,16 +611,25 @@ fun VideoFeedScreen(
     // enqueue a REPLACE discovery run when an active source is ready.
     LaunchedEffect(menuOpen, settingsOpen) {
         val open = menuOpen || settingsOpen
+        if (open) {
+            if (settingsOpen) settingsWasOpen = true
+        }
         if (!open && sheetsWereOpen) {
             devOverlay = FeedDebug.devOverlay(context)
-            if (refeedRequested) {
-                // Refeed already persisted the menu/dials and enqueued the
-                // generation swap. Closing the menu must not enqueue a REPLACE
-                // refill or drop pages ahead of the pager before commit.
-                Log.i("FeederFeed", "Menu closed after Refeed request; keeping generation fill")
-            } else {
-                applyFeedConfigChange()
+            when {
+                refeedRequested -> {
+                    // Refeed already persisted the menu/dials and enqueued the
+                    // progressive generation update.
+                    menuConfigDirty = false
+                    Log.i("FeederFeed", "Menu closed after Refeed request; keeping progressive update")
+                }
+                menuConfigDirty -> {
+                    menuConfigDirty = false
+                    startProgressiveRegeneration()
+                }
+                settingsWasOpen -> applyFeedConfigChange()
             }
+            settingsWasOpen = false
         }
         sheetsWereOpen = open
     }
@@ -647,8 +697,15 @@ fun VideoFeedScreen(
             )
             val curated = CurationPolicy.curate(remaining, curationContext, Random)
             // Slice 8: weighted cross-source served-order mixing (strict
-            // 100% stays single-source; equal weights stay balanced).
-            val mixed = SourceMixPolicy.mix(curated, sourceWeights) { it.item.source }
+            // 100% stays single-source; equal weights stay balanced). The
+            // base split stays balanced, but the platform whose fetched
+            // candidates match the menu best gets a bounded preference boost
+            // so its videos are resolved/served first while fetching.
+            val preferredWeights = SourceWeightPolicy.withMenuPreference(
+                sourceWeights,
+                discoveryLedger.sourceMenuMatch,
+            )
+            val mixed = SourceMixPolicy.mix(curated, preferredWeights) { it.item.source }
 
             // Rotate the first batch away from a same-source session tail so
             // the next appended page never extends a run to three.
@@ -671,7 +728,20 @@ fun VideoFeedScreen(
             // matcher dedupes, caches per session and runs off this thread.
             preferred.take(PrefetchPolicy.SEMANTIC_WINDOW).forEach { semanticMatcher.enqueue(it.item) }
             val need = targetSize - feedItems.size
-            val batch = preferred.take(need.coerceIn(1, RESOLVE_CONCURRENCY))
+            // Carry the weighted source schedule across batches so every
+            // platform (including Instagram and TikTok) gets its fair turn
+            // instead of repeating the same 3-source prefix forever.
+            val batch = SourceMixPolicy.pickBatch(
+                items = curated,
+                weights = preferredWeights,
+                sourceOf = { it.item.source },
+                scheduledCounts = sourceScheduleCounts,
+                count = need.coerceIn(1, RESOLVE_CONCURRENCY),
+            )
+            batch.forEach { scored ->
+                val source = scored.item.source.uppercase()
+                sourceScheduleCounts[source] = (sourceScheduleCounts[source] ?: 0) + 1
+            }
             if (batch.isEmpty()) {
                 placeholderCount = 0
                 if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
@@ -679,7 +749,7 @@ fun VideoFeedScreen(
                 continue
             }
             // Reserve trailing skeleton pages while the batch resolves, except
-            // while a silent Refeed swap is pending (old feed stays intact).
+            // while a progressive Refeed update is pending.
             placeholderCount = if (RefeedUiPolicy.allowSkeletonPlaceholders(
                     feedItems.size,
                     refeedRequested,
@@ -729,14 +799,16 @@ fun VideoFeedScreen(
                             resolveError = error.message ?: "stream resolution failed"
                             Log.w(
                                 FEED_TAG,
-                                "Skipping unavailable candidate ${candidate.source} ${candidate.pageUrl}: ${error.message}",
+                                "QUARANTINE source=${candidate.source} url=${candidate.pageUrl} " +
+                                    "reason=preflight:${error.message}",
                             )
                             null
                         }
                         if (stream == null) {
-                            // C5: a TikTok page neither TikWM nor yt-dlp could
-                            // resolve still plays through the official embed
-                            // player. Playback only - never a preference signal.
+                            // C5: a TikTok page neither TikWM nor the page
+                            // parser could resolve still plays through the
+                            // official embed player. Playback only - never a
+                            // preference signal.
                             val embedPostId = if (isNetworkAvailable(context)) {
                                 TikTokEmbedPolicy.postId(candidate.pageUrl)
                             } else {
@@ -815,7 +887,13 @@ fun VideoFeedScreen(
                     repository.loadUnplayedCandidates()
                 }
                 unplayedCount = unplayed.size
-                if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
+                val sourceCounts = unplayed
+                    .groupingBy { it.source.uppercase() }
+                    .eachCount()
+                poolCountsBySource = sourceCounts
+                val needsRefill = unplayedCount < PoolTargets.LOW_WATER_MARK ||
+                    PoolQuotaPolicy.needsRefill(sourceCounts, sourceWeights)
+                if (needsRefill) requestDiscoveryIfStale()
                 // A new eat adds a source-of-truth signal: refresh its vector and
                 // the interest index in the background (never blocks the feed).
                 val eatCount = withContext(Dispatchers.IO) { repository.getEatEvents().size }
@@ -888,6 +966,11 @@ fun VideoFeedScreen(
         // A SurfaceView draws over other views: hide it on embed pages.
         feed.setSurfaceVisible(settledEmbed == null)
         if (settledItem != null && settledStream != null && settledEmbed == null) {
+            Log.i(
+                PLAYBACK_ERROR_TAG,
+                "LOAD source=${settledItem.source} page=${settledPage} " +
+                    "url=${settledItem.pageUrl} title=\"${settledItem.title.take(90)}\"",
+            )
             feed.play(settledPage, settledStream)
         } else {
             feed.stopAndClear()
@@ -908,6 +991,10 @@ fun VideoFeedScreen(
     // Silently quarantines one page and advances to the next (runtime playback
     // error or an embed that never became ready). Never shows an error.
     suspend fun removePage(item: FeedItem, reason: String = "runtime playback error") {
+        Log.w(
+            FEED_TAG,
+            "QUARANTINE source=${item.source} url=${item.pageUrl} reason=runtime:$reason",
+        )
         rejectedUrls.add(item.pageUrl)
         resolvedStreams.remove(item.pageUrl)
         embedPages.remove(item.pageUrl)
@@ -986,6 +1073,7 @@ fun VideoFeedScreen(
         }
         Log.w(FEED_TAG, "Runtime playback error; skipping ${item.pageUrl}: $error")
         feed.stopAndClear()
+        // removePage also writes the structured QUARANTINE line.
         removePage(item, error)
     }
 
@@ -1206,6 +1294,19 @@ fun VideoFeedScreen(
             }
         }
 
+        if (!fullscreenActive && FeedDebug.isDebuggable(context)) {
+            DebugFetchBottomBar(
+                lines = DiscoveryDiagnosticsPolicy.bottomFetchSummary(
+                    discoveryDiagnostics,
+                    poolCountsBySource,
+                ),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+            )
+        }
+
         if (devOverlay && FeedDebug.isDebuggable(context)) {
             DiscoveryDebugOverlay(
                 diagnostics = discoveryDiagnostics,
@@ -1217,6 +1318,42 @@ fun VideoFeedScreen(
                     .align(Alignment.TopEnd)
                     .padding(top = 84.dp, end = 8.dp),
             )
+        }
+
+        // Progressive Refeed / Menu regeneration status: visible ONLY while
+        // the user-requested update is in flight, never on the normal feed.
+        if (RefeedUiPolicy.shouldShowUpdateChip(
+                refeedRequested = refeedRequested,
+                refeedPending = discoveryLedger.refeedPending,
+            )
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.75f),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = if (cookStatus.running) 92.dp else 44.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        DiscoveryDiagnosticsPolicy.refeedStatusText(
+                            discoveryDiagnostics,
+                            activeSources,
+                        ) ?: "Updating feed…",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
         }
 
         // Automatic cook: a non-blocking chip while it runs, then a short
@@ -1299,10 +1436,10 @@ fun VideoFeedScreen(
                 onClose = { menuOpen = false },
                 onRefeed = {
                     scope.launch {
-                        // Silent transactional Refeed: menu/dials were already
-                        // persisted by MenuScreen; enqueue the new generation
-                        // immediately (never wait on AI seed refresh). The old
-                        // pool and playing video stay until the worker commits.
+                        // Progressive per-platform Refeed: menu/dials were
+                        // already persisted by MenuScreen; each healthy source
+                        // updates its own unplayed share as soon as it lands.
+                        menuConfigDirty = false
                         refeedGenerationBefore = discoveryLedger.generation
                         refeedRequested = true
                         DiscoveryWorker.enqueueRefeed(context)
@@ -1311,14 +1448,22 @@ fun VideoFeedScreen(
                             "FeederFeed",
                             "Refeed requested at generation ${refeedGenerationBefore}",
                         )
-                        // Seed refresh is asynchronous and only benefits the
-                        // next fill round; it never blocks this Refeed.
-                        cookService.maybeRefreshDiscoveryQueries(force = true)
+                        refreshFeedFilters(
+                            requireReadySource = false,
+                            enqueueDiscovery = false,
+                        )
                     }
                 },
-                onConfigChanged = { applyFeedConfigChange() },
+                onConfigChanged = {
+                    // Persist happened before this callback. Mark the menu
+                    // dirty; regeneration starts when the sheet closes (or
+                    // immediately via the Refeed button).
+                    menuConfigDirty = true
+                },
                 onLanguagesChanged = {
-                    cookService.maybeRefreshDiscoveryQueries(force = true)
+                    // Language changes clear unplayed rows in the repository;
+                    // the close handler starts progressive regeneration.
+                    menuConfigDirty = true
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1470,12 +1615,16 @@ internal class FeedController(context: Context) {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 Log.d(
                     PLAYBACK_ERROR_TAG,
-                    "playbackState=$playbackState isPlaying=${player.isPlaying} " +
-                        "playWhenReady=${player.playWhenReady}",
+                    "playbackState=$playbackState pageUrl=$currentPageUrl " +
+                        "isPlaying=${player.isPlaying} playWhenReady=${player.playWhenReady}",
                 )
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                    Log.i(
+                        PLAYBACK_ERROR_TAG,
+                        "READY pageUrl=$currentPageUrl durationMs=${player.duration}",
+                    )
                 }
             }
 
@@ -1488,6 +1637,11 @@ internal class FeedController(context: Context) {
 
             override fun onPlayerErrorChanged(error: PlaybackException?) {
                 if (error != null) {
+                    Log.w(
+                        PLAYBACK_ERROR_TAG,
+                        "ERROR pageUrl=$currentPageUrl streamUrl=$expectedStreamUrl " +
+                            "code=${error.errorCode} message=${error.message}",
+                    )
                     isBuffering = false
                     playbackError = if (
                         error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
@@ -1505,9 +1659,16 @@ internal class FeedController(context: Context) {
             override fun onIsPlayingChanged(playing: Boolean) {
                 Log.d(
                     PLAYBACK_ERROR_TAG,
-                    "onIsPlayingChanged=$playing state=${player.playbackState} " +
-                        "playWhenReady=${player.playWhenReady}",
+                    "onIsPlayingChanged=$playing pageUrl=$currentPageUrl " +
+                        "state=${player.playbackState} playWhenReady=${player.playWhenReady}",
                 )
+                if (playing) {
+                    Log.i(
+                        PLAYBACK_ERROR_TAG,
+                        "PLAYING pageUrl=$currentPageUrl streamUrl=$expectedStreamUrl " +
+                            "positionMs=${player.currentPosition} durationMs=${player.duration}",
+                    )
+                }
                 isPlaying = playing
             }
 

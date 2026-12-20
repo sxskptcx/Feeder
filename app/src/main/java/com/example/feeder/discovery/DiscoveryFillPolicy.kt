@@ -2,9 +2,10 @@ package com.example.feeder.discovery
 
 import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -17,7 +18,8 @@ import kotlin.math.floor
  * their yields, trims each source to its remaining quota, then repeats only
  * the still-missing deficits. A slow or failing source can never corrupt or
  * block the others. The returned commit is either complete (all quotas met) or
- * a bounded, balanced best-effort set suitable for a transactional swap.
+ * a bounded, balanced best-effort set; the worker commits each source
+ * progressively via `onSourceResult`.
  */
 object DiscoveryFillPolicy {
 
@@ -50,6 +52,8 @@ object DiscoveryFillPolicy {
         minCommitItems: Int = DEFAULT_MIN_COMMIT_ITEMS,
         nowMs: () -> Long = { System.currentTimeMillis() },
         onRound: ((round: Int, deficits: Map<String, Int>) -> Unit)? = null,
+        /** Called as soon as ONE source's result is accepted (progressive commit). */
+        onSourceResult: (suspend (FetchResult) -> Unit)? = null,
         fetch: suspend (source: String, quota: Int, round: Int) -> FetchResult,
     ): FillCommit {
         val startMs = nowMs()
@@ -75,69 +79,75 @@ object DiscoveryFillPolicy {
             onRound?.invoke(round, deficits)
 
             val roundNow = nowMs()
-            val results = coroutineScope {
-                sourcesToRun.map { source ->
-                    async {
+            val stateMutex = Mutex()
+            coroutineScope {
+                sourcesToRun.forEach { source ->
+                    launch {
                         val deficit = deficits.getValue(source)
                         val sourceBudget = (perSourceDeadlineMs
                             ?: FetchBudgetPolicy.sourceDeadlineMs(source))
                             .coerceIn(100L, FetchBudgetPolicy.HARD_DEADLINE_MS)
                         val remainingOverall =
                             FetchBudgetPolicy.remainingMs(overallDeadlineAt, roundNow)
-                        if (remainingOverall <= 0L) {
-                            return@async FetchResult(
+                        val result = if (remainingOverall <= 0L) {
+                            FetchResult(
                                 source = source,
                                 requested = deficit,
                                 error = "overall deadline exceeded",
                             )
+                        } else {
+                            val budget = minOf(sourceBudget, remainingOverall)
+                            try {
+                                withTimeoutOrNull(budget) {
+                                    fetch(source, deficit, round)
+                                } ?: FetchResult(
+                                    source = source,
+                                    requested = deficit,
+                                    error = "source deadline exceeded",
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                FetchResult(
+                                    source = source,
+                                    requested = deficit,
+                                    error = error.message ?: "fetch failed",
+                                )
+                            }
                         }
-                        val budget = minOf(sourceBudget, remainingOverall)
-                        try {
-                            withTimeoutOrNull(budget) {
-                                fetch(source, deficit, round)
-                            } ?: FetchResult(
-                                source = source,
-                                requested = deficit,
-                                error = "source deadline exceeded",
+                        val accepted = stateMutex.withLock {
+                            val sourceKey = result.source.uppercase()
+                            val remainingSlot = PoolQuotaPolicy
+                                .deficits(counts, weights, totalTarget)
+                                .getOrDefault(sourceKey, 0)
+                            val kept = ArrayList<FeedItem>()
+                            var extraDeduped = 0
+                            for (item in result.items) {
+                                if (kept.size >= remainingSlot) break
+                                if (item.pageUrl.isBlank()) continue
+                                if (!seenUrls.add(item.pageUrl)) {
+                                    extraDeduped++
+                                    continue
+                                }
+                                kept += item
+                            }
+                            val acceptedResult = result.copy(
+                                items = kept,
+                                requested = if (result.requested == 0) remainingSlot else result.requested,
+                                deduped = result.deduped + extraDeduped,
                             )
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            FetchResult(
-                                source = source,
-                                requested = deficit,
-                                error = error.message ?: "fetch failed",
-                            )
+                            sourceResults.getOrPut(sourceKey) { ArrayList() } += acceptedResult
+                            if (kept.isNotEmpty()) {
+                                stagedBySource.getOrPut(sourceKey) { ArrayList() } += kept
+                                counts[sourceKey] = (counts[sourceKey] ?: 0) + kept.size
+                            }
+                            acceptedResult
                         }
+                        // Progressive commit hook: fired per healthy source as
+                        // soon as its own result lands, never waiting for the
+                        // slowest platform in the round.
+                        onSourceResult?.invoke(accepted)
                     }
-                }.awaitAll()
-            }
-
-            for (result in results) {
-                val source = result.source.uppercase()
-                val remainingSlot = PoolQuotaPolicy
-                    .deficits(counts, weights, totalTarget)
-                    .getOrDefault(source, 0)
-                val kept = ArrayList<FeedItem>()
-                var extraDeduped = 0
-                for (item in result.items) {
-                    if (kept.size >= remainingSlot) break
-                    if (item.pageUrl.isBlank()) continue
-                    if (!seenUrls.add(item.pageUrl)) {
-                        extraDeduped++
-                        continue
-                    }
-                    kept += item
-                }
-                val accepted = result.copy(
-                    items = kept,
-                    requested = if (result.requested == 0) remainingSlot else result.requested,
-                    deduped = result.deduped + extraDeduped,
-                )
-                sourceResults.getOrPut(source) { ArrayList() } += accepted
-                if (kept.isNotEmpty()) {
-                    stagedBySource.getOrPut(source) { ArrayList() } += kept
-                    counts[source] = (counts[source] ?: 0) + kept.size
                 }
             }
             if (PoolQuotaPolicy.isBalanced(counts, weights, totalTarget)) break

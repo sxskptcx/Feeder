@@ -220,7 +220,8 @@ object EndpointBudgetPolicy {
             Endpoint("piped-5", "YOUTUBE", COOLDOWN_SEARCH),
         ),
         "REDDIT" to listOf(
-            Endpoint("arctic-shift", "REDDIT", COOLDOWN_SEARCH),
+            // Query-only discovery uses PullPush's global submission search.
+            Endpoint("pullpush", "REDDIT", COOLDOWN_SEARCH),
         ),
         "X" to listOf(
             // Query-driven only: each search engine is its own budget, and
@@ -237,18 +238,11 @@ object EndpointBudgetPolicy {
             Endpoint("brave", "INSTAGRAM", COOLDOWN_SEARCH),
         ),
         "TIKTOK" to listOf(
-            // Creator embed polling (tiktok.com/embed/@handle): up to ten
-            // recent videos per creator, zero search-engine requests. Listed
-            // first so a populated snowball graph keeps polling creators.
-            Endpoint("tiktok-embed-1", "TIKTOK", COOLDOWN_SEARCH),
-            Endpoint("tiktok-embed-2", "TIKTOK", COOLDOWN_SEARCH),
-            // Historical backfill from the Wayback CDX index: slow on purpose,
-            // it is not a freshness source.
-            Endpoint("tiktok-wayback", "TIKTOK", COOLDOWN_SLOW),
+            // Query-only discovery: tag/keyword embed, Brave query search,
+            // and Bing video search. No creator-profile polling or Wayback
+            // channel backfill.
             Endpoint("tiktok-tag", "TIKTOK", COOLDOWN_SEARCH),
             Endpoint("tiktok-websearch", "TIKTOK", COOLDOWN_SEARCH),
-            // Bing video search: its own query-only path (never touches Brave),
-            // throttled on its own clock.
             Endpoint(TIKTOK_BING_VIDEOS, "TIKTOK", COOLDOWN_SEARCH),
         ),
     )

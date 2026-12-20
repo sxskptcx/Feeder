@@ -162,8 +162,12 @@ class CookService private constructor(
     /**
      * Keeps the AI-invented discovery queries fresh (6 h cooldown). Runs on the
      * same single-flight model, so it never overlaps a cook's generation.
+     * Strict 2-4 word keyword validation runs in ModelOutputValidator and again
+     * in QueryMixPolicy on read; FallbackQueryPolicy keeps discovery alive if
+     * the model returns nothing valid.
      */
     fun maybeRefreshDiscoveryQueries(force: Boolean = false) {
+        if (!QUERY_MODEL_SEEDS_ENABLED) return
         if (queryJob?.isActive == true) return
         val now = System.currentTimeMillis()
         val last = stateStore.readLastQueriesAt()
@@ -742,7 +746,11 @@ class CookService private constructor(
         )
         if (validation is ValidationResult.Rejected) {
             if (token.cancelled || token.timedOut) return TaskResult.Failure("cancelled")
-            Log.d(TAG, "Repairing ${view.task.id}: ${validation.reason}")
+            Log.d(
+                TAG,
+                "Repairing ${view.task.id}: ${validation.reason} " +
+                    "raw=${first.text.take(240)}",
+            )
             val repair = request.copy(
                 user = view.text + "\n\nREPAIR: your previous JSON was rejected (" +
                     validation.reason.take(200) +
@@ -773,7 +781,8 @@ class CookService private constructor(
                 Log.d(
                     TAG,
                     "Rejected ${view.task.id} (${result.reason}): " +
-                        AiUpdatePolicy.describeShape(lastRaw),
+                        AiUpdatePolicy.describeShape(lastRaw) +
+                        " raw=${lastRaw.take(240)}",
                 )
                 TaskResult.Failure(result.reason)
             }
@@ -1082,6 +1091,13 @@ class CookService private constructor(
         private const val TRIGGER_AUTO = "automatic"
         private const val KEY_IGNORE_THERMAL = "ignore_thermal"
         private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
+        /**
+         * AI-generated keyword seeds drive exploration. The 0.6B model is
+         * strictly post-filtered by QueryMixPolicy.isKeywordQuery (2-4 words,
+         * no questions/sentences), and deterministic menu/fallback keyword
+         * queries keep discovery alive if the model returns nothing valid.
+         */
+        private const val QUERY_MODEL_SEEDS_ENABLED = true
         /** Recent eaten titles/evidence included in the query prompt. */
         private const val QUERY_PROMPT_EATS = 12
 

@@ -129,13 +129,6 @@ class SimplePreferenceEngine(
 
     override fun totalEats(): Int = currentProfile.totalEats
 
-    // ------------------------------------------------------------------
-    // Private helpers
-    // ------------------------------------------------------------------
-
-    private fun recalculateWeight(eatCount: Int, totalEats: Int): Double =
-        if (totalEats <= 0) 0.0 else (eatCount.toDouble() / totalEats.toDouble()).coerceIn(0.0, 1.0)
-
 }
 
 /**

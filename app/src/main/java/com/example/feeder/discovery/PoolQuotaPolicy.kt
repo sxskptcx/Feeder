@@ -7,8 +7,9 @@ import kotlin.math.floor
  *
  * The pool target is [TOTAL] unplayed candidates distributed across active
  * sources by normalized source weights using largest-remainder allocation.
- * Default equal weights therefore produce exactly 20/20/20/20/20, strict 100%
- * on one platform produces 100 for that platform and 0 for every other, and a
+ * Equal weights produce exactly 20/20/20/20/20; the app's current default
+ * [SourceWeightPolicy.BALANCED] produces 25/25/25/13/12, strict 100% on one
+ * platform produces 100 for that platform and 0 for every other, and a
  * 0%-weight source always gets 0.
  */
 object PoolQuotaPolicy {

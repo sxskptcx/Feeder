@@ -803,56 +803,6 @@ object StreamResolver {
         return bestUrl.ifBlank { smallestUrl }
     }
 
-    /**
-     * Enumerates a playlist/profile page WITHOUT extracting each video:
-     * runs yt-dlp with `--flat-playlist --dump-single-json --playlist-items 1:[maxItems]`
-     * and returns stdout (one playlist JSON object with an `entries` array).
-     *
-     * Used by background discovery (Instagram /reels/ pages, TikTok creator
-     * pages) to collect clean page URLs + metadata cheaply. Serialized through
-     * the same [extractionMutex] as single-video extraction so a discovery run
-     * never thrashes the CPU together with playback resolution.
-     */
-    suspend fun dumpFlatPlaylist(pageUrl: String, maxItems: Int): String {
-        awaitInitialization().getOrThrow()
-        return extractionMutex.withLock {
-            val cacheDir = ytdlpCacheDir
-            val request = YoutubeDLRequest(pageUrl).apply {
-                addOption("--flat-playlist")
-                addOption("--dump-single-json")
-                addOption("--playlist-items", "1:${maxItems.coerceAtLeast(1)}")
-                addOption("--ignore-config")
-                addOption("--no-warnings")
-                addOption("--socket-timeout", "10")
-                addOption("--retries", "2")
-                addOption("--extractor-retries", "2")
-                if (!cacheDir.isNullOrBlank()) {
-                    addOption("--cache-dir", cacheDir)
-                }
-            }
-            activeExtractions.incrementAndGet()
-            val startedAt = SystemClock.elapsedRealtime()
-            try {
-                val response = YoutubeDL.getInstance().execute(request)
-                if (response.exitCode != 0) {
-                    throw IOException(
-                        "yt-dlp flat-playlist failed for $pageUrl (exit ${response.exitCode}): " +
-                            response.err.lineSequence().lastOrNull { it.isNotBlank() }?.take(300),
-                    )
-                }
-                val out = response.out.trim()
-                if (out.isBlank()) throw IOException("yt-dlp flat-playlist returned empty output for $pageUrl")
-                Log.i(
-                    RESOLVER_TAG,
-                    "yt-dlp flat-playlist $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms",
-                )
-                out
-            } finally {
-                activeExtractions.decrementAndGet()
-            }
-        }
-    }
-
     private suspend fun extractWithYoutubeDL(
         pageUrl: String,
         formatSelector: String,

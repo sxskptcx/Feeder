@@ -509,11 +509,11 @@ internal fun parsePipedSearch(body: String): List<FeedItem> {
 }
 
 // ----------------------------------------------------------------------
-// Reddit — Arctic Shift /api/posts/search response:
+// Reddit post-search response (PullPush /reddit/search/submission; legacy
+// Arctic Shift /api/posts/search shares the field shape):
 // { "data": [ { permalink, title, author, score, is_video, url, thumbnail,
 //               media: { reddit_video: { duration, ... } } } ] }
 // Only posts that actually carry a reddit video are kept.
-// Note: Arctic Shift only supports sort_type=default|created_utc.
 // ----------------------------------------------------------------------
 
 /**

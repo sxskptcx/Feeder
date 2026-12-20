@@ -161,6 +161,57 @@ class ModelOutputValidatorTest {
     }
 
     @Test
+    fun `random queries accept keyword objects and still filter them`() {
+        val raw = """
+            {"task":"random_queries","queries":[
+              {"query":"slow food"},
+              {"text":"ostrava slow food with zero visibility"},
+              {"query":"How to cook a steak without oil?"},
+              {"query":"slovakian slow food"}
+            ]}
+        """.trimIndent()
+        val output = accepted(
+            ModelOutputValidator.validate(AiTask.RandomQueries, raw),
+        ) as RandomQueriesOutput
+        assertEquals(
+            listOf("slow food", "ostrava slow food zero", "slovakian slow food"),
+            output.queries,
+        )
+    }
+
+    @Test
+    fun `random queries normalize model sentences into short keywords`() {
+        val raw = """
+            {"task":"random_queries","queries":[
+              "Quick clip of a documentary on climate change in the 2010s",
+              "Vlog on how to create a successful business using the latest trends in marketing",
+              "How to cook a steak?"
+            ]}
+        """.trimIndent()
+        val output = accepted(
+            ModelOutputValidator.validate(AiTask.RandomQueries, raw),
+        ) as RandomQueriesOutput
+        assertEquals(listOf("climate change 2010s"), output.queries)
+        assertTrue(output.queries.all { it.split(" ").size in 2..4 })
+        assertTrue(output.queries.all { !it.contains("?") })
+    }
+
+    @Test
+    fun `random queries drop conversational questions`() {
+        val raw = """
+            {"task":"random_queries","queries":[
+              "Can you share some tips for surviving in Minecraft?",
+              "How to improve your Minecraft skills over time?",
+              "deep sea gigantism","medieval cooking"
+            ]}
+        """.trimIndent()
+        val output = accepted(
+            ModelOutputValidator.validate(AiTask.RandomQueries, raw),
+        ) as RandomQueriesOutput
+        assertEquals(listOf("deep sea gigantism", "medieval cooking"), output.queries)
+    }
+
+    @Test
     fun `random queries are validated deduped and capped`() {
         val raw = """{"task":"random_queries","queries":["deep sea","Deep Sea","","  ","medieval cooking"]}"""
         val output = accepted(

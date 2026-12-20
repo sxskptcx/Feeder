@@ -19,6 +19,18 @@ class PoolQuotaPolicyTest {
     }
 
     @Test
+    fun balancedDefaultProducesTwentyFiveTwentyFiveTwentyFiveAndSplitTail() {
+        val targets = PoolQuotaPolicy.targets(SourceWeightPolicy.BALANCED)
+        assertEquals(100, targets.values.sum())
+        assertEquals(25, targets.getValue("YOUTUBE"))
+        assertEquals(25, targets.getValue("REDDIT"))
+        assertEquals(25, targets.getValue("X"))
+        assertEquals(25, targets.getValue("INSTAGRAM") + targets.getValue("TIKTOK"))
+        assertTrue(targets.getValue("INSTAGRAM") in 12..13)
+        assertTrue(targets.getValue("TIKTOK") in 12..13)
+    }
+
+    @Test
     fun largestRemainderDistributesTheRemainderDeterministically() {
         val weights = linkedMapOf(
             "A" to 1.0,

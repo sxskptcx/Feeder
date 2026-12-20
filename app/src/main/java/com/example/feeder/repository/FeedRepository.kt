@@ -402,6 +402,26 @@ class FeedRepository(
             storage.loadInterests().map { it.topic }
         }
 
+    /**
+     * Purges cached discovery seeds that are not short keyword phrases
+     * (chatbot questions, sentences, placeholders from the 0.6B model).
+     * Returns how many poisoned seeds were removed.
+     */
+    suspend fun sanitizeDiscoveryQueries(): Int = StorageBoundary.run(0, ::logStorageError) {
+        val existing = storage.loadInterests()
+        val kept = existing.filter {
+            com.example.feeder.discovery.QueryMixPolicy.isKeywordQuery(it.topic)
+        }
+        if (kept.size != existing.size) {
+            storage.saveInterests(kept)
+            android.util.Log.i(
+                REPO_TAG,
+                "Purged ${existing.size - kept.size} non-keyword discovery seeds; kept ${kept.size}",
+            )
+        }
+        existing.size - kept.size
+    }
+
     /** Load the user profile (menu + stats). */
     suspend fun getUserProfile(): StoredUserProfile =
         StorageBoundary.run(StoredUserProfile(), ::logStorageError) { storage.loadUserProfile() }

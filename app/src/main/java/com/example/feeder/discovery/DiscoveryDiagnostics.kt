@@ -119,6 +119,38 @@ class RecordingTelemetrySink : DiscoveryTelemetrySink {
 
 object DiscoveryDiagnosticsPolicy {
 
+    private val SHORT_LABELS = mapOf(
+        "YOUTUBE" to "YT",
+        "REDDIT" to "Reddit",
+        "X" to "X",
+        "INSTAGRAM" to "IG",
+        "TIKTOK" to "TikTok",
+    )
+
+    /**
+     * One-line status for the temporary Refeed/Menu-update chip, e.g.
+     * "Updating feed · YT 18/20 · Reddit 12/20". Returns null when no active
+     * quota progress exists (caller falls back to "Updating feed…").
+     */
+    fun refeedStatusText(
+        state: DiscoveryDiagnostics,
+        activeSources: Collection<String> = SourceWeightPolicy.SOURCES,
+    ): String? {
+        val active = activeSources.map { it.uppercase() }.toSet()
+        val parts = SourceWeightPolicy.SOURCES
+            .filter { it in active }
+            .mapNotNull { source ->
+                val p = state.platforms[source] ?: return@mapNotNull null
+                val quota = p.quota
+                if (quota <= 0) return@mapNotNull null
+                val current = p.current.coerceIn(0, quota)
+                val label = SHORT_LABELS[source] ?: source
+                "$label $current/$quota"
+            }
+        if (parts.isEmpty()) return null
+        return "Updating feed · " + parts.joinToString(" · ")
+    }
+
     fun empty(): DiscoveryDiagnostics = ensurePlatforms(DiscoveryDiagnostics())
 
     fun ensurePlatforms(state: DiscoveryDiagnostics): DiscoveryDiagnostics {
@@ -391,6 +423,41 @@ object DiscoveryDiagnosticsPolicy {
     ): DiscoveryDiagnostics = ensurePlatforms(state).copy(
         quarantine = quarantineStats(candidates, state.runtimeErrors),
     )
+
+    /**
+     * Two compact lines for the bottom debug menu: the current fetched pool
+     * (unplayed candidates) and the raw fetched count from the last discovery
+     * run, per platform. Every platform is always listed — including Instagram
+     * and TikTok — even when its count is zero.
+     */
+    fun bottomFetchSummary(
+        state: DiscoveryDiagnostics,
+        poolCounts: Map<String, Int>,
+    ): List<String> {
+        val base = ensurePlatforms(state)
+        val labels = mapOf(
+            "YOUTUBE" to "YT",
+            "REDDIT" to "Reddit",
+            "X" to "X",
+            "INSTAGRAM" to "IG",
+            "TIKTOK" to "TikTok",
+        )
+        var total = 0
+        val poolParts = SourceWeightPolicy.SOURCES.map { source ->
+            val count = (poolCounts[source] ?: poolCounts[source.lowercase()] ?: 0)
+                .coerceAtLeast(0)
+            total += count
+            "${labels[source] ?: source} $count"
+        }
+        val lastParts = SourceWeightPolicy.SOURCES.map { source ->
+            val fetched = base.platforms[source]?.fetched ?: 0
+            "${labels[source] ?: source} $fetched"
+        }
+        return listOf(
+            "Pool: ${poolParts.joinToString(" · ")} · total $total",
+            "Last fetch: ${lastParts.joinToString(" · ")}",
+        )
+    }
 
     /** Compact multiline overlay content, also unit-tested as the rendering truth. */
     fun overlayLines(state: DiscoveryDiagnostics): List<String> {

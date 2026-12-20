@@ -8,8 +8,16 @@ import org.junit.Test
 class SourceWeightPolicyTest {
 
     @Test
-    fun emptyMeansEqual() {
-        assertEquals(SourceWeightPolicy.EQUAL, SourceWeightPolicy.sanitize(emptyMap()))
+    fun emptyMeansBalancedCoreQuarterPlusIgTikTokHalf() {
+        assertEquals(SourceWeightPolicy.BALANCED, SourceWeightPolicy.sanitize(emptyMap()))
+        val balanced = SourceWeightPolicy.BALANCED
+        assertEquals(0.25, balanced.getValue("YOUTUBE"), 1e-9)
+        assertEquals(0.25, balanced.getValue("REDDIT"), 1e-9)
+        assertEquals(0.25, balanced.getValue("X"), 1e-9)
+        assertEquals(0.125, balanced.getValue("INSTAGRAM"), 1e-9)
+        assertEquals(0.125, balanced.getValue("TIKTOK"), 1e-9)
+        assertEquals(1.0, balanced.values.sum(), 1e-9)
+        // The legacy explicit equal map remains available for tools/tests.
         assertTrue(SourceWeightPolicy.EQUAL.values.all { it == 0.2 })
     }
 
@@ -31,9 +39,54 @@ class SourceWeightPolicyTest {
     }
 
     @Test
-    fun allZeroFallsBackToEqual() {
+    fun allZeroFallsBackToBalanced() {
         val zero = SourceWeightPolicy.SOURCES.associateWith { 0.0 }
-        assertEquals(SourceWeightPolicy.EQUAL, SourceWeightPolicy.sanitize(zero))
+        assertEquals(SourceWeightPolicy.BALANCED, SourceWeightPolicy.sanitize(zero))
+    }
+
+    @Test
+    fun menuMatchBoostsBestSourceWithoutBreakingZeroOrStrict() {
+        val base = SourceWeightPolicy.BALANCED
+        val preferred = SourceWeightPolicy.withMenuPreference(
+            base,
+            mapOf("YOUTUBE" to 1.0, "REDDIT" to 0.0),
+        )
+        assertEquals(1.0, preferred.values.sum(), 1e-9)
+        assertTrue(preferred.getValue("YOUTUBE") > base.getValue("YOUTUBE")!!)
+        assertTrue(preferred.getValue("REDDIT") < base.getValue("REDDIT")!!)
+        // No menu scores => exact base weights.
+        assertEquals(base, SourceWeightPolicy.withMenuPreference(base, emptyMap()))
+
+        val zeroed = mapOf(
+            "YOUTUBE" to 0.6,
+            "REDDIT" to 0.4,
+            "X" to 0.0,
+            "INSTAGRAM" to 0.0,
+            "TIKTOK" to 0.0,
+        )
+        val withZero = SourceWeightPolicy.withMenuPreference(
+            zeroed,
+            mapOf("X" to 1.0, "YOUTUBE" to 0.0),
+        )
+        assertEquals(0.0, withZero.getValue("X"), 0.0)
+        assertTrue(withZero.getValue("YOUTUBE") > 0.0)
+
+        val strict = SourceWeightPolicy.SOURCES.associateWith {
+            if (it == "TIKTOK") 1.0 else 0.0
+        }
+        val strictPreferred = SourceWeightPolicy.withMenuPreference(
+            strict,
+            mapOf("TIKTOK" to 1.0, "YOUTUBE" to 1.0),
+        )
+        assertEquals(1.0, strictPreferred.getValue("TIKTOK"), 1e-9)
+        assertEquals(0.0, strictPreferred.getValue("YOUTUBE"), 0.0)
+
+        val hostile = SourceWeightPolicy.withMenuPreference(
+            base,
+            mapOf("YOUTUBE" to Double.NaN, "REDDIT" to 9.0),
+        )
+        assertEquals(1.0, hostile.values.sum(), 1e-9)
+        assertTrue(hostile.values.all { it.isFinite() })
     }
 
     @Test
@@ -68,11 +121,8 @@ class SourceWeightPolicyTest {
     }
 
     @Test
-    fun intWeightsAndActiveSources() {
+    fun activeSourcesDropsZeroWeights() {
         val weights = mapOf("YOUTUBE" to 0.5, "TIKTOK" to 0.25)
-        val ints = SourceWeightPolicy.toIntWeights(weights)
-        assertEquals(50, ints["YOUTUBE"])
-        assertEquals(25, ints["TIKTOK"])
         assertEquals(setOf("YOUTUBE", "TIKTOK"), SourceWeightPolicy.activeSources(weights))
     }
 }

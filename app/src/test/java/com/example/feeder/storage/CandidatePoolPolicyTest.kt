@@ -86,6 +86,33 @@ class CandidatePoolPolicyTest {
     }
 
     @Test
+    fun `trimUnplayedToTargets keeps history and trims each source to quota`() {
+        val rows = listOf(
+            item(1, "https://example.com/yt1").copy(source = "YOUTUBE"),
+            item(2, "https://example.com/yt2").copy(source = "YOUTUBE"),
+            item(3, "https://example.com/yt3").copy(source = "YOUTUBE"),
+            item(4, "https://example.com/ig1").copy(source = "INSTAGRAM"),
+            item(5, "https://example.com/ig2").copy(source = "INSTAGRAM"),
+            item(6, "https://example.com/ig3").copy(source = "INSTAGRAM"),
+            item(7, "https://example.com/ig4", played = true).copy(source = "INSTAGRAM"),
+            item(8, "https://example.com/ig5", rejected = true).copy(source = "INSTAGRAM"),
+            item(9, "https://example.com/tt1").copy(source = "TIKTOK"),
+            item(10, "https://example.com/x1").copy(source = "X"),
+        )
+        val trimmed = CandidatePoolPolicy.trimUnplayedToTargets(
+            rows,
+            mapOf("YOUTUBE" to 2, "INSTAGRAM" to 1, "TIKTOK" to 0, "X" to 1),
+        )
+        assertEquals(listOf(1L, 2L, 4L, 7L, 8L, 10L), trimmed.map { it.id })
+        assertEquals(2, trimmed.count { !it.played && !it.rejected && it.source == "YOUTUBE" })
+        assertEquals(1, trimmed.count { !it.played && !it.rejected && it.source == "INSTAGRAM" })
+        assertEquals(0, trimmed.count { !it.played && !it.rejected && it.source == "TIKTOK" })
+        // Played/rejected rows are never removed by quota trimming.
+        assertTrue(trimmed.any { it.id == 7L && it.played })
+        assertTrue(trimmed.any { it.id == 8L && it.rejected })
+    }
+
+    @Test
     fun `unplayed content is never capped`() {
         val rows = (1L..10L).map { item(it) }
         val pruned = CandidatePoolPolicy.mergeAndPrune(rows, emptyList(), rejectedKeep = 0)

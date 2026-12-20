@@ -116,18 +116,32 @@ object ModelOutputValidator {
         val queries = ArrayList<String>()
         val seen = HashSet<String>()
         for ((index, element) in elements.withIndex()) {
-            val primitive = element as? JsonPrimitive
-            if (primitive == null || !primitive.isString) {
+            // Small models occasionally wrap each keyword in a single-field
+            // object ({"query":"slow food"}) despite the schema. Accept only
+            // an explicit string field and still pass it through the strict
+            // keyword filter below; never accept numbers/nested structures.
+            val rawQuery = when (element) {
+                is JsonPrimitive -> element.takeIf { it.isString }?.content
+                is JsonObject -> listOf("query", "text", "phrase", "keyword", "value")
+                    .firstNotNullOfOrNull { key ->
+                        (element[key] as? JsonPrimitive)
+                            ?.takeIf { it.isString }
+                            ?.content
+                    }
+                else -> null
+            }
+            if (rawQuery == null) {
                 return ValidationResult.Rejected("queries[$index] must be a string")
             }
-            val query = primitive.content.trim()
+            val query = rawQuery.trim()
             if (query.isEmpty()) continue
             val bounded = bound(query, MAX_QUERY_CHARS)
-            // Boundary: never nonsensical or placeholder junk. Keep every
-            // plausible phrase from a batch; drop individual bad seeds instead
-            // of throwing away a useful batch.
-            if (!com.example.feeder.discovery.QueryMixPolicy.isPlausibleQuery(bounded)) continue
-            if (seen.add(bounded.lowercase())) queries += bounded
+            // Boundary: short keyword phrases only. Small models sometimes
+            // return sentences; normalize them to 2-4 keyword words and still
+            // enforce the strict keyword gate before accepting.
+            val keyword = com.example.feeder.discovery.QueryMixPolicy
+                .normalizeModelKeyword(bounded) ?: continue
+            if (seen.add(keyword.lowercase())) queries += keyword
         }
         if (queries.isEmpty()) return ValidationResult.Rejected("no plausible queries")
         return ValidationResult.Accepted(RandomQueriesOutput(queries))

@@ -81,5 +81,73 @@ object SourceMixPolicy {
         return result
     }
 
+    /**
+     * Picks the next [count] items for one resolver batch while carrying a
+     * persistent weighted schedule across batches.
+     *
+     * The old resolver called [mix] from scratch for every 3-item batch and
+     * always took the prefix — with five active platforms the first three
+     * slots were always the same three sources, so low-weight Instagram and
+     * TikTok queues never got picked until those three drained. This keeps
+     * [scheduledCounts] per source (incremented for every picked item,
+     * including attempts that later quarantine) and chooses the source with
+     * the largest weighted deficit so every active platform gets its fair turn
+     * immediately. Per-source curated order is preserved.
+     */
+    fun <T> pickBatch(
+        items: List<T>,
+        weights: Map<String, Double>,
+        sourceOf: (T) -> String,
+        scheduledCounts: Map<String, Int>,
+        count: Int,
+    ): List<T> {
+        if (items.isEmpty() || count <= 0) return emptyList()
+        val sanitized = SourceWeightPolicy.sanitize(weights)
+        val active = sanitized.filterValues { it > 0.0 }
+        if (active.isEmpty()) return emptyList()
+        val queues = LinkedHashMap<String, ArrayDeque<T>>()
+        for (item in items) {
+            val source = sourceOf(item).uppercase()
+            if ((active[source] ?: 0.0) <= 0.0) continue
+            queues.getOrPut(source) { ArrayDeque() }.addLast(item)
+        }
+        if (queues.isEmpty()) return emptyList()
+
+        val strict = SourceWeightPolicy.strictSource(sanitized)
+        if (strict != null || active.size == 1) {
+            val only = strict ?: active.keys.single()
+            val queue = queues[only] ?: return emptyList()
+            return queue.take(count)
+        }
+
+        val counts = queues.keys.associateWith { source ->
+            (scheduledCounts[source] ?: scheduledCounts[source.lowercase()] ?: 0)
+                .coerceAtLeast(0)
+        }.toMutableMap()
+        val available = queues.keys.toMutableList()
+        val result = ArrayList<T>(count)
+        while (result.size < count && available.isNotEmpty()) {
+            val totalWeight = available.sumOf { active.getValue(it) }
+            if (totalWeight <= 0.0) break
+            val totalCount = available.sumOf { counts.getValue(it) }
+            var bestSource: String? = null
+            var bestScore = Double.NEGATIVE_INFINITY
+            for (source in available) {
+                val share = active.getValue(source) / totalWeight
+                val score = share * (totalCount + 1) - counts.getValue(source)
+                if (score > bestScore + TIE_EPSILON) {
+                    bestScore = score
+                    bestSource = source
+                }
+            }
+            val pick = bestSource ?: break
+            val queue = queues.getValue(pick)
+            result += queue.removeFirst()
+            counts[pick] = counts.getValue(pick) + 1
+            if (queue.isEmpty()) available.remove(pick)
+        }
+        return result
+    }
+
     private const val TIE_EPSILON = 1e-12
 }

@@ -23,9 +23,10 @@ class LanguagePolicyTest {
     }
 
     @Test
-    fun unknownLanguageIsNeverSilentlyDropped() {
-        assertTrue(LanguagePolicy.allows("und", listOf("en")))
-        assertTrue(LanguagePolicy.allows("", listOf("hi")))
+    fun unknownLanguageIsNotTreatedAsMatchingAnExplicitFilter() {
+        assertFalse(LanguagePolicy.allows("und", listOf("en")))
+        assertFalse(LanguagePolicy.allows("", listOf("hi")))
+        assertTrue(LanguagePolicy.allows("und", emptyList()))
     }
 
     @Test

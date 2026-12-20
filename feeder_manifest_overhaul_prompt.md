@@ -1,3 +1,9 @@
+> **Note (2026-12-20):** Some sections lag current code — read `docs/NEON_PREP_MAP.md` first.
+> `RefeedCommitPolicy` is deleted (Refeed is progressive per-platform, not all-or-nothing).
+> `SourceWeightPolicy.DEFAULT` is `BALANCED` 25/25/25/12.5/12.5, not 20/20/20/20/20.
+> `DiscoveryQueryPolicy`/`RedditQueryPolicy` are deleted; pool total is 100.
+> Test count is verified on build, not the stale 855 number below.
+
 # FEEDER — MANIFEST & PROJECT BRIEF
 
 > **Authority Rule:** If this file disagrees with the current source code, follow the code and report the conflict. This manifest reflects the post-overhaul state; `roadmap.md` is the slice-by-slice implementation/verification record.

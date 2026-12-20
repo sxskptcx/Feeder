@@ -65,11 +65,9 @@ data class PromptView(
  */
 object PromptViewBuilder {
 
-    private const val MAX_EVIDENCE = 20
     private const val MAX_TAGS = 8
     private const val MAX_TAG_CHARS = 30
     private const val MAX_TITLE_CHARS = 120
-    private const val MAX_CREATOR_CHARS = 60
     private const val MAX_MENU_ITEMS = 40
     private const val MAX_QUERY_MENU_ITEMS = 16
     private const val MAX_QUERY_EVIDENCE = 8

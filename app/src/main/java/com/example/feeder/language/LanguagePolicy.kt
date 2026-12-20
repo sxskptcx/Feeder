@@ -11,25 +11,30 @@ object LanguagePolicy {
     /**
      * True when a feed item in [detected] passes the [allowed] filter.
      *
-     * Unknown-language content always passes: a filter is meant to hide
-     * confidently foreign content, not items whose language could not be
-     * detected (a title of emoji or numbers is not Hindi).
+     * When the user explicitly filters languages, unknown ("und") items are
+     * REJECTED: silently treating undetectable items as matching every
+     * language is how an "English only" pool ended up 55% und. Detection uses
+     * title + creator + description (and resolver metadata when present); an
+     * item that cannot be identified never masquerades as an allowed language.
      */
     fun allows(detected: String, allowed: Collection<String>): Boolean {
         if (allowed.isEmpty()) return true
         val code = detected.trim().lowercase().ifEmpty { LanguageCatalog.UNKNOWN }
-        if (code == LanguageCatalog.UNKNOWN) return true
+        if (code == LanguageCatalog.UNKNOWN) return false
         return code in allowed
     }
 
     /**
-     * Language gate for search queries / AI seeds. [allows] already lets
-     * unknown ("und") text through, which keeps short topics and proper nouns
-     * searchable; only a confident off-language detection is dropped.
+     * Language gate for search queries / AI seeds. Unknown ("und") text still
+     * passes here so short topics and proper nouns ("Minecraft", "Rain World")
+     * remain searchable; only confident off-language queries are dropped.
+     * Feed items themselves are gated strictly by [allows].
      */
     fun allowsText(text: String, allowed: Collection<String>): Boolean {
         if (allowed.isEmpty()) return true
-        return allows(LanguageDetector.detect(text), allowed)
+        val detected = LanguageDetector.detect(text)
+        if (detected == LanguageCatalog.UNKNOWN) return true
+        return detected.trim().lowercase() in allowed
     }
 
     /** Drops confidently off-language entries; order is preserved. */

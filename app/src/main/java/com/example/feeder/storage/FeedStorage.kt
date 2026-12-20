@@ -569,6 +569,52 @@ class FeedStorage private constructor(
         added.size
     }
 
+    /**
+     * Progressive per-platform Refeed commit: replaces ONLY the unplayed rows
+     * belonging to [sources] while keeping played/rejected history and every
+     * other platform's unplayed rows intact. One journaled operation under the
+     * storage mutex, same envelope format, no storage-layer rewrite. Returns
+     * how many new rows were inserted for those sources.
+     */
+    suspend fun replaceUnplayedForSources(
+        sources: Collection<String>,
+        newItems: List<FeedItem>,
+    ): Int = io {
+        val targetSources = sources.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+        if (targetSources.isEmpty()) return@io 0
+        flushPendingFlagsUnlocked()
+        val all = loadCandidatesUnlocked(applyPending = false)
+        val kept = all.filter { row ->
+            row.played || row.rejected || row.source.trim().uppercase() !in targetSources
+        }
+        val scoped = newItems.filter { it.source.trim().uppercase() in targetSources }
+        val added = CandidatePoolPolicy.assignNewIds(kept, scoped)
+        saveCandidatesUnlocked(kept + added)
+        Log.i(
+            STORAGE_TAG,
+            "Refeed updated ${targetSources.sorted()}: added ${added.size}, kept ${kept.size} rows",
+        )
+        added.size
+    }
+
+    /**
+     * Drops excess unplayed rows above each source's current quota target
+     * while preserving played/rejected history and row order. Rebalances a
+     * pool left over from old weights or stale staged generations; returns how
+     * many rows were removed.
+     */
+    suspend fun trimUnplayedToTargets(targets: Map<String, Int>): Int = io {
+        flushPendingFlagsUnlocked()
+        val all = loadCandidatesUnlocked(applyPending = false)
+        val kept = CandidatePoolPolicy.trimUnplayedToTargets(all, targets)
+        val removed = all.size - kept.size
+        if (removed > 0) {
+            saveCandidatesUnlocked(kept)
+            Log.i(STORAGE_TAG, "Pool trim removed $removed over-target unplayed rows")
+        }
+        removed
+    }
+
     suspend fun loadUnplayedCandidates(): List<FeedItem> = io {
         loadCandidatesUnlocked().filter { !it.played && !it.rejected }
     }
@@ -1425,8 +1471,8 @@ data class FeedItem(
     val rejected: Boolean = false,
     /**
      * The discovery query that surfaced this video (displayed on the page so
-     * the user sees WHY each video was fetched; "" for legacy rows and
-     * non-query surfaces like creator embeds). Bounded; never a signal.
+     * the user sees WHY each video was fetched; "" for legacy rows). Bounded;
+     * never a signal.
      */
     val discoveryQuery: String = "",
     /**

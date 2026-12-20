@@ -4,8 +4,8 @@ package com.example.feeder.discovery
  * C6 - shared bounded TTL cache for discovery GET responses.
  *
  * Discovery requests are idempotent reads, and several paths repeat the exact
- * same URL within a session (a creator embed polled again, the same Wayback
- * CDX prefix, a repeated dork). One process-wide cache serves every fetcher.
+ * same URL within a session (a repeated search/query page). One process-wide
+ * cache serves every fetcher.
  *
  * - Keyed by URL + User-Agent: engines serve different HTML per client, so the
  *   two must never be mixed.

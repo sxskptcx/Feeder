@@ -346,16 +346,16 @@ class QueryMixPolicyTest {
             comfort = 0.0,
             menuItems = emptyList(),
             ai = listOf(
-                "The best minecraft castle tutorial you will ever see",
-                "Nejlepší momenty z této sezóny",
-                "Minecraft",
+                "The best minecraft castle tutorial",
+                "Nejlepší české recepty",
+                "Minecraft hrad",
             ),
             allowedLanguages = listOf("cs"),
         )
         assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
         assertTrue(result.queries.none { it.text.contains("The best", ignoreCase = true) })
         assertTrue(result.queries.any { it.text.contains("Nejlepší") })
-        assertTrue(result.queries.any { it.text == "Minecraft" })
+        assertTrue(result.queries.any { it.text == "Minecraft hrad" })
     }
 
     @Test
@@ -392,6 +392,45 @@ class QueryMixPolicyTest {
         assertTrue(ai.none { it.text == "query1" || it.text == "example query" })
         assertTrue(ai.none { it.text == "lorem ipsum" || it.text == "qwerty" })
         assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
+    }
+
+    @Test
+    fun keywordFilterRejectsChatbotQuestionsAndLongSentences() {
+        assertTrue(QueryMixPolicy.isKeywordQuery("deep sea gigantism"))
+        assertTrue(QueryMixPolicy.isKeywordQuery("Minecraft speedrun 2024"))
+        assertTrue(QueryMixPolicy.isKeywordQuery("nejlepší české recepty"))
+        assertTrue(QueryMixPolicy.isKeywordQuery("lofi hip hop radio"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("Can you share some tips for surviving in Minecraft?"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("How to improve your Minecraft skills over time?"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("How do you stay motivated in your gaming career?"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("Can you explain how to create a Minecraft server?"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("tips for making a sandwich from fresh ingredients"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("what is the difference between a blog and a magazine"))
+        assertFalse(QueryMixPolicy.isKeywordQuery("Minecraft"))
+    }
+
+    @Test
+    fun chatbotSeedsNeverEnterTheMix() {
+        val result = mix(
+            comfort = 0.0,
+            menuItems = emptyList(),
+            ai = listOf(
+                "Can you share some tips for surviving in Minecraft?",
+                "How to improve your Minecraft skills over time?",
+                "deep sea gigantism",
+            ),
+        )
+        val ai = result.byReason(QueryMixPolicy.REASON_AI)
+        assertTrue(ai.any { it.text == "deep sea gigantism" })
+        assertTrue(ai.none { it.text.contains("?", ignoreCase = false) })
+        assertTrue(ai.none { it.text.lowercase().startsWith("can ") })
+        assertTrue(ai.none { it.text.lowercase().startsWith("how ") })
+        assertTrue(
+            ai.all {
+                it.text.split(Regex("\\s+")).size in
+                    QueryMixPolicy.MIN_KEYWORD_WORDS..QueryMixPolicy.MAX_KEYWORD_WORDS
+            },
+        )
     }
 
     @Test

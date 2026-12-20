@@ -11,8 +11,8 @@ import java.util.Locale
 /**
  * C5 - the TikTok `player/v1` embed fallback (research section 21.4).
  *
- * When TikWM and yt-dlp both fail to resolve a TikTok page, the official
- * embed player is the last resort: no API key, no signing, no login. The
+ * When TikWM and the TikTok video-page parser both fail to resolve a page,
+ * the official embed player is the last resort: no API key, no signing, no login. The
  * player runs inside an iframe in a locally hosted wrapper page that forwards
  * `window.postMessage` events to Kotlin through a JS bridge.
  *

@@ -2,7 +2,6 @@ package com.example.feeder.discovery
 
 import android.util.Log
 import com.example.feeder.feed.StreamResolver
-import com.example.feeder.preference.HiddenGemPolicy
 import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -39,28 +38,24 @@ data class XFetchOutcome(
  * All fetchers are best-effort: any network/parse failure returns an empty
  * list and is logged, never thrown — discovery must never crash the app.
  *
- * Randomness: each run asks [DiscoveryQueryPolicy] for its hints. With no
- * user preferences yet that is the same random mix from [DiscoverySources]
- * pools, so the feed can show ANY video — shorts, documentaries, lets-plays,
- * vlogs. Once eats exist (Phase 3.0d), most hints come from the user's menu
- * and eaten titles, while one exploration slot per platform keeps the feed
- * from converging.
+ * Query-driven only: each platform receives the routed keyword query mix
+ * (menu topics + AI-generated keywords + deterministic fallback keywords).
+ * No subreddit, channel, creator or profile feeds are browsed.
  *
- * Endpoint notes (verified Dec 2026, no login / no API keys anywhere):
- *  - YouTube:   Invidious /api/v1/search (random query x random duration
- *               filter x random page). Search always carries real
- *               lengthSeconds/viewCount, unlike /trending on some instances.
- *  - Reddit:    Arctic Shift archive /api/posts/search (reddit.com .json is
- *               403 for unauthenticated clients since mid-2026).
- *  - X:         query-only search surfaces (Bing News first, batched Google
- *               News RSS fallback, Brave, DuckDuckGo); every found tweet URL
- *               is validated and resolved via FxTwitter.
- *  - Instagram: web search for public reel links (Bing HTML first, DuckDuckGo
- *               lite/html fallback) over random tags; single reels resolve
- *               via yt-dlp at playback.
- *  - TikTok:    query-driven via Brave/Bing video search, plus creator embed
- *               and Wayback backfill for handles already in the snowball graph.
- *               The creator-list fallback is capped per batch/endpoint budget.
+ * Endpoint notes (current, no login / no API keys anywhere):
+ *  - YouTube:   hedged Invidious /api/v1/search and Piped /search over routed
+ *               queries x duration filter x sort x pages 1..3.
+ *  - Reddit:    PullPush global submission search /reddit/search/submission
+ *               (?q=..&size=..&sort=score); Playback uses StreamResolver.
+ *  - X:         query-only search surfaces (Bing News, Google News RSS +
+ *               batched decode, Brave, DuckDuckGo); every found tweet URL is
+ *               validated/resolved via FxTwitter + vxTwitter hedge.
+ *  - Instagram: Bing HTML/video search (DDG lite only when selected) over
+ *               routed keyword terms + rolling backlog; reels resolve via
+ *               yt-dlp at playback.
+ *  - TikTok:    query-driven Brave dorks + Bing video search (or Bing-only
+ *               "bing-videos" endpoint); the legacy "tiktok-tag" endpoint
+ *               uses /embed/tag/<tag>. No creator graph/profile/Wayback.
  */
 /**
  * Jittered pacing between requests that stops as soon as the quota is met or
@@ -82,16 +77,12 @@ private suspend fun paceIfNeeded(
 object PlatformFetchers {
     private const val TAG = "PlatformFetchers"
 
-    /** Legacy no-query TikTok creator path batch cap; queries use endpoint budgets. */
-    private const val TIKTOK_LEGACY_BATCH_CAP = 6
-
     // ------------------------------------------------------------------
     // YouTube
     // ------------------------------------------------------------------
 
     suspend fun fetchYouTube(
         limit: Int,
-        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
         queries: List<QueryMixPolicy.Query> = emptyList(),
         telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
         popularityMix: Double = 0.5,
@@ -108,8 +99,6 @@ object PlatformFetchers {
         return try {
             val all = linkedMapOf<String, FeedItem>()
             // Phase 3.0d: preference-aware once the user has eaten something;
-            // the first run (empty taste) stays fully random, and one slot is
-            // always reserved for exploration.
             // C1: the routed/planned query mix is searched directly when
             // present (it covers menu, adjacent and AI seeds).
             val planQueries = plan?.queries.orEmpty()
@@ -119,7 +108,11 @@ object PlatformFetchers {
                 QuerySamplingPolicy.sampleStratified(queries, minOf(queries.size, 8), Random)
                     .map { it.text }
             } else {
-                DiscoveryQueryPolicy.youtubeQueries(taste, 3, Random)
+                emptyList()
+            }
+            if (searchTerms.isEmpty()) {
+                Log.i(TAG, "YouTube skipped: query-only discovery needs queries")
+                return emptyList()
             }
             telemetry.queriesSent(searchTerms)
             val duration = plan?.params?.get("duration")
@@ -413,20 +406,19 @@ object PlatformFetchers {
     }
 
     // ------------------------------------------------------------------
-    // Reddit — Arctic Shift archive (no auth, not reddit.com, so no 403).
-    // Random video-heavy subreddit, or a random full-text query.
+    // Reddit — query-driven global submission search via PullPush (no auth,
+    // no subreddit browsing, no channel/profile feeds). Playback resolution
+    // uses only the public post ID lookup in StreamResolver.
     // ------------------------------------------------------------------
 
-    private data class RedditJob(
-        val sub: String,
-        val query: String?,
-        val provenance: String,
-        val reason: String,
-    )
-
+    /**
+     * Reddit is QUERY-DRIVEN ONLY: global submission search via PullPush
+     * (`q=<query>`), parsed into reddit_video posts. No subreddit browsing,
+     * no channel/profile feeds, and no no-query scope fallback. Playback still
+     * resolves the post ID through StreamResolver's public post-ID lookup.
+     */
     suspend fun fetchReddit(
         limit: Int,
-        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
         queries: List<QueryMixPolicy.Query> = emptyList(),
         telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
         plan: SourceFetchPlanPolicy.SourceFetchPlan? = null,
@@ -436,186 +428,112 @@ object PlatformFetchers {
         if (limit <= 0) return emptyList()
         return try {
             val effectiveQueries = plan?.queries?.takeIf { it.isNotEmpty() } ?: queries
-            val sampledQueries = if (effectiveQueries.isNotEmpty()) {
-                QuerySamplingPolicy.sampleStratified(
-                    effectiveQueries,
-                    minOf(effectiveQueries.size, 10),
-                    Random,
-                )
-            } else {
-                emptyList()
+            if (effectiveQueries.isEmpty()) {
+                Log.i(TAG, "Reddit skipped: query-only discovery needs queries")
+                return emptyList()
             }
+            val sampled = QuerySamplingPolicy.sampleStratified(
+                effectiveQueries,
+                minOf(effectiveQueries.size, 4),
+                Random,
+            )
+            telemetry.queriesSent(sampled.map { it.text })
             val all = linkedMapOf<String, FeedItem>()
-            val sentQueries = LinkedHashSet<String>()
-            val nowSec = System.currentTimeMillis() / 1000L
-            val maxRequests = plan?.requestCap?.coerceAtLeast(6) ?: 12
-            val menuQueries = sampledQueries.filter { it.reason == QueryMixPolicy.REASON_MENU }
-            val freeQueriesExist = sampledQueries.any {
-                RedditQueryPolicy.allowsScopeFallback(it.reason)
-            }
-            // When the whole slice is free/exploration share (e.g. empty menu),
-            // Arctic Shift's flaky text search is skipped in favour of quick
-            // no-query scope browsing; menu-share queries always try text search.
-            val fallbackReserve = when {
-                !freeQueriesExist -> 0
-                menuQueries.isEmpty() -> maxRequests
-                else -> minOf(4, maxRequests / 3)
-            }
-            val queryBudget = (maxRequests - fallbackReserve).coerceAtLeast(0)
-
-            // Query-driven jobs use query-aware local topic scopes (primary
-            // scope for every menu query first, second scope only if budget).
-            // Menu-share queries NEVER use no-query scope fallback.
-            val queryJobs = ArrayList<RedditJob>()
-            val scopeLists = menuQueries.map { query ->
-                query to RedditQueryPolicy.scopesForQuery(query.text, query.menuItem, limit = 2)
-            }
-            for ((query, scopes) in scopeLists) {
-                if (queryJobs.size >= queryBudget) break
-                val scope = scopes.firstOrNull() ?: continue
-                queryJobs += RedditJob(scope, query.text, query.text, query.reason)
-            }
-            for ((query, scopes) in scopeLists) {
-                if (queryJobs.size >= queryBudget) break
-                val scope = scopes.getOrNull(1) ?: continue
-                queryJobs += RedditJob(scope, query.text, query.text, query.reason)
-            }
-            if (queryJobs.isEmpty() && sampledQueries.isEmpty()) {
-                // No plan/queries: legacy taste-driven exploration only.
-                val subs = DiscoveryQueryPolicy.redditCommunities(taste, 4, Random)
-                for (sub in subs) {
-                    queryJobs += RedditJob(sub, null, "r/$sub", QueryMixPolicy.REASON_FALLBACK)
-                }
-            }
-            var endpointOutcome: EndpointBudgetPolicy.Outcome? = null
-            fun mergeOutcome(outcome: EndpointBudgetPolicy.Outcome) {
-                endpointOutcome = when {
-                    endpointOutcome == null -> outcome
-                    endpointOutcome == EndpointBudgetPolicy.Outcome.SUCCESS -> endpointOutcome
+            var outcome: EndpointBudgetPolicy.Outcome? = null
+            fun mergeOutcome(value: EndpointBudgetPolicy.Outcome) {
+                outcome = when {
+                    outcome == null -> value
                     outcome == EndpointBudgetPolicy.Outcome.SUCCESS -> outcome
-                    endpointOutcome!!.ordinal > outcome.ordinal -> endpointOutcome
-                    else -> outcome
+                    value == EndpointBudgetPolicy.Outcome.SUCCESS -> value
+                    outcome!!.ordinal > value.ordinal -> outcome
+                    else -> value
                 }
             }
-            var throttledSeen = false
-            suspend fun runJobs(jobs: List<RedditJob>, abortOnThrottle: Boolean = true): Int {
-                var index = 0
-                var fetched = 0
-                while (index < jobs.size && all.size < limit && !(abortOnThrottle && throttledSeen)) {
-                    if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
-                    val chunk = jobs.drop(index).take(FetchBudgetPolicy.concurrencyFor("REDDIT"))
-                    index += chunk.size
-                    var chunkThrottled = false
-                    val outcomes = coroutineScope {
-                        chunk.map { job ->
-                            async {
-                                if (job.query == null) sentQueries += job.provenance
-                                val (after, before) = DiscoveryPolicy.randomArchiveWindow(nowSec, Random)
-                                try {
-                                    val parsed = arcticShiftSearch(
-                                        sub = job.sub,
-                                        query = job.query,
-                                        after = after,
-                                        before = before,
-                                        deadlineAtMs = deadlineAtMs,
-                                    )
-                                    JobResult(job, parsed, null)
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (error: Exception) {
-                                    JobResult(job, emptyList(), error)
+            val perQuerySize = minOf(limit.coerceAtLeast(5), 10)
+            val concurrency = FetchBudgetPolicy.concurrencyFor("REDDIT")
+            for (chunk in sampled.chunked(concurrency)) {
+                if (all.size >= limit) break
+                if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
+                val results = coroutineScope {
+                    chunk.map { query ->
+                        async {
+                            try {
+                                val timeouts = FetchBudgetPolicy.requestTimeouts(
+                                    connectTimeoutMs = 4_000,
+                                    readTimeoutMs = 18_000,
+                                    deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
+                                    nowMs = System.currentTimeMillis(),
+                                )
+                                if (timeouts.second <= 0) {
+                                    return@async Triple(query, emptyList<FeedItem>(), null as Exception?)
                                 }
-                            }
-                        }.awaitAll()
-                    }
-                    for ((job, items, error) in outcomes) {
-                        if (error != null) {
-                            Log.w(
-                                TAG,
-                                "Reddit r/${job.sub}${job.query?.let { " q=\"$it\"" } ?: ""} " +
-                                    "failed (${error.message})",
-                            )
-                            when {
-                                error.isHttpThrottle() -> {
-                                    if (abortOnThrottle) throttledSeen = true
-                                    chunkThrottled = true
-                                    telemetry.throttled(error.message.orEmpty())
-                                    mergeOutcome(EndpointBudgetPolicy.Outcome.THROTTLE)
-                                }
-                                RedditQueryPolicy.shouldAbandonQueryPhase(error) -> {
-                                    telemetry.error(error.message ?: "Reddit search failed")
-                                    mergeOutcome(EndpointBudgetPolicy.Outcome.NETWORK_ERROR)
-                                }
-                                error is kotlinx.serialization.SerializationException -> {
-                                    telemetry.error(error.message ?: "Reddit parse failed")
-                                    mergeOutcome(EndpointBudgetPolicy.Outcome.PARSE_ERROR)
-                                }
-                                else -> {
-                                    telemetry.error(error.message ?: "Reddit search failed")
-                                    mergeOutcome(EndpointBudgetPolicy.Outcome.NETWORK_ERROR)
-                                }
-                            }
-                            continue
-                        }
-                        fetched += items.size
-                        if (items.isEmpty()) {
-                            mergeOutcome(EndpointBudgetPolicy.Outcome.EMPTY)
-                        } else {
-                            mergeOutcome(EndpointBudgetPolicy.Outcome.SUCCESS)
-                            for (item in tagDiscoveryQuery(items, job.provenance).shuffled(Random)) {
-                                all.putIfAbsent(item.pageUrl, item)
+                                val body = httpGetString(
+                                    url = "https://api.pullpush.io/reddit/search/submission/?q=" +
+                                        query.text.encodeQuery() +
+                                        "&size=$perQuerySize&sort=score",
+                                    accept = "application/json",
+                                    connectTimeoutMs = timeouts.first,
+                                    readTimeoutMs = timeouts.second,
+                                )
+                                Triple(query, tagDiscoveryQuery(parseArcticShiftPosts(body), query.text), null)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                Triple(query, emptyList<FeedItem>(), error)
                             }
                         }
+                    }.awaitAll()
+                }
+                for ((query, items, error) in results) {
+                    if (error != null) {
+                        Log.w(TAG, "Reddit query \"${query.text}\" failed (${error.message})")
+                        when {
+                            error.isHttpThrottle() -> {
+                                telemetry.throttled(error.message.orEmpty())
+                                mergeOutcome(EndpointBudgetPolicy.Outcome.THROTTLE)
+                            }
+                            error.isHttpTimeout() -> {
+                                telemetry.error(error.message ?: "Reddit query timed out")
+                                mergeOutcome(EndpointBudgetPolicy.Outcome.NETWORK_ERROR)
+                            }
+                            error is kotlinx.serialization.SerializationException -> {
+                                telemetry.error(error.message ?: "Reddit parse failed")
+                                mergeOutcome(EndpointBudgetPolicy.Outcome.PARSE_ERROR)
+                            }
+                            else -> {
+                                telemetry.error(error.message ?: "Reddit query failed")
+                                mergeOutcome(EndpointBudgetPolicy.Outcome.NETWORK_ERROR)
+                            }
+                        }
+                        continue
                     }
-                    // Jittered pacing between small parallel batches keeps
-                    // Arctic Shift from rate-limiting (429) a burst of reads.
-                    if (index < jobs.size) {
-                        if (chunkThrottled) {
-                            // Short jittered throttle backoff, never a multi-minute lock.
-                            paceIfNeeded(all.size, limit, baseMs = 450L, jitterMs = 200L, deadlineAtMs = deadlineAtMs)
-                        } else {
-                            paceIfNeeded(all.size, limit, baseMs = 180L, jitterMs = 180L, deadlineAtMs = deadlineAtMs)
+                    if (items.isEmpty()) {
+                        mergeOutcome(EndpointBudgetPolicy.Outcome.EMPTY)
+                    } else {
+                        mergeOutcome(EndpointBudgetPolicy.Outcome.SUCCESS)
+                        for (item in items.shuffled(Random)) {
+                            if (all.size >= limit) break
+                            all.putIfAbsent(item.pageUrl, item)
                         }
                     }
                 }
-                return fetched
+                if (all.size < limit && chunk !== sampled.chunked(concurrency).last()) {
+                    paceIfNeeded(
+                        produced = all.size,
+                        quota = limit,
+                        baseMs = 180L,
+                        jitterMs = 180L,
+                        deadlineAtMs = deadlineAtMs,
+                    )
+                }
             }
-            sentQueries += sampledQueries.map { it.text }
-            if (queryJobs.isNotEmpty() && queryBudget > 0) {
-                runJobs(queryJobs.take(queryBudget), abortOnThrottle = true)
-            }
-
-            // Free/exploration share only: query text search times out (422)
-            // or throttles (429) often, so fill remaining free slots from
-            // video-heavy scopes with no query (with short throttle backoff).
-            var usedScopeFallback = false
-            if (all.size < limit && freeQueriesExist &&
-                fallbackReserve > 0 &&
-                (deadlineAtMs == null || System.currentTimeMillis() < deadlineAtMs)
-            ) {
-                usedScopeFallback = true
-                val fallbackJobs = DiscoverySources.REDDIT_SUBREDDITS
-                    .shuffled(Random)
-                    .take(fallbackReserve)
-                    .map {
-                        RedditJob(
-                            sub = it,
-                            query = null,
-                            provenance = "r/$it",
-                            reason = QueryMixPolicy.REASON_FALLBACK,
-                        )
-                    }
-                runJobs(fallbackJobs, abortOnThrottle = false)
-            }
-            endpointOutcome?.let { telemetry.endpointOutcome("arctic-shift", it) }
-            telemetry.queriesSent(sentQueries.toList())
+            val finalOutcome = outcome ?: EndpointBudgetPolicy.Outcome.EMPTY
+            telemetry.endpointOutcome("pullpush", finalOutcome)
             all.values.shuffled(Random).take(limit).also {
                 Log.i(
                     TAG,
                     "Reddit discovered ${it.size} candidates (asked $limit, " +
-                        "queries=${sampledQueries.size}, " +
-                        "scopeFallback=$usedScopeFallback, " +
-                        "outcome=$endpointOutcome)",
+                        "queryOnly=true queries=${sampled.size}, outcome=$finalOutcome)",
                 )
             }
         } catch (e: CancellationException) {
@@ -629,43 +547,6 @@ object PlatformFetchers {
         }
     }
 
-    private data class JobResult(
-        val job: RedditJob,
-        val items: List<FeedItem>,
-        val error: Exception?,
-    )
-
-    /** One Arctic Shift posts search; [query] is optional (scope does select). */
-    private suspend fun arcticShiftSearch(
-        sub: String,
-        query: String?,
-        after: Long,
-        before: Long,
-        deadlineAtMs: Long? = null,
-    ): List<FeedItem> {
-        val now = System.currentTimeMillis()
-        val timeouts = if (deadlineAtMs != null) {
-            FetchBudgetPolicy.requestTimeouts(
-                4_000,
-                8_000,
-                deadlineAtMs,
-                now,
-            )
-        } else {
-            4_000 to 8_000
-        }
-        val body = httpGetString(
-            url = "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
-                sub.encodeQuery() +
-                (query?.let { "&query=" + it.encodeQuery() } ?: "") +
-                "&limit=100&sort_type=created_utc&sort=desc" +
-                "&after=$after&before=$before",
-            connectTimeoutMs = timeouts.first.coerceAtLeast(100),
-            readTimeoutMs = timeouts.second.coerceAtLeast(100),
-        )
-        return parseArcticShiftPosts(body)
-    }
-
     // ------------------------------------------------------------------
     // X - AI/menu queries ONLY, never an account list: X has no public
     // search, so each query goes through query-only web-search surfaces
@@ -675,7 +556,6 @@ object PlatformFetchers {
 
     suspend fun fetchX(
         limit: Int,
-        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
         queries: List<QueryMixPolicy.Query> = emptyList(),
         primaryEndpoint: String? = null,
         readyEndpoints: Set<String>? = null,
@@ -806,7 +686,6 @@ object PlatformFetchers {
 
     suspend fun fetchInstagram(
         limit: Int,
-        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
         queries: List<QueryMixPolicy.Query> = emptyList(),
         telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
         plan: SourceFetchPlanPolicy.SourceFetchPlan? = null,
@@ -817,65 +696,35 @@ object PlatformFetchers {
         if (limit <= 0) return emptyList()
         return try {
             val effectiveQueries = plan?.queries?.takeIf { it.isNotEmpty() } ?: queries
-            val terms: List<InstagramTerm> = if (effectiveQueries.isNotEmpty()) {
-                // Keep the routed/planned menu-vs-free composition by count.
-                // Menu queries search their topic/query form; free slots use
-                // short Instagram tag phrases (long fallback sentences return
-                // no indexed reel/video results).
-                val sampled = QuerySamplingPolicy.sampleStratified(
-                    effectiveQueries
-                        .filter { isSearchableQuery(it.text.trim()) }
-                        .map { it.copy(text = it.text.trim()) }
-                        .distinctBy { it.text.lowercase() },
-                    minOf(effectiveQueries.size, 12),
-                    Random,
-                )
-                val freeCount = sampled.count { it.reason != QueryMixPolicy.REASON_MENU }
-                val menuQueries = sampled.filter { it.reason == QueryMixPolicy.REASON_MENU }
-                val menuTerms = menuQueries.map { query ->
-                    val searchTerm = query.menuItem.ifBlank { query.text }
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                        .take(36)
-                    InstagramTerm(searchTerm, query.text)
-                }
-                // Index-dependent video surfaces only answer a subset of tags;
-                // when there is no menu share, scan a wider set of curated
-                // tags while keeping every query free/exploration share.
-                val tagScanCount = when {
-                    menuTerms.isEmpty() && freeCount > 0 -> minOf(40, DiscoverySources.INSTAGRAM_TAGS.size)
-                    freeCount > 0 -> freeCount
-                    else -> 0
-                }
-                val tags = if (tagScanCount > 0) {
-                    DiscoverySources.INSTAGRAM_TAGS.shuffled(Random).take(tagScanCount)
-                } else {
-                    emptyList()
-                }
-                val freeTerms = tags.mapIndexed { index, tag ->
-                    val sourceQuery = sampled.filter { it.reason != QueryMixPolicy.REASON_MENU }
-                        .getOrNull(index)
-                    InstagramTerm(tag, sourceQuery?.text ?: tag)
-                }
-                QuerySamplingPolicy.interleave(
-                    menuTerms.map { it.text },
-                    freeTerms.map { it.text },
-                ).map { text ->
-                    val menu = menuTerms.firstOrNull { it.text.equals(text, ignoreCase = true) }
-                    val free = freeTerms.firstOrNull { it.text.equals(text, ignoreCase = true) }
-                    when {
-                        menu != null -> menu
-                        free != null -> free
-                        else -> InstagramTerm(text, text)
-                    }
-                }.ifEmpty {
-                    listOf(InstagramTerm("instagram reel", "instagram reel"))
-                }
-            } else {
-                val tagCount = if (limit >= 10) 4 else 2
-                DiscoveryQueryPolicy.instagramTags(taste, tagCount, Random)
-                    .map { InstagramTerm(it, it) }
+            if (effectiveQueries.isEmpty()) {
+                Log.i(TAG, "Instagram skipped: query-only discovery needs queries")
+                return emptyList()
             }
+            // Every term comes from the routed/planned keyword query mix —
+            // menu topics plus AI/fallback keywords. No random tag pool and no
+            // channel/profile browsing.
+            val sampled = QuerySamplingPolicy.sampleStratified(
+                effectiveQueries
+                    .filter { isSearchableQuery(it.text.trim()) }
+                    .map { it.copy(text = it.text.trim()) }
+                    .distinctBy { it.text.lowercase() },
+                minOf(effectiveQueries.size, 12),
+                Random,
+            )
+            val terms: List<InstagramTerm> = sampled.map { query ->
+                val searchTerm = if (query.reason == QueryMixPolicy.REASON_MENU &&
+                    query.menuItem.isNotBlank()
+                ) {
+                    query.menuItem
+                } else {
+                    query.text
+                }
+                InstagramTerm(
+                    searchTerm.replace(Regex("\\s+"), " ").trim().take(36),
+                    query.text,
+                )
+            }.filter { it.text.isNotBlank() }
+            if (terms.isEmpty()) return emptyList()
             telemetry.queriesSent(terms.map { it.provenance })
             val all = linkedMapOf<String, FeedItem>()
             val concurrency = FetchBudgetPolicy.concurrencyFor("INSTAGRAM")
@@ -1009,62 +858,33 @@ object PlatformFetchers {
     }
 
     // ------------------------------------------------------------------
-    // TikTok - no profile walking, no Reddit mirror: every TikTok row is a
-    // real tiktok.com URL from a content query (Brave dorks, Bing video
-    // search) or a creator embed. Reddit-hosted clips are Reddit videos and
-    // are not relabeled as TikTok.
+    // TikTok — QUERY-DRIVEN ONLY: every TikTok row is a real tiktok.com URL
+    // from a content keyword query (Brave dorks / Bing video search / tag
+    // embed). No creator-profile walking, no channel feed, no Wayback creator
+    // backfill, no Reddit mirror relabeling.
     // ------------------------------------------------------------------
 
     suspend fun fetchTikTok(
         limit: Int,
-        taste: DiscoveryTaste = DiscoveryTaste.EMPTY,
         queries: List<QueryMixPolicy.Query> = emptyList(),
         telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
         plan: SourceFetchPlanPolicy.SourceFetchPlan? = null,
         endpointIds: List<String> = emptyList(),
         deadlineAtMs: Long? = null,
     ): List<FeedItem> {
-        val effectiveQueries = plan?.queries?.takeIf { it.isNotEmpty() } ?: queries
-        if (effectiveQueries.isNotEmpty()) {
-            return fetchTikTokByQueries(
-                limit,
-                effectiveQueries,
-                bingOnly = false,
-                telemetry = telemetry,
-                deadlineAtMs = deadlineAtMs,
-            )
-        }
         if (limit <= 0) return emptyList()
-        val count = limit.coerceAtMost(TIKTOK_LEGACY_BATCH_CAP)
-        return try {
-            // Phase 3.0d: eaten creators first, then curated matches, plus one
-            // exploratory creator per run.
-            val users = DiscoveryQueryPolicy.tiktokCreators(taste, 2, Random)
-            telemetry.queriesSent(users.map { "@$it" })
-            val all = mutableListOf<FeedItem>()
-            for (user in users) {
-                try {
-                    val json = StreamResolver.dumpFlatPlaylist(
-                        pageUrl = "https://www.tiktok.com/@$user",
-                        maxItems = count,
-                    )
-                    all += parseFlatPlaylist(json).filter { it.source == "TIKTOK" }
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    Log.w(TAG, "TikTok flat-playlist failed for @$user", e)
-                }
-                if (all.size >= count) break
-            }
-            all.distinctBy { it.pageUrl }.shuffled(Random).take(count).also {
-                Log.i(TAG, "TikTok discovered ${it.size} candidates (users=${users.size})")
-            }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            if (e.isHttpThrottle()) telemetry.throttled(e.message.orEmpty())
-            else telemetry.error(e.message ?: "TikTok discovery failed")
-            Log.w(TAG, "TikTok discovery failed", e)
-            emptyList()
+        val effectiveQueries = plan?.queries?.takeIf { it.isNotEmpty() } ?: queries
+        if (effectiveQueries.isEmpty()) {
+            Log.i(TAG, "TikTok skipped: query-only discovery needs queries")
+            return emptyList()
         }
+        return fetchTikTokByQueries(
+            limit,
+            effectiveQueries,
+            bingOnly = false,
+            telemetry = telemetry,
+            deadlineAtMs = deadlineAtMs,
+        )
     }
 
     /**
@@ -1294,126 +1114,6 @@ object PlatformFetchers {
         return all.values.take(limit)
     }
 
-    /**
-     * C5 snowball: Brave creator dorks for handles the local graph already
-     * knows. TikTok's own creator pages are unreliable on Android (yt-dlp
-     * needs curl_cffi browser impersonation there), so the queue is polled
-     * through the engine that actually returns TikTok URLs. Strictly one
-     * dork per creator, sequential, with a 429 stop.
-     *
-     * [SnowballResult.polled] lists only the creators whose request actually
-     * completed, so a rate-limited (429) or failed request never counts as an
-     * "empty creator" in the graph's health.
-     */
-    data class SnowballResult(val items: List<FeedItem>, val polled: List<String>)
-
-    /**
-     * C5 creator polling with zero search-engine requests: TikTok's official
-     * creator-profile embed serves up to ten of a public creator's recent
-     * videos as plain anchors in the HTML (verified Dec 2026 for large and
-     * small handles). The regular page hydration is JS-only, the embed is not.
-     * A completed request counts as a poll even when it lists nothing.
-     */
-    suspend fun fetchTikTokCreatorEmbed(
-        creators: List<String>,
-        limit: Int,
-        telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
-    ): SnowballResult {
-        if (limit <= 0 || creators.isEmpty()) return SnowballResult(emptyList(), emptyList())
-        telemetry.queriesSent(creators.map { "@$it (embed)" })
-        val all = LinkedHashMap<String, FeedItem>()
-        val polled = java.util.Collections.synchronizedList(ArrayList<String>())
-        coroutineScope {
-            creators.take(2).map { creator ->
-                async {
-                    if (all.size >= limit) return@async
-                    try {
-                        val html = httpGetString(
-                            url = "https://www.tiktok.com/embed/@$creator",
-                            accept = "text/html",
-                            connectTimeoutMs = 8_000,
-                            readTimeoutMs = 15_000,
-                        )
-                        polled += creator
-                        for (url in extractTikTokUrls(html).shuffled(Random)) {
-                            synchronized(all) {
-                                if (all.size >= limit) return@synchronized
-                                all.putIfAbsent(
-                                    url,
-                                    tagDiscoveryQuery(
-                                        listOf(tiktokItem(url)),
-                                        "@$creator (embed)",
-                                    ).first(),
-                                )
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        if (e.isHttpThrottle()) telemetry.throttled(e.message.orEmpty())
-                        else telemetry.error(e.message ?: "TikTok embed failed")
-                        Log.w(TAG, "TikTok embed @$creator failed (${e.message})")
-                    }
-                }
-            }.awaitAll()
-        }
-        Log.i(
-            TAG,
-            "TikTok embed discovered ${all.size} (asked $limit, " +
-                "creators=${creators.joinToString(",")}, polled=${polled.joinToString(",")})",
-        )
-        return SnowballResult(all.values.toList(), polled)
-    }
-
-    /**
-     * C5 historical backfill: the Wayback CDX index lists archived TikTok
-     * video URLs per creator with no key and no login. It is not a freshness
-     * source (and never counts as a creator poll), it only widens the pool
-     * from creators the graph already knows.
-     */
-    suspend fun fetchTikTokWayback(
-        creators: List<String>,
-        limit: Int,
-        telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
-    ): List<FeedItem> {
-        if (limit <= 0 || creators.isEmpty()) return emptyList()
-        telemetry.queriesSent(creators.map { "@$it (wayback)" })
-        val all = LinkedHashMap<String, FeedItem>()
-        for (creator in creators) {
-            if (all.size >= limit) break
-            try {
-                val body = httpGetString(
-                    url = "https://web.archive.org/cdx/search/cdx?url=tiktok.com/%40" +
-                        creator + "/video/&matchType=prefix&collapse=urlkey&limit=200" +
-                        "&filter=statuscode:200",
-                    accept = "text/plain",
-                    connectTimeoutMs = 10_000,
-                    // The CDX server can be slow on a cold query.
-                    readTimeoutMs = 30_000,
-                )
-                for (url in extractTikTokUrls(body)) {
-                    if (all.size >= limit) break
-                    all.putIfAbsent(url, tagDiscoveryQuery(listOf(tiktokItem(url)), "@$creator (wayback)").first())
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (e.isHttpThrottle()) telemetry.throttled(e.message.orEmpty())
-                else telemetry.error(e.message ?: "TikTok wayback failed")
-                Log.w(TAG, "TikTok wayback @$creator failed (${e.message})")
-            }
-            if (creator != creators.lastOrNull()) {
-                paceIfNeeded(all.size, limit, baseMs = 250L, jitterMs = 250L)
-            }
-        }
-        Log.i(
-            TAG,
-            "TikTok wayback discovered ${all.size} (asked $limit, " +
-                "creators=${creators.joinToString(",")})",
-        )
-        return all.values.toList()
-    }
-
     /** How many opaque Brave /go/v1 wrappers one SERP may resolve. */
     private const val MAX_GO_LINKS = 8
 
@@ -1562,17 +1262,13 @@ object PlatformFetchers {
 private const val X_TAG = "PlatformFetchers"
 /** Identifying app UA: FxTwitter answers fast and vxTwitter passes Cloudflare. */
 private const val X_RESOLVER_UA = "Feeder/0.1.0"
-private const val X_FX_CONCURRENCY = 6
 private const val X_FX_GLOBAL_CONCURRENCY = 6
-private const val X_FX_PAUSE_MS = 150L
 /** Resolver timeouts match the shared discovery HTTP budget (~3.5s/7s). */
 private const val X_RESOLVE_CONNECT_TIMEOUT_MS = 3_500
 private const val X_RESOLVE_READ_TIMEOUT_MS = 7_000
 private const val X_GN_ARTICLE_CONCURRENCY = 2
 private const val X_GN_ARTICLE_PAUSE_MS = 400L
 private const val X_GN_QUERY_PAUSE_MS = 500L
-private const val X_BING_PAGE_PAUSE_MS = 400L
-private const val X_BING_QUERY_PAUSE_MS = 350L
 private const val X_MAX_GO_LINKS = 8
 private const val X_BATCH_EXECUTE_URL =
     "https://news.google.com/_/DotsSplashUi/data/batchexecute"

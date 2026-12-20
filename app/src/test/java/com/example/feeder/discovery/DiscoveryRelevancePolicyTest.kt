@@ -1,6 +1,7 @@
 package com.example.feeder.discovery
 
 import com.example.feeder.storage.FeedItem
+import com.example.feeder.storage.StoredMenuItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -75,5 +76,30 @@ class DiscoveryRelevancePolicyTest {
         assertFalse(DiscoveryRelevancePolicy.hasSubstantiveMetadata(tt))
         assertTrue(DiscoveryRelevancePolicy.matchesMenuTopic(ig, "Minecraft"))
         assertTrue(DiscoveryRelevancePolicy.matchesMenuTopic(tt, "Minecraft"))
+    }
+
+    @Test
+    fun menuMatchQualityRanksPlatformsByActualMenuMatches() {
+        val menu = listOf(
+            StoredMenuItem(id = "m", topic = "Minecraft", weight = 0.8, source = "USER"),
+        )
+        val matching = listOf(
+            item("Minecraft survival episode 1"),
+            item("Building a Minecraft castle"),
+            item("Redstone in Minecraft"),
+        )
+        val offTopic = listOf(
+            item("Celebrity cooking fail"),
+            item("Random street interview"),
+            item("Fine dining review"),
+        )
+        val ytQuality = DiscoveryRelevancePolicy.menuMatchQuality(matching, menu)
+        val rdQuality = DiscoveryRelevancePolicy.menuMatchQuality(offTopic, menu)
+        assertTrue(ytQuality > rdQuality)
+        assertTrue(ytQuality > 0.5)
+        assertEquals(0.0, rdQuality, 0.0)
+        // Empty menu / empty batch never divide by zero or invent a match.
+        assertEquals(0.0, DiscoveryRelevancePolicy.menuMatchQuality(matching, emptyList()), 0.0)
+        assertEquals(0.0, DiscoveryRelevancePolicy.menuMatchQuality(emptyList(), menu), 0.0)
     }
 }
