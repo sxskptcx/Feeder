@@ -1,49 +1,38 @@
 package com.example.feeder.discovery
 
 /**
- * Static endpoint seeds for YouTube discovery.
+ * Live-verified YouTube discovery endpoints (probed on Galaxy Z Fold 6).
  *
- * Queries themselves come only from [QueryMixPolicy] (menu/AI seeds/fallback);
- * no hardcoded keyword bank lives here. Invidious and Piped instances are
- * raced/hedged by [PlatformFetchers.fetchYouTube]; dynamic instance refresh is
- * governed by [EndpointRegistryPolicy] (24 h TTL, never wipes working seeds).
+ * Primary: direct keyless YouTube InnerTube WEB search
+ * (`POST https://www.youtube.com/youtubei/v1/search?prettyPrint=false`).
+ * Backups: live Piped & Invidious instances used only when InnerTube fails.
  */
 object DiscoverySources {
 
-    /** Invidious bases, tried in order as fast-path YouTube search. */
-    val INVIDIOUS_BASES = listOf(
-        "https://yt.chocolatemoo53.com",
-        "https://invidious.f5.si",
-        "https://invidious.tiekoetter.com",
-        "https://invidious.nerdvpn.de",
-        "https://inv.nadeko.net",
-    )
+    const val YOUTUBE_INNERTUBE_SEARCH_URL =
+        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
 
-    /** Maps endpoint pool ids to the actual Invidious base they represent. */
-    fun invidiousBaseFor(endpointId: String): String? = when (endpointId) {
-        "invidious-1" -> INVIDIOUS_BASES[0]
-        "invidious-2" -> INVIDIOUS_BASES[1]
-        "invidious-3" -> INVIDIOUS_BASES[2]
-        "invidious-4" -> INVIDIOUS_BASES[3]
-        "invidious-5" -> INVIDIOUS_BASES[4]
-        else -> null
-    }
-
-    /** Keyless Piped API instances used as YouTube search backups. */
+    /** Live-verified keyless Piped API backup instances. */
     val PIPED_BASES = listOf(
         "https://api.piped.private.coffee",
         "https://pipedapi.ducks.party",
-        "https://pipedapi.kavin.rocks",
-        "https://pipedapi.leptons.xyz",
-        "https://pipedapi.adminforge.de",
     )
 
     fun pipedBaseFor(endpointId: String): String? = when (endpointId) {
-        "piped-1" -> PIPED_BASES[0]
-        "piped-2" -> PIPED_BASES[1]
-        "piped-3" -> PIPED_BASES[2]
-        "piped-4" -> PIPED_BASES[3]
-        "piped-5" -> PIPED_BASES[4]
+        "piped-1" -> PIPED_BASES.getOrNull(0)
+        "piped-2" -> PIPED_BASES.getOrNull(1)
+        else -> null
+    }
+
+    /** Live-verified keyless Invidious backup instances. */
+    val INVIDIOUS_BASES = listOf(
+        "https://yt.chocolatemoo53.com",
+        "https://invidious.f5.si",
+    )
+
+    fun invidiousBaseFor(endpointId: String): String? = when (endpointId) {
+        "invidious-1" -> INVIDIOUS_BASES.getOrNull(0)
+        "invidious-2" -> INVIDIOUS_BASES.getOrNull(1)
         else -> null
     }
 }

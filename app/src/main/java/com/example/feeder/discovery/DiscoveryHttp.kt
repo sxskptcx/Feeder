@@ -211,6 +211,33 @@ internal suspend fun httpPostForm(
     },
 )
 
+/** POST a JSON body and return the response text. Suspend + cancellation-aware. */
+internal suspend fun httpPostJson(
+    url: String,
+    jsonBody: String,
+    connectTimeoutMs: Int = FetchBudgetPolicy.CONNECT_TIMEOUT_MS,
+    readTimeoutMs: Int = FetchBudgetPolicy.READ_TIMEOUT_MS,
+    userAgent: String = DESKTOP_SEARCH_UA,
+): String = cancellableHttp(
+    url = url,
+    configure = { conn ->
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", userAgent)
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        conn.setRequestProperty("Accept", "application/json")
+    },
+    block = { conn ->
+        conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        if (code !in 200..299) throw HttpStatusException(code, url)
+        conn.inputStream.use { it.bufferedReader().readText() }
+    },
+)
+
 // ----------------------------------------------------------------------
 // Google News RSS -> X post URLs.
 //
@@ -548,10 +575,135 @@ internal fun parsePipedNextPageToken(body: String): String? =
         discoveryJson.parseToJsonElement(body).obj()?.str("nextpage")
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
+/** Parsed page of a direct YouTube InnerTube WEB `/youtubei/v1/search` call. */
+internal data class InnerTubeSearchPage(
+    val items: List<FeedItem>,
+    val continuationToken: String? = null,
+)
+
+/**
+ * Walks an InnerTube WEB search response (both initial search and continuation)
+ * and extracts both standard `videoRenderer` cards and Shorts
+ * `shortsLockupViewModel` / `reelItemRenderer` cards plus the first continuation
+ * token for pagination. Pure JVM and deterministic.
+ */
+internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
+    val root = runCatching { discoveryJson.parseToJsonElement(body) }.getOrNull()
+        ?: return InnerTubeSearchPage(emptyList(), null)
+    val found = LinkedHashMap<String, FeedItem>()
+    var continuation: String? = null
+
+    fun textOf(obj: JsonObject?, key: String): String {
+        val node = obj?.get(key)?.obj() ?: return ""
+        val simple = node.str("simpleText")
+        if (simple.isNotBlank()) return simple
+        val content = node.str("content")
+        if (content.isNotBlank()) return content
+        val runs = node["runs"]?.arr() ?: return ""
+        return runs.mapNotNull { it.obj()?.str("text") }.joinToString("").trim()
+    }
+
+    fun parseDurationSec(raw: String): Int {
+        val clean = raw.trim()
+        if (clean.isBlank() || clean.equals("LIVE", ignoreCase = true)) return 0
+        val parts = clean.split(':').mapNotNull { it.trim().toIntOrNull() }
+        return when (parts.size) {
+            2 -> parts[0] * 60 + parts[1]
+            3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
+            else -> 0
+        }.coerceAtLeast(0)
+    }
+
+    fun parseViewCount(raw: String): Long {
+        val lower = raw.lowercase().replace(",", "").trim()
+        val match = Regex("""(\d+(?:\.\d+)?)\s*([kmb])?""").find(lower) ?: return 0L
+        val num = match.groupValues[1].toDoubleOrNull() ?: return 0L
+        val mult = when (match.groupValues[2]) {
+            "k" -> 1_000.0
+            "m" -> 1_000_000.0
+            "b" -> 1_000_000_000.0
+            else -> 1.0
+        }
+        return (num * mult).toLong().coerceAtLeast(0L)
+    }
+
+    fun walk(el: JsonElement, depth: Int) {
+        if (depth > 32) return
+        when (el) {
+            is JsonObject -> {
+                el["videoRenderer"]?.obj()?.let { vr ->
+                    val id = vr.str("videoId")
+                    if (YT_VIDEO_ID_REGEX.matches(id) && id !in found) {
+                        val title = textOf(vr, "title")
+                        val creator = textOf(vr, "ownerText").ifBlank { textOf(vr, "longBylineText") }
+                        val durationSec = parseDurationSec(textOf(vr, "lengthText"))
+                        val views = parseViewCount(textOf(vr, "viewCountText").ifBlank { textOf(vr, "shortViewCountText") })
+                        val thumb = vr["thumbnail"]?.obj()?.get("thumbnails")?.arr()
+                            ?.mapNotNull { it.obj()?.str("url") }
+                            ?.lastOrNull { it.startsWith("http") }
+                            .orEmpty()
+                        feedItem(
+                            pageUrl = "https://www.youtube.com/watch?v=$id",
+                            source = "YOUTUBE",
+                            title = title,
+                            creator = creator,
+                            durationSec = durationSec,
+                            thumbnailUrl = thumb,
+                            viewCount = views,
+                        )?.let { found[id] = it }
+                    }
+                    return
+                }
+                el["shortsLockupViewModel"]?.obj()?.let { sl ->
+                    val id = sl["onTap"]?.obj()
+                        ?.get("innertubeCommand")?.obj()
+                        ?.get("reelWatchEndpoint")?.obj()
+                        ?.str("videoId")
+                        .orEmpty()
+                    if (YT_VIDEO_ID_REGEX.matches(id) && id !in found) {
+                        val overlay = sl["overlayMetadata"]?.obj()
+                        val title = textOf(overlay, "primaryText")
+                            .ifBlank { sl.str("accessibilityText").substringBefore(',').trim() }
+                        val views = parseViewCount(textOf(overlay, "secondaryText"))
+                        val thumb = sl["thumbnail"]?.obj()?.get("sources")?.arr()
+                            ?.mapNotNull { it.obj()?.str("url") }
+                            ?.lastOrNull { it.startsWith("http") }
+                            .orEmpty()
+                        feedItem(
+                            pageUrl = "https://www.youtube.com/watch?v=$id",
+                            source = "YOUTUBE",
+                            title = title,
+                            creator = "YouTube Shorts",
+                            durationSec = 30,
+                            thumbnailUrl = thumb,
+                            viewCount = views,
+                        )?.let { found[id] = it }
+                    }
+                    return
+                }
+                if (continuation == null) {
+                    el["continuationCommand"]?.obj()?.str("token")?.takeIf { it.isNotBlank() }?.let {
+                        continuation = it
+                    }
+                }
+                for (value in el.values) walk(value, depth + 1)
+            }
+            is JsonArray -> {
+                for (child in el) walk(child, depth + 1)
+            }
+            else -> Unit
+        }
+    }
+
+    walk(root, 0)
+    return InnerTubeSearchPage(found.values.toList(), continuation)
+}
+
 internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
     val root = discoveryJson.parseToJsonElement(body).obj() ?: return emptyList()
-    if (root["error"] != null) return emptyList()
+    if (root["error"] != null && root["error"] !is kotlinx.serialization.json.JsonNull) return emptyList()
     val data = root["data"]?.arr() ?: return emptyList()
+    val vReddItRegex = Regex("""^https?://v\.redd\.it/[A-Za-z0-9]+""", RegexOption.IGNORE_CASE)
     return data.mapNotNull { el ->
         val p = el.obj() ?: return@mapNotNull null
         // Reject posts that were removed/deleted after archiving: they resolve
@@ -561,16 +713,15 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
         if (title == "[removed]" || title == "[deleted]") return@mapNotNull null
         val redditVideo = p["media"]?.obj()?.get("reddit_video")?.obj()
             ?: p["secure_media"]?.obj()?.get("reddit_video")?.obj()
-            ?: return@mapNotNull null
-        // is_video=true is not enough: external links/crossposts set it without
-        // reddit_video media and fail at playback. Require real playable URLs.
-        val playableUrl = sequenceOf("hls_url", "fallback_url", "dash_url")
-            .map { redditVideo.str(it) }
-            .firstOrNull { it.startsWith("http", ignoreCase = true) }
+        val playableUrl = redditVideo?.let { rv ->
+            sequenceOf("hls_url", "fallback_url", "dash_url")
+                .map { rv.str(it) }
+                .firstOrNull { it.startsWith("http", ignoreCase = true) }
+        } ?: p.str("url").takeIf { vReddItRegex.containsMatchIn(it) }
             ?: return@mapNotNull null
         val permalink = p.str("permalink")
         if (permalink.isBlank() || !permalink.startsWith("/r/")) return@mapNotNull null
-        val duration = redditVideo.int("duration")
+        val duration = redditVideo?.int("duration") ?: 0
         feedItem(
             pageUrl = "https://www.reddit.com$permalink",
             source = "REDDIT",
@@ -583,6 +734,20 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             description = VideoMetadata.cleanDescription(p.str("selftext")),
         )?.takeIf { playableUrl.isNotBlank() }
     }
+}
+
+/** Extracts deduped Reddit post IDs from search-engine HTML (for Arctic Shift lookup). */
+internal fun extractRedditPostIds(html: String, limit: Int = 20): List<String> {
+    if (limit <= 0) return emptyList()
+    val normalized = runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
+        .replace("&amp;", "&")
+        .replace("\\/", "/")
+    val regex = Regex("""reddit\.com/r/[A-Za-z0-9_]+/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
+    return regex.findAll(normalized)
+        .map { it.groupValues[1].lowercase() }
+        .distinct()
+        .take(limit)
+        .toList()
 }
 
 // ----------------------------------------------------------------------
@@ -638,48 +803,49 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
 // one, through the yt-dlp single-post path at playback time.
 // ----------------------------------------------------------------------
 
-// Only video shapes are admitted at discovery: /p/ posts are frequently
-// photos and were a major source of quarantined Instagram candidates.
 private val IG_URL_REGEX = Regex(
-    """instagram\.com/(reel|tv|p)/([A-Za-z0-9_-]+)""",
+    """instagram\.com/(?:[A-Za-z0-9_.]+/)?(reel|tv|p)/([A-Za-z0-9_-]{6,20})""",
     RegexOption.IGNORE_CASE,
 )
 // Search-engine result hrefs are often percent-encoded or JSON-escaped:
-// instagram.com%2Freel%2F<code> or instagram\.com%2Freel%2F<code>
+// instagram.com%2Freel%2F<code> or instagram.com%2Fuser%2Freel%2F<code>
 private val IG_URL_ENCODED_REGEX = Regex(
-    """instagram(?:\\?\\.|[.\\]+)com%2F(reel|tv|p)%2F([A-Za-z0-9_-]+)""",
+    """instagram(?:\\?\\.|[.\\]+)com%2F(?:[A-Za-z0-9_.]+%2F)?(reel|tv|p)%2F([A-Za-z0-9_-]{6,20})""",
     RegexOption.IGNORE_CASE,
 )
 private val IG_BASE64_WRAPPER_REGEX = Regex("""[?&]u=a1([A-Za-z0-9_\-]+)""")
 
+internal fun canonicalInstagramUrl(raw: String): String? {
+    val m = IG_URL_REGEX.find(raw) ?: return null
+    val shape = m.groupValues[1].lowercase()
+    val code = m.groupValues[2].trim('/', '\\', '"', '%')
+    if (code.length < 6) return null
+    return "https://www.instagram.com/$shape/$code/"
+}
+
 internal fun parseInstagramLinks(
     body: String,
     limit: Int,
-    /**
-     * Probe 2026-12-20: Bing video search indexes Instagram video posts under
-     * /p/ (no /reel/ or /tv/ links). Video-search callers opt in to admit /p/
-     * as candidates (photos are silently quarantined by the zero-error
-     * pipeline); the default stays reel/tv-only.
-     */
     includePosts: Boolean = false,
 ): List<FeedItem> {
     if (limit <= 0) return emptyList()
-    val decoded = runCatching { java.net.URLDecoder.decode(body, "UTF-8") }.getOrElse { body }
+    val cleaned = body.replace("&amp;", "&").replace("\\/", "/")
+    val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
     val reel = LinkedHashSet<String>()
     val other = LinkedHashSet<String>()
     fun add(shape: String, code: String) {
         val cleanCode = code.trim('/', '\\', '"', '%')
-        if (cleanCode.isEmpty()) return
+        if (cleanCode.length < 6) return
         if (shape.equals("p", ignoreCase = true) && !includePosts) return
         val url = "https://www.instagram.com/${shape.lowercase()}/$cleanCode/"
         if (shape.equals("reel", ignoreCase = true)) reel += url else other += url
     }
-    for (source in listOf(body, decoded)) {
+    for (source in listOf(cleaned, decoded)) {
         IG_URL_REGEX.findAll(source).forEach { add(it.groupValues[1], it.groupValues[2]) }
         IG_URL_ENCODED_REGEX.findAll(source).forEach { add(it.groupValues[1], it.groupValues[2]) }
     }
     // Bing/Google redirect wrappers base64url-encode the destination in `u=a1...`.
-    IG_BASE64_WRAPPER_REGEX.findAll(body).forEach { match ->
+    IG_BASE64_WRAPPER_REGEX.findAll(cleaned).forEach { match ->
         runCatching {
             val raw = java.util.Base64.getUrlDecoder().decode(match.groupValues[1])
             String(raw, Charsets.UTF_8)
@@ -707,13 +873,18 @@ internal fun parseInstagramLinks(
  * resolved later with FxTwitter. Returns normalized, deduped URLs.
  */
 internal fun extractTweetUrls(html: String): List<String> {
+    val cleaned = html.replace("&amp;", "&").replace("\\/", "/")
+    val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
     val regex = Regex(
         """https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/(\d{5,25})""",
     )
-    return regex.findAll(html)
-        .map { "https://x.com/${it.groupValues[1]}/status/${it.groupValues[2]}" }
-        .distinct()
-        .toList()
+    val found = LinkedHashSet<String>()
+    for (source in listOf(cleaned, decoded)) {
+        regex.findAll(source).forEach {
+            found += "https://x.com/${it.groupValues[1]}/status/${it.groupValues[2]}"
+        }
+    }
+    return found.toList()
 }
 
 
@@ -809,21 +980,25 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
  * and percent-encoded ones inside redirect parameters, and normalizes.
  */
 internal fun extractTikTokUrls(html: String): List<String> {
+    val cleaned = html.replace("&amp;", "&").replace("\\/", "/")
+    val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
     val literal = Regex(
-        """tiktok\.com/@([A-Za-z0-9_.]{1,30})/video/(\d{10,25})""",
+        """tiktok\.com/@([A-Za-z0-9_.-]{1,30})/video/(\d{10,25})""",
     )
     val encoded = Regex(
-        """tiktok\.com%2F%40([A-Za-z0-9_.]{1,30})%2Fvideo%2F(\d{10,25})""",
+        """tiktok\.com%2F%40([A-Za-z0-9_.-]{1,30})%2Fvideo%2F(\d{10,25})""",
         RegexOption.IGNORE_CASE,
     )
-    val found = ArrayList<String>()
-    literal.findAll(html).forEach {
-        found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
+    val found = LinkedHashSet<String>()
+    for (source in listOf(cleaned, decoded)) {
+        literal.findAll(source).forEach {
+            found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
+        }
+        encoded.findAll(source).forEach {
+            found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
+        }
     }
-    encoded.findAll(html).forEach {
-        found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
-    }
-    return found.distinct()
+    return found.toList()
 }
 
 /**

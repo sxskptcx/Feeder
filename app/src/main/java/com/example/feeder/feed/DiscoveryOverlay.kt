@@ -105,18 +105,10 @@ fun DiscoveryDebugOverlay(
                 )
                 Row {
                     TextButton(onClick = {
-                        scope.launch {
-                            runCatching { EndpointRegistry.refreshIfStale(context, force = true) }
-                            refreshTick++
-                        }
-                    }) {
-                        Text("Refresh endpoints", color = Color.White, fontSize = 11.sp)
-                    }
-                    TextButton(onClick = {
-                        runCatching { EndpointRegistry.toggleExperimentalFlags(context) }
+                        runCatching { EndpointRegistry.resetAll(context) }
                         refreshTick++
                     }) {
-                        Text("Toggle flags", color = Color.White, fontSize = 11.sp)
+                        Text("Reset cooldowns", color = Color.White, fontSize = 11.sp)
                     }
                     TextButton(onClick = onHide) {
                         Text("Hide", color = Color.White, fontSize = 11.sp)

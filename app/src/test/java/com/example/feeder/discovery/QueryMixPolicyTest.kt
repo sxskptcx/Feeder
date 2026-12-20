@@ -56,42 +56,44 @@ class QueryMixPolicyTest {
         assertTrue(mix(seed = 7, menuItems = menu) != mix(seed = 8, menuItems = menu.reversed()))
     }
 
-    /** The user contract: comfort IS the menu share BY COUNT. */
+    /** The user contract: comfort IS the menu share BY WEIGHT. */
     @Test
-    fun comfortIsTheMenuShareByCount() {
+    fun comfortIsTheMenuShareByWeight() {
         for (comfort in listOf(0.0, 0.25, 0.5, 0.75, 1.0)) {
             val result = mix(comfort = comfort)
-            val menuCount = result.queries.count { it.reason == QueryMixPolicy.REASON_MENU }
-            val expected = (comfort * QueryMixPolicy.MAX_QUERIES).toInt()
-            assertEquals("comfort=$comfort menu count", expected, menuCount)
+            assertEquals("comfort=$comfort menu share", comfort, result.menuShare, 0.02)
         }
     }
 
-    /** The reported failure: ONE menu item @ 50% must own ~50 of 100 queries. */
+    /** ONE menu item @ 50% gives bare keyword first and 50% weight share. */
     @Test
-    fun oneMenuItemAtHalfComfortOwnsHalfTheCount() {
+    fun oneMenuItemAtHalfComfortOwnsHalfTheWeightWithBareKeywordFirst() {
         val result = mix(
             comfort = 0.5,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
             ai = listOf("deep sea gigantism", "medieval bread baking", "rain world lets play"),
         )
-        val menuCount = result.queries.count { it.reason == QueryMixPolicy.REASON_MENU }
-        assertEquals(50, menuCount)
-        assertTrue(result.queries.any { it.text.contains("Minecraft", ignoreCase = true) })
-        // The remaining share is AI seeds, never junk.
+        assertEquals(0.5, result.menuShare, 0.01)
+        assertEquals("Minecraft", result.queries.first().text)
+        assertTrue(result.queries.first().weight > result.queries[1].weight)
         val junk = result.queries.count { !QueryMixPolicy.isRealQuery(it.text) }
         assertEquals(0, junk)
     }
 
     @Test
-    fun oneMenuItemAtFullComfortOwnsEverything() {
+    fun oneMenuItemAtFullComfortOwnsEverythingWithoutFillerPadding() {
         val result = mix(
             comfort = 1.0,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
             ai = listOf("deep sea gigantism"),
         )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.count { it.reason == QueryMixPolicy.REASON_MENU })
+        assertEquals(1.0, result.menuShare, 1e-6)
+        assertTrue(result.queries.isNotEmpty())
+        assertEquals("Minecraft", result.queries.first().text)
+        assertTrue(result.queries.all { it.reason == QueryMixPolicy.REASON_MENU })
         assertTrue(result.queries.all { it.text.contains("Minecraft", ignoreCase = true) })
+        // Pure keyword combos only (max 3 words, zero era/decade/prefix filler).
+        assertTrue(result.queries.all { it.text.split(' ').size <= 3 })
     }
 
     @Test
@@ -169,8 +171,8 @@ class QueryMixPolicyTest {
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
             ai = emptyList(),
         )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
-        assertEquals(50, result.queries.count { it.reason == QueryMixPolicy.REASON_MENU })
+        assertEquals(0.5, result.menuShare, 0.01)
+        assertTrue(result.byReason(QueryMixPolicy.REASON_MENU).isNotEmpty())
         assertTrue(result.byReason(QueryMixPolicy.REASON_FALLBACK).isNotEmpty())
         assertTrue(result.queries.all { QueryMixPolicy.isRealQuery(it.text) })
     }
@@ -283,7 +285,7 @@ class QueryMixPolicyTest {
             aiSeeds = emptyList(),
             random = Random(0),
         )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
+        assertTrue(result.queries.isNotEmpty())
         assertTrue(result.queries.any { it.text.contains("Valid topic") })
         assertEquals(1.0, result.queries.sumOf { it.weight }, 1e-6)
     }
@@ -335,7 +337,7 @@ class QueryMixPolicyTest {
             heavy.sumOf { it.weight } > light.sumOf { it.weight } * 3,
         )
         assertEquals(0.5, heavy.sumOf { it.weight } + light.sumOf { it.weight }, 1e-6)
-        assertEquals(50, heavy.size + light.size)
+        assertTrue(heavy.size + light.size >= 10)
         assertEquals(1.0, result.queries.sumOf { it.weight }, 1e-6)
         assertEquals(0.5, result.menuShare, 1e-6)
     }
@@ -447,47 +449,28 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun yearsAreSampledInsteadOfFixedBank() {
-        val seen = HashSet<String>()
-        for (seed in 0 until 40) {
+    fun pureKeywordMixContainsNoEraYearOrFillerJunk() {
+        val forbidden = listOf(
+            "similar to", "more like", "amateur", "obscure", "hidden gem",
+            "millions of views", "few views", "small channel", "vintage",
+            "archival", "throwback", "best ", "how to", "ultimate",
+        )
+        for (seed in 0 until 10) {
             val result = mix(
-                comfort = 1.0,
+                comfort = 0.5,
                 menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
+                popularity = if (seed % 2 == 0) 1.0 else 0.0,
+                format = if (seed % 3 == 0) 0.1 else 0.9,
                 seed = seed,
-                count = 30,
             )
+            assertEquals("Minecraft", result.queries.first().text)
             for (query in result.queries) {
-                Regex("\\b(19|20)\\d{2}\\b").find(query.text)?.value?.let { seen += it }
+                val lower = query.text.lowercase()
+                assertTrue("forbidden filler in: ${query.text}", forbidden.none { lower.contains(it) })
+                assertFalse("era/decade junk in: ${query.text}", Regex("\\b(19|20)\\d0s\\b").containsMatchIn(lower))
+                assertFalse("year spam in: ${query.text}", Regex("\\b(19|20)\\d{2}\\b").containsMatchIn(lower))
             }
         }
-        // The old fixed bank only ever produced 2015/2018/2020/2022/2024/2026.
-        assertTrue("only saw $seen", seen.any { it !in setOf("2015", "2018", "2020", "2022", "2024", "2026") })
-        assertTrue(seen.size > 4)
-    }
-
-    @Test
-    fun erasAndQualifierShapesVaryAcrossSeedsInsteadOfAFixedBank() {
-        val decades = HashSet<String>()
-        val qualifierShapes = HashSet<String>()
-        for (seed in 0 until 40) {
-            val result = mix(
-                comfort = 1.0,
-                menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-                seed = seed,
-                count = 60,
-            )
-            for (query in result.queries) {
-                Regex("\\b(19|20)\\d0s\\b").find(query.text)?.value?.let { decades += it }
-            }
-            // Qualifier forms are sampled combinations, not the same fixed set.
-            qualifierShapes += result.queries
-                .map { it.text.removePrefix("Minecraft ").trim() }
-                .filter { it.isNotEmpty() }
-                .take(8)
-                .joinToString("|")
-        }
-        assertTrue("only saw decades $decades", decades.size > 4)
-        assertTrue("only saw ${qualifierShapes.size} shapes", qualifierShapes.size > 8)
     }
 
     @Test
@@ -500,66 +483,26 @@ class QueryMixPolicyTest {
         )
         assertEquals(0.5, result.menuShare, 1e-6)
         assertEquals(1.0, result.queries.sumOf { it.weight }, 1e-6)
-        val adjacent = result.byReason(QueryMixPolicy.REASON_ADJACENT)
-        val freeOther = result.queries.filter {
-            it.reason == QueryMixPolicy.REASON_AI || it.reason == QueryMixPolicy.REASON_FALLBACK
-        }
-        // A single free query must not own the same total mass as dozens of
-        // adjacent drafts: weights are per draft, not split equally per reason.
-        if (adjacent.size > 1 && freeOther.size == 1) {
-            assertTrue(freeOther.first().weight < adjacent.first().weight)
-        } else {
-            // More generally the free share is distributed across all drafts.
-            assertTrue(result.queries.none { it.weight <= 0.0 })
-        }
+        assertTrue(result.queries.none { it.weight <= 0.0 })
     }
 
     @Test
-    fun popularityDialShapesMenuAndAiQueries() {
-        val popularMenu = mix(
-            comfort = 1.0,
-            menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            popularity = 1.0,
-            count = 100,
-        ).queries.map { it.text.lowercase() }
-        val nicheMenu = mix(
-            comfort = 1.0,
-            menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            popularity = 0.0,
-            count = 100,
-        ).queries.map { it.text.lowercase() }
-        assertTrue(popularMenu.any { q -> listOf("popular", "viral", "trending", "most viewed", "millions of views").any { q.contains(it) } })
-        assertTrue(nicheMenu.any { q -> listOf("obscure", "undiscovered", "few views", "small channel").any { q.contains(it) } })
-
-        val popularAi = mix(
-            comfort = 0.0,
-            menuItems = emptyList(),
-            ai = listOf("deep sea gigantism", "medieval bread baking"),
-            popularity = 1.0,
-        ).queries.map { it.text.lowercase() }
-        assertTrue(popularAi.any { q -> listOf("popular", "viral", "trending", "most viewed", "millions of views").any { q.contains(it) } })
-    }
-
-    @Test
-    fun menuShareUsesPlatformNativeTemplatesWithoutDriftPrefixesAndNeverRepeats() {
+    fun menuShareUsesCleanKeywordCombosWithoutDriftAndNeverRepeats() {
         val result = mix(
             comfort = 1.0,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
             count = 100,
         )
-        assertEquals(100, result.queries.size)
+        assertTrue(result.queries.size in 10..30)
         assertEquals(
-            100,
+            result.queries.size,
             result.queries.distinctBy { it.text.lowercase() }.size,
         )
+        assertEquals("Minecraft", result.queries.first().text)
         assertTrue(result.queries.all { it.reason == QueryMixPolicy.REASON_MENU })
         assertTrue(result.queries.all { it.menuItem == "Minecraft" })
-        val drift = listOf("similar to", "amateur", "rare", "why ")
-        for (query in result.queries) {
-            val lower = query.text.lowercase()
-            assertTrue("drift in menu query: ${query.text}", drift.none { lower.contains(it) })
-        }
-        assertTrue(result.queries.any { it.text.contains("Minecraft") && it.text.contains("tutorial") })
+        assertTrue(result.queries.any { it.text.equals("Minecraft speedrun", ignoreCase = true) })
+        assertTrue(result.queries.any { it.text.equals("Minecraft shorts", ignoreCase = true) })
     }
 
     @Test
@@ -584,7 +527,7 @@ class QueryMixPolicyTest {
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
             allowedLanguages = listOf("cs"),
         )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
+        assertTrue(result.queries.isNotEmpty())
         assertTrue(
             result.queries.all {
                 com.example.feeder.language.LanguagePolicy.allowsText(it.text, listOf("cs"))

@@ -271,7 +271,7 @@ class EndpointBudgetPolicyTest {
     }
 
     @Test
-    fun vestigialEndpointsAreRemovedAndBingVideoSlotIsKept() {
+    fun vestigialEndpointsAreRemovedAndLiveQuerySurfacesExist() {
         val ids = EndpointBudgetPolicy.DEFAULT_POOLS.values.flatten().map { it.id }.toSet()
         val removed = setOf(
             "ytdlp-search",
@@ -279,8 +279,16 @@ class EndpointBudgetPolicyTest {
             "ytdlp-reel",
             "tiktok-creator-1",
             "tiktok-creator-2",
+            "brave-search",
+            "ddg-search",
+            "google-news",
         )
         assertTrue(ids.intersect(removed).isEmpty())
-        assertTrue(EndpointBudgetPolicy.TIKTOK_BING_VIDEOS in ids)
+        assertTrue(EndpointBudgetPolicy.YT_INNERTUBE in ids)
+        assertTrue(EndpointBudgetPolicy.REDDIT_PULLPUSH in ids)
+        assertTrue(EndpointBudgetPolicy.X_BING_NEWS in ids)
+        assertTrue(EndpointBudgetPolicy.TIKTOK_TAG in ids)
+        assertTrue(EndpointBudgetPolicy.TIKTOK_YAHOO_VIDEO in ids)
+        assertTrue(EndpointBudgetPolicy.IG_YAHOO_VIDEO in ids)
     }
 }

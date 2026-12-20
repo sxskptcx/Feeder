@@ -1,38 +1,23 @@
 package com.example.feeder.discovery
 
-import kotlin.math.min
-
 /**
- * Phase 3.5j - per-ENDPOINT budgets instead of one cooldown per platform.
+ * Per-endpoint cooldown, health, and exponential backoff budgets.
  *
- * The old system had a single "YouTube: 5 min" clock, so adding Invidious
- * instances or a yt-dlp fallback never increased throughput. Each endpoint now
- * has its own cooldown, health and exponential backoff; a platform is pollable
- * while ANY of its endpoints is ready. More good endpoints = more capacity,
- * without hammering any single service (the thing that gets an IP banned).
- *
+ * This is the SINGLE source of truth for active discovery endpoints across
+ * all five query-only platforms (live-verified on Galaxy Z Fold 6).
  * Pure JVM and deterministic.
  */
 object EndpointBudgetPolicy {
 
-    /** Base cooldowns per endpoint kind (milliseconds). */
     const val COOLDOWN_SEARCH: Long = 30_000L
     const val COOLDOWN_ACCOUNT: Long = 15L * 60L * 1000L
     const val COOLDOWN_SLOW: Long = 3L * 60L * 60L * 1000L
 
-    const val MAX_BACKOFF_MS: Long = 60L * 60L * 1000L
-
-    /** Transient throttles (429) back off briefly, never for hours. */
+    const val MAX_BACKOFF_MS: Long = 30L * 60L * 1000L
     const val TRANSIENT_MAX_BACKOFF_MS: Long = 2L * 60L * 1000L
     const val MAX_FAILURES: Int = 6
+    const val LOW_YIELD_COOLDOWN_CAP_MS: Long = 3L * 60L * 1000L
 
-    /**
-     * Repeated low-yield (empty) results step up to this short pacing cap so a
-     * dead surface is skipped for a cooldown without ever being disabled.
-     */
-    const val LOW_YIELD_COOLDOWN_CAP_MS: Long = 5L * 60L * 1000L
-
-    /** Distinguishes why an endpoint answered so empty yield is not a failure. */
     enum class Outcome {
         SUCCESS,
         EMPTY,
@@ -41,23 +26,29 @@ object EndpointBudgetPolicy {
         PARSE_ERROR,
     }
 
-    // X is query-only: these are its search surfaces plus the FxTwitter
-    // resolver (health-recorded separately, never used as a search surface).
-    const val X_GOOGLE_NEWS = "google-news"
+    // YouTube endpoints (InnerTube primary, Piped/Invidious backups)
+    const val YT_INNERTUBE = "innertube"
+
+    // Reddit query-only endpoints
+    const val REDDIT_PULLPUSH = "pullpush"
+    const val REDDIT_YAHOO_VIDEO = "yahoo-reddit"
+
+    // X query-only endpoints + separate resolver health key
     const val X_BING_NEWS = "bing-news"
-    const val X_BRAVE_SEARCH = "brave-search"
-    const val X_DDG_SEARCH = "ddg-search"
+    const val X_YAHOO_VIDEO = "yahoo-x"
     const val X_RESOLVER = "fxtwitter"
-    const val TIKTOK_BING_VIDEOS = "bing-videos"
     val X_SEARCH_ENDPOINTS: List<String> = listOf(
-        // Bing News is the reliable literal-URL surface (first choice on a
-        // fresh install); Google News is the batched fallback because its
-        // article fetches are heavier and rate-limited sooner.
         X_BING_NEWS,
-        X_GOOGLE_NEWS,
-        X_BRAVE_SEARCH,
-        X_DDG_SEARCH,
+        X_YAHOO_VIDEO,
     )
+
+    // Instagram query-only endpoints
+    const val IG_YAHOO_VIDEO = "yahoo-instagram"
+    const val IG_BING_VIDEOS = "bing-instagram"
+
+    // TikTok query-only endpoints
+    const val TIKTOK_TAG = "tiktok-tag"
+    const val TIKTOK_YAHOO_VIDEO = "yahoo-tiktok"
 
     data class Endpoint(
         val id: String,
@@ -65,29 +56,19 @@ object EndpointBudgetPolicy {
         val cooldownMs: Long = COOLDOWN_SEARCH,
         val lastUsedAt: Long = 0,
         val consecutiveFailures: Int = 0,
-        /** Consecutive well-formed-but-empty runs; success resets this. */
         val consecutiveLowYield: Int = 0,
         val disabled: Boolean = false,
-        /**
-         * The configured cooldown. A cooldown grown by failures decays back
-         * toward this value after successful uses; it is never reset by an
-         * unrelated surface answering (Brave video/image returning 200 says
-         * nothing about the web-search window).
-         */
         val baseCooldownMs: Long = cooldownMs,
     ) {
         val isReady: Boolean get() = !disabled
     }
 
     data class Decision(
-        /** The endpoint to use, or null when the platform must wait. */
         val endpoint: Endpoint?,
-        /** Milliseconds until the soonest endpoint is ready (0 when ready). */
         val waitMs: Long,
         val reason: String,
     )
 
-    /** The least-recently-used ready endpoint, or the soonest wait. */
     fun choose(
         source: String,
         endpoints: List<Endpoint>,
@@ -99,8 +80,6 @@ object EndpointBudgetPolicy {
             return Decision(null, -1, "No endpoint for $source")
         }
         if (ignoreCooldown) {
-            // Refeed / manual generation swap: bypass cooldowns but still
-            // spread load over the least-recently-used endpoint.
             return Decision(usable.minByOrNull { it.lastUsedAt }, 0, "Ready (cooldown bypassed)")
         }
         val ready = usable.filter { nowMs - it.lastUsedAt >= it.cooldownMs }
@@ -112,13 +91,6 @@ object EndpointBudgetPolicy {
         return Decision(null, wait, "All ${usable.size} endpoints cooling down")
     }
 
-    /**
-     * Health update that separates empty/low yield from real failures:
-     * - SUCCESS decays backoff and clears failures
-     * - EMPTY only marks usage/pacing (no health penalty)
-     * - THROTTLE backs off briefly (never disables)
-     * - NETWORK_ERROR / PARSE_ERROR back off up to the ceiling, never disable
-     */
     fun recordOutcome(
         endpoint: Endpoint,
         outcome: Outcome,
@@ -126,8 +98,6 @@ object EndpointBudgetPolicy {
     ): Endpoint = when (outcome) {
         Outcome.SUCCESS -> record(endpoint, success = true, nowMs = nowMs)
         Outcome.EMPTY -> {
-            // Low yield is not a network failure, but repeated empty runs
-            // should cool that surface down for a bounded while.
             val lowYield = endpoint.consecutiveLowYield + 1
             val base = endpoint.baseCooldownMs.coerceAtLeast(1_000L)
             val grown = (base shl (lowYield - 1).coerceIn(0, 10))
@@ -143,16 +113,6 @@ object EndpointBudgetPolicy {
         Outcome.PARSE_ERROR -> record(endpoint, success = false, nowMs = nowMs, transient = false)
     }
 
-    /**
-     * Records a use. A failure grows the cooldown (exponential, capped); a
-     * success clears the failure count and halves a grown cooldown back toward
-     * its configured base, so capacity returns only after successful windows.
-     *
-     * [transient] marks a semantic throttle (HTTP 429 / player error 2005): the
-     * surface works, the service is gating. It still backs off, but it can
-     * never reach the failure count that disables the endpoint - a throttle
-     * must not permanently kill a working surface for the process lifetime.
-     */
     fun record(
         endpoint: Endpoint,
         success: Boolean,
@@ -168,8 +128,6 @@ object EndpointBudgetPolicy {
         val grown = if (success) {
             maxOf(endpoint.baseCooldownMs.coerceAtLeast(1_000L), endpoint.cooldownMs / 2)
         } else {
-            // Scale from the configured base, never from an already-grown
-            // cooldown: compounding produced 60s -> 240s -> 32min.
             backoff(endpoint.baseCooldownMs, failures)
         }
         val capped = if (transient) grown.coerceAtMost(TRANSIENT_MAX_BACKOFF_MS) else grown
@@ -178,14 +136,10 @@ object EndpointBudgetPolicy {
             consecutiveFailures = failures,
             consecutiveLowYield = if (success) 0 else endpoint.consecutiveLowYield,
             cooldownMs = capped.coerceAtMost(MAX_BACKOFF_MS),
-            // A working surface is never permanently disabled for the process:
-            // failures cap the cooldown and success (or manual Refeed) brings
-            // the endpoint back. Legacy persisted `disabled` is cleared here.
             disabled = false,
         )
     }
 
-    /** base * 2^failures, capped and overflow-safe; a failure never shortens it. */
     fun backoff(baseMs: Long, failures: Int): Long {
         val base = baseMs.coerceIn(1_000L, MAX_BACKOFF_MS)
         if (failures <= 0) return base
@@ -196,54 +150,34 @@ object EndpointBudgetPolicy {
         return value.coerceAtMost(MAX_BACKOFF_MS)
     }
 
-    /** Aggregate capacity: how many endpoints of one source are ready now. */
     fun readyCount(source: String, endpoints: List<Endpoint>, nowMs: Long): Int =
         endpoints.count {
             it.source == source && !it.disabled && nowMs - it.lastUsedAt >= it.cooldownMs
         }
 
-    /**
-     * The endpoint pools the app knows about. More entries here is the only
-     * honest way to raise throughput; each one is throttled on its own.
-     */
     val DEFAULT_POOLS: Map<String, List<Endpoint>> = mapOf(
         "YOUTUBE" to listOf(
-            Endpoint("invidious-1", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("invidious-2", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("invidious-3", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("invidious-4", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("invidious-5", "YOUTUBE", COOLDOWN_SEARCH),
+            Endpoint(YT_INNERTUBE, "YOUTUBE", COOLDOWN_SEARCH),
             Endpoint("piped-1", "YOUTUBE", COOLDOWN_SEARCH),
             Endpoint("piped-2", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("piped-3", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("piped-4", "YOUTUBE", COOLDOWN_SEARCH),
-            Endpoint("piped-5", "YOUTUBE", COOLDOWN_SEARCH),
+            Endpoint("invidious-1", "YOUTUBE", COOLDOWN_SEARCH),
+            Endpoint("invidious-2", "YOUTUBE", COOLDOWN_SEARCH),
         ),
         "REDDIT" to listOf(
-            // Query-only discovery uses PullPush's global submission search.
-            Endpoint("pullpush", "REDDIT", COOLDOWN_SEARCH),
+            Endpoint(REDDIT_PULLPUSH, "REDDIT", COOLDOWN_SEARCH),
+            Endpoint(REDDIT_YAHOO_VIDEO, "REDDIT", COOLDOWN_SEARCH),
         ),
         "X" to listOf(
-            // Query-driven only: each search engine is its own budget, and
-            // FxTwitter validates the tweets they find (resolver budget is
-            // tracked separately, not chosen as a search endpoint).
             Endpoint(X_BING_NEWS, "X", COOLDOWN_SEARCH),
-            Endpoint(X_GOOGLE_NEWS, "X", COOLDOWN_SEARCH),
-            Endpoint(X_BRAVE_SEARCH, "X", COOLDOWN_SEARCH),
-            Endpoint(X_DDG_SEARCH, "X", COOLDOWN_SEARCH),
+            Endpoint(X_YAHOO_VIDEO, "X", COOLDOWN_SEARCH),
         ),
         "INSTAGRAM" to listOf(
-            Endpoint("bing", "INSTAGRAM", COOLDOWN_SEARCH),
-            Endpoint("ddg", "INSTAGRAM", COOLDOWN_SEARCH),
-            Endpoint("brave", "INSTAGRAM", COOLDOWN_SEARCH),
+            Endpoint(IG_YAHOO_VIDEO, "INSTAGRAM", COOLDOWN_SEARCH),
+            Endpoint(IG_BING_VIDEOS, "INSTAGRAM", COOLDOWN_SEARCH),
         ),
         "TIKTOK" to listOf(
-            // Query-only discovery: tag/keyword embed, Brave query search,
-            // and Bing video search. No creator-profile polling or Wayback
-            // channel backfill.
-            Endpoint("tiktok-tag", "TIKTOK", COOLDOWN_SEARCH),
-            Endpoint("tiktok-websearch", "TIKTOK", COOLDOWN_SEARCH),
-            Endpoint(TIKTOK_BING_VIDEOS, "TIKTOK", COOLDOWN_SEARCH),
+            Endpoint(TIKTOK_TAG, "TIKTOK", COOLDOWN_SEARCH),
+            Endpoint(TIKTOK_YAHOO_VIDEO, "TIKTOK", COOLDOWN_SEARCH),
         ),
     )
 }

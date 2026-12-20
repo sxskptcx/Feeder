@@ -5,21 +5,22 @@ import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
- * The weighted query mix that feeds platform discovery (revamped Dec 2026).
+ * Pure keyword query mix for platform discovery.
  *
- * AI seeds (AiTask.RandomQueries) take priority for the non-menu share, so the
- * mix can surface any niche topic. When no AI seeds and/or no menu exist yet
- * (fresh install, no text model), [FallbackQueryPolicy] supplies clean curated
- * phrases and topic/format combinations instead of deadlocking discovery.
- * Either way a query must be a real search phrase, never symbol/character junk.
+ * Every generated query is either:
+ *  - a bare menu keyword straight from the user's Menu (e.g. `"minecraft"`),
+ *    which receives the highest weight so every platform frequently searches
+ *    the exact term;
+ *  - a clean 2-3 word keyword combo (e.g. `"minecraft speedrun"`,
+ *    `"minecraft shorts"`, `"minecraft build"`); or
+ *  - a concrete 1-3 word exploration keyword from [FallbackQueryPolicy] (or
+ *    strictly validated AI seeds when explicitly supplied).
  *
- * The comfort dial IS the menu share, by COUNT (the contract):
- *   comfort 0.5 with one menu item "Minecraft" means ~50 of 100 queries are
- *   Minecraft-derived; 1.0 means all of them; 0.0 means none.
- * The remaining share is AI seeds, then adjacent menu twists, then fallback.
+ * Never produces sentences, questions, vague prefixes ("similar to", "best",
+ * "obscure", "millions of views"), or era/decade filler ("vintage 1970s").
  *
- * One mix is built per Refeed / discovery run. Pure JVM and deterministic for
- * a given seed; nothing here touches the network or the model.
+ * The comfort dial sets the menu share (0.0 = all free, 1.0 = all menu,
+ * 0.5 = 50/50 split). Pure JVM and deterministic for a given [Random].
  */
 object QueryMixPolicy {
 
@@ -37,6 +38,22 @@ object QueryMixPolicy {
     /** Model/AI seeds must be short keyword search phrases, never sentences. */
     const val MIN_KEYWORD_WORDS: Int = 2
     const val MAX_KEYWORD_WORDS: Int = 4
+
+    /** Bare menu keywords get a strong boost so they are searched frequently. */
+    private const val BARE_TOPIC_BOOST: Double = 4.0
+
+    /** Clean, single-word format/intent keywords for 2-3 word menu combos. */
+    private val SHORT_KEYWORDS = listOf(
+        "shorts", "clips", "highlights", "moments", "edit", "compilation",
+    )
+    private val LONG_KEYWORDS = listOf(
+        "documentary", "gameplay", "tutorial", "guide", "review", "history", "breakdown", "full",
+    )
+    private val CORE_KEYWORDS = listOf(
+        "gameplay", "speedrun", "shorts", "clips", "build", "tutorial",
+        "tips", "guide", "highlights", "review", "moments", "compilation",
+        "documentary", "mods", "challenge", "reaction", "animation", "live",
+    )
 
     data class MenuSeed(
         val topic: String,
@@ -64,46 +81,11 @@ object QueryMixPolicy {
         fun byReason(reason: String): List<Query> = queries.filter { it.reason == reason }
     }
 
-    private val LONG_WORDS = listOf("full episode", "documentary", "deep dive", "long form", "marathon")
-    private val SHORT_WORDS = listOf("shorts", "clips", "quick", "highlights", "moments")
-    /** Platform-native menu angles (never drift prefixes like "similar to"/"rare"). */
-    private val MENU_ANGLES = listOf(
-        "tutorial", "gameplay", "explained", "speedrun", "guide", "documentary",
-        "history", "story", "analysis", "review", "build", "tips", "tricks",
-        "facts", "making of", "deep dive", "highlights", "shorts", "clips",
-        "full episode", "video essay", "walkthrough", "reaction", "compilation",
-        "montage", "breakdown",
-    )
-    private val MENU_PREFIXES = listOf(
-        "best", "top", "how to", "classic", "beginner", "advanced", "quick",
-        "easy", "complete", "ultimate",
-    )
-    /** Drift/exploration prefixes are allowed ONLY in the free share. */
-    private val ADJACENT_PREFIXES = listOf(
-        "similar to", "more like", "deep dive", "hidden gems", "why", "rare",
-        "behind the scenes", "amateur",
-    )
-
-    private val ERA_STYLES = listOf(
-        "classic", "vintage", "old", "obscure", "hidden gem",
-        "full episode", "throwback", "archival",
-    )
-
-    private val QUALIFIER_ANGLES = MENU_ANGLES
-
-    private const val EARLIEST_YEAR: Int = 2000
-    private const val EARLIEST_DECADE: Int = 1960
-
-    private const val YEARS_PER_SEED: Int = 3
-    private const val ERAS_PER_SEED: Int = 3
-    private const val QUALIFIERS_PER_SEED: Int = 4
-    private const val AI_VARIANTS_PER_SEED: Int = 4
-    private const val MAX_MENU_FORMS_PER_SEED: Int = 160
-
     private data class MenuEntry(
         val text: String,
         val weight: Double,
         val menuItem: String = "",
+        val bare: Boolean = false,
     )
 
     private data class Draft(
@@ -111,123 +93,66 @@ object QueryMixPolicy {
         val reason: String,
         val itemWeight: Double = 1.0,
         val menuItem: String = "",
+        val bare: Boolean = false,
     )
 
-    /** Years are sampled fresh instead of a fixed stand-in bank. */
-    private fun sampleYears(random: Random): List<Int> {
-        val currentYear = java.time.Year.now().value.coerceAtLeast(EARLIEST_YEAR + 20)
-        val span = currentYear - EARLIEST_YEAR
-        val count = YEARS_PER_SEED.coerceAtMost(span + 1)
-        val years = LinkedHashSet<Int>()
-        var guard = 0
-        while (years.size < count && guard < count * 12) {
-            years += EARLIEST_YEAR + random.nextInt(span + 1)
-            guard++
-        }
-        return years.toList()
-    }
-
-    /** Eras are sampled as decades/early/late styles, never a fixed list. */
-    private fun sampleEras(random: Random): List<String> {
-        val currentYear = java.time.Year.now().value.coerceAtLeast(EARLIEST_DECADE + 30)
-        val latestDecade = (currentYear / 10) * 10
-        val decades = (EARLIEST_DECADE..latestDecade step 10).toList()
-        val eras = LinkedHashSet<String>()
-        var guard = 0
-        while (eras.size < ERAS_PER_SEED && guard < ERAS_PER_SEED * 20) {
-            guard++
-            val decade = decades[random.nextInt(decades.size)]
-            val style = ERA_STYLES[random.nextInt(ERA_STYLES.size)]
-            val phrase = when (random.nextInt(4)) {
-                0 -> "${decade}s"
-                1 -> "$style ${decade}s"
-                2 -> "early ${decade}s"
-                else -> "late ${decade}s"
-            }
-            eras += phrase
-        }
-        return eras.toList()
-    }
-
-    /** Qualifier phrases mix sampled prefixes, angles, years and eras. */
-    private fun sampleQualifiers(topic: String, random: Random, years: List<Int>): List<String> {
-        val prefixes = MENU_PREFIXES.shuffled(random)
-        val angles = QUALIFIER_ANGLES.shuffled(random)
-        val eras = sampleEras(random)
-        val out = LinkedHashSet<String>()
-        for (index in 0 until QUALIFIERS_PER_SEED) {
-            val phrase = when (index % 4) {
-                0 -> "$topic ${angles[index % angles.size]}"
-                1 -> "${prefixes[index % prefixes.size]} $topic ${angles[(index + 1) % angles.size]}"
-                2 -> "${prefixes[(index + 1) % prefixes.size]} $topic ${years[index % years.size]}"
-                else -> "$topic ${angles[(index + 2) % angles.size]} ${eras[index % eras.size]}"
-            }
-            out += phrase
-        }
-        return out.toList()
-    }
-
     /**
-     * Expands a menu topic into plenty of unique platform-native search
-     * variants so a single item at 100% comfort can own 100 distinct queries
-     * without repeating text with replacement.
+     * Expands one menu topic into clean keyword queries ONLY:
+     *  1. The bare topic itself (e.g. "minecraft") with [BARE_TOPIC_BOOST].
+     *  2. Short 2-3 word keyword combos (e.g. "minecraft speedrun",
+     *     "minecraft shorts", "minecraft build").
+     * Never adds filler prefixes, sentences, years, or era/decade junk.
      */
     private fun menuForms(
         topic: String,
         weight: Double,
         category: String,
-        formatWords: List<String>,
-        popWords: List<String>,
+        formatMix: Double,
         random: Random,
     ): List<MenuEntry> {
-        val forms = LinkedHashSet<String>()
-        fun add(text: String): Boolean {
-            if (forms.size >= MAX_MENU_FORMS_PER_SEED) return false
+        val forms = LinkedHashMap<String, MenuEntry>()
+        fun add(text: String, bare: Boolean = false) {
             val clean = cleanQuery(text)
-            if (!isRealQuery(clean)) return false
-            forms += clean
-            return true
+            if (!isRealQuery(clean)) return
+            val key = clean.lowercase()
+            if (key in forms) return
+            forms[key] = MenuEntry(
+                text = clean,
+                weight = if (bare) weight * BARE_TOPIC_BOOST else weight,
+                menuItem = topic,
+                bare = bare,
+            )
         }
-        add(topic)
-        for (angle in MENU_ANGLES.shuffled(random)) add("$topic $angle")
-        for (fw in formatWords.shuffled(random)) add("$topic $fw")
-        if (category.isNotBlank() && isRealQuery(category)) {
+        // Always include the exact bare menu term first.
+        add(topic, bare = true)
+
+        val topicWords = topic.split(Regex("\\s+")).filter { it.isNotBlank() }.size
+        // Keep combos concise (2-3 words total whenever possible; cap at 4 words
+        // for longer multi-word menu titles).
+        if (topicWords <= 3) {
+            val formatPreferred = when {
+                formatMix <= 0.4 -> SHORT_KEYWORDS.shuffled(random)
+                formatMix >= 0.6 -> LONG_KEYWORDS.shuffled(random)
+                else -> emptyList()
+            }
+            val keywords = (formatPreferred + CORE_KEYWORDS.shuffled(random)).distinct()
+            for (kw in keywords) {
+                if (topic.lowercase().contains(kw)) continue
+                add("$topic $kw")
+            }
             val cleanCategory = cleanQuery(category).lowercase()
-            add("$topic $cleanCategory")
-            add("$topic $cleanCategory tutorial")
-        }
-        val years = sampleYears(random)
-        for (year in years) add("$topic $year")
-        val eras = sampleEras(random)
-        for (era in eras) add("$topic $era")
-        for (qualifier in sampleQualifiers(topic, random, years)) add(qualifier)
-        for (word in popWords.shuffled(random).take(3)) add("$topic $word")
-        // Combinatorial platform-native templates guarantee unique variants.
-        val angles = MENU_ANGLES.shuffled(random)
-        val prefixes = MENU_PREFIXES.shuffled(random)
-        for (prefix in prefixes) {
-            for (angle in angles) {
-                if (forms.size >= MAX_MENU_FORMS_PER_SEED) break
-                add("$topic $prefix $angle")
+            if (cleanCategory.isNotBlank() &&
+                isRealQuery(cleanCategory) &&
+                !topic.lowercase().contains(cleanCategory) &&
+                cleanCategory.split(' ').size == 1
+            ) {
+                add("$topic $cleanCategory")
             }
-            if (forms.size >= MAX_MENU_FORMS_PER_SEED) break
         }
-        for (year in sampleYears(random)) {
-            for (angle in angles.take(8)) {
-                if (forms.size >= MAX_MENU_FORMS_PER_SEED) break
-                add("$topic $angle $year")
-            }
-            if (forms.size >= MAX_MENU_FORMS_PER_SEED) break
-        }
-        return forms.map { MenuEntry(it, weight, topic) }
+        return forms.values.toList()
     }
 
-    /**
-     * True when a query is a real search phrase: it has at least two letters
-     * (a word or a sentence). Single characters, numbers and symbols alone
-     * are nonsense a search engine cannot use - the old chaos bank produced
-     * exactly those and poisoned the pool with kids/foreign-language junk.
-     */
+    /** True when a query has at least [MIN_QUERY_LETTERS] letters. */
     fun isRealQuery(text: String): Boolean {
         val letters = text.count { it.isLetter() }
         return letters >= MIN_QUERY_LETTERS
@@ -265,12 +190,6 @@ object QueryMixPolicy {
     private val REPEATED_CHARS = Regex("(.)\\1{3,}")
     private val ASCII_VOWEL = Regex("[aeiouy]")
 
-    /**
-     * Stronger filter for model-invented seeds: a plausible search phrase a
-     * real person could type, not a placeholder, JSON field, keyboard mash or
-     * letter soup. Small models otherwise smuggle "query1", "example query",
-     * "lorem ipsum" or "xkcdqwrt" into the discovery store.
-     */
     fun isPlausibleQuery(text: String): Boolean {
         val query = cleanQuery(text)
         if (query.length !in MIN_QUERY_LETTERS..MAX_QUERY_CHARS) return false
@@ -318,14 +237,8 @@ object QueryMixPolicy {
     )
 
     /**
-     * Strict keyword-search rule for AI/model seeds and cached query seeds.
-     *
-     * Video search engines and TikTok/Instagram tag embeds choke on chatbot
-     * questions ("How to improve your Minecraft skills over time?"). Only
-     * 2-4 word keyword phrases survive: no questions, no conversational
-     * starters/markers, no punctuation or full sentences. Menu topics and the
-     * deterministic fallback pool are separate contracts and may be a single
-     * proper noun (e.g. "Minecraft").
+     * Strict keyword-search rule for AI/model seeds and cached query seeds:
+     * 2-4 word keyword phrases only — no questions, sentences, or punctuation.
      */
     fun isKeywordQuery(text: String): Boolean {
         val query = cleanQuery(text)
@@ -361,13 +274,6 @@ object QueryMixPolicy {
         "popular", "viral", "modern", "new", "some", "any", "all",
     )
 
-    /**
-     * Model output boundary: small models sometimes return a whole sentence
-     * ("Quick clip of a documentary on climate change in the 2010s") even
-     * when asked for keywords. Keep the model's topic words but reduce them
-     * to a strict 2-4 word keyword phrase; return null when nothing valid
-     * remains. Still goes through [isKeywordQuery].
-     */
     fun normalizeModelKeyword(text: String): String? {
         val cleaned = cleanQuery(text)
         if (cleaned.isEmpty()) return null
@@ -407,13 +313,6 @@ object QueryMixPolicy {
     private fun cleanQuery(text: String): String =
         text.replace(Regex("\\s+"), " ").trim().take(MAX_QUERY_CHARS).trim()
 
-    /** Query modifiers for the niche ↔ popular dial (empty near neutral). */
-    private fun popularityWords(mix: Double): List<String> = when {
-        mix >= 0.65 -> listOf("popular", "viral", "trending", "most viewed", "millions of views")
-        mix <= 0.35 -> listOf("obscure", "hidden gem", "rare", "undiscovered", "few views", "small channel")
-        else -> emptyList()
-    }
-
     fun mix(
         menu: List<MenuSeed>,
         comfort: Double,
@@ -428,8 +327,6 @@ object QueryMixPolicy {
         val total = count.coerceIn(1, MAX_QUERIES)
         val c = if (comfort.isFinite()) comfort.coerceIn(0.0, 1.0) else 0.5
         val format = if (formatMix.isFinite()) formatMix.coerceIn(0.0, 1.0) else 0.5
-        val popularity = if (popularityMix.isFinite()) popularityMix.coerceIn(0.0, 1.0) else 0.5
-        val popWords = popularityWords(popularity)
         val blocked = blacklist.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         val languages = allowedLanguages
             .map { it.trim().lowercase() }
@@ -445,55 +342,27 @@ object QueryMixPolicy {
         fun allowedLanguage(text: String): Boolean =
             languages.isEmpty() || LanguagePolicy.allowsText(text, languages)
 
-        // --- pools -------------------------------------------------------
-        val formatWords = if (format >= 0.5) LONG_WORDS else SHORT_WORDS
-        val menuPool = ArrayList<MenuEntry>()
+        // --- Menu keyword pool (bare terms + clean 2-3 word combos) ---
+        val bareMenuPool = ArrayList<MenuEntry>()
+        val comboMenuPool = ArrayList<MenuEntry>()
         for (seed in menu) {
             val topic = seed.topic.replace(Regex("\\s+"), " ").trim()
             if (topic.isEmpty() || !isRealQuery(topic)) continue
             val weight = seedWeight(seed)
-            for (entry in menuForms(topic, weight, seed.category, formatWords, popWords, random)) {
-                if (allowed(entry.text) && allowedLanguage(entry.text)) {
-                    menuPool += entry
-                }
+            for (entry in menuForms(topic, weight, seed.category, format, random)) {
+                if (!allowed(entry.text) || !allowedLanguage(entry.text)) continue
+                if (entry.bare) bareMenuPool += entry else comboMenuPool += entry
             }
         }
-        // Exploration/adjacent twists are part of the free share only.
-        val adjacentPool = ArrayList<MenuEntry>()
-        if (c > 0.0) {
-            for (seed in menu.take(12)) {
-                val topic = seed.topic.replace(Regex("\\s+"), " ").trim()
-                if (topic.isEmpty() || !isRealQuery(topic)) continue
-                val weight = seedWeight(seed)
-                for (prefix in ADJACENT_PREFIXES.shuffled(random).take(2)) {
-                    val text = "$prefix $topic"
-                    if (allowed(text) && allowedLanguage(text)) {
-                        adjacentPool += MenuEntry(text, weight, topic)
-                    }
-                }
-            }
-        }
-        // AI seeds are the only randomness: plausible real phrases only (no
-        // placeholders/junk), deduped, never confidently off-language, and
-        // bounded to a few variants per seed so a tiny seed batch is merged
-        // with the fallback pool instead of repeating one seed 50 times.
+
+        // --- Free keyword pool (strictly validated AI seeds + FallbackQueryPolicy) ---
         val aiPool = aiSeeds
             .map { cleanQuery(it) }
-            .flatMap { seed ->
-                buildList {
-                    add(seed)
-                    for (word in popWords.shuffled(random).take(2)) add("$seed $word")
-                    for (fw in formatWords.shuffled(random).take(1)) add("$seed $fw")
-                    for (angle in MENU_ANGLES.shuffled(random).take(1)) add("$seed $angle")
-                }.distinctBy { it.lowercase() }.take(AI_VARIANTS_PER_SEED)
-            }
             .filter { allowed(it) && allowedLanguage(it) && isKeywordQuery(it) }
             .distinctBy { it.lowercase() }
 
-        // --- allocation (COUNT-exact, the user contract) -----------------
-        // menuCount = round(comfort * total): one item @ 50% => 50 of 100
-        // queries are menu-derived. A menu query text is never repeated.
-        val menuCount = (c * total).roundToInt().coerceIn(0, total)
+        val targetMenuCount = (c * total).roundToInt().coerceIn(0, total)
+        val targetFreeCount = (total - targetMenuCount).coerceAtLeast(0)
 
         val picked = ArrayList<Draft>()
         val seen = HashSet<String>()
@@ -502,88 +371,91 @@ object QueryMixPolicy {
             reason: String,
             itemWeight: Double = 1.0,
             menuItem: String = "",
+            bare: Boolean = false,
         ): Boolean {
             if (picked.size >= total) return false
             val key = text.lowercase()
             if (!seen.add(key)) return false
-            picked += Draft(text, reason, itemWeight, menuItem)
+            picked += Draft(text, reason, itemWeight, menuItem, bare)
             return true
         }
 
-        // Menu: weighted draw WITHOUT replacement. With plenty of unique
-        // variants there is no replacement fallback to duplicate texts.
-        val unvisited = menuPool.toMutableList()
+        // 1. Always place every allowed bare menu keyword first (sorted by item weight).
         var menuDrawn = 0
-        while (menuDrawn < menuCount && unvisited.isNotEmpty() && picked.size < total) {
-            val index = weightedIndex(unvisited.map { it.weight }, random)
-            val entry = unvisited.removeAt(index)
-            if (addDraft(entry.text, REASON_MENU, entry.weight, entry.menuItem)) {
-                menuDrawn++
+        if (targetMenuCount > 0) {
+            for (entry in bareMenuPool.sortedByDescending { it.weight }) {
+                if (menuDrawn >= targetMenuCount) break
+                if (addDraft(entry.text, REASON_MENU, entry.weight / BARE_TOPIC_BOOST, entry.menuItem, bare = true)) {
+                    menuDrawn++
+                }
+            }
+            // 2. Fill remaining menu slots with weighted clean 2-3 word combos.
+            val unvisited = comboMenuPool.toMutableList()
+            while (menuDrawn < targetMenuCount && unvisited.isNotEmpty() && picked.size < total) {
+                val index = weightedIndex(unvisited.map { it.weight }, random)
+                val entry = unvisited.removeAt(index)
+                if (addDraft(entry.text, REASON_MENU, entry.weight, entry.menuItem, bare = false)) {
+                    menuDrawn++
+                }
             }
         }
 
-        // Free share: AI seeds (unique variants) first, then exploration
-        // twists, then the clean curated/random fallback pool. Never repeats.
-        val aiShuffled = aiPool.shuffled(random)
-        for (text in aiShuffled) {
-            if (picked.size >= total) break
-            addDraft(text, REASON_AI)
+        // 3. Free share: ONLY up to targetFreeCount when menu supplied queries
+        //    (so comfort=1.0 stays 100% pure menu keywords without padding
+        //    with unrelated topics!). When menu is empty, fill up to total.
+        val freeAllowance = if (menuDrawn > 0) targetFreeCount else total
+        var freeDrawn = 0
+        for (text in aiPool.shuffled(random)) {
+            if (freeDrawn >= freeAllowance || picked.size >= total) break
+            if (addDraft(text, REASON_AI)) freeDrawn++
         }
-        val adjMut = adjacentPool.toMutableList()
-        while (picked.size < total && adjMut.isNotEmpty()) {
-            val index = weightedIndex(adjMut.map { it.weight }, random)
-            val entry = adjMut.removeAt(index)
-            addDraft(entry.text, REASON_ADJACENT, entry.weight, entry.menuItem)
-        }
-        if (picked.size < total) {
-            val fallbackAll = FallbackQueryPolicy.pool(format, random, popularity)
+        if (freeDrawn < freeAllowance && picked.size < total) {
+            val fallbackAll = FallbackQueryPolicy.pool(format, random, popularityMix)
                 .filter { allowed(it) }
             val filtered = fallbackAll.filter { allowedLanguage(it) }
-            // Fallback is the last-resort liveness guarantee: if a strict
-            // language filter matched none of it, keep the clean pool rather
-            // than ever starving to zero (insert-time filtering still applies).
             val fallbackPool = (filtered.ifEmpty { fallbackAll })
                 .distinctBy { it.lowercase() }
                 .shuffled(random)
             for (text in fallbackPool) {
-                if (picked.size >= total) break
-                addDraft(text, REASON_FALLBACK)
+                if (freeDrawn >= freeAllowance || picked.size >= total) break
+                if (addDraft(text, REASON_FALLBACK)) freeDrawn++
             }
         }
 
-        // Menu queries own the comfort share by count AND their weights split
-        // that mass proportionally to the Menu item's Frequency weight. The
-        // remaining queries share the free mass by item weight too (AI seeds
-        // and fallback have 1.0, adjacent twists inherit their menu item).
+        // --- Weight assignment ---
+        // Menu share honors the comfort dial directly when both menu & free
+        // queries are present; bare menu terms carry BARE_TOPIC_BOOST within
+        // their menu item's mass so they are sampled first and most often.
         val menuDrafts = picked.filter { it.reason == REASON_MENU }
         val freeDrafts = picked.filter { it.reason != REASON_MENU }
-        val menuShare = if (picked.isNotEmpty()) {
-            menuDrafts.size.toDouble() / picked.size
-        } else {
-            0.0
+        val menuShare = when {
+            menuDrafts.isEmpty() -> 0.0
+            freeDrafts.isEmpty() -> 1.0
+            else -> c
         }
         val freeShare = (1.0 - menuShare).coerceAtLeast(0.0)
-        // Each menu item's TOTAL mass is proportional to its Frequency weight
-        // (not count * weight): split the item's mass equally across its
-        // selected query variants. Free queries split their share evenly.
+
         val menuGroups = menuDrafts.groupBy { it.menuItem }
-        val menuCounts = menuGroups.mapValues { it.value.size }
         val menuItemWeightTotal = menuGroups.values.sumOf { drafts ->
             drafts.first().itemWeight.coerceAtLeast(0.0)
         }
+        val groupInternalTotal = menuGroups.mapValues { (_, drafts) ->
+            drafts.sumOf { if (it.bare) BARE_TOPIC_BOOST else 1.0 }
+        }
+
         val raw = picked.map { query ->
             val weight = if (query.reason == REASON_MENU) {
                 val group = menuGroups[query.menuItem]
-                val count = (menuCounts[query.menuItem] ?: 1).coerceAtLeast(1)
                 val itemWeight = (group?.firstOrNull()?.itemWeight ?: query.itemWeight)
                     .coerceAtLeast(0.0)
-                if (menuItemWeightTotal > 0.0) {
-                    menuShare * (itemWeight / count) / menuItemWeightTotal
-                } else if (menuDrafts.isNotEmpty()) {
-                    menuShare / menuDrafts.size
+                val itemMass = if (menuItemWeightTotal > 0.0) {
+                    menuShare * itemWeight / menuItemWeightTotal
                 } else {
-                    0.0
+                    menuShare / menuDrafts.size.coerceAtLeast(1)
                 }
+                val internalSum = groupInternalTotal[query.menuItem] ?: 1.0
+                val localShare = (if (query.bare) BARE_TOPIC_BOOST else 1.0) / internalSum
+                itemMass * localShare
             } else if (freeDrafts.isNotEmpty()) {
                 freeShare / freeDrafts.size
             } else {
@@ -598,7 +470,7 @@ object QueryMixPolicy {
             )
         }
         val sum = raw.sumOf { it.weight }
-        val queries = if (sum > 0) {
+        val queries = if (sum > 0.0) {
             raw.map { it.copy(weight = it.weight / sum) }
         } else {
             raw.map { it.copy(weight = 1.0 / raw.size.coerceAtLeast(1)) }

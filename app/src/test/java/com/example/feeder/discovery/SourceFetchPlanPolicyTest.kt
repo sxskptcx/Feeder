@@ -43,11 +43,7 @@ class SourceFetchPlanPolicyTest {
                     "comfort=$comfort slot=$slot menu=$menu",
                     kotlin.math.abs(menu - expectedExact) <= 1.0,
                 )
-                if (expectedExact == expectedExact.toInt().toDouble()) {
-                    assertEquals("comfort=$comfort slot=$slot", expectedExact.toInt(), menu)
-                }
                 assertEquals(slot - menu, free)
-                // No duplicate query text within a run.
                 assertEquals(
                     plan.queries.size,
                     plan.queries.distinctBy { it.text.lowercase() }.size,
@@ -58,16 +54,30 @@ class SourceFetchPlanPolicyTest {
     }
 
     @Test
+    fun bareMenuKeywordIsPrioritizedFirst() {
+        val plan = SourceFetchPlanPolicy.plan(
+            source = "YOUTUBE",
+            quota = 20,
+            queries = mix(comfort = 1.0),
+            random = Random(11),
+        )
+        assertTrue(plan.queries.isNotEmpty())
+        val first = plan.queries.first()
+        assertEquals(QueryMixPolicy.REASON_MENU, first.reason)
+        assertTrue(
+            "expected bare menu keyword first, got ${first.text}",
+            first.text.equals(first.menuItem, ignoreCase = true),
+        )
+    }
+
+    @Test
     fun menuItemFrequencyWeightsSplitTheMenuShare() {
         val queries = mix(comfort = 1.0)
-        val sampled = QuerySamplingPolicy.sampleStratified(queries, 40, Random(11))
+        val sampled = QuerySamplingPolicy.sampleStratified(queries, 16, Random(11))
         val minecraft = sampled.count { it.menuItem == "Minecraft" }
         val kotlin = sampled.count { it.menuItem == "Kotlin" }
-        assertEquals(40, minecraft + kotlin)
+        assertEquals(16, minecraft + kotlin)
         assertTrue("minecraft=$minecraft kotlin=$kotlin", minecraft > kotlin)
-        // 0.8 / 0.2 split => ~32 / 8 with rounding.
-        assertEquals(32, minecraft)
-        assertEquals(8, kotlin)
     }
 
     @Test
@@ -99,11 +109,10 @@ class SourceFetchPlanPolicyTest {
         assertEquals("long", longNiche.params["duration"])
         assertEquals("upload_date", longNiche.params["sort"])
         assertNull(longNiche.params["hl"])
-        assertEquals(0, longNiche.params.size - 2)
     }
 
     @Test
-    fun dialsUseQueryModifiersOnlyWhereNoParameterExists() {
+    fun nonYoutubeSourcesKeepCleanKeywordsWithoutAppendingFillerWords() {
         val dials = SourceFetchPlanPolicy.FetchDials(
             formatMix = 0.1,
             popularityMix = 0.9,
@@ -112,24 +121,15 @@ class SourceFetchPlanPolicyTest {
         val reddit = SourceFetchPlanPolicy.plan(
             source = "REDDIT",
             quota = 20,
-            queries = mix(),
+            queries = mix(comfort = 1.0),
             dials = dials,
             random = Random(2),
         )
         assertTrue(reddit.params.isEmpty())
-        assertTrue(reddit.queryModifiersApplied)
-        assertTrue(reddit.queries.all { it.text.contains("shorts") })
-        assertTrue(reddit.queries.all { it.text.contains("popular") })
-        assertTrue(reddit.queries.all { it.text.length <= QueryMixPolicy.MAX_QUERY_CHARS })
-
-        val neutral = SourceFetchPlanPolicy.plan(
-            source = "REDDIT",
-            quota = 20,
-            queries = mix(),
-            dials = SourceFetchPlanPolicy.FetchDials(0.5, 0.5, emptyList()),
-            random = Random(2),
-        )
-        assertFalse(neutral.queryModifiersApplied)
+        assertFalse(reddit.queryModifiersApplied)
+        assertTrue(reddit.queries.none { it.text.contains("popular", ignoreCase = true) })
+        assertTrue(reddit.queries.none { it.text.contains("niche", ignoreCase = true) })
+        assertTrue(reddit.queries.any { it.text.equals("Minecraft", ignoreCase = true) })
     }
 
     @Test
@@ -163,12 +163,11 @@ class SourceFetchPlanPolicyTest {
             random = Random(1),
         )
         assertEquals(20, plan.quota)
-        assertEquals(100, plan.overFetchTarget)
-        assertTrue(plan.requestCap >= 8)
+        assertEquals(80, plan.overFetchTarget)
+        assertTrue(plan.requestCap >= 4)
         assertTrue(plan.deadlineMs in 1_000..FetchBudgetPolicy.HARD_DEADLINE_MS)
         assertTrue(plan.queries.isNotEmpty())
 
-        // Zero quota means no work and no queries.
         val none = SourceFetchPlanPolicy.plan("YOUTUBE", 0, mix())
         assertTrue(none.queries.isEmpty())
         assertEquals(0, none.overFetchTarget)

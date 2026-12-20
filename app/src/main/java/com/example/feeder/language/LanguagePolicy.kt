@@ -11,16 +11,16 @@ object LanguagePolicy {
     /**
      * True when a feed item in [detected] passes the [allowed] filter.
      *
-     * When the user explicitly filters languages, unknown ("und") items are
-     * REJECTED: silently treating undetectable items as matching every
-     * language is how an "English only" pool ended up 55% und. Detection uses
-     * title + creator + description (and resolver metadata when present); an
-     * item that cannot be identified never masquerades as an allowed language.
+     * Confidently detected off-language items (non-Latin scripts or Latin text
+     * with clear language stopwords/diacritics) are strictly rejected. Unknown
+     * ("und") items pass so short titles, proper nouns ("Minecraft 100 Days"),
+     * and URL-only discovery surfaces (TikTok/Instagram before stream metadata
+     * is fetched) are never starved.
      */
     fun allows(detected: String, allowed: Collection<String>): Boolean {
         if (allowed.isEmpty()) return true
         val code = detected.trim().lowercase().ifEmpty { LanguageCatalog.UNKNOWN }
-        if (code == LanguageCatalog.UNKNOWN) return false
+        if (code == LanguageCatalog.UNKNOWN) return true
         return code in allowed
     }
 

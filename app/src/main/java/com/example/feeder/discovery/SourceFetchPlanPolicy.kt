@@ -4,18 +4,17 @@ import com.example.feeder.language.LanguagePolicy
 import kotlin.random.Random
 
 /**
- * Pure-JVM per-source fetch plan: stratified query selection, platform
- * capability/dial parameter mapping, request caps, over-fetch and deadline.
+ * Pure-JVM per-source fetch plan: stratified keyword selection, native
+ * platform parameter mapping (YouTube duration/sort/language), request caps,
+ * over-fetch target and deadline.
  *
- * A source receives only a slice of the routed mix, but its slice must keep
- * the global menu/free composition (comfort share by count, split by menu item
- * Frequency weight). Dial values are mapped to request parameters where the
- * platform supports them, and to query modifiers only where no parameter
- * exists.
+ * Queries are NEVER mangled with filler words ("niche", "popular",
+ * "documentary") on platforms without native parameters. Bare menu keywords
+ * (when present in the slice) are placed first so every platform searches the
+ * user's exact topic directly.
  */
 object SourceFetchPlanPolicy {
 
-    /** What a platform endpoint can express as request parameters. */
     data class EndpointCapabilities(
         val supportsDurationParam: Boolean = false,
         val supportsSortParam: Boolean = false,
@@ -34,16 +33,13 @@ object SourceFetchPlanPolicy {
     data class SourceFetchPlan(
         val source: String,
         val quota: Int,
-        /** How many candidates to attempt (quota * over-fetch factor). */
         val overFetchTarget: Int,
         val requestCap: Int,
         val deadlineMs: Long,
         val queries: List<QueryMixPolicy.Query>,
-        /** Deterministic platform request params (duration, sort, hl, ...). */
+        /** Native platform request params (duration, sort, hl). */
         val params: Map<String, String>,
-        /** True when dial modifiers were appended to query text. */
-        val queryModifiersApplied: Boolean,
-        /** Selected query count per reason before modifiers. */
+        val queryModifiersApplied: Boolean = false,
         val reasonCounts: Map<String, Int>,
     )
 
@@ -54,29 +50,29 @@ object SourceFetchPlanPolicy {
             supportsDurationParam = true,
             supportsSortParam = true,
             supportsLanguageParam = true,
-            requestCap = 10,
-            overFetchFactor = 4,
+            requestCap = 8,
+            overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("YOUTUBE"),
         )
         "REDDIT" -> EndpointCapabilities(
-            requestCap = 12,
-            overFetchFactor = 4,
+            requestCap = 4,
+            overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("REDDIT"),
         )
         "X" -> EndpointCapabilities(
-            requestCap = 12,
-            overFetchFactor = 4,
+            requestCap = 8,
+            overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("X"),
         )
         "INSTAGRAM" -> EndpointCapabilities(
             supportsLanguageParam = true,
-            requestCap = 10,
-            overFetchFactor = 5,
+            requestCap = 6,
+            overFetchFactor = 4,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("INSTAGRAM"),
         )
         "TIKTOK" -> EndpointCapabilities(
             requestCap = 6,
-            overFetchFactor = 4,
+            overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("TIKTOK"),
         )
         else -> EndpointCapabilities(
@@ -86,15 +82,15 @@ object SourceFetchPlanPolicy {
         )
     }
 
-    /** Deterministic YouTube/Invidious duration filter from the format dial. */
+    /** Native YouTube duration hint from the format dial. */
     fun durationFor(formatMix: Double): String = when {
-        !formatMix.isFinite() -> "medium"
+        !formatMix.isFinite() -> "any"
         formatMix <= 0.35 -> "short"
         formatMix >= 0.65 -> "long"
-        else -> "medium"
+        else -> "any"
     }
 
-    /** Deterministic sort/ordering from the popularity dial. */
+    /** Native sort ordering from the popularity dial. */
     fun sortFor(popularityMix: Double): String = when {
         !popularityMix.isFinite() -> "relevance"
         popularityMix >= 0.65 -> "view_count"
@@ -102,10 +98,6 @@ object SourceFetchPlanPolicy {
         else -> "relevance"
     }
 
-    /**
-     * Language hint from the first allowed language. Empty when all languages
-     * are allowed (no restriction).
-     */
     fun languageHintFor(allowedLanguages: Collection<String>): String? =
         allowedLanguages.asSequence()
             .map { it.trim().lowercase() }
@@ -130,8 +122,6 @@ object SourceFetchPlanPolicy {
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
 
-        // Insert-time language filter mirrored at query selection: confidently
-        // off-language queries are never sent; unknown/proper nouns pass.
         val eligible = queries.filter { query ->
             query.text.isNotBlank() &&
                 (allowed.isEmpty() || LanguagePolicy.allowsText(query.text, allowed))
@@ -140,11 +130,54 @@ object SourceFetchPlanPolicy {
             capabilities.requestCap.coerceAtLeast(0),
             maxOf(1, safeQuota),
         )
-        val selected = if (safeQuota <= 0 || queryCount <= 0 || eligible.isEmpty()) {
+        val sampled = if (safeQuota <= 0 || queryCount <= 0 || eligible.isEmpty()) {
             emptyList()
         } else {
             QuerySamplingPolicy.sampleStratified(eligible, queryCount, random)
         }
+        // Guarantee that bare menu keywords (e.g. "Minecraft") for the menu
+        // items present in this slice are included and searched FIRST, rather
+        // than relying on random chance to draw the bare term.
+        val withBareGuaranteed = if (sampled.isEmpty()) {
+            emptyList()
+        } else {
+            val bareByItem = eligible
+                .filter {
+                    it.reason == QueryMixPolicy.REASON_MENU &&
+                        it.menuItem.isNotBlank() &&
+                        it.text.equals(it.menuItem, ignoreCase = true)
+                }
+                .associateBy { it.menuItem.lowercase() }
+            val result = sampled.toMutableList()
+            val presentTexts = result.mapTo(HashSet()) { it.text.lowercase() }
+            val menuItemsInSlice = result
+                .filter { it.reason == QueryMixPolicy.REASON_MENU && it.menuItem.isNotBlank() }
+                .sortedByDescending { it.itemWeight }
+                .map { it.menuItem.lowercase() }
+                .distinct()
+            for (itemKey in menuItemsInSlice) {
+                val bare = bareByItem[itemKey] ?: continue
+                if (bare.text.lowercase() in presentTexts) continue
+                val replaceIdx = result.indexOfLast {
+                    it.reason == QueryMixPolicy.REASON_MENU &&
+                        it.menuItem.equals(bare.menuItem, ignoreCase = true)
+                }
+                if (replaceIdx >= 0) {
+                    presentTexts.remove(result[replaceIdx].text.lowercase())
+                    result[replaceIdx] = bare
+                    presentTexts.add(bare.text.lowercase())
+                }
+            }
+            result
+        }
+        val plannedQueries = withBareGuaranteed.sortedWith(
+            compareByDescending<QueryMixPolicy.Query> {
+                it.reason == QueryMixPolicy.REASON_MENU &&
+                    it.menuItem.isNotBlank() &&
+                    it.text.equals(it.menuItem, ignoreCase = true)
+            }.thenByDescending { it.weight },
+        )
+
         val params = LinkedHashMap<String, String>()
         if (capabilities.supportsDurationParam) {
             params["duration"] = durationFor(format)
@@ -154,39 +187,6 @@ object SourceFetchPlanPolicy {
         }
         if (capabilities.supportsLanguageParam) {
             languageHintFor(allowed)?.let { params["hl"] = it }
-        }
-        val needsFormatModifier = !capabilities.supportsDurationParam &&
-            (format <= 0.35 || format >= 0.65)
-        val needsPopularityModifier = !capabilities.supportsSortParam &&
-            (popularity <= 0.35 || popularity >= 0.65)
-        val formatModifier = if (format <= 0.35) "shorts" else "documentary"
-        val popularityModifier = if (popularity >= 0.65) "popular" else "niche"
-        val plannedQueries = if (selected.isEmpty()) {
-            emptyList()
-        } else if (!needsFormatModifier && !needsPopularityModifier) {
-            selected
-        } else {
-            val seen = HashSet<String>()
-            selected.mapNotNull { query ->
-                val lower = query.text.lowercase()
-                val addFormat = needsFormatModifier && !lower.contains(formatModifier)
-                val addPopularity = needsPopularityModifier && !lower.contains(popularityModifier)
-                val text = buildString {
-                    append(query.text)
-                    if (addFormat) append(' ').append(formatModifier)
-                    if (addPopularity) append(' ').append(popularityModifier)
-                }.take(QueryMixPolicy.MAX_QUERY_CHARS).trim()
-                if (seen.add(text.lowercase())) query.copy(text = text) else null
-            }.let { modified ->
-                if (modified.size < selected.size) {
-                    // Keep the original query texts for any collisions so the
-                    // stratified count and variety are not reduced.
-                    val present = modified.mapTo(HashSet()) { it.text.lowercase() }
-                    modified + selected.filter { it.text.lowercase() !in present }
-                } else {
-                    modified
-                }
-            }.distinctBy { it.text.lowercase() }.take(selected.size)
         }
         val overFetch = (safeQuota.toLong() * capabilities.overFetchFactor.coerceAtLeast(1))
             .coerceAtMost(MAX_OVERFETCH.toLong())
@@ -199,9 +199,8 @@ object SourceFetchPlanPolicy {
             deadlineMs = capabilities.deadlineMs.coerceIn(1_000L, FetchBudgetPolicy.HARD_DEADLINE_MS),
             queries = plannedQueries,
             params = params,
-            queryModifiersApplied = plannedQueries != selected &&
-                (needsFormatModifier || needsPopularityModifier),
-            reasonCounts = QuerySamplingPolicy.reasonCounts(selected),
+            queryModifiersApplied = false,
+            reasonCounts = QuerySamplingPolicy.reasonCounts(plannedQueries),
         )
     }
 }

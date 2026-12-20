@@ -473,4 +473,101 @@ class DiscoveryParseTest {
         )
         assertEquals("https://example.com/x", fxTwitterApiUrl("https://example.com/x"))
     }
+
+    @Test
+    fun `innertube web search parses video renderers shorts and continuation token`() {
+        val body = """
+            {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "itemSectionRenderer": {
+                            "contents": [
+                              {
+                                "videoRenderer": {
+                                  "videoId": "zKRkJdtn600",
+                                  "title": {"runs": [{"text": "Minecraft Speedrun WR"}]},
+                                  "ownerText": {"runs": [{"text": "CraftRunner"}]},
+                                  "lengthText": {"simpleText": "12:34"},
+                                  "viewCountText": {"simpleText": "1,234,567 views"},
+                                  "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/zKRkJdtn600/hqdefault.jpg"}]}
+                                }
+                              },
+                              {
+                                "shortsLockupViewModel": {
+                                  "onTap": {"innertubeCommand": {"reelWatchEndpoint": {"videoId": "WjakIJeXXJg"}}},
+                                  "overlayMetadata": {
+                                    "primaryText": {"content": "Minecraft 100 Days Short"},
+                                    "secondaryText": {"content": "2.4M views"}
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                              "continuationCommand": {"token": "4qmFsgI_TEST_TOKEN"}
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val page = parseYouTubeInnerTubeSearch(body)
+        assertEquals(2, page.items.size)
+        assertEquals("https://www.youtube.com/watch?v=zKRkJdtn600", page.items[0].pageUrl)
+        assertEquals("Minecraft Speedrun WR", page.items[0].title)
+        assertEquals("CraftRunner", page.items[0].creator)
+        assertEquals(754, page.items[0].durationSec)
+        assertEquals(1_234_567L, page.items[0].viewCount)
+        assertEquals("https://www.youtube.com/watch?v=WjakIJeXXJg", page.items[1].pageUrl)
+        assertEquals("Minecraft 100 Days Short", page.items[1].title)
+        assertEquals(2_400_000L, page.items[1].viewCount)
+        assertEquals("4qmFsgI_TEST_TOKEN", page.continuationToken)
+    }
+
+    @Test
+    fun `arctic shift accepts direct v red it video posts without inlined reddit_video`() {
+        val body = """
+            {"data":[
+              {"permalink":"/r/PhoenixSC/comments/1x4xfp6/minecraft_house/","title":"Minecraft house","author":"builder","score":42,"is_video":true,"url":"https://v.redd.it/u1xnjf49c6vh1"},
+              {"permalink":"/r/textonly/comments/1abcde/text/","title":"Text post","author":"writer","score":99,"is_video":false,"url":"https://www.reddit.com/r/textonly/comments/1abcde/text/"}
+            ],"error":null}
+        """.trimIndent()
+        val items = parseArcticShiftPosts(body)
+        assertEquals(1, items.size)
+        assertEquals("https://www.reddit.com/r/PhoenixSC/comments/1x4xfp6/minecraft_house/", items[0].pageUrl)
+        assertEquals("Minecraft house", items[0].title)
+    }
+
+    @Test
+    fun `extracts deduped reddit post ids from search html`() {
+        val html = """
+            <a href="https://www.reddit.com/r/Minecraft/comments/1x4xfp6/build/">1</a>
+            <a href="https%3A%2F%2Fwww.reddit.com%2Fr%2FPhoenixSC%2Fcomments%2F1x4zdvj%2Fclip%2F">2</a>
+            <a href="https://www.reddit.com/r/Minecraft/comments/1x4xfp6/build/">dup</a>
+        """.trimIndent()
+        assertEquals(listOf("1x4xfp6", "1x4zdvj"), extractRedditPostIds(html))
+    }
+
+    @Test
+    fun `instagram parser extracts username prefixed reels ahead of posts`() {
+        val html = """
+            <a href="https://www.instagram.com/p/C9VCJfhypd_/">p</a>
+            <a href="https://www.instagram.com/chef_demo/reel/CTg2kKHDmVI/">reel</a>
+        """.trimIndent()
+        val items = parseInstagramLinks(html, limit = 10, includePosts = true)
+        assertEquals(2, items.size)
+        assertEquals("https://www.instagram.com/reel/CTg2kKHDmVI/", items[0].pageUrl)
+        assertEquals("https://www.instagram.com/p/C9VCJfhypd_/", items[1].pageUrl)
+    }
 }

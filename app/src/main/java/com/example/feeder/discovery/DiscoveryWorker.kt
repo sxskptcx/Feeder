@@ -239,13 +239,6 @@ class DiscoveryWorker(
         val allowed = settings.allowedLanguages
         val weights = SourceWeightPolicy.sanitize(settings.sourceWeights)
         val active = SourceWeightPolicy.activeSources(weights)
-        val aiSeeds = try {
-            storage.loadInterests()
-                .map { it.topic }
-                .filter { QueryMixPolicy.isKeywordQuery(it) }
-        } catch (error: Exception) {
-            emptyList()
-        }
         val mix = QueryMixPolicy.mix(
             menu = profile.menuItems.map {
                 QueryMixPolicy.MenuSeed(it.topic, it.weight, it.category)
@@ -253,41 +246,29 @@ class DiscoveryWorker(
             comfort = profile.comfortMix,
             formatMix = profile.formatMix,
             blacklist = settings.blacklistedTopics,
-            aiSeeds = aiSeeds,
+            aiSeeds = emptyList(),
             allowedLanguages = allowed,
             popularityMix = profile.popularityMix,
             random = Random(now),
         )
-        val ledgerFailures = DiscoveryLedger.current().queryFailures
         // Query budget preference: the platform whose fetched videos matched
         // the menu best on recent runs gets a bounded share of search queries
-        // (base quota targets remain the balanced user weights). This makes
-        // discovery fetch more from the best-matching platform without
-        // abandoning the balanced pool contract.
+        // (base quota targets remain the balanced user weights).
         val sourceMenuMatch = DiscoveryLedger.current().sourceMenuMatch
         val routingWeights = SourceWeightPolicy.withMenuPreference(weights, sourceMenuMatch)
-        val rawRoutes = SourceQueryRouter.route(
+        val routes = SourceQueryRouter.route(
             mix.queries,
             routingWeights,
             available = active,
             allowedLanguages = allowed,
-        ).routes.also { routes ->
+        ).routes.also { routed ->
             android.util.Log.d(
                 WORKER_TAG,
                 "routed queries: mix=${mix.queries.size} " +
-                    routes.mapValues { it.value.size } +
+                    routed.mapValues { it.value.size } +
                     " menuMatch=$sourceMenuMatch" +
                     " routingWeights=$routingWeights",
             )
-        }
-        // Suppress queries that repeatedly produced zero usable items in
-        // earlier rounds; never let suppression empty the whole route slice.
-        val routes = rawRoutes.mapValues { (_, list) ->
-            val kept = list.filter { query ->
-                val key = query.text.trim().lowercase().take(80)
-                (ledgerFailures[key] ?: 0) < 2
-            }
-            kept.ifEmpty { list }
         }
         return RunSnapshot(
             profile = profile,
@@ -833,24 +814,18 @@ class DiscoveryWorker(
                     for ((id, ok) in outcome.endpointOutcomes) surfaceOutcomes[id] = ok
                     if (outcome.resolverThrottled) throttled = true
                 }
-                "INSTAGRAM" -> {
-                    val backlogStore = InstagramBacklogStore(applicationContext)
-                    raw = PlatformFetchers.fetchInstagram(
-                        limit = plan.overFetchTarget,
-                            queries = plan.queries,
-                        telemetry = sink,
-                        plan = plan,
-                        endpointIds = endpointIds,
-                        deadlineAtMs = deadlineAt,
-                        backlog = backlogStore.load(),
-                    )
-                    if (raw.isNotEmpty()) backlogStore.append(raw)
-                }
-                "TIKTOK" -> raw = fetchTikTokCandidates(
+                "INSTAGRAM" -> raw = PlatformFetchers.fetchInstagram(
                     limit = plan.overFetchTarget,
                     queries = plan.queries,
-                    endpointId = endpoint.id,
-                    sink = sink,
+                    telemetry = sink,
+                    plan = plan,
+                    endpointIds = endpointIds,
+                    deadlineAtMs = deadlineAt,
+                )
+                "TIKTOK" -> raw = PlatformFetchers.fetchTikTok(
+                    limit = plan.overFetchTarget,
+                    queries = plan.queries,
+                    telemetry = sink,
                     plan = plan,
                     endpointIds = endpointIds,
                     deadlineAtMs = deadlineAt,
@@ -928,7 +903,6 @@ class DiscoveryWorker(
             endpointOutcomes = combinedOutcomes,
         )
         recordEndpointHealth(source, endpoint.id, result)
-        recordQueryYield(result, plan.queries, raw)
         return result
     }
 
@@ -947,22 +921,6 @@ class DiscoveryWorker(
             else -> EndpointBudgetPolicy.Outcome.EMPTY
         }
         cooldowns.recordOutcome(source, endpointId, outcome)
-    }
-
-    private fun recordQueryYield(
-        result: FetchResult,
-        planned: List<QueryMixPolicy.Query>,
-        raw: List<FeedItem>,
-    ) {
-        val provenance = raw.mapTo(HashSet()) { it.discoveryQuery.trim().lowercase() }
-        for (query in planned) {
-            val key = query.text.trim().lowercase()
-            val sent = result.queries.any { it.trim().lowercase() == key } ||
-                result.queries.isEmpty()
-            if (!sent) continue
-            val produced = provenance.any { it == key || it.contains(key) }
-            DiscoveryLedger.recordQueryOutcome(applicationContext, query.text, produced)
-        }
     }
 
     private suspend fun fetchXWithBudget(
@@ -1031,63 +989,6 @@ class DiscoveryWorker(
             )
         }
         return outcome
-    }
-
-    /**
-     * TikTok is QUERY-DRIVEN ONLY: Bing video / Brave+tag keyword queries.
-     * No creator-handle graph polling, no profile/channel embed, no Wayback
-     * creator backfill.
-     */
-    private suspend fun fetchTikTokCandidates(
-        limit: Int,
-        queries: List<QueryMixPolicy.Query>,
-        endpointId: String,
-        sink: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
-        plan: SourceFetchPlanPolicy.SourceFetchPlan? = null,
-        endpointIds: List<String> = emptyList(),
-        deadlineAtMs: Long? = null,
-    ): List<FeedItem> {
-        if (queries.isEmpty()) {
-            android.util.Log.i(WORKER_TAG, "TikTok skipped: query-only discovery needs queries")
-            return emptyList()
-        }
-        return when (endpointId) {
-            EndpointBudgetPolicy.TIKTOK_BING_VIDEOS -> PlatformFetchers.fetchTikTokBing(
-                limit,
-                queries,
-                sink,
-                plan = plan,
-                deadlineAtMs = deadlineAtMs,
-            )
-            "tiktok-tag" -> {
-                val tagItems = PlatformFetchers.fetchTikTokTagEmbed(
-                    tags = queries.map { it.text }.take(4),
-                    limit = limit,
-                    telemetry = sink,
-                    deadlineAtMs = deadlineAtMs,
-                )
-                if (tagItems.isNotEmpty()) {
-                    tagItems
-                } else {
-                    PlatformFetchers.fetchTikTok(
-                        limit,
-                        queries,
-                        sink,
-                        plan = plan,
-                        endpointIds = endpointIds,
-                        deadlineAtMs = deadlineAtMs,
-                    )
-                }
-            }
-            else -> PlatformFetchers.fetchTikTok(
-                limit,
-                queries,
-                sink,
-                plan = plan,
-                endpointIds = endpointIds,
-                deadlineAtMs = deadlineAtMs,
-            )
-        }
     }
 
     private fun successData(added: Int, skipped: String): Result {

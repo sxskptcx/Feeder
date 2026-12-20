@@ -286,6 +286,9 @@ object StreamResolver {
                         // X is resolved through the public FxTwitter metadata API
                         // for a fast progressive MP4 (yt-dlp is the fallback).
                         xStatus is XUrl.Status -> resolveXPost(pageUrl, xStatus.statusId)
+                        // Instagram: yt-dlp with explicit failure classification
+                        // (login-wall vs photo/carousel vs HTTP 403).
+                        isInstagramUrl(pageUrl) -> resolveInstagram(pageUrl)
                         else -> {
                             awaitInitialization().getOrThrow()
                             resolveViaYoutubeDL(pageUrl)
@@ -309,6 +312,37 @@ object StreamResolver {
             pageUrl = pageUrl,
             formatSelector = "best[ext=mp4][height<=1920]/best[ext=mp4]/best",
         )
+    }
+
+    /**
+     * Resolves an Instagram reel/post via yt-dlp with clear failure
+     * classification so login-walled posts, photo carousels, and 403s are
+     * logged accurately before silent quarantine.
+     */
+    private suspend fun resolveInstagram(pageUrl: String): ResolvedStream {
+        awaitInitialization().getOrThrow()
+        try {
+            return resolveViaYoutubeDL(pageUrl)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val raw = (error.message ?: error.cause?.message).orEmpty()
+            val lower = raw.lowercase()
+            val classification = when {
+                lower.contains("login") || lower.contains("cookies") ||
+                    lower.contains("rate-limit") || lower.contains("sign in") ||
+                    lower.contains("empty media response") || lower.contains("401") ->
+                    "instagram-login-wall"
+                lower.contains("no video formats") || lower.contains("there is no video") ||
+                    lower.contains("photo") || lower.contains("carousel") ->
+                    "instagram-photo-or-carousel"
+                lower.contains("403") -> "instagram-http-403"
+                lower.contains("404") || lower.contains("not found") -> "instagram-not-found"
+                else -> "instagram-extract-failed"
+            }
+            Log.w(RESOLVER_TAG, "Instagram resolution failed ($classification) for $pageUrl: $raw")
+            throw IOException("$classification: $raw", error)
+        }
     }
 
     /** Resolves TikTok directly through TikWM without invoking yt-dlp. */
@@ -460,6 +494,7 @@ object StreamResolver {
                 .joinToString("; ")
                 .take(MAX_COOKIE_CHARS)
             val headers = buildMap {
+                put("User-Agent", userAgent)
                 put("Referer", "https://www.tiktok.com/")
                 if (cookies.isNotBlank()) put("Cookie", cookies)
             }
@@ -927,30 +962,46 @@ object StreamResolver {
     private suspend fun parseArcticShiftPost(postId: String, body: String): ResolvedStream {
         val post = parseFirstJsonObject(body)
 
-        val video = post.optJSONObject("media")?.optJSONObject("reddit_video")
-            ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
-            ?: throw IOException(
-                "Arctic Shift post $postId has no media.reddit_video",
-            )
-
-        // Prefer HLS (includes audio), then progressive mp4, then DASH. Probe
-        // each URL so a dead/removed variant falls through before ExoPlayer.
-        val urls = listOf("hls_url", "fallback_url", "dash_url")
-            .map { video.optNonEmptyString(it) }
-            .filter { it.isNotBlank() }
-            .distinct()
-        if (urls.isEmpty()) {
-            throw IOException(
-                "Arctic Shift post $postId has no media.reddit_video stream URLs",
-            )
-        }
-
         val title = post.optNonEmptyString("title").ifBlank { "(untitled)" }
         val author = post.optNonEmptyString("author").ifBlank { "?" }
-        val duration = video.optDouble("duration", 0.0).toInt()
         val likeCount = post.optLong("score", 0L).takeIf { it > 0 }
             ?: post.optLong("ups", 0L)
         val description = post.optNonEmptyString("selftext")
+        val categories = listOfNotNull(
+            post.optNonEmptyString("link_flair_text").takeIf { it.isNotBlank() },
+        )
+        val language = post.optNonEmptyString("language")
+
+        val video = post.optJSONObject("media")?.optJSONObject("reddit_video")
+            ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
+
+        val urls = if (video != null) {
+            listOf("hls_url", "fallback_url", "dash_url")
+                .map { video.optNonEmptyString(it) }
+                .filter { it.isNotBlank() }
+                .distinct()
+        } else {
+            // PullPush/Arctic Shift occasionally store a v.redd.it post URL
+            // without inlining media.reddit_video; derive HLS/DASH directly.
+            val postUrl = post.optNonEmptyString("url")
+            val vId = Regex("""^https?://v\.redd\.it/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+                .find(postUrl)?.groupValues?.get(1)
+            if (vId != null) {
+                listOf(
+                    "https://v.redd.it/$vId/HLSPlaylist.m3u8",
+                    "https://v.redd.it/$vId/DASH_720.mp4",
+                    "https://v.redd.it/$vId/DASH_480.mp4",
+                    "https://v.redd.it/$vId/DASH_360.mp4",
+                )
+            } else {
+                emptyList()
+            }
+        }
+        if (urls.isEmpty()) {
+            throw IOException("Arctic Shift post $postId has no media.reddit_video or v.redd.it URL")
+        }
+
+        val duration = video?.optDouble("duration", 0.0)?.toInt() ?: 0
 
         var lastError: Exception? = null
         for (streamUrl in urls) {
@@ -965,10 +1016,8 @@ object StreamResolver {
                     viewCount = post.optLong("view_count", 0L),
                     likeCount = likeCount,
                     description = description,
-                    categories = listOfNotNull(
-                        post.optNonEmptyString("link_flair_text").takeIf { it.isNotBlank() },
-                    ),
-                    language = post.optNonEmptyString("language"),
+                    categories = categories,
+                    language = language,
                 )
             } catch (error: Exception) {
                 lastError = error
@@ -1357,12 +1406,10 @@ object StreamResolver {
     private const val UPDATE_GRACE_MS = 15_000L
     private const val UPDATE_MAX_WAIT_MS = 120_000L
     /**
-     * Caps X videos at 480p so they decode smoothly even on emulator / low-end
-     * hardware. The 1080p X variant (~10 Mbps) and even 720p (~2 Mbps) can be
-     * choppy on emulators; 480p (~800 kbps) plays fluidly while still looking
-     * acceptable on a phone screen in a vertical feed.
+     * Caps X videos at 1080p progressive H.264 MP4 so phones get crisp
+     * playback without pulling 4K/HLS variants.
      */
-    private const val X_MAX_VIDEO_DIMENSION = 480
+    private const val X_MAX_VIDEO_DIMENSION = 1080
     private const val YOUTUBE_MAX_HEIGHT = 1080
     private const val YOUTUBE_MAX_VIDEO_BITRATE = 5_000_000L
     private const val ARCTIC_SHIFT_ATTEMPTS = 3
@@ -1373,13 +1420,12 @@ object StreamResolver {
     private const val MAX_METADATA_LANGUAGE_CHARS = 16
 
     /**
-     * Public Invidious instances used as the fast YouTube path. They are tried
-     * in order with short timeouts; any failure falls back to embedded yt-dlp.
+     * Live-verified public Invidious instances used as the fast YouTube path.
+     * Any failure falls back to embedded yt-dlp.
      */
     private val YOUTUBE_API_BASES = listOf(
         "https://yt.chocolatemoo53.com",
-        "https://invidious.nerdvpn.de",
-        "https://inv.nadeko.net",
+        "https://invidious.f5.si",
     )
 
     private const val TIKTOK_DESKTOP_USER_AGENT =
@@ -1391,6 +1437,9 @@ object StreamResolver {
 
     private fun isTikTokUrl(url: String): Boolean =
         url.contains("tiktok.com", ignoreCase = true)
+
+    private fun isInstagramUrl(url: String): Boolean =
+        url.contains("instagram.com", ignoreCase = true)
 
     private val REDDIT_MEDIA_HEADERS = mapOf(
         "User-Agent" to "android:com.example.feeder:v0.1.0",

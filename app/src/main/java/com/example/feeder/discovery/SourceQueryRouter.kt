@@ -73,29 +73,44 @@ object SourceQueryRouter {
             )
             .map { it.key }
         val remaining = LinkedHashMap<String, Int>()
+        val minPerActiveSource = minOf(8, ordered.size, cap)
         for (source in sources) {
-            remaining[source] = (shares[source]!! * ordered.size)
-                .roundToInt()
-                .coerceIn(0, cap)
+            val scaled = (shares[source]!! * ordered.size).roundToInt()
+            remaining[source] = maxOf(scaled, minPerActiveSource).coerceIn(0, cap)
         }
-        // Rounding can zero every share when a strict language filter leaves
-        // only a couple of queries. Never starve routing to zero when at least
-        // one eligible query exists.
         if (remaining.values.all { it <= 0 }) {
             remaining[sources.first()] = 1.coerceAtMost(cap)
         }
-        // Every source receives a stratified sample from the FULL eligible mix
-        // (reason share + menu-item Frequency weights), not an arbitrary
-        // disjoint slice. Deterministic per source name for repeatable tests.
+        val bareMenuQueries = ordered.filter {
+            it.reason == QueryMixPolicy.REASON_MENU &&
+                it.menuItem.isNotBlank() &&
+                it.text.equals(it.menuItem, ignoreCase = true)
+        }
         for (source in sources) {
             val count = remaining[source] ?: 0
             if (count <= 0) continue
             val seed = source.hashCode() * 31 + 0x5EED
-            routes[source] = QuerySamplingPolicy.sampleStratified(
+            val sampled = QuerySamplingPolicy.sampleStratified(
                 ordered,
                 count,
                 Random(seed),
-            )
+            ).toMutableList()
+            // Guarantee bare menu terms are present in every active source slice
+            // so even 12.5% sources (TikTok/Instagram) search the bare term.
+            val present = sampled.mapTo(HashSet()) { it.text.lowercase() }
+            for (bare in bareMenuQueries) {
+                if (bare.text.lowercase() in present) continue
+                val replaceIdx = sampled.indexOfLast {
+                    it.reason == QueryMixPolicy.REASON_MENU &&
+                        it.menuItem.equals(bare.menuItem, ignoreCase = true)
+                }
+                if (replaceIdx >= 0) {
+                    present.remove(sampled[replaceIdx].text.lowercase())
+                    sampled[replaceIdx] = bare
+                    present.add(bare.text.lowercase())
+                }
+            }
+            routes[source] = sampled
         }
         val total = routes.values.sumOf { it.size }
         return Plan(routes, null, (ordered.size - total).coerceAtLeast(0))

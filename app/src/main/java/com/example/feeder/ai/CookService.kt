@@ -1092,12 +1092,12 @@ class CookService private constructor(
         private const val KEY_IGNORE_THERMAL = "ignore_thermal"
         private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
         /**
-         * AI-generated keyword seeds drive exploration. The 0.6B model is
-         * strictly post-filtered by QueryMixPolicy.isKeywordQuery (2-4 words,
-         * no questions/sentences), and deterministic menu/fallback keyword
-         * queries keep discovery alive if the model returns nothing valid.
+         * Disabled: the local 0.6B LLM produced vague/conversational query
+         * seeds that hurt search quality across all 5 platforms. Discovery now
+         * uses pure bare/short keyword queries from the user's Menu and
+         * FallbackQueryPolicy's concrete keyword bank.
          */
-        private const val QUERY_MODEL_SEEDS_ENABLED = true
+        private const val QUERY_MODEL_SEEDS_ENABLED = false
         /** Recent eaten titles/evidence included in the query prompt. */
         private const val QUERY_PROMPT_EATS = 12
 

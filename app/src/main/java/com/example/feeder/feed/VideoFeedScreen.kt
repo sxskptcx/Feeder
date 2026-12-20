@@ -488,6 +488,10 @@ fun VideoFeedScreen(
         ) {
             val visibleBefore = feedItems.size
             dropPagesAheadOfPager()
+            // Keep attemptedUrls only for items still visible on screen so
+            // fresh Refeed candidates can be picked immediately.
+            val visibleUrls = feedItems.mapTo(HashSet()) { it.pageUrl }
+            attemptedUrls.retainAll(visibleUrls)
             refeedGenerationBefore = discoveryLedger.generation
             if (!RefeedUiPolicy.feedStaysVisibleAfterRefeed(visibleBefore, feedItems.size)) {
                 Log.e("FeederFeed", "Refeed dropped the visible feed unexpectedly")
@@ -511,6 +515,9 @@ fun VideoFeedScreen(
         requireReadySource: Boolean = true,
         enqueueDiscovery: Boolean = true,
     ) {
+        // Reload the preference engine & semantic interests so Menu/dial edits
+        // immediately update curation scoring on the live feed.
+        preferenceEngine = repository.getPreferenceEngine()
         semanticMatcher.setInterests(repository.semanticInterests())
         val languages = repository.languageFilter()
         val weights = repository.sourceWeights()
@@ -683,7 +690,10 @@ fun VideoFeedScreen(
             }
             if (remaining.isEmpty()) {
                 placeholderCount = 0
-                if (unplayedCount < PoolTargets.LOW_WATER_MARK) requestDiscoveryIfStale()
+                // Always trigger discovery when no eligible candidates remain
+                // for the active source/language filters, even if raw unplayed
+                // count contains rows from disabled sources.
+                requestDiscoveryIfStale()
                 delay(800)
                 continue
             }
@@ -887,11 +897,15 @@ fun VideoFeedScreen(
                     repository.loadUnplayedCandidates()
                 }
                 unplayedCount = unplayed.size
-                val sourceCounts = unplayed
+                val eligibleUnplayed = unplayed.filter {
+                    it.source.uppercase() in activeSources &&
+                        LanguagePolicy.allows(languageFor(it), allowedLanguages)
+                }
+                val sourceCounts = eligibleUnplayed
                     .groupingBy { it.source.uppercase() }
                     .eachCount()
                 poolCountsBySource = sourceCounts
-                val needsRefill = unplayedCount < PoolTargets.LOW_WATER_MARK ||
+                val needsRefill = eligibleUnplayed.size < PoolTargets.LOW_WATER_MARK ||
                     PoolQuotaPolicy.needsRefill(sourceCounts, sourceWeights)
                 if (needsRefill) requestDiscoveryIfStale()
                 // A new eat adds a source-of-truth signal: refresh its vector and
