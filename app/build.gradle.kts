@@ -20,8 +20,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // youtubedl-android ships arm64-v8a (devices) and x86_64 (emulator).
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Device target (Galaxy Z Fold 6 / Hexagon): arm64-v8a only.
+            abiFilters += listOf("arm64-v8a")
         }
         externalNativeBuild {
             cmake {
@@ -85,9 +85,6 @@ dependencies {
     implementation(libs.androidx.media3.ui)
     implementation(libs.youtubedl.android.library)
     implementation(libs.youtubedl.android.ffmpeg)
-    // Phase 2: DataStore for user interests + JSON file storage for candidate pool
-    implementation(libs.androidx.datastore.preferences)
-    implementation(libs.androidx.datastore.core)
     implementation(libs.kotlinx.serialization.json)
     // Phase 2: WorkManager background discovery worker
     implementation(libs.androidx.work.runtime.ktx)

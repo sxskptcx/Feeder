@@ -27,6 +27,9 @@ data class EmbeddingJob(
  *  - every menu topic (kind `topic`), keyed by its menu item id, text = topic
  *    plus category.
  *
+ * Legacy `facet:` rows from the retired user image are no longer planned and
+ * are pruned on the next backfill.
+ *
  * Invariants:
  *  - the vector space is identified by model id + dimension: rows from another
  *    model are never mixed (cosine across spaces is meaningless);
@@ -41,7 +44,6 @@ object EmbeddingBackfillPolicy {
 
     const val KIND_VIDEO = "video"
     const val KIND_TOPIC = "topic"
-    const val KIND_FACET = "facet"
 
     /**
      * Newest eat vectors kept. 5,000 rows x ~2 KB is roughly 10 MB, well below
@@ -55,8 +57,6 @@ object EmbeddingBackfillPolicy {
     fun eatKey(pageUrl: String): String = "video:$pageUrl"
 
     fun topicKey(menuItemId: String): String = "topic:$menuItemId"
-
-    fun facetKey(facetId: String): String = "facet:$facetId"
 
     /** Text handed to the embedding model for one eat. */
     fun eatText(event: StoredEatEvent): String {
@@ -79,9 +79,6 @@ object EmbeddingBackfillPolicy {
         return bound(if (category == null) item.topic else "${item.topic} $category")
     }
 
-    /** Text handed to the embedding model for one user-image facet. */
-    fun facetText(facet: UserFacet): String = bound(facet.label)
-
     private fun bound(raw: String): String = raw
         .replace(Regex("\\s+"), " ")
         .trim()
@@ -101,7 +98,6 @@ object EmbeddingBackfillPolicy {
         val droppedKeys: List<String>,
         val eatVectors: Int,
         val topicVectors: Int,
-        val facetVectors: Int = 0,
     ) {
         val needsWrite: Boolean get() = jobs.isNotEmpty() || droppedKeys.isNotEmpty()
     }
@@ -109,10 +105,6 @@ object EmbeddingBackfillPolicy {
     /**
      * @param menuUpdatedAt `user_menu.json` lastUpdated: a topic label or
      *   category edit bumps it, so topic vectors are refreshed.
-     * @param facets active facets of `user_image.json`; they become
-     *   `facet:<id>` rows so the semantic profile can name an interest.
-     * @param imageUpdatedAt `user_image.json` updatedAt: a rename or merge
-     *   bumps it, so facet vectors are refreshed.
      */
     fun plan(
         eats: List<StoredEatEvent>,
@@ -122,8 +114,6 @@ object EmbeddingBackfillPolicy {
         modelId: String,
         dim: Int,
         maxEatVectors: Int = MAX_EAT_VECTORS,
-        facets: List<UserFacet> = emptyList(),
-        imageUpdatedAt: Long = 0,
     ): Plan {
         if (modelId.isBlank() || dim <= 0) {
             return Plan(emptyList(), emptySet(), existing.map { it.key }, 0, 0)
@@ -163,34 +153,14 @@ object EmbeddingBackfillPolicy {
 
         val byKey = existing.mapNotNull { row -> row.key.takeIf { it.isNotBlank() }?.let { it to row } }
             .toMap()
-        val facetJobs = facets
-            .filter { it.id.isNotBlank() && it.state == FacetState.ACTIVE }
-            .distinctBy { facetKey(it.id) }
-            .mapNotNull { facet ->
-                val text = facetText(facet)
-                if (text.isBlank()) {
-                    null
-                } else {
-                    EmbeddingJob(
-                        key = facetKey(facet.id),
-                        kind = KIND_FACET,
-                        text = text,
-                        updatedAt = maxOf(
-                            imageUpdatedAt.coerceAtLeast(0),
-                            facet.lastSeen.coerceAtLeast(0),
-                        ),
-                    )
-                }
-            }
-        val jobs = (keptEatJobs + topicJobs + facetJobs).filter { job ->
+        val jobs = (keptEatJobs + topicJobs).filter { job ->
             val row = byKey[job.key]
             row == null || row.model != modelId || row.dim != dim || row.updatedAt < job.updatedAt
         }
 
-        val keepKeys = LinkedHashSet<String>(keptEatJobs.size + topicJobs.size + facetJobs.size)
+        val keepKeys = LinkedHashSet<String>(keptEatJobs.size + topicJobs.size)
         keptEatJobs.mapTo(keepKeys) { it.key }
         topicJobs.mapTo(keepKeys) { it.key }
-        facetJobs.mapTo(keepKeys) { it.key }
         // Rows from another model/dim on a kept key are "refreshed" (they are
         // jobs), so only unreferenced keys count as dropped here.
         val droppedKeys = existing
@@ -204,7 +174,6 @@ object EmbeddingBackfillPolicy {
             droppedKeys = droppedKeys,
             eatVectors = keptEatJobs.size,
             topicVectors = topicJobs.size,
-            facetVectors = facetJobs.size,
         )
     }
 

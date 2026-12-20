@@ -74,5 +74,13 @@ class CookReviewPolicyTest {
                 proposal.copy(menuOutput = null, menuPlan = null),
             ),
         )
+        val matchedOnly = proposal.copy(
+            menuOutput = null,
+            menuPlan = null,
+            matchedSupport = mapOf("ai_1" to 2),
+        )
+        assertTrue(CookReviewPolicy.menuChanged(matchedOnly))
+        assertTrue(CookReviewPolicy.hasApplicableChanges(matchedOnly))
+        assertNull(CookReviewPolicy.reviewedMenu(matchedOnly, CookReview()))
     }
 }

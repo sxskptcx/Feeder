@@ -3,7 +3,7 @@ package com.example.feeder.ai
 import java.security.MessageDigest
 
 /**
- * Deterministic short hashes for stable ids (facet ids, event keys).
+ * Deterministic short hashes for stable ids (menu item ids, event keys).
  * Pure JVM; the same input always yields the same id across runs and devices.
  */
 internal object StableHash {

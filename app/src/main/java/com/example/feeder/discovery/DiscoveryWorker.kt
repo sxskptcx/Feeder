@@ -7,37 +7,17 @@ import androidx.work.WorkerParameters
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
+import com.example.feeder.storage.StoredAppSettings
+import com.example.feeder.storage.StoredUserProfile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.random.Random
 
 /**
- * Weights for each platform in the discovery pool. These add up to ~100%:
- *   YouTube ~38%, Reddit ~22%, X ~20%, Instagram ~12%, TikTok ~8%.
- *
- * The worker fetches roughly these proportions each discovery cycle so no
- * single platform dominates the pool or is polled aggressively.
- */
-object SourceWeights {
-    const val YOUTUBE = 38
-    const val REDDIT = 22
-    const val X = 20
-    const val INSTAGRAM = 12
-    const val TIKTOK = 8
-
-    val all = mapOf(
-        "YOUTUBE" to YOUTUBE,
-        "REDDIT" to REDDIT,
-        "X" to X,
-        "INSTAGRAM" to INSTAGRAM,
-        "TIKTOK" to TIKTOK,
-    )
-}
-
-/**
- * Rolling discovery buffer targets (unbounded feed, not a fixed 100-video cap).
- * The UI asks for a refill below LOW_WATER_MARK; each run adds up to
- * BATCH_SIZE, capped at HIGH_WATER_MARK buffered unplayed rows.
+ * Rolling discovery pool targets (alias of [DiscoveryPolicy] / [PoolQuotaPolicy]).
  */
 object PoolTargets {
     const val LOW_WATER_MARK = DiscoveryPolicy.LOW_WATER_MARK
@@ -45,21 +25,10 @@ object PoolTargets {
     const val BATCH_SIZE = DiscoveryPolicy.BATCH_SIZE
 }
 
-/** TikTok cooldown: at most MAX_PER_BATCH links every ~3 hours. */
-object TikTokCooldown {
-    /** Minimum ms between TikTok discovery batches (~3 hours). */
-    const val MIN_INTERVAL_MS = 3L * 60L * 60L * 1000L
-    const val MAX_PER_BATCH = 6
-}
-
 /**
- * Tracks when each platform was last polled, enforcing strict per-platform
- * cooldowns so no platform is hit aggressively — especially TikTok, where
- * too-frequent calls produce source/API errors.
- *
- * Timestamps are persisted to SharedPreferences so a process restart does
- * NOT reset them: resetting would be the unsafe direction for TikTok (the
- * 3h guardrail would restart on every app launch and hammer the source).
+ * Per-endpoint health persisted in `discovery_cooldowns` SharedPreferences.
+ * Empty yield is neutral (pacing only); 429 is a short transient backoff;
+ * network/parse failures back off up to an hour and are never permanent.
  */
 class PlatformCooldowns(context: Context) {
     private val prefs = context.applicationContext
@@ -73,31 +42,82 @@ class PlatformCooldowns(context: Context) {
                 lastUsedAt = prefs.getLong("last_$k", 0L),
                 cooldownMs = prefs.getLong("cool_$k", base.cooldownMs),
                 consecutiveFailures = prefs.getInt("fail_$k", 0),
+                consecutiveLowYield = prefs.getInt("low_$k", 0),
                 disabled = prefs.getBoolean("off_$k", false),
             )
         }
 
     /** Least-recently-used ready endpoint, or the soonest wait. */
-    fun choose(source: String): EndpointBudgetPolicy.Decision =
-        EndpointBudgetPolicy.choose(source, endpoints(source), System.currentTimeMillis())
+    fun choose(
+        source: String,
+        ignoreCooldown: Boolean = false,
+    ): EndpointBudgetPolicy.Decision =
+        EndpointBudgetPolicy.choose(
+            source,
+            endpoints(source),
+            System.currentTimeMillis(),
+            ignoreCooldown = ignoreCooldown,
+        )
 
-    fun hasReadyEndpoint(source: String): Boolean = choose(source).endpoint != null
+    fun chooseFrom(
+        source: String,
+        candidates: List<EndpointBudgetPolicy.Endpoint>,
+        ignoreCooldown: Boolean = false,
+    ): EndpointBudgetPolicy.Decision =
+        EndpointBudgetPolicy.choose(
+            source,
+            candidates,
+            System.currentTimeMillis(),
+            ignoreCooldown = ignoreCooldown,
+        )
+
+    fun hasReadyEndpoint(source: String, ignoreCooldown: Boolean = false): Boolean =
+        choose(source, ignoreCooldown).endpoint != null
 
     /** Records one endpoint use; failures grow only that endpoint's backoff. */
     fun record(source: String, endpointId: String, success: Boolean) {
+        recordOutcome(
+            source,
+            endpointId,
+            if (success) EndpointBudgetPolicy.Outcome.SUCCESS else EndpointBudgetPolicy.Outcome.EMPTY,
+        )
+    }
+
+    fun recordOutcome(
+        source: String,
+        endpointId: String,
+        outcome: EndpointBudgetPolicy.Outcome,
+    ) {
         val current = endpoints(source).firstOrNull { it.id == endpointId } ?: return
-        // Discovery failures are treated as transient (throttles, archive
-        // timeouts): the endpoint backs off up to 1 h but is never disabled
-        // for the process lifetime, so a cooled-down X/Brave/Arctic Shift
-        // comes back by itself.
-        recordStandalone(current, success, transient = true)
+        val updated = EndpointBudgetPolicy.recordOutcome(
+            current,
+            outcome,
+            System.currentTimeMillis(),
+        )
+        persist(updated)
+    }
+
+    /** Clears health/backoff for a source (manual Refeed / circuit reset). */
+    fun reset(source: String) {
+        val editor = prefs.edit()
+        val ids = buildList {
+            addAll(EndpointBudgetPolicy.DEFAULT_POOLS[source].orEmpty().map { it.id })
+            if (source.uppercase() == "X") add(EndpointBudgetPolicy.X_RESOLVER)
+        }
+        for (id in ids) {
+            val k = key(source, id)
+            editor.remove("last_$k")
+            editor.remove("cool_$k")
+            editor.remove("fail_$k")
+            editor.remove("low_$k")
+            editor.remove("off_$k")
+        }
+        editor.apply()
     }
 
     /**
      * A standalone persisted budget outside the platform pools - the feed's
-     * embed player is effectively an endpoint too (it can succeed, throttle
-     * with 2005 or fail hard), so it gets the same exponential backoff and
-     * success-decay instead of a hardcoded retry.
+     * embed player is effectively an endpoint too.
      */
     fun standaloneEndpoint(
         source: String,
@@ -109,6 +129,7 @@ class PlatformCooldowns(context: Context) {
             lastUsedAt = prefs.getLong("last_$k", 0L),
             cooldownMs = prefs.getLong("cool_$k", baseCooldownMs),
             consecutiveFailures = prefs.getInt("fail_$k", 0),
+            consecutiveLowYield = prefs.getInt("low_$k", 0),
             disabled = prefs.getBoolean("off_$k", false),
         )
     }
@@ -125,11 +146,28 @@ class PlatformCooldowns(context: Context) {
             System.currentTimeMillis(),
             transient,
         )
+        persist(updated)
+    }
+
+    fun recordStandaloneOutcome(
+        endpoint: EndpointBudgetPolicy.Endpoint,
+        outcome: EndpointBudgetPolicy.Outcome,
+    ) {
+        val updated = EndpointBudgetPolicy.recordOutcome(
+            endpoint,
+            outcome,
+            System.currentTimeMillis(),
+        )
+        persist(updated)
+    }
+
+    private fun persist(updated: EndpointBudgetPolicy.Endpoint) {
         val k = key(updated.source, updated.id)
         prefs.edit()
             .putLong("last_$k", updated.lastUsedAt)
             .putLong("cool_$k", updated.cooldownMs)
             .putInt("fail_$k", updated.consecutiveFailures)
+            .putInt("low_$k", updated.consecutiveLowYield)
             .putBoolean("off_$k", updated.disabled)
             .apply()
     }
@@ -141,9 +179,7 @@ class PlatformCooldowns(context: Context) {
     }
 }
 
-/**
- * Result of a discovery cycle: how many candidates were added per platform.
- */
+/** Result of a discovery cycle: how many candidates were added per platform. */
 data class DiscoveryResult(
     val youtube: Int = 0,
     val reddit: Int = 0,
@@ -155,13 +191,12 @@ data class DiscoveryResult(
 }
 
 /**
- * WorkManager worker that runs in the background to maintain a rolling local
- * pool of unplayed candidates (low-water 120 / high-water 500, batch <= 120).
- *
- * Uses weighted source allocation with strict per-platform cooldowns so no
- * platform is polled aggressively. Platform-specific fetching delegates to
- * PlatformFetchers; each fetcher returns clean page URLs + metadata which are
- * atomically appended to storage as FeedItem rows with fresh ids.
+ * WorkManager worker that maintains the 100-candidate pool with per-source
+ * quotas (default 20/20/20/20/20). One run builds the query mix once, computes
+ * exact per-source deficits, runs only short sources concurrently with bounded
+ * deadlines, trims to quota, repeats only remaining deficits, and commits the
+ * staged set atomically. Refeed is a silent transactional generation swap: the
+ * old pool and currently playing video remain until the new pool commits.
  */
 class DiscoveryWorker(
     context: Context,
@@ -176,190 +211,81 @@ class DiscoveryWorker(
     /** Per-URL detected language cache for this run (never persisted). */
     private val languageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    private data class RunSnapshot(
+        val profile: StoredUserProfile,
+        val settings: StoredAppSettings,
+        val allowedLanguages: List<String>,
+        val weights: Map<String, Double>,
+        val dials: SourceFetchPlanPolicy.FetchDials,
+        val taste: DiscoveryTaste,
+        val routes: Map<String, List<QueryMixPolicy.Query>>,
+        val queryByText: Map<String, QueryMixPolicy.Query>,
+        val seed: Long,
+    )
+
     override suspend fun doWork(): Result {
-        // Hard guard against concurrent discovery runs (e.g. app-start
-        // one-off racing a UI-triggered one-off): without this, two workers
-        // could both pass the TikTok cooldown check before either marks it.
-        if (!RUNNING.compareAndSet(false, true)) {
-            return Result.success(
-                Data.Builder().putInt("candidates_added", 0).putString("skipped", "already running").build(),
-            )
-        }
+        DiscoveryTelemetry.init(applicationContext)
+        DiscoveryLedger.init(applicationContext)
+        val acquired = withTimeoutOrNull(RUN_WAIT_MS) {
+            while (true) {
+                if (RUN_MUTEX.tryLock()) return@withTimeoutOrNull true
+                delay(100)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } == true
+        if (!acquired) return Result.retry()
         return try {
             withContext(Dispatchers.IO) {
                 discover()
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } finally {
-            RUNNING.set(false)
+            runCatching { RUN_MUTEX.unlock() }
+            DiscoveryTelemetry.stopIfRunning()
         }
     }
 
-    private suspend fun discover(): Result {
-        try {
-            // Phase 2.8: apply retention, fold journals and archive eats even
-            // when the UI never opened (background-only days).
-            try {
-                storage.runMaintenance()
-            } catch (error: Exception) {
-                android.util.Log.w(WORKER_TAG, "Storage maintenance failed", error)
-            }
-            val unplayed = storage.countUnplayed()
-            val needed = DiscoveryPolicy.batchSizeFor(unplayed)
-            if (needed <= 0) {
-                return Result.success(
-                    Data.Builder()
-                        .putInt("candidates_added", 0)
-                        .putString("skipped", "buffer full above high-water mark")
-                        .build(),
-                )
-            }
-
-            // Allocate this run's batch slots across platforms by weight.
-            val allocation = allocateSlots(needed)
-            // Phase 3.0d: one immutable snapshot of explicit preferences for
-            // this run. Empty on first run, so discovery stays fully random.
-            val taste = loadTaste()
-            // C1: route the weighted query mix to the platforms. Each adapter
-            // receives only its own queries.
-            val routedQueries = try {
-                routedQueries()
-            } catch (error: Exception) {
-                android.util.Log.w(WORKER_TAG, "Query routing unavailable; using taste", error)
-                emptyMap()
-            }
-            // AI-only query engine: with no menu items and no AI seeds yet
-            // (fresh install before the model's first generation finishes),
-            // there is nothing worth searching - junk queries are how the
-            // pool filled with kids/foreign-language content. Wait for the
-            // model instead; X has no non-query surface at all.
-            val hasQueries = routedQueries.values.any { it.isNotEmpty() }
-            if (!hasQueries && taste.isEmpty) {
-                android.util.Log.i(
-                    WORKER_TAG,
-                    "no queries yet (no menu, AI seeds pending); skipping run",
-                )
-                return Result.success(
-                    Data.Builder()
-                        .putInt("candidates_added", 0)
-                        .putString("skipped", "waiting for AI seed queries")
-                        .build(),
-                )
-            }
-            android.util.Log.i(
-                WORKER_TAG,
-                "discovery run: unplayed=$unplayed batch=$needed allocation=$allocation " +
-                    "taste[${taste.summary()}]",
-            )
-            // Fetch every platform concurrently (network I/O overlaps) and
-            // insert each complete batch atomically. Weights still determine
-            // how many candidates each source contributes per run.
-            val result = kotlinx.coroutines.coroutineScope {
-                val yt = async {
-                    fetchPlatform(
-                        "YOUTUBE",
-                        allocation["YOUTUBE"] ?: 0,
-                        taste,
-                        routedQueries["YOUTUBE"].orEmpty(),
-                    )
-                }
-                val reddit = async {
-                    fetchPlatform(
-                        "REDDIT",
-                        allocation["REDDIT"] ?: 0,
-                        taste,
-                        routedQueries["REDDIT"].orEmpty(),
-                    )
-                }
-                val x = async {
-                    fetchPlatform("X", allocation["X"] ?: 0, taste, routedQueries["X"].orEmpty())
-                }
-                val ig = async {
-                    fetchPlatform(
-                        "INSTAGRAM",
-                        allocation["INSTAGRAM"] ?: 0,
-                        taste,
-                        routedQueries["INSTAGRAM"].orEmpty(),
-                    )
-                }
-                val tt = async {
-                    fetchPlatform(
-                        "TIKTOK",
-                        allocation["TIKTOK"] ?: 0,
-                        taste,
-                        routedQueries["TIKTOK"].orEmpty(),
-                    )
-                }
-                DiscoveryResult(
-                    youtube = yt.await(),
-                    reddit = reddit.await(),
-                    x = x.await(),
-                    instagram = ig.await(),
-                    tiktok = tt.await(),
-                )
-            }
-
-            return Result.success(
-                Data.Builder().putInt("candidates_added", result.total).build(),
-            )
-        } catch (e: Exception) {
-            return Result.failure(
-                Data.Builder().putString("error", e.message ?: "discovery failed").build(),
-            )
-        }
-    }
-
-    /**
-     * Allocates [totalNeeded] slots across platforms proportional to their
-     * weights, rounded to integers. Remainder goes to the highest-weight
-     * platforms first.
-     */
-    /**
-     * The user's per-platform weights (Menu -> Sources), defaulting to equal.
-     * Read from user_settings.json so a slider change applies to the next run.
-     */
-    private suspend fun userWeights(): Map<String, Double> = try {
-        SourceWeightPolicy.sanitize(storage.loadAppSettings().sourceWeights)
-    } catch (error: Exception) {
-        SourceWeightPolicy.EQUAL
-    }
-
-    private suspend fun allocateSlots(totalNeeded: Int): Map<String, Int> {
-        val weights = SourceWeightPolicy.toIntWeights(userWeights())
-        // Equal weights only mean equal shares if the allocation chases the
-        // pool's actual deficit - otherwise the platforms that always deliver
-        // keep winning and a failing one can never catch up.
-        val current = try {
-            storage.loadUnplayedCandidates()
-                .groupingBy { it.source.uppercase() }
-                .eachCount()
+    private suspend fun loadSnapshot(now: Long): RunSnapshot {
+        val settings = try {
+            storage.loadAppSettings()
         } catch (error: Exception) {
-            android.util.Log.w(WORKER_TAG, "Pool counts unavailable; allocating by weight", error)
-            emptyMap()
+            android.util.Log.w(WORKER_TAG, "Settings unavailable; defaults", error)
+            StoredAppSettings()
         }
-        return DiscoveryPolicy.allocateByDeficit(totalNeeded, weights, current)
-    }
-
-    /**
-     * Reads the explicit preference snapshot for this run: menu, user image
-     * and eat log. Never throws - discovery must keep working with an empty
-     * (fully random) taste.
-     */
-    /** The weighted query mix routed to each platform (C1). */
-    private suspend fun routedQueries(): Map<String, List<String>> {
-        val menu = storage.loadUserProfile()
-        val image = storage.loadUserImage()
+        val profile = try {
+            storage.loadUserProfile()
+        } catch (error: Exception) {
+            android.util.Log.w(WORKER_TAG, "Profile unavailable; defaults", error)
+            StoredUserProfile()
+        }
+        val allowed = settings.allowedLanguages
+        val weights = SourceWeightPolicy.sanitize(settings.sourceWeights)
+        val active = SourceWeightPolicy.activeSources(weights)
+        val aiSeeds = try {
+            storage.loadInterests().map { it.topic }
+        } catch (error: Exception) {
+            emptyList()
+        }
         val mix = QueryMixPolicy.mix(
-            menu = menu.menuItems.map {
+            menu = profile.menuItems.map {
                 QueryMixPolicy.MenuSeed(it.topic, it.weight, it.category)
             },
-            comfort = menu.comfortMix,
-            formatMix = menu.formatMix,
-            blacklist = image.suppressed.map { it.label },
-            aiSeeds = storage.loadInterests().map { it.topic },
+            comfort = profile.comfortMix,
+            formatMix = profile.formatMix,
+            blacklist = settings.blacklistedTopics,
+            aiSeeds = aiSeeds,
+            allowedLanguages = allowed,
+            popularityMix = profile.popularityMix,
+            random = Random(now),
         )
-        return SourceQueryRouter.route(
+        val ledgerFailures = DiscoveryLedger.current().queryFailures
+        val rawRoutes = SourceQueryRouter.route(
             mix.queries,
-            SourceWeightPolicy.sanitize(storage.loadAppSettings().sourceWeights),
+            weights,
+            available = active,
+            allowedLanguages = allowed,
         ).routes.also { routes ->
             android.util.Log.d(
                 WORKER_TAG,
@@ -367,164 +293,666 @@ class DiscoveryWorker(
                     routes.mapValues { it.value.size },
             )
         }
-    }
-
-    private suspend fun loadTaste(): DiscoveryTaste = try {
-        DiscoveryTaste.from(
-            profile = storage.loadUserProfile(),
-            image = storage.loadUserImage(),
-            eats = storage.loadEatEvents(),
-            aiQueries = storage.loadInterests().map { it.topic },
-        )
-    } catch (error: Exception) {
-        android.util.Log.w(WORKER_TAG, "Taste profile unavailable; discovery stays random", error)
-        DiscoveryTaste.EMPTY
-    }
-
-    /**
-     * The user's language filter (empty = all languages). Read fresh each run
-     * so a Languages-tab edit applies to the next discovery insert.
-     */
-    private suspend fun languageFilter(): List<String> = try {
-        storage.loadAppSettings().allowedLanguages
-    } catch (error: Exception) {
-        android.util.Log.w(WORKER_TAG, "Language filter unavailable; inserting all", error)
-        emptyList()
-    }
-
-    /**
-     * Fetches up to [limit] candidates for [source], respecting cooldowns.
-     * Returns the number actually inserted into storage.
-     */
-    private suspend fun fetchPlatform(
-        source: String,
-        limit: Int,
-        taste: DiscoveryTaste,
-        queries: List<String> = emptyList(),
-    ): Int {
-        if (limit <= 0) return 0
-        // 3.5j: budget per ENDPOINT. Many endpoints = more capacity, each
-        // still politely throttled.
-        val decision = cooldowns.choose(source)
-        val endpoint = decision.endpoint
-        if (endpoint == null) {
-            android.util.Log.i(WORKER_TAG, "$source skipped (${decision.reason})")
-            return 0
-        }
-        android.util.Log.d(WORKER_TAG, "$source endpoint=${endpoint.id}")
-
-        val candidates: List<FeedItem> = if (source == "X") {
-            fetchXWithBudget(limit, taste, queries, endpoint.id)
-        } else {
-            val fetched = when (source) {
-                "YOUTUBE" -> PlatformFetchers.fetchYouTube(limit, taste, queries)
-                "REDDIT" -> PlatformFetchers.fetchReddit(limit, taste, queries)
-                "INSTAGRAM" -> PlatformFetchers.fetchInstagram(limit, taste, queries)
-                "TIKTOK" -> fetchTikTokCandidates(limit, taste, queries, endpoint.id)
-                else -> emptyList()
+        // Suppress queries that repeatedly produced zero usable items in
+        // earlier rounds; never let suppression empty the whole route slice.
+        val routes = rawRoutes.mapValues { (_, list) ->
+            val kept = list.filter { query ->
+                val key = query.text.trim().lowercase().take(80)
+                (ledgerFailures[key] ?: 0) < 2
             }
-            cooldowns.record(source, endpoint.id, success = fetched.isNotEmpty())
-            fetched
+            kept.ifEmpty { list }
         }
-        if (candidates.isEmpty()) return 0
-        // Language filter at INSERT time (the pick-time filter alone could not
-        // keep the pool clean): drop candidates whose detected language is not
-        // allowed BEFORE they ever reach storage. Unknown-language content
-        // always passes (a filter must not hide items it could not classify),
-        // so a filtered feed stays full while confidently foreign rows never
-        // fill the pool. Only the language IN the video/title matters, never
-        // the region it was uploaded from.
-        val allowed = languageFilter()
-        val toInsert: List<FeedItem> = if (allowed.isEmpty()) {
-            candidates
-        } else {
-            val kept = ArrayList<FeedItem>()
-            var dropped = 0
-            for (item in candidates) {
-                val detected = languageCache.getOrPut(item.pageUrl) {
-                    com.example.feeder.language.LanguageDetector.detect(
-                        listOfNotNull(item.title, item.creator, item.description)
-                            .joinToString(" "),
+        val taste = try {
+            DiscoveryTaste.from(
+                profile = profile,
+                blacklist = settings.blacklistedTopics,
+                eats = storage.loadEatEvents(),
+                aiQueries = aiSeeds,
+                allowedLanguages = allowed,
+            )
+        } catch (error: Exception) {
+            DiscoveryTaste.EMPTY
+        }
+        return RunSnapshot(
+            profile = profile,
+            settings = settings,
+            allowedLanguages = allowed,
+            weights = weights,
+            dials = SourceFetchPlanPolicy.FetchDials(
+                formatMix = profile.formatMix,
+                popularityMix = profile.popularityMix,
+                allowedLanguages = allowed,
+            ),
+            taste = taste,
+            routes = routes,
+            queryByText = mix.queries.associateBy { it.text.trim().lowercase() },
+            seed = now,
+        )
+    }
+
+    private suspend fun discover(): Result {
+        val now = System.currentTimeMillis()
+        // Persisted ledger state keeps retries/process-death restarts in Refeed
+        // mode even if a background fill worker was enqueued in parallel.
+        val refeed = inputData.getString(KEY_MODE) == MODE_REFEED ||
+            DiscoveryLedger.current().refeedPending
+        android.util.Log.i(
+            WORKER_TAG,
+            "worker start mode=${if (refeed) "REFEED" else "fill"} " +
+                "input=${inputData.getString(KEY_MODE) ?: "-"}",
+        )
+        try {
+            try {
+                storage.runMaintenance()
+            } catch (error: Exception) {
+                android.util.Log.w(WORKER_TAG, "Storage maintenance failed", error)
+            }
+            if (refeed) {
+                // Manual Refeed resets circuit health and dead-query suppression
+                // and bypasses endpoint cooldowns for this fill round.
+                for (source in SourceWeightPolicy.SOURCES) cooldowns.reset(source)
+                DiscoveryLedger.resetQueryFailures(applicationContext)
+            }
+            val snapshot = loadSnapshot(now)
+            DiscoveryTelemetry.runStarted(snapshot.allowedLanguages)
+            val existingRows = try {
+                storage.loadCandidates()
+            } catch (error: Exception) {
+                emptyList()
+            }
+            val existingUrls = existingRows.mapTo(HashSet()) { it.pageUrl }
+            val currentCounts = existingRows
+                .asSequence()
+                .filter { !it.played && !it.rejected }
+                .groupingBy { it.source.uppercase() }
+                .eachCount()
+            val weights = snapshot.weights
+            if (weights.values.none { it > 0.0 }) {
+                DiscoveryTelemetry.runSkipped("no active sources")
+                return successData(0, "no active sources")
+            }
+            if (!refeed && !PoolQuotaPolicy.needsRefill(currentCounts, weights)) {
+                DiscoveryTelemetry.runSkipped("pool balanced at quota")
+                return successData(0, "pool balanced at quota")
+            }
+            val priorStaged = if (refeed) {
+                DiscoveryLedger.current().stagedItems
+                    .filter { it.source.uppercase() in weights }
+                    .filter { !it.played && !it.rejected }
+                    .distinctBy { it.pageUrl }
+            } else {
+                emptyList()
+            }
+            for (item in priorStaged) existingUrls.add(item.pageUrl)
+            val fillCurrent = if (refeed) {
+                priorStaged.groupingBy { it.source.uppercase() }.eachCount()
+            } else {
+                currentCounts
+            }
+            val targets = PoolQuotaPolicy.targets(weights)
+            val initialDeficits = PoolQuotaPolicy.deficits(fillCurrent, weights)
+            if (refeed) {
+                if (!DiscoveryLedger.current().refeedPending) {
+                    DiscoveryLedger.recordRefeedPending(applicationContext, initialDeficits, now)
+                } else {
+                    DiscoveryLedger.recordStaged(
+                        applicationContext,
+                        priorStaged,
+                        initialDeficits,
+                        round = 0,
+                        now = now,
                     )
                 }
-                if (com.example.feeder.language.LanguagePolicy.allows(detected, allowed)) {
-                    kept += item
-                } else {
-                    dropped++
-                }
+            } else {
+                DiscoveryLedger.recordPending(applicationContext, initialDeficits, 0, now)
             }
-            if (dropped > 0) {
+            if (snapshot.routes.values.all { it.isEmpty() }) {
+                DiscoveryTelemetry.runSkipped("no discovery queries available")
+                return successData(0, "no discovery queries available")
+            }
+            android.util.Log.i(
+                WORKER_TAG,
+                "discovery run: ${if (refeed) "REFEED" else "fill"} " +
+                    "current=$currentCounts deficits=$initialDeficits weights=$weights",
+            )
+            val fill = DiscoveryFillPolicy.fill(
+                weights = weights,
+                currentCounts = fillCurrent,
+                totalTarget = PoolQuotaPolicy.TOTAL,
+                overallDeadlineMs = FetchBudgetPolicy.HARD_DEADLINE_MS,
+                maxRounds = DiscoveryFillPolicy.DEFAULT_MAX_ROUNDS,
+                existingUrls = existingUrls,
+                minCommitItems = DiscoveryFillPolicy.DEFAULT_MIN_COMMIT_ITEMS,
+                onRound = { round, deficits ->
+                    DiscoveryLedger.recordPending(applicationContext, deficits, round)
+                    for (source in SourceWeightPolicy.SOURCES) {
+                        val target = targets[source] ?: 0
+                        val deficit = deficits[source] ?: 0
+                        DiscoveryTelemetry.platformProgress(
+                            source = source,
+                            quota = target,
+                            current = (target - deficit).coerceAtLeast(0),
+                            deficit = deficit,
+                        )
+                    }
+                },
+                fetch = { source, quota, round ->
+                    fetchSource(snapshot, source, quota, round, refeed, existingUrls)
+                },
+            )
+            val newItems = fill.items
+            val mergedStaged = if (refeed) {
+                (priorStaged + newItems)
+                    .distinctBy { it.pageUrl }
+                    .take(targets.values.sum().coerceAtLeast(1))
+            } else {
+                newItems
+            }
+            // Refeed accumulates a staged generation across bounded retries
+            // until every source quota is met, then swaps atomically (old pool
+            // stays playable meanwhile). Normal fills may commit a balanced
+            // partial and top up the rest in the background; an empty pool
+            // (right after Reset) commits a balanced partial too so the feed
+            // becomes usable while deficits top up.
+            val oldUnplayed = currentCounts.values.sum()
+            val commitEligible = RefeedCommitPolicy.shouldCommit(
+                refeed = refeed,
+                oldUnplayed = oldUnplayed,
+                fillComplete = fill.complete,
+                balancedPartial = fill.balancedPartial,
+            )
+            val itemsToCommit = if (refeed) mergedStaged else newItems
+            val committedBySource = itemsToCommit
+                .groupingBy { it.source.uppercase() }
+                .eachCount()
+            var insertedTotal = 0
+            var committed = false
+            if (commitEligible && itemsToCommit.isNotEmpty()) {
+                insertedTotal = if (refeed) {
+                    storage.replaceUnplayed(itemsToCommit)
+                } else {
+                    storage.appendWithNewIds(itemsToCommit)
+                }
+                committed = true
+                DiscoveryLedger.recordCommit(applicationContext, refeed)
                 android.util.Log.i(
                     WORKER_TAG,
-                    "$source language-filtered $dropped of ${candidates.size} candidates",
+                    "${if (refeed) "Refeed" else "Fill"} committed $insertedTotal candidates " +
+                        "bySource=$committedBySource " +
+                        "complete=${fill.complete} balancedPartial=${fill.balancedPartial} " +
+                        "elapsed=${fill.elapsedMs}ms",
+                )
+            } else if (commitEligible) {
+                // Complete fill with zero items only possible when already full;
+                // still record a clean generation for Refeed bookkeeping.
+                committed = true
+                DiscoveryLedger.recordCommit(applicationContext, refeed)
+            } else {
+                android.util.Log.w(
+                    WORKER_TAG,
+                    "${if (refeed) "Refeed" else "Fill"} incomplete; keeping existing pool. " +
+                        "staged=${mergedStaged.size} deficits=${fill.deficits} " +
+                        "elapsed=${fill.elapsedMs}ms",
                 )
             }
-            kept
+            val finalDeficits = if (committed) {
+                fill.deficits.filterValues { it > 0 }
+            } else if (refeed) {
+                targets.mapValues { (source, target) ->
+                    (target - mergedStaged.count { it.source.uppercase() == source })
+                        .coerceAtLeast(0)
+                }.filterValues { it > 0 }
+            } else {
+                val afterCounts = fillCurrent.toMutableMap()
+                for ((source, count) in newItems.groupingBy { it.source.uppercase() }.eachCount()) {
+                    afterCounts[source] = (afterCounts[source] ?: 0) + count
+                }
+                PoolQuotaPolicy.deficits(afterCounts, weights).filterValues { it > 0 }
+            }
+            if (!committed && refeed) {
+                DiscoveryLedger.recordStaged(
+                    applicationContext,
+                    mergedStaged,
+                    finalDeficits,
+                    fill.rounds,
+                )
+            } else if (finalDeficits.isNotEmpty()) {
+                DiscoveryLedger.recordPending(applicationContext, finalDeficits, fill.rounds)
+            }
+            recordFinalTelemetry(
+                snapshot = snapshot,
+                fill = fill,
+                targets = targets,
+                baselineCounts = fillCurrent,
+                committedCounts = if (committed) committedBySource else emptyMap(),
+                committed = committed,
+                insertedTotal = insertedTotal,
+                refeed = refeed,
+            )
+            DiscoveryTelemetry.runFinished()
+            val data = Data.Builder()
+                .putInt("candidates_added", insertedTotal)
+                .putBoolean("committed", committed)
+                .putBoolean("complete", fill.complete)
+                .putString(
+                    "deficits",
+                    finalDeficits.entries.joinToString(",") { "${it.key}=${it.value}" },
+                )
+                .build()
+            return if (finalDeficits.isNotEmpty()) Result.retry() else Result.success(data)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            DiscoveryTelemetry.runFinished(e.message ?: "discovery failed")
+            return Result.failure(
+                Data.Builder().putString("error", e.message ?: "discovery failed").build(),
+            )
         }
-        if (toInsert.isEmpty()) return 0
+    }
 
-        // Atomically assigns ids + appends to the existing pool — never
-        // replaces it, and safe if platforms are fetched concurrently.
-        val inserted = storage.appendWithNewIds(toInsert)
-        android.util.Log.i(WORKER_TAG, "$source inserted $inserted candidates (fetched ${candidates.size})")
-        return inserted
+    private fun recordFinalTelemetry(
+        snapshot: RunSnapshot,
+        fill: DiscoveryFillPolicy.FillCommit,
+        targets: Map<String, Int>,
+        baselineCounts: Map<String, Int>,
+        committedCounts: Map<String, Int>,
+        committed: Boolean,
+        insertedTotal: Int,
+        refeed: Boolean,
+    ) {
+        for (source in SourceWeightPolicy.SOURCES) {
+            val results = fill.sourceResults[source].orEmpty()
+            val last = results.lastOrNull()
+            val target = targets[source] ?: 0
+            val deficit = if (committed) {
+                fill.deficits[source] ?: 0
+            } else {
+                target - (baselineCounts[source] ?: 0) - (fill.itemsBySource[source]?.size ?: 0)
+            }.coerceAtLeast(0)
+            val inserted = if (committed) committedCounts[source] ?: 0 else 0
+            val fetched = results.sumOf { it.attempted }
+            val filtered = results.sumOf { it.languageFiltered + it.relevanceFiltered }
+            val deduped = results.sumOf { it.deduped }
+            val elapsed = results.sumOf { it.elapsedMs }
+            val throttled = results.any { it.throttled }
+            val error = last?.error
+            val skipReason = if (results.isEmpty()) {
+                if (target <= 0) "inactive source" else "no deficit"
+            } else {
+                last?.skipReason
+            }
+            val histogram = LinkedHashMap<String, Int>()
+            for (result in results) {
+                for ((lang, count) in result.languageHistogram) {
+                    histogram[lang] = (histogram[lang] ?: 0) + count
+                }
+            }
+            val endpointsUsed = results.flatMap { it.endpointsUsed }.distinct()
+            DiscoveryTelemetry.platformFinished(
+                source = source,
+                fetched = fetched,
+                inserted = inserted,
+                filteredOut = filtered,
+                languageHistogram = histogram,
+                queries = last?.queries.orEmpty(),
+                error = if (skipReason != null && error == null) null else error,
+                throttled = throttled,
+                quota = target,
+                current = when {
+                    committed -> (committedCounts[source] ?: (target - deficit)).coerceAtLeast(0)
+                    refeed -> (baselineCounts[source] ?: 0) +
+                        (fill.itemsBySource[source]?.size ?: 0)
+                    else -> (baselineCounts[source] ?: 0).coerceAtLeast(0)
+                },
+                deficit = deficit,
+                deduped = deduped,
+                elapsedMs = elapsed,
+                endpointsUsed = endpointsUsed,
+                skipReason = skipReason,
+            )
+        }
     }
 
     /**
-     * X uses several search surfaces in one run (chosen primary first, then
-     * other ready surfaces) and a separate FxTwitter resolver budget. Every
-     * endpoint that actually answered is recorded against its own health;
-     * one surface's success never clears another's failure backoff.
+     * One source attempt for one fill round: plan → fetch with deadline →
+     * insert-time language + menu relevance filter → health recording.
      */
+    private suspend fun fetchSource(
+        snapshot: RunSnapshot,
+        source: String,
+        quota: Int,
+        round: Int,
+        refeed: Boolean,
+        existingUrls: Set<String>,
+    ): FetchResult {
+        if (quota <= 0) {
+            DiscoveryTelemetry.platformSkipped(source)
+            return FetchResult(source = source, requested = quota, skipReason = "no deficit")
+        }
+        val sourceEndpoints = cooldowns.endpoints(source)
+        val decision = if (source == "TIKTOK") {
+            val graph = runCatching { storage.loadTikTokGraph() }.getOrNull()
+            if (graph == null || graph.creators.isEmpty()) {
+                // Never pick an embed/wayback slot on an empty creator graph.
+                val queryEndpoints = sourceEndpoints.filter {
+                    it.id == EndpointBudgetPolicy.TIKTOK_BING_VIDEOS ||
+                        it.id == "tiktok-tag" ||
+                        it.id == "tiktok-websearch"
+                }.ifEmpty { sourceEndpoints }
+                cooldowns.chooseFrom(source, queryEndpoints, ignoreCooldown = refeed)
+            } else {
+                // Creator embed polling dominates once the graph has handles
+                // (zero search-engine requests); fall back to query surfaces
+                // only while both embed slots cool down.
+                val embedEndpoints = sourceEndpoints.filter { it.id.startsWith("tiktok-embed") }
+                val embedDecision = cooldowns.chooseFrom(
+                    source,
+                    embedEndpoints,
+                    ignoreCooldown = refeed,
+                )
+                if (embedDecision.endpoint != null) {
+                    embedDecision
+                } else {
+                    cooldowns.choose(source, ignoreCooldown = refeed)
+                }
+            }
+        } else {
+            cooldowns.choose(source, ignoreCooldown = refeed)
+        }
+        val endpoint = decision.endpoint
+        if (endpoint == null) {
+            DiscoveryTelemetry.platformCooldown(source, decision.waitMs)
+            android.util.Log.i(WORKER_TAG, "$source skipped (${decision.reason})")
+            return FetchResult(
+                source = source,
+                requested = quota,
+                error = "cooldown",
+                skipReason = decision.reason,
+            )
+        }
+        DiscoveryTelemetry.platformRunning(source)
+        val sink = RecordingTelemetrySink()
+        val start = System.currentTimeMillis()
+        val plan = SourceFetchPlanPolicy.plan(
+            source = source,
+            quota = quota,
+            queries = snapshot.routes[source].orEmpty(),
+            dials = snapshot.dials,
+            random = Random(snapshot.seed + source.hashCode() * 31L + round * 17L),
+        )
+        // Leave a small margin before the fill's hard per-source timeout so
+        // fetchers return partial results cleanly instead of being cancelled
+        // mid-request and losing everything they already found.
+        val deadlineAt = start + maxOf(
+            2_000L,
+            plan.deadlineMs.coerceAtMost(FetchBudgetPolicy.sourceDeadlineMs(source)) - 1_000L,
+        )
+        val endpointIds = sourceEndpoints
+            .filter { !it.disabled }
+            .sortedWith(
+                compareBy<EndpointBudgetPolicy.Endpoint> { it.consecutiveFailures }
+                    .thenBy { it.lastUsedAt }
+                    .thenBy { it.id },
+            )
+            .map { it.id }
+        val localQueriesByText = LinkedHashMap(snapshot.queryByText)
+        for (query in plan.queries) {
+            localQueriesByText.putIfAbsent(query.text.lowercase(), query)
+        }
+        var raw: List<FeedItem> = emptyList()
+        var fetchError: String? = null
+        var throttled = false
+        val surfaceOutcomes = LinkedHashMap<String, Boolean>()
+        try {
+            when (source) {
+                "YOUTUBE" -> raw = PlatformFetchers.fetchYouTube(
+                    limit = plan.overFetchTarget,
+                    taste = snapshot.taste,
+                    queries = plan.queries,
+                    telemetry = sink,
+                    popularityMix = snapshot.dials.popularityMix,
+                    plan = plan,
+                    endpointIds = endpointIds,
+                    deadlineAtMs = deadlineAt,
+                )
+                "REDDIT" -> raw = PlatformFetchers.fetchReddit(
+                    limit = plan.overFetchTarget,
+                    taste = snapshot.taste,
+                    queries = plan.queries,
+                    telemetry = sink,
+                    plan = plan,
+                    endpointIds = endpointIds,
+                    deadlineAtMs = deadlineAt,
+                )
+                "X" -> {
+                    // Resolution is expensive; request only a small margin over
+                    // the quota rather than the full generic over-fetch target.
+                    val xLimit = minOf(plan.overFetchTarget, plan.quota + 12)
+                    val outcome = fetchXWithBudget(
+                        plan = plan,
+                        snapshot = snapshot,
+                        primaryEndpoint = endpoint.id,
+                        sink = sink,
+                        deadlineAt = deadlineAt,
+                        limit = xLimit,
+                        excludedUrls = existingUrls,
+                    )
+                    raw = outcome.items
+                    for ((id, ok) in outcome.endpointOutcomes) surfaceOutcomes[id] = ok
+                    if (outcome.resolverThrottled) throttled = true
+                }
+                "INSTAGRAM" -> {
+                    val backlogStore = InstagramBacklogStore(applicationContext)
+                    raw = PlatformFetchers.fetchInstagram(
+                        limit = plan.overFetchTarget,
+                        taste = snapshot.taste,
+                        queries = plan.queries,
+                        telemetry = sink,
+                        plan = plan,
+                        endpointIds = endpointIds,
+                        deadlineAtMs = deadlineAt,
+                        backlog = backlogStore.load(),
+                    )
+                    if (raw.isNotEmpty()) backlogStore.append(raw)
+                }
+                "TIKTOK" -> raw = fetchTikTokCandidates(
+                    limit = plan.overFetchTarget,
+                    taste = snapshot.taste,
+                    queries = plan.queries,
+                    endpointId = endpoint.id,
+                    sink = sink,
+                    plan = plan,
+                    endpointIds = endpointIds,
+                    deadlineAtMs = deadlineAt,
+                )
+                else -> raw = emptyList()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            fetchError = error.message ?: "discovery failed"
+            android.util.Log.w(WORKER_TAG, "$source fetch failed", error)
+        }
+        throttled = throttled || sink.throttled
+        fetchError = fetchError ?: sink.error
+
+        val kept = ArrayList<FeedItem>()
+        val histogram = LinkedHashMap<String, Int>()
+        var languageFiltered = 0
+        var relevanceFiltered = 0
+        val allowed = snapshot.allowedLanguages
+        for (item in raw) {
+            val detected = languageCache.getOrPut(item.pageUrl) {
+                com.example.feeder.language.LanguageDetector.detect(
+                    listOfNotNull(item.title, item.creator, item.description)
+                        .joinToString(" "),
+                )
+            }
+            histogram[detected] = (histogram[detected] ?: 0) + 1
+            if (!com.example.feeder.language.LanguagePolicy.allows(detected, allowed)) {
+                languageFiltered++
+                continue
+            }
+            val query = localQueriesByText[item.discoveryQuery.trim().lowercase()]
+            if (query != null &&
+                query.reason == QueryMixPolicy.REASON_MENU &&
+                query.menuItem.isNotBlank() &&
+                !DiscoveryRelevancePolicy.matchesMenuTopic(item, query.menuItem)
+            ) {
+                relevanceFiltered++
+                continue
+            }
+            kept += item.copy(
+                videoLanguage = if (item.videoLanguage.isBlank()) detected else item.videoLanguage,
+            )
+        }
+        val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(0L)
+        val combinedOutcomes = LinkedHashMap<String, EndpointBudgetPolicy.Outcome>()
+        for ((id, outcome) in sink.endpointOutcomes) combinedOutcomes[id] = outcome
+        for ((id, ok) in surfaceOutcomes) {
+            if (id in combinedOutcomes) continue
+            combinedOutcomes[id] = if (ok) {
+                EndpointBudgetPolicy.Outcome.SUCCESS
+            } else if (throttled) {
+                EndpointBudgetPolicy.Outcome.THROTTLE
+            } else if (fetchError != null) {
+                EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+            } else {
+                EndpointBudgetPolicy.Outcome.EMPTY
+            }
+        }
+        val result = FetchResult(
+            source = source,
+            items = kept,
+            requested = quota,
+            attempted = raw.size,
+            languageFiltered = languageFiltered,
+            relevanceFiltered = relevanceFiltered,
+            surfaceOutcomes = surfaceOutcomes,
+            elapsedMs = elapsed,
+            error = fetchError,
+            throttled = throttled,
+            queries = sink.queries,
+            languageHistogram = histogram,
+            endpointsUsed = combinedOutcomes.keys.toList().ifEmpty { listOf(endpoint.id) },
+            endpointOutcomes = combinedOutcomes,
+        )
+        recordEndpointHealth(source, endpoint.id, result)
+        recordQueryYield(result, plan.queries, raw)
+        return result
+    }
+
+    private fun recordEndpointHealth(source: String, endpointId: String, result: FetchResult) {
+        if (result.endpointOutcomes.isNotEmpty()) {
+            for ((id, outcome) in result.endpointOutcomes) {
+                cooldowns.recordOutcome(source, id, outcome)
+            }
+            return
+        }
+        val outcome = when {
+            result.items.isNotEmpty() -> EndpointBudgetPolicy.Outcome.SUCCESS
+            result.throttled -> EndpointBudgetPolicy.Outcome.THROTTLE
+            result.error != null && result.error != "cooldown" ->
+                EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+            else -> EndpointBudgetPolicy.Outcome.EMPTY
+        }
+        cooldowns.recordOutcome(source, endpointId, outcome)
+    }
+
+    private fun recordQueryYield(
+        result: FetchResult,
+        planned: List<QueryMixPolicy.Query>,
+        raw: List<FeedItem>,
+    ) {
+        val provenance = raw.mapTo(HashSet()) { it.discoveryQuery.trim().lowercase() }
+        for (query in planned) {
+            val key = query.text.trim().lowercase()
+            val sent = result.queries.any { it.trim().lowercase() == key } ||
+                result.queries.isEmpty()
+            if (!sent) continue
+            val produced = provenance.any { it == key || it.contains(key) }
+            DiscoveryLedger.recordQueryOutcome(applicationContext, query.text, produced)
+        }
+    }
+
     private suspend fun fetchXWithBudget(
-        limit: Int,
-        taste: DiscoveryTaste,
-        queries: List<String>,
+        plan: SourceFetchPlanPolicy.SourceFetchPlan,
+        snapshot: RunSnapshot,
         primaryEndpoint: String,
-    ): List<FeedItem> {
+        sink: DiscoveryTelemetrySink,
+        deadlineAt: Long,
+        limit: Int,
+        excludedUrls: Set<String>,
+    ): XFetchOutcome {
         val now = System.currentTimeMillis()
         val resolver = cooldowns.standaloneEndpoint(
             "X",
             EndpointBudgetPolicy.X_RESOLVER,
             EndpointBudgetPolicy.COOLDOWN_SEARCH,
         )
-        if (resolver.disabled || now - resolver.lastUsedAt < resolver.cooldownMs) {
-            android.util.Log.i(WORKER_TAG, "X skipped (fxtwitter cooling down)")
-            return emptyList()
-        }
         val ready = cooldowns.endpoints("X")
             .filter { !it.disabled && now - it.lastUsedAt >= it.cooldownMs }
             .map { it.id }
             .toSet()
+            .ifEmpty { setOf(primaryEndpoint) }
         val outcome = PlatformFetchers.fetchX(
             limit = limit,
-            taste = taste,
-            queries = queries,
+            taste = snapshot.taste,
+            queries = plan.queries,
             primaryEndpoint = primaryEndpoint,
             readyEndpoints = ready,
+            telemetry = sink,
+            plan = plan,
+            endpointIds = ready.toList(),
+            deadlineAtMs = deadlineAt,
+            excludedUrls = excludedUrls,
+            yieldScores = SurfaceYieldPolicy.scoreAll(DiscoveryLedger.current().surfaceYield),
         )
-        for ((endpointId, success) in outcome.endpointOutcomes) {
-            cooldowns.record("X", endpointId, success)
+        if (outcome.endpointStates.isNotEmpty()) {
+            for ((endpointId, state) in outcome.endpointStates) {
+                cooldowns.recordOutcome("X", endpointId, state)
+                DiscoveryLedger.recordSurfaceYield(
+                    applicationContext,
+                    endpointId,
+                    outcome.surfaceItems[endpointId] ?: 0,
+                    state,
+                )
+            }
+        } else {
+            for ((endpointId, success) in outcome.endpointOutcomes) {
+                cooldowns.recordOutcome(
+                    "X",
+                    endpointId,
+                    when {
+                        success -> EndpointBudgetPolicy.Outcome.SUCCESS
+                        outcome.resolverThrottled -> EndpointBudgetPolicy.Outcome.THROTTLE
+                        else -> EndpointBudgetPolicy.Outcome.EMPTY
+                    },
+                )
+            }
         }
         outcome.resolverSuccess?.let { success ->
-            cooldowns.recordStandalone(resolver, success, transient = true)
+            cooldowns.recordStandaloneOutcome(
+                resolver,
+                when {
+                    success -> EndpointBudgetPolicy.Outcome.SUCCESS
+                    outcome.resolverThrottled -> EndpointBudgetPolicy.Outcome.THROTTLE
+                    else -> EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+                },
+            )
         }
-        return outcome.items
+        return outcome
     }
 
-    /**
-     * C5: TikTok discovery plus snowball bookkeeping. Creators are NEVER
-     * picked from a profile list or a menu word: the graph only records
-     * handles from videos that AI/menu-driven content search actually
-     * surfaced, and a poll rotates through them least-recently-polled so no
-     * profile or clip dominates. The graph is derived data (never watchtime,
-     * completion or skips).
-     */
     private suspend fun fetchTikTokCandidates(
         limit: Int,
         taste: DiscoveryTaste,
-        queries: List<String>,
+        queries: List<QueryMixPolicy.Query>,
         endpointId: String,
+        sink: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
+        plan: SourceFetchPlanPolicy.SourceFetchPlan? = null,
+        endpointIds: List<String> = emptyList(),
+        deadlineAtMs: Long? = null,
     ): List<FeedItem> {
         val graph = try {
             storage.loadTikTokGraph()
@@ -532,7 +960,6 @@ class DiscoveryWorker(
             android.util.Log.w(WORKER_TAG, "TikTok graph unavailable", error)
             TikTokSnowballPolicy.Graph()
         }
-        // Rotation order: most hits first, then least recently polled.
         val creators = TikTokSnowballPolicy.nextCreators(graph, 2).map { it.handle }
         val embedSlot = endpointId.startsWith("tiktok-embed")
         val waybackSlot = endpointId.startsWith("tiktok-wayback")
@@ -540,36 +967,65 @@ class DiscoveryWorker(
         val polledOk: List<String>
         when {
             embedSlot && creators.isNotEmpty() -> {
-                val result = PlatformFetchers.fetchTikTokCreatorEmbed(creators, limit)
+                val result = PlatformFetchers.fetchTikTokCreatorEmbed(creators, limit, sink)
                 candidates = result.items
                 polledOk = result.polled
             }
             waybackSlot && creators.isNotEmpty() -> {
-                // Historical backfill is not freshness: it never counts as a
-                // creator poll and never moves the creator's health. One
-                // creator per run keeps the slow CDX queries bounded.
-                candidates = PlatformFetchers.fetchTikTokWayback(creators.take(1), limit)
+                candidates = PlatformFetchers.fetchTikTokWayback(creators.take(1), limit, sink)
+                polledOk = emptyList()
+            }
+            endpointId == EndpointBudgetPolicy.TIKTOK_BING_VIDEOS -> {
+                candidates = PlatformFetchers.fetchTikTokBing(
+                    limit,
+                    queries,
+                    sink,
+                    plan = plan,
+                    deadlineAtMs = deadlineAtMs,
+                )
+                polledOk = emptyList()
+            }
+            endpointId == "tiktok-tag" && queries.isNotEmpty() -> {
+                val tagItems = PlatformFetchers.fetchTikTokTagEmbed(
+                    tags = queries.map { it.text }.take(4),
+                    limit = limit,
+                    telemetry = sink,
+                    deadlineAtMs = deadlineAtMs,
+                )
+                candidates = if (tagItems.isNotEmpty()) {
+                    tagItems
+                } else {
+                    PlatformFetchers.fetchTikTok(
+                        limit,
+                        taste,
+                        queries,
+                        sink,
+                        plan = plan,
+                        endpointIds = endpointIds,
+                        deadlineAtMs = deadlineAtMs,
+                    )
+                }
                 polledOk = emptyList()
             }
             else -> {
-                // Also the empty-graph case for embed/wayback slots: run the
-                // AI/menu query mix through search so the graph is seeded from
-                // real content, never from an official profile of a menu word.
-                candidates = PlatformFetchers.fetchTikTok(limit, taste, queries)
+                candidates = PlatformFetchers.fetchTikTok(
+                    limit,
+                    taste,
+                    queries,
+                    sink,
+                    plan = plan,
+                    endpointIds = endpointIds,
+                    deadlineAtMs = deadlineAtMs,
+                )
                 polledOk = emptyList()
             }
         }
         try {
-            // Only real TikTok items contribute handles/tags (a Reddit-mirror
-            // row is tagged TIKTOK but carries a Reddit title and URL).
             val tiktokItems = candidates.filter {
                 TikTokSnowballPolicy.creatorOf(it.pageUrl) != null
             }
             val handles = tiktokItems.mapNotNull { TikTokSnowballPolicy.creatorOf(it.pageUrl) }
             val tags = tiktokItems.flatMap { TikTokSnowballPolicy.tagsIn(it.title) }
-            // An embed poll returns the creator's own known videos: counting
-            // them as hits would keep that creator permanently at the top of
-            // the queue. New handles only for embed results.
             var updated = TikTokSnowballPolicy.merge(
                 graph,
                 handles,
@@ -601,26 +1057,45 @@ class DiscoveryWorker(
         return candidates
     }
 
+    private fun successData(added: Int, skipped: String): Result {
+        return Result.success(
+            Data.Builder()
+                .putInt("candidates_added", added)
+                .putString("skipped", skipped)
+                .build(),
+        )
+    }
+
     companion object {
         const val WORKER_TAG = "DiscoveryWorker"
-        private val RUNNING = java.util.concurrent.atomic.AtomicBoolean(false)
+        const val MODE_REFILL = "refill"
+        const val MODE_REFEED = "refeed"
+        private const val KEY_MODE = "mode"
+        private val RUN_MUTEX = kotlinx.coroutines.sync.Mutex()
         private const val ONE_OFF_NAME = "discovery_one_off"
         private const val PERIODIC_NAME = "discovery_periodic"
+        /** How long a fresh run waits for a cancelled predecessor to unwind. */
+        private const val RUN_WAIT_MS = 3_000L
         private val NETWORK_CONSTRAINTS = androidx.work.Constraints.Builder()
             .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
             .setRequiresBatteryNotLow(true)
             .build()
 
         /**
-         * True when at least one platform's cooldown has elapsed. The UI uses
-         * this before enqueueing an on-demand refill so a drained pool does
-         * not churn WorkManager every few seconds while every source is still
-         * cooling down.
+         * True when at least one active platform has an endpoint that is not
+         * backing off. The UI uses this before enqueueing an on-demand refill so
+         * a drained pool does not churn WorkManager while every source cools.
          */
-        fun hasReadySource(context: Context): Boolean {
+        fun hasReadySource(
+            context: Context,
+            activeSources: Set<String> = SourceWeightPolicy.SOURCES.toSet(),
+        ): Boolean {
+            val active = activeSources.mapTo(HashSet()) { it.uppercase() }
+            if (active.isEmpty()) return false
             val cooldowns = PlatformCooldowns(context)
             val now = System.currentTimeMillis()
-            return SourceWeights.all.keys.any { source ->
+            return SourceWeightPolicy.SOURCES.any { source ->
+                if (source.uppercase() !in active) return@any false
                 val searchReady = cooldowns.endpoints(source).any {
                     !it.disabled && now - it.lastUsedAt >= it.cooldownMs
                 }
@@ -638,27 +1113,47 @@ class DiscoveryWorker(
             }
         }
 
-        /**
-         * Enqueue a one-off discovery run. Deduplicated by name so the UI can
-         * call this freely (e.g. when the user nears the end of the feed)
-         * without stacking duplicate workers.
-         */
         fun enqueue(context: Context) {
-            androidx.work.WorkManager.getInstance(context)
-                .enqueueUniqueWork(
-                    ONE_OFF_NAME,
-                    androidx.work.ExistingWorkPolicy.KEEP,
-                    androidx.work.OneTimeWorkRequestBuilder<DiscoveryWorker>()
-                        .setConstraints(NETWORK_CONSTRAINTS)
-                        .addTag(WORKER_TAG)
-                        .build(),
-                )
+            enqueueWith(context, androidx.work.ExistingWorkPolicy.KEEP, refeed = false)
+        }
+
+        fun enqueueImmediate(context: Context) {
+            enqueueWith(context, androidx.work.ExistingWorkPolicy.REPLACE, refeed = false)
         }
 
         /**
-         * Enqueue the periodic background discovery (every 30 min, network +
-         * battery-aware) that keeps the rolling candidate pool topped up.
+         * Silent transactional Refeed generation swap. Cancels any in-flight
+         * fill; the old pool stays visible/playable until the new pool commits.
          */
+        fun enqueueRefeed(context: Context) {
+            DiscoveryLedger.init(context)
+            DiscoveryLedger.recordRefeedPending(context, emptyMap())
+            enqueueWith(context, androidx.work.ExistingWorkPolicy.REPLACE, refeed = true)
+        }
+
+        private fun enqueueWith(
+            context: Context,
+            policy: androidx.work.ExistingWorkPolicy,
+            refeed: Boolean,
+        ) {
+            DiscoveryTelemetry.markQueued(context)
+            val builder = androidx.work.OneTimeWorkRequestBuilder<DiscoveryWorker>()
+                .setConstraints(NETWORK_CONSTRAINTS)
+                .setBackoffCriteria(
+                    // Bounded, steady retry cadence so staged Refeed deficits
+                    // converge in tens of seconds instead of exponential minutes.
+                    androidx.work.BackoffPolicy.LINEAR,
+                    10,
+                    java.util.concurrent.TimeUnit.SECONDS,
+                )
+                .addTag(WORKER_TAG)
+            if (refeed) {
+                builder.setInputData(Data.Builder().putString(KEY_MODE, MODE_REFEED).build())
+            }
+            androidx.work.WorkManager.getInstance(context)
+                .enqueueUniqueWork(ONE_OFF_NAME, policy, builder.build())
+        }
+
         fun enqueuePeriodic(context: Context) {
             androidx.work.WorkManager.getInstance(context)
                 .enqueueUniquePeriodicWork(

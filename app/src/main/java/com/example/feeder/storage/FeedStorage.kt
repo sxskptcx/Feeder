@@ -6,17 +6,13 @@ import com.example.feeder.ai.AiMenuChange
 import com.example.feeder.ai.AiMenuChangesPolicy
 import com.example.feeder.ai.EatEnrichmentPolicy
 import com.example.feeder.ai.ModelStorePolicy
-import com.example.feeder.ai.ProfileRevision
-import com.example.feeder.ai.RevisionLogPolicy
 import com.example.feeder.ai.StoredAiMenuChanges
 import com.example.feeder.ai.StoredAiModels
 import com.example.feeder.ai.StoredEatEnrichment
 import com.example.feeder.ai.StoredEnrichmentEntry
-import com.example.feeder.ai.StoredProfileRevisions
-import com.example.feeder.ai.UserImage
-import com.example.feeder.ai.UserImagePolicy
 import com.example.feeder.discovery.StoredTikTokGraph
 import com.example.feeder.discovery.TikTokSnowballPolicy
+import com.example.feeder.menu.BlacklistPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -84,8 +80,10 @@ data class StoredMenuItem(
     val topic: String,
     /** 0.0–1.0 per-item content frequency, controlled by the item slider. */
     val weight: Double = 1.0,
-    /** "AI" (written by a cook) or "USER" (added by the user). */
+    /** "AI" (written by a cook) or "USER" (added by the user) only. */
     val source: String = "AI",
+    /** Other names this same interest was previously known by. */
+    val aliases: List<String> = emptyList(),
     val eatCount: Int = 0,
     val lastEaten: Long = 0,
     /**
@@ -123,15 +121,20 @@ data class StoredUserProfile(
     /**
      * Universal discovery dial, 0.0–1.0:
      * 0.0 = Chef's Speciality (new / random), 1.0 = Comfort Food (preferred topics).
-     * Prepared for the Phase 3 model; the current engine does not consume it yet.
      */
     val comfortMix: Double = 0.6,
     /**
      * Format dial, 0.0–1.0:
      * 0.0 = short reels, 1.0 = long documentaries.
-     * Prepared for the Phase 3 model; the current engine does not consume it yet.
      */
     val formatMix: Double = 0.4,
+    /**
+     * Popularity dial, 0.0–1.0:
+     * 0.0 = niche / unknown videos with few views,
+     * 1.0 = very popular videos with millions of views.
+     * 0.5 is neutral (unknown view counts are never punished).
+     */
+    val popularityMix: Double = 0.5,
 )
 
 /**
@@ -139,9 +142,12 @@ data class StoredUserProfile(
  * Kept as its own JSON document so the AI can read the user's retention choice
  * without touching user_menu.json, which is the only document the model writes.
  */
+/** Current user_settings.json schema; 2 moved the blacklist out of user_image.json. */
+const val APP_SETTINGS_SCHEMA: Int = 2
+
 @Serializable
 data class StoredAppSettings(
-    val schema: Int = 1,
+    val schema: Int = APP_SETTINGS_SCHEMA,
     /** One of [WatchHistoryRetention.storageValue]. */
     val watchHistoryRetention: String = WatchHistoryRetention.MONTH.storageValue,
     /**
@@ -160,6 +166,12 @@ data class StoredAppSettings(
      * User-owned: a cook never writes it.
      */
     val sourceWeights: Map<String, Double> = emptyMap(),
+    /**
+     * Topics the user vetoed ("Delete & blacklist"). User-owned: AI tasks read
+     * this list but never write it. Migrated once from legacy user_image
+     * suppression entries (see [APP_SETTINGS_SCHEMA]).
+     */
+    val blacklistedTopics: List<String> = emptyList(),
     val updatedAt: Long = 0,
 )
 
@@ -279,8 +291,6 @@ class FeedStorage private constructor(
     private var eatEventsCache: List<StoredEatEvent>? = null
     private var eatenUrlsCache: Set<String>? = null
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
-    private var userImageCache: UserImage? = null
-    private var profileRevisionsCache: List<ProfileRevision>? = null
     private var aiMenuChangesCache: List<AiMenuChange>? = null
     private var tiktokGraphCache: StoredTikTokGraph? = null
     private var aiModelsCache: StoredAiModels? = null
@@ -393,22 +403,6 @@ class FeedStorage private constructor(
         candidateJournal.append(withIds.map(CandidateJournalCodec::put))
         candidatesCache = existing + withIds
         maybeCompactCandidatesUnlocked()
-    }
-
-    /**
-     * Atomically seeds the pool only if it is still empty. Needed for first-run
-     * test seeds racing an app-start discovery worker: check + write happen
-     * under the same mutex so seed ids can never collide with discovered ids.
-     */
-    suspend fun seedIfEmpty(seeds: List<FeedItem>): Boolean {
-        if (seeds.isEmpty()) return false
-        return io {
-            val existing = loadCandidatesUnlocked()
-            if (existing.isNotEmpty()) return@io false
-            val withIds = CandidatePoolPolicy.assignNewIds(emptyList(), seeds)
-            saveCandidatesUnlocked(withIds)
-            withIds.isNotEmpty()
-        }
     }
 
     /**
@@ -552,6 +546,27 @@ class FeedStorage private constructor(
             Log.i(STORAGE_TAG, "Refeed freed $removed unplayed candidates")
         }
         removed
+    }
+
+    /**
+     * Transactional Refeed swap: replaces the entire unplayed pool with
+     * [newItems] in ONE storage-mutex/journaled operation. Played history and
+     * the rejected quarantine survive; new rows get fresh ids via the existing
+     * candidate policy so an in-flight UI session never collides with old ids.
+     * No envelope, journal or SAF format changes. Returns how many new rows
+     * were inserted.
+     */
+    suspend fun replaceUnplayed(newItems: List<FeedItem>): Int = io {
+        flushPendingFlagsUnlocked()
+        val all = loadCandidatesUnlocked(applyPending = false)
+        val history = all.filter { it.played || it.rejected }
+        val added = CandidatePoolPolicy.assignNewIds(history, newItems)
+        saveCandidatesUnlocked(history + added)
+        Log.i(
+            STORAGE_TAG,
+            "Refeed swapped pool: added ${added.size}, kept ${history.size} history rows",
+        )
+        added.size
     }
 
     suspend fun loadUnplayedCandidates(): List<FeedItem> = io {
@@ -831,101 +846,6 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
-    // User image + AI revisions (Phase 2.9b)
-    // ------------------------------------------------------------------
-
-    /** Bounded, evidence-linked picture of the user's taste. */
-    suspend fun loadUserImage(): UserImage = io { loadUserImageUnlocked() }
-
-    private suspend fun loadUserImageUnlocked(): UserImage {
-        userImageCache?.let { return it }
-        val text = readPayload(StorageFiles.USER_IMAGE)
-        val parsed = if (text == null) {
-            UserImage()
-        } else {
-            try {
-                UserImagePolicy.sanitize(json.decodeFromString<UserImage>(text))
-            } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Corrupt user-image payload; using an empty image", error)
-                UserImage()
-            }
-        }
-        userImageCache = parsed
-        return parsed
-    }
-
-    suspend fun saveUserImage(image: UserImage) = io {
-        val sanitized = UserImagePolicy.sanitize(image)
-        writePayload(StorageFiles.USER_IMAGE, fullJson.encodeToString(sanitized))
-        userImageCache = sanitized
-    }
-
-    /** Undo snapshots, newest first, bounded by [RevisionLogPolicy.MAX_ENTRIES]. */
-    suspend fun loadProfileRevisions(): List<ProfileRevision> = io {
-        loadProfileRevisionsUnlocked()
-    }
-
-    private suspend fun loadProfileRevisionsUnlocked(): List<ProfileRevision> {
-        profileRevisionsCache?.let { return it }
-        val text = readPayload(StorageFiles.AI_REVISIONS)
-        val parsed = if (text == null) {
-            emptyList()
-        } else {
-            try {
-                json.decodeFromString<StoredProfileRevisions>(text).items
-            } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Corrupt AI-revision payload; ignoring", error)
-                emptyList()
-            }
-        }
-        profileRevisionsCache = parsed
-        return parsed
-    }
-
-    /**
-     * Persists [image] and optionally one undo revision under the same I/O lock.
-     * A crash between the two writes keeps the new image but loses that undo
-     * entry - never the reverse.
-     */
-    suspend fun commitUserImage(
-        image: UserImage,
-        revision: ProfileRevision? = null,
-    ) = io {
-        val sanitized = UserImagePolicy.sanitize(image)
-        writePayload(StorageFiles.USER_IMAGE, fullJson.encodeToString(sanitized))
-        userImageCache = sanitized
-        if (revision != null) {
-            val updated = RevisionLogPolicy.append(
-                loadProfileRevisionsUnlocked(),
-                revision,
-            )
-            writePayload(
-                StorageFiles.AI_REVISIONS,
-                fullJson.encodeToString(StoredProfileRevisions(items = updated)),
-            )
-            profileRevisionsCache = updated
-        }
-    }
-
-    /** Restores the newest revision and removes it from the log. */
-    suspend fun undoLastUserImageRevision(): UserImage? = io {
-        val (revision, remaining) = RevisionLogPolicy.undo(
-            loadProfileRevisionsUnlocked(),
-        ) ?: return@io null
-        writePayload(
-            StorageFiles.USER_IMAGE,
-            fullJson.encodeToString(revision.previous),
-        )
-        userImageCache = revision.previous
-        writePayload(
-            StorageFiles.AI_REVISIONS,
-            fullJson.encodeToString(StoredProfileRevisions(items = remaining)),
-        )
-        profileRevisionsCache = remaining
-        revision.previous
-    }
-
-    // ------------------------------------------------------------------
     // AI menu change log (Phase 3.1b)
     // ------------------------------------------------------------------
 
@@ -1137,11 +1057,34 @@ class FeedStorage private constructor(
             }
         }
         val sanitized = parsed.copy(
+            schema = APP_SETTINGS_SCHEMA,
             watchHistoryRetention = WatchHistoryRetention
                 .fromStorage(parsed.watchHistoryRetention).storageValue,
+            blacklistedTopics = BlacklistPolicy.sanitize(parsed.blacklistedTopics),
         )
-        appSettingsCache = sanitized
-        return sanitized
+        val migrated = if (parsed.schema < APP_SETTINGS_SCHEMA) {
+            // One-time migration: labels the user blacklisted in the legacy
+            // user_image.json suppression list move into the user-owned
+            // settings document. The schema bump means this runs once even
+            // when the legacy list is empty or the file is already gone.
+            val legacy = try {
+                BlacklistPolicy.extractLegacySuppressedLabels(
+                    readPayload(StorageFiles.USER_IMAGE),
+                )
+            } catch (error: Exception) {
+                Log.w(STORAGE_TAG, "Legacy blacklist migration skipped; using settings", error)
+                emptyList()
+            }
+            sanitized.copy(
+                blacklistedTopics = BlacklistPolicy.migrate(sanitized.blacklistedTopics, legacy),
+            ).also { migratedSettings ->
+                writePayload(StorageFiles.APP_SETTINGS, fullJson.encodeToString(migratedSettings))
+            }
+        } else {
+            sanitized
+        }
+        appSettingsCache = migrated
+        return migrated
     }
 
     /**
@@ -1151,8 +1094,10 @@ class FeedStorage private constructor(
      */
     suspend fun saveAppSettings(settings: StoredAppSettings) = io {
         val sanitized = settings.copy(
+            schema = APP_SETTINGS_SCHEMA,
             watchHistoryRetention = WatchHistoryRetention
                 .fromStorage(settings.watchHistoryRetention).storageValue,
+            blacklistedTopics = BlacklistPolicy.sanitize(settings.blacklistedTopics),
             updatedAt = System.currentTimeMillis(),
         )
         writePayload(StorageFiles.APP_SETTINGS, fullJson.encodeToString(sanitized))
@@ -1245,10 +1190,6 @@ class FeedStorage private constructor(
         writePayload(StorageFiles.EMBEDDINGS, fullJson.encodeToString(document))
         embeddingsCache = items
         items.size
-    }
-
-    suspend fun findEmbedding(key: String): StoredEmbedding? = io {
-        EmbeddingTable.find(loadEmbeddingsUnlocked(), key)
     }
 
     // ------------------------------------------------------------------
@@ -1406,8 +1347,6 @@ class FeedStorage private constructor(
         eatEventsCache = null
         eatenUrlsCache = null
         eatEnrichmentCache = null
-        userImageCache = null
-        profileRevisionsCache = null
         aiMenuChangesCache = null
         tiktokGraphCache = null
         aiModelsCache = null

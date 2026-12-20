@@ -12,6 +12,7 @@ internal object FeedDebug {
     private const val PREFS = "feed_debug"
     private const val KEY_FORCE_EMBED = "force_tiktok_embed"
     private const val KEY_FORCE_PAGE = "force_tiktok_page"
+    private const val KEY_DEV_OVERLAY = "dev_overlay"
 
     fun forceTikTokEmbed(context: Context): Boolean =
         debug(context) && prefs(context).getBoolean(KEY_FORCE_EMBED, false)
@@ -26,6 +27,16 @@ internal object FeedDebug {
     fun setForceTikTokPage(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(KEY_FORCE_PAGE, value).apply()
     }
+
+    /** Debug-only discovery diagnostics overlay on the main feed. */
+    fun devOverlay(context: Context): Boolean =
+        debug(context) && prefs(context).getBoolean(KEY_DEV_OVERLAY, false)
+
+    fun setDevOverlay(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DEV_OVERLAY, value).apply()
+    }
+
+    fun isDebuggable(context: Context): Boolean = debug(context)
 
     /**
      * Persisted embed-tier evidence (debug builds): how often the WebView

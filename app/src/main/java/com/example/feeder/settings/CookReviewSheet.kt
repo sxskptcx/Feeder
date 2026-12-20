@@ -47,7 +47,7 @@ import com.example.feeder.ai.CookProposal
 import com.example.feeder.ai.CookReview
 import com.example.feeder.ai.CookReviewPolicy
 import com.example.feeder.ai.MenuRebuildItem
-import com.example.feeder.ai.UserImagePolicy
+import com.example.feeder.ai.LabelPolicy
 import com.example.feeder.menu.MenuPolicy
 
 /**
@@ -74,9 +74,16 @@ fun CookReviewSheet(
     var categoryTarget by remember { mutableStateOf<MenuRebuildItem?>(null) }
 
     val menuItems = proposal.menuOutput?.items.orEmpty()
+    val supportUpdates = remember(proposal.id, proposal.matchedSupport) {
+        proposal.matchedSupport.entries.mapNotNull { (id, delta) ->
+            val item = proposal.menuBefore.menuItems.firstOrNull { it.id == id }
+            item?.let { it.topic to delta }
+        }
+    }
+    val canApply = accepted.isNotEmpty() || supportUpdates.isNotEmpty()
     val grouped = remember(menuItems, overrides) {
         menuItems.groupBy { item ->
-            overrides[UserImagePolicy.canonicalLabel(item.topic)]
+            overrides[LabelPolicy.canonicalLabel(item.topic)]
                 ?: item.category.trim().ifEmpty { MenuPolicy.UNCATEGORIZED_LABEL }
         }.toSortedMap(compareBy { it.lowercase() })
     }
@@ -132,7 +139,7 @@ fun CookReviewSheet(
                                     ),
                                 )
                             },
-                            enabled = !busy && accepted.isNotEmpty(),
+                            enabled = !busy && canApply,
                             modifier = Modifier.weight(1f),
                         ) { Text(if (busy) "Applying…" else "Accept") }
                     }
@@ -158,27 +165,51 @@ fun CookReviewSheet(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                "Proposed menu (${menuItems.size})",
+                                if (menuItems.isEmpty() && supportUpdates.isNotEmpty()) {
+                                    "Matched existing menu items (${supportUpdates.size})"
+                                } else {
+                                    "Proposed menu (${menuItems.size})"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                "Kept: ${proposal.menuPlan?.keptUser ?: 0} of your items · " +
-                                    "${proposal.menuPlan?.keptLocked ?: 0} locked · " +
-                                    "AI items replaced.",
+                                if (menuItems.isEmpty() && supportUpdates.isNotEmpty()) {
+                                    "No model call needed - new eats matched your existing menu."
+                                } else {
+                                    "Kept: ${proposal.menuPlan?.keptUser ?: 0} of your items · " +
+                                        "${proposal.menuPlan?.keptLocked ?: 0} locked · " +
+                                        "AI items replaced."
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(
-                                    onClick = {
-                                        accepted = menuItems.mapTo(LinkedHashSet()) {
-                                            UserImagePolicy.canonicalLabel(it.topic)
-                                        }
-                                    },
-                                ) { Text("Select all") }
-                                TextButton(onClick = { accepted = emptySet() }) {
-                                    Text("Clear")
+                            if (menuItems.isNotEmpty()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            accepted = menuItems.mapTo(LinkedHashSet()) {
+                                                LabelPolicy.canonicalLabel(it.topic)
+                                            }
+                                        },
+                                    ) { Text("Select all") }
+                                    TextButton(onClick = { accepted = emptySet() }) {
+                                        Text("Clear")
+                                    }
+                                }
+                            }
+                            if (supportUpdates.isNotEmpty()) {
+                                Text(
+                                    "Support updates from new eats",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                                for ((topic, delta) in supportUpdates) {
+                                    Text(
+                                        "+$delta · $topic",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
                                 }
                             }
                         }
@@ -195,7 +226,7 @@ fun CookReviewSheet(
                         )
                     }
                     items(items, key = { "item:${it.topic.lowercase()}" }) { item ->
-                        val canonical = UserImagePolicy.canonicalLabel(item.topic)
+                        val canonical = LabelPolicy.canonicalLabel(item.topic)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -267,7 +298,7 @@ fun CookReviewSheet(
             onDismiss = { categoryTarget = null },
             onSave = { category ->
                 categoryTarget = null
-                val canonical = UserImagePolicy.canonicalLabel(item.topic)
+                val canonical = LabelPolicy.canonicalLabel(item.topic)
                 overrides = if (category.isBlank()) {
                     overrides - canonical
                 } else {

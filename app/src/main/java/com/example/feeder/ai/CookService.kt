@@ -8,8 +8,10 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.EatEvidence
+import com.example.feeder.storage.EmbeddingTable
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoredEatEvent
 import kotlinx.coroutines.CancellationException
@@ -22,17 +24,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Phase 3.1c - the cook: one manual, reviewed AI pass over ALL eaten videos.
+ * The local cook: explicit eats (never watchtime) become a compact embedding
+ * digest or a short raw-eat fallback, one menu_rebuild call writes the menu,
+ * and an optional polish call runs only for a large or messy menu.
  *
- * Pipeline (3.1f):
- *   1. every eat is turned into an embedding-cluster digest;
- *   2. ONE menu_rebuild call turns the digest into a complete AI menu;
- *   3. the result is a [CookProposal] the user applies or reviews.
- *
- * Nothing touches storage until the user accepts, so a rejected cook leaves
- * the app exactly as it was. There is no automatic run and no watchtime input.
+ * Automatic cooks are incremental: Kotlin matches new clusters to the existing
+ * menu first and only unmatched clusters reach the LLM. Manual cooks always
+ * snapshot ALL eats and do a full rebuild. Nothing changes in storage until the
+ * user applies or accepts the pending [CookProposal].
  */
 class CookService private constructor(
     context: Context,
@@ -57,11 +61,12 @@ class CookService private constructor(
 
     private val appContext: Context = context.applicationContext
     private val textService = TextGenerationService.getInstance(appContext, storage)
+    private val embeddingService = EmbeddingService.getInstance(appContext, storage)
+    private val stateStore = CookStateStore(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(Status())
     val state: StateFlow<Status> = _state.asStateFlow()
 
-    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val devPrefs = appContext.getSharedPreferences("ai_dev", Context.MODE_PRIVATE)
     private var job: Job? = null
     private var debounceJob: Job? = null
@@ -69,14 +74,48 @@ class CookService private constructor(
     private var queryJob: Job? = null
 
     @Volatile
-    private var foreground: Boolean = true
-
-    @Volatile
-    private var abortRequested: Boolean = false
+    private var foreground: Boolean = false
 
     private var startedAt: Long = 0
-    private var totalSteps: Int = 0
-    private var doneSteps: Int = 0
+
+    /** Cancellation state owned by one task (cook or seed refresh), never shared. */
+    private class TaskToken {
+        @Volatile
+        var cancelled: Boolean = false
+
+        @Volatile
+        var preserveCheckpoint: Boolean = false
+
+        @Volatile
+        var timedOut: Boolean = false
+
+        fun cancel(preserve: Boolean = false) {
+            preserveCheckpoint = preserve
+            cancelled = true
+        }
+
+        fun timeout() {
+            timedOut = true
+            preserveCheckpoint = false
+            cancelled = true
+        }
+    }
+
+    /** Serializes model calls so [activeToken] always names the running task. */
+    private val generationMutex = Mutex()
+
+    @Volatile
+    private var activeToken: TaskToken? = null
+
+    @Volatile
+    private var cookToken: TaskToken? = null
+
+    @Volatile
+    private var queryToken: TaskToken? = null
+
+    init {
+        restorePendingProposal()
+    }
 
     // ------------------------------------------------------------------
     // Public API
@@ -86,7 +125,9 @@ class CookService private constructor(
     @Synchronized
     fun cook(trigger: Trigger = Trigger.MANUAL) {
         if (job?.isActive == true) return
-        job = scope.launch { runCook(trigger) }
+        val token = TaskToken()
+        cookToken = token
+        job = scope.launch { runCook(trigger, token, resume = null) }
     }
 
     /** Called by the feed after an eat: debounce, then maybe cook. */
@@ -99,10 +140,22 @@ class CookService private constructor(
         }
     }
 
-    /** App-open entry point: cook now if the automatic policy says so. */
+    /** App-open entry point: restore work, then cook if policy says so. */
     fun onAppOpened() {
         foreground = true
-        scope.launch { maybeCookAutomatic() }
+        restorePendingProposal()
+        scope.launch {
+            migrateLegacyCursorIfNeeded()
+            val pending = _state.value.proposal
+            if (pending != null) {
+                if (pending.trigger.equals(TRIGGER_AUTO, ignoreCase = true)) {
+                    scheduleAutoApplyIfNeeded(pending)
+                }
+                return@launch
+            }
+            if (resumeCheckpointIfPresent()) return@launch
+            maybeCookAutomatic()
+        }
         maybeRefreshDiscoveryQueries()
     }
 
@@ -112,47 +165,100 @@ class CookService private constructor(
      */
     fun maybeRefreshDiscoveryQueries(force: Boolean = false) {
         if (queryJob?.isActive == true) return
-        val last = prefs.getLong(KEY_QUERIES_AT, 0)
-        if (!force && last > 0 && System.currentTimeMillis() - last < QUERY_REFRESH_MS) return
+        val now = System.currentTimeMillis()
+        val last = stateStore.readLastQueriesAt()
+        if (!force && last > 0 && now - last < QUERY_REFRESH_MS) return
+        val token = TaskToken()
+        queryToken = token
         queryJob = scope.launch {
-            // Same heat limit as the cook: never spin up the model on a hot phone
-            // (the debug bypass lets testing force it while warm).
-            if (!ignoreThermal() &&
-                (thermalStatus() >= CookTriggerPolicy.MAX_THERMAL_STATUS ||
-                    batteryTempC() >= CookTriggerPolicy.MAX_BATTERY_TEMP_C)
-            ) {
-                Log.d(TAG, "Discovery query refresh skipped: the device is warm")
-                return@launch
-            }
-            val modelStatus = textService.status()
-            if (!modelStatus.modelInstalled) return@launch
-            val view = PromptViewBuilder.build(
-                AiTask.RandomQueries,
-                PromptContext(
-                    menu = repository.getUserProfile(),
-                    blacklist = repository.getBlacklistedTopics(),
-                    allowedLanguages = repository.languageFilter(),
-                ),
-                budgetChars = viewBudget(modelStatus.contextTokens, AiTask.RandomQueries),
-            )
-            when (val result = runTask(view, expectedGeneration = null)) {
-                is TaskResult.Success -> {
-                    val output = result.output as? RandomQueriesOutput
-                    if (output != null) {
-                        // Merge: a cancelled later attempt must not lose what
-                        // an earlier one produced. The 6 h cooldown only
-                        // starts once enough seeds exist to route a full mix.
-                        val total = repository.mergeDiscoveryQueries(output.queries)
-                        if (total >= MIN_SEED_QUERIES) {
-                            prefs.edit()
-                                .putLong(KEY_QUERIES_AT, System.currentTimeMillis())
-                                .apply()
-                        }
-                        Log.i(TAG, "Discovery queries merged: ${output.queries.size} (total $total)")
-                    }
+            try {
+                if (token.cancelled) return@launch
+                // Existing seed batches from older builds may predate the
+                // cooldown timestamp: accept them as the current batch and
+                // start the cooldown instead of regenerating on first open.
+                if (!force && last == 0L && repository.discoveryQueries().isNotEmpty()) {
+                    stateStore.writeLastQueriesAt(now)
+                    Log.i(TAG, "Discovery seed refresh skipped: existing seed batch")
+                    return@launch
                 }
-                is TaskResult.Failure ->
-                    Log.w(TAG, "Discovery query generation failed: ${result.reason}")
+                // Same heat limit as the cook: never spin up the model on a hot phone
+                // (the debug bypass lets testing force it while warm).
+                if (!ignoreThermal() &&
+                    (thermalStatus() >= CookTriggerPolicy.MAX_THERMAL_STATUS ||
+                        batteryTempC() >= CookTriggerPolicy.MAX_BATTERY_TEMP_C)
+                ) {
+                    Log.d(TAG, "Discovery query refresh skipped: the device is warm")
+                    return@launch
+                }
+                val modelStatus = textService.status()
+                if (!modelStatus.modelInstalled) return@launch
+                val allowedLanguages = repository.languageFilter()
+                val enrichment = runCatching { storage.loadEatEnrichment() }
+                    .getOrDefault(emptyList())
+                    .associateBy { it.key }
+                val recentEvidence = repository.getEatEvents()
+                    .takeLast(QUERY_PROMPT_EATS)
+                    .distinctBy { it.pageUrl }
+                    .map { event ->
+                        PromptEvidence.from(
+                            event,
+                            EatEnrichmentPolicy.overlay(event, enrichment),
+                        )
+                    }
+                val view = PromptViewBuilder.build(
+                    AiTask.RandomQueries,
+                    PromptContext(
+                        menu = repository.getUserProfile(),
+                        evidence = recentEvidence,
+                        blacklist = repository.getBlacklistedTopics(),
+                        allowedLanguages = allowedLanguages,
+                    ),
+                    budgetChars = viewBudget(
+                        modelStatus.queryContextTokens.takeIf { it > 0 }
+                            ?: modelStatus.contextTokens,
+                        AiTask.RandomQueries,
+                    ),
+                )
+                when (val result = runTask(token, view, expectedGeneration = null)) {
+                    is TaskResult.Success -> {
+                        val output = result.output as? RandomQueriesOutput
+                        if (output != null && output.queries.isNotEmpty()) {
+                            // Drop confidently off-language seeds before they
+                            // persist; proper nouns / unknown text pass.
+                            val accepted = LanguagePolicy.filterAllowed(
+                                output.queries,
+                                allowedLanguages,
+                            )
+                            if (accepted.isEmpty()) {
+                                Log.w(
+                                    TAG,
+                                    "Discovery query batch rejected: all ${output.queries.size} " +
+                                        "queries were off-language for $allowedLanguages",
+                                )
+                            } else {
+                                // Merge: a cancelled later attempt must not lose what
+                                // an earlier one produced. The 6 h cooldown starts
+                                // after the first accepted non-empty batch.
+                                val total = repository.mergeDiscoveryQueries(accepted)
+                                if (total > 0) {
+                                    stateStore.writeLastQueriesAt(System.currentTimeMillis())
+                                }
+                                Log.i(
+                                    TAG,
+                                    "Discovery queries merged: ${accepted.size} " +
+                                        "(of ${output.queries.size}, total $total)",
+                                )
+                            }
+                        }
+                    }
+                    is TaskResult.Failure ->
+                        Log.w(TAG, "Discovery query generation failed: ${result.reason}")
+                }
+            } finally {
+                if (queryToken === token) {
+                    queryToken = null
+                    if (activeToken === token) activeToken = null
+                }
             }
         }
     }
@@ -165,19 +271,21 @@ class CookService private constructor(
         if (job?.isActive == true) return
         scope.launch {
             val events = repository.getEatEvents()
+            val cursor = stateStore.readCursor()
+            val pendingProposal = _state.value.proposal != null ||
+                stateStore.readCheckpoint() != null
             val decision = CookTriggerPolicy.decide(
                 CookTriggerPolicy.Input(
-                    newEats = newEatList(events).size,
+                    newEats = CookTriggerPolicy.newEats(events, cursor).size,
                     running = job?.isActive == true,
                     foreground = foreground,
                     modelInstalled = textService.status().modelInstalled,
-                    embeddingInstalled =
-                        EmbeddingService.getInstance(appContext, storage).status().modelInstalled,
                     thermalStatus = thermalStatus(),
                     batteryTempC = batteryTempC(),
-                    lastCookAt = prefs.getLong(KEY_LAST_COOK_AT, 0),
+                    lastCookAt = stateStore.readLastCookAt(),
                     nowMs = System.currentTimeMillis(),
                     ignoreThermal = ignoreThermal(),
+                    pendingProposal = pendingProposal,
                 ),
             )
             when (decision) {
@@ -195,7 +303,7 @@ class CookService private constructor(
         _state.value = _state.value.copy(autoApplyAt = 0)
     }
 
-    /** Applies the pending proposal (all topics) right now. */
+    /** Applies the pending proposal (all topics and matched support) right now. */
     fun applyPending() {
         val pending = _state.value.proposal ?: return
         autoApplyJob?.cancel()
@@ -208,31 +316,37 @@ class CookService private constructor(
         }
     }
 
-    /** Stops the native call and prevents any retry/apply. */
+    /** User cancel: stop the current task and discard its checkpoint. */
     fun cancel() {
-        abortRequested = true
+        cookToken?.cancel(preserve = false)
+        queryToken?.cancel(preserve = false)
+        activeToken?.cancel(preserve = false)
         textService.cancel()
     }
 
     fun discardProposal() {
         autoApplyJob?.cancel()
         autoApplyJob = null
+        stateStore.writePendingProposal(null)
         _state.value = _state.value.copy(proposal = null, autoApplyAt = 0)
     }
 
     /**
      * Applies the reviewed menu. Called from the UI; the commit is atomic and
-     * records one undoable ai_menu_changes entry.
+     * records one undoable ai_menu_changes entry (including matched support).
      */
     suspend fun accept(proposal: CookProposal, review: CookReview): CookApplyResult {
         val reviewedMenu = CookReviewPolicy.reviewedMenu(proposal, review)
-        val menuResult = if (reviewedMenu == null) {
+        val supportDeltas = proposal.matchedSupport
+        val menuResult = if (reviewedMenu == null && supportDeltas.isEmpty()) {
             null
         } else {
             repository.applyMenuRebuild(
                 reviewedMenu,
                 repository.getBlacklistedTopics(),
                 proposal.promptIds.lastOrNull() ?: AiTask.MenuRebuild.promptId.toString(),
+                incremental = proposal.trigger.equals(TRIGGER_AUTO, ignoreCase = true),
+                supportDeltas = supportDeltas,
             )
         }
         val message = when {
@@ -242,11 +356,12 @@ class CookService private constructor(
             else -> "Menu proposal had nothing applicable"
         }
         val result = CookApplyResult(menuResult, message)
-        // Keep semantic scoring in step with the accepted profile/menu.
-        runCatching { EmbeddingService.getInstance(appContext, storage).backfill() }
+        // Keep semantic scoring in step with the accepted menu.
+        runCatching { embeddingService.backfill() }
             .onFailure { Log.w(TAG, "Post-cook embedding backfill failed", it) }
         autoApplyJob?.cancel()
         autoApplyJob = null
+        stateStore.writePendingProposal(null)
         _state.value = _state.value.copy(
             proposal = null,
             lastResult = result,
@@ -259,154 +374,334 @@ class CookService private constructor(
     // The pipeline
     // ------------------------------------------------------------------
 
-    private suspend fun runCook(trigger: Trigger) {
-        abortRequested = false
-        startedAt = System.currentTimeMillis()
-        totalSteps = 0
-        doneSteps = 0
-        publish(Status(running = true, message = "Preparing…"))
+    private suspend fun runCook(
+        trigger: Trigger,
+        token: TaskToken,
+        resume: CookCheckpoint?,
+    ) {
+        startedAt = resume?.startedAt ?: System.currentTimeMillis()
+        publish(
+            Status(
+                running = true,
+                message = if (resume == null) "Preparing…" else "Resuming cook…",
+                trigger = trigger.name.lowercase(),
+            ),
+        )
+        val overallWatchdog = scope.launch {
+            delay(CookPolicy.OVERALL_TIMEOUT_MS)
+            token.timeout()
+            textService.cancel()
+        }
         try {
             val modelStatus = textService.status()
             if (!modelStatus.modelInstalled) {
-                finishError("Install a language model first")
+                finishError("Install a language model first", clearCheckpoint = true)
                 return
             }
             val allEvents = repository.getEatEvents()
-            // Automatic cooks are incremental: only eats since the cursor.
-            // A manual cook is always a full rebuild the user can force.
-            val events = if (trigger == Trigger.AUTOMATIC) {
-                newEatList(allEvents)
+            var checkpoint: CookCheckpoint
+            val events: List<StoredEatEvent>
+            if (resume != null) {
+                val eventMap = allEvents.associateBy { CookTriggerPolicy.eventKey(it) }
+                events = resume.eventKeys.mapNotNull { eventMap[it] }
+                checkpoint = resume
+                if (events.isEmpty() && resume.stage == CookCheckpointStage.PREPARED) {
+                    finishError("Eat some videos first", clearCheckpoint = true)
+                    return
+                }
             } else {
-                allEvents
-            }
-            val enrichment = storage.loadEatEnrichment().associateBy { it.key }
-            fun evidenceFor(event: StoredEatEvent) =
-                EatEnrichmentPolicy.overlay(event, enrichment)
-
-            if (events.isEmpty()) {
-                finishError("Eat some videos first")
-                return
-            }
-            // 3.1f: the taste profile is gone from the cook. All eats are
-            // compressed into the embedding digest and ONE model call writes
-            // the menu - the document the user actually controls.
-            val digest = buildDigest(events, ::evidenceFor)?.let { text ->
-                if (trigger == Trigger.AUTOMATIC) {
-                    "Incremental update from ${events.size} new eats. Keep the " +
-                        "current menu items that are still supported and only add " +
-                        "or refine what these new eats justify.\n$text"
+                // A new cook replaces any old pending proposal only when it
+                // finishes; starting fresh has no stale checkpoint of its own.
+                stateStore.writePendingProposal(null)
+                events = if (trigger == Trigger.AUTOMATIC) {
+                    CookTriggerPolicy.newEats(allEvents, stateStore.readCursor())
                 } else {
-                    text
+                    allEvents.toList()
+                }
+                if (events.isEmpty()) {
+                    finishError(
+                        if (trigger == Trigger.MANUAL) "Eat some videos first"
+                        else "No new eats since the last cook",
+                        clearCheckpoint = true,
+                    )
+                    return
+                }
+                checkpoint = CookCheckpoint(
+                    id = StableHash.short(
+                        "cook|${startedAt}|${events.size}|${events.lastOrNull()?.pageUrl.orEmpty()}",
+                        12,
+                    ),
+                    trigger = trigger.name.lowercase(),
+                    startedAt = startedAt,
+                    eventKeys = events.map(CookTriggerPolicy::eventKey),
+                    eats = events.size,
+                    stage = CookCheckpointStage.PREPARED,
+                    modelId = modelStatus.activeModelId,
+                    menuBefore = repository.getUserProfile(),
+                )
+                stateStore.writeCheckpoint(checkpoint)
+            }
+
+            val enrichment = storage.loadEatEnrichment().associateBy { it.key }
+            fun evidenceFor(event: StoredEatEvent): EatEvidence? =
+                EatEnrichmentPolicy.overlay(event, enrichment)
+            val blacklist = repository.getBlacklistedTopics()
+
+            // Stage 1: digest (or raw-eat fallback).
+            if (checkpoint.stage == CookCheckpointStage.PREPARED) {
+                publishStage(CookPolicy.Stage.DIGEST)
+                val built = buildDigest(events, ::evidenceFor)
+                var digestText: String
+                var matchedSupport: Map<String, Int>
+                var matchedLabels: List<String>
+                if (trigger == Trigger.AUTOMATIC && built.clusters.isNotEmpty()) {
+                    val vectors = loadMenuVectors(checkpoint.menuBefore)
+                    val match = MenuRebuildPolicy.matchClusters(
+                        current = checkpoint.menuBefore,
+                        clusters = built.clusters,
+                        itemVectors = vectors,
+                        nowMs = System.currentTimeMillis(),
+                        totalEats = allEvents.size,
+                    )
+                    matchedSupport = match.supportDeltas
+                    matchedLabels = match.matchedLabels
+                    digestText = if (match.unmatchedClusters.isEmpty()) {
+                        ""
+                    } else {
+                        val clusterText = CookDigest.renderClusters(
+                            clusters = match.unmatchedClusters,
+                            totalEats = match.unmatchedClusters.sumOf { it.size },
+                        )
+                        "Incremental update from ${events.size} new eats. Keep the " +
+                            "current menu items that are still supported and only add " +
+                            "or refine what these new eats justify.\n$clusterText"
+                    }
+                    Log.i(
+                        TAG,
+                        "Incremental match: ${built.clusters.size - match.unmatchedClusters.size} " +
+                            "cluster(s) matched, ${match.unmatchedClusters.size} unmatched, " +
+                            "${matchedSupport.values.sum()} support delta",
+                    )
+                } else {
+                    matchedSupport = emptyMap()
+                    matchedLabels = emptyList()
+                    digestText = built.text
+                    Log.i(TAG, "Digest ready: ${built.summary}")
+                }
+                checkpoint = checkpoint.copy(
+                    stage = CookCheckpointStage.DIGEST_READY,
+                    digestText = digestText,
+                    matchedSupport = matchedSupport,
+                    matchedLabels = matchedLabels,
+                )
+                stateStore.writeCheckpoint(checkpoint)
+                if (stopIfRequested(token)) return
+            }
+
+            // Stage 2: menu_rebuild (skipped when every auto cluster matched).
+            if (checkpoint.stage == CookCheckpointStage.DIGEST_READY) {
+                if (trigger == Trigger.AUTOMATIC && checkpoint.digestText.isBlank()) {
+                    publishStage(CookPolicy.Stage.REBUILD, "Matched existing menu")
+                    checkpoint = checkpoint.copy(stage = CookCheckpointStage.REBUILD_DONE)
+                    stateStore.writeCheckpoint(checkpoint)
+                    if (stopIfRequested(token)) return
+                } else {
+                    publishStage(CookPolicy.Stage.REBUILD)
+                    val menuView = PromptViewBuilder.build(
+                        AiTask.MenuRebuild,
+                        PromptContext(
+                            menu = checkpoint.menuBefore,
+                            digest = checkpoint.digestText,
+                            blacklist = blacklist,
+                        ),
+                        budgetChars = viewBudget(modelStatus.contextTokens, AiTask.MenuRebuild),
+                    )
+                    val promptIds = checkpoint.promptIds.toMutableList()
+                    val skipped = checkpoint.menuSkipped.toMutableList()
+                    var output: MenuRebuildOutput? = checkpoint.menuOutput
+                    val result = runTask(token, menuView, expectedGeneration = null)
+                    if (stopIfRequested(token)) return
+                    when (result) {
+                        is TaskResult.Success -> {
+                            promptIds += menuView.promptId.toString()
+                            val parsed = result.output as? MenuRebuildOutput
+                            if (parsed == null) skipped += "Unexpected menu output"
+                            else output = parsed
+                        }
+                        is TaskResult.Failure -> {
+                            if (result.reason.contains("timed out", ignoreCase = true)) {
+                                finishError(
+                                    "The menu model call timed out. Try again.",
+                                    clearCheckpoint = true,
+                                )
+                                return
+                            }
+                            skipped += result.reason
+                        }
+                    }
+                    checkpoint = checkpoint.copy(
+                        stage = CookCheckpointStage.REBUILD_DONE,
+                        menuOutput = output,
+                        promptIds = promptIds.distinct(),
+                        menuSkipped = skipped.map { it.take(160) }.distinct().take(30),
+                    )
+                    stateStore.writeCheckpoint(checkpoint)
+                    if (stopIfRequested(token)) return
                 }
             }
-            if (digest == null) {
-                finishError("Install the embedding model first (AI models)")
-                return
-            }
-            val blacklist = repository.getBlacklistedTopics()
-            totalSteps = 1
-            val promptIds = ArrayList<String>()
 
-            publishProgress("Building your menu")
-            val menuBefore = repository.getUserProfile()
-            val menuView = PromptViewBuilder.build(
-                AiTask.MenuRebuild,
-                PromptContext(menu = menuBefore, digest = digest, blacklist = blacklist),
-                budgetChars = viewBudget(modelStatus.contextTokens, AiTask.MenuRebuild),
-            )
-            val menuSkipped = ArrayList<String>()
-            var menuOutput: MenuRebuildOutput? = null
-            var menuPlan: MenuRebuildPolicy.Result? = null
-            when (val result = runTask(menuView, expectedGeneration = null)) {
-                is TaskResult.Success -> {
-                    promptIds += menuView.promptId.toString()
-                    val output = result.output as? MenuRebuildOutput
-                    if (output == null) {
-                        menuSkipped += "Unexpected menu output"
-                    } else {
-                        // Second naming pass: rewrite the names into the
-                        // entity/leaf hierarchy. Naming is the whole point of
-                        // the menu, so it is worth one extra short call.
-                        val polished = polishMenu(output)
-                        if (polished != null) menuOutput = polished else menuOutput = output
-                        menuPlan = MenuRebuildPolicy.plan(
-                            menuBefore,
-                            menuOutput!!,
-                            blacklist,
-                            System.currentTimeMillis(),
+            // Stage 3: conditional polish (only >3 items or a messy hierarchy).
+            if (checkpoint.stage == CookCheckpointStage.REBUILD_DONE) {
+                val output = checkpoint.menuOutput
+                val promptIds = checkpoint.promptIds.toMutableList()
+                val skipped = checkpoint.menuSkipped.toMutableList()
+                var finalOutput = output
+                if (output != null && MenuRebuildPolicy.needsPolish(output)) {
+                    publishStage(CookPolicy.Stage.POLISH)
+                    val polishView = PromptViewBuilder.polishMenu(output)
+                    val result = runTask(token, polishView, expectedGeneration = null)
+                    if (stopIfRequested(token)) return
+                    when (result) {
+                        is TaskResult.Success -> {
+                            val polished = result.output as? MenuRebuildOutput
+                            if (polished != null) {
+                                finalOutput = polished
+                                promptIds += polishView.promptId.toString()
+                            } else {
+                                skipped += "Polish returned unexpected output"
+                            }
+                        }
+                        is TaskResult.Failure -> {
+                            Log.w(TAG, "Menu polish skipped: ${result.reason}")
+                            skipped += "Polish skipped: ${result.reason}"
+                        }
+                    }
+                } else {
+                    publishStage(
+                        CookPolicy.Stage.POLISH,
+                        if (output == null) "Polish skipped"
+                        else "Menu already clean - polish skipped",
+                    )
+                }
+                checkpoint = checkpoint.copy(
+                    stage = CookCheckpointStage.POLISH_DONE,
+                    menuOutput = finalOutput,
+                    promptIds = promptIds.distinct(),
+                    menuSkipped = skipped.map { it.take(160) }.distinct().take(30),
+                )
+                stateStore.writeCheckpoint(checkpoint)
+                if (stopIfRequested(token)) return
+            }
+
+            // Stage 4: plan / apply proposal.
+            publishStage(CookPolicy.Stage.APPLY)
+            if (stopIfRequested(token)) return
+            val finishedAt = System.currentTimeMillis()
+            val menuOutput = checkpoint.menuOutput
+            val menuPlan = when {
+                trigger == Trigger.AUTOMATIC -> {
+                    val base = if (menuOutput != null) {
+                        MenuRebuildPolicy.planIncremental(
+                            current = checkpoint.menuBefore,
+                            output = menuOutput,
+                            blacklist = blacklist,
+                            nowMs = finishedAt,
+                            totalEats = allEvents.size,
                         )
-                        menuSkipped += menuPlan.skipped
+                    } else {
+                        MenuRebuildPolicy.planSupportUpdates(
+                            current = checkpoint.menuBefore,
+                            deltas = checkpoint.matchedSupport,
+                            nowMs = finishedAt,
+                            totalEats = allEvents.size,
+                        )
+                    }
+                    if (menuOutput != null && checkpoint.matchedSupport.isNotEmpty()) {
+                        MenuRebuildPolicy.withSupportDeltas(
+                            base,
+                            checkpoint.matchedSupport,
+                            finishedAt,
+                            allEvents.size,
+                        )
+                    } else {
+                        base
                     }
                 }
-                is TaskResult.Failure -> menuSkipped += result.reason
+                menuOutput != null -> MenuRebuildPolicy.plan(
+                    current = checkpoint.menuBefore,
+                    output = menuOutput,
+                    blacklist = blacklist,
+                    nowMs = finishedAt,
+                    totalEats = allEvents.size,
+                )
+                else -> null
             }
-            doneSteps++
-            publishProgress("Done")
-
-            if (abortRequested) {
-                finishCancelled()
-                return
-            }
-
+            val menuSkipped = (checkpoint.menuSkipped + menuPlan?.skipped.orEmpty())
+                .map { it.take(160) }
+                .distinct()
+                .take(30)
             val proposal = CookProposal(
-                id = StableHash.short("cook|${System.currentTimeMillis()}|${events.size}", 12),
-                trigger = trigger.name.lowercase(),
-                startedAt = startedAt,
-                finishedAt = System.currentTimeMillis(),
-                eats = events.size,
+                id = checkpoint.id,
+                trigger = checkpoint.trigger,
+                startedAt = checkpoint.startedAt,
+                finishedAt = finishedAt,
+                eats = if (events.isNotEmpty()) events.size else checkpoint.eats,
                 batches = 0,
-                modelId = modelStatus.activeModelId,
-                promptIds = promptIds.distinct(),
-                menuBefore = menuBefore,
+                modelId = checkpoint.modelId.ifBlank { modelStatus.activeModelId },
+                promptIds = checkpoint.promptIds.distinct(),
+                menuBefore = checkpoint.menuBefore,
                 menuOutput = menuOutput,
                 menuPlan = menuPlan,
-                menuSkipped = menuSkipped
-                    .map { it.take(160) }
-                    .distinct()
-                    .take(30),
+                menuSkipped = menuSkipped,
+                matchedSupport = checkpoint.matchedSupport,
             )
-            prefs.edit()
-                .putInt(KEY_EAT_COUNT, allEvents.size)
-                .putLong(KEY_LAST_COOK_AT, System.currentTimeMillis())
-                .apply()
-            publish(
-                Status(
-                    running = false,
-                    message = "Cook finished",
-                    proposal = proposal,
-                    trigger = trigger.name.lowercase(),
-                ),
-            )
-            if (trigger == Trigger.AUTOMATIC && menuOutput != null) {
-                // Apply automatically unless the user reviews or cancels.
-                val at = System.currentTimeMillis() + CookTriggerPolicy.AUTO_APPLY_DELAY_MS
-                _state.value = _state.value.copy(autoApplyAt = at)
-                autoApplyJob?.cancel()
-                autoApplyJob = scope.launch {
-                    delay(CookTriggerPolicy.AUTO_APPLY_DELAY_MS)
-                    val pending = _state.value.proposal
-                    if (pending != null && _state.value.autoApplyAt == at) {
-                        accept(
-                            pending,
-                            CookReview(
-                                acceptedTopics = CookReviewPolicy.allTopics(pending),
-                            ),
-                        )
-                    }
-                }
+            val cursor = CookTriggerPolicy.latestCursor(events)
+            if (cursor != null) stateStore.writeCursor(cursor)
+            stateStore.writeLastCookAt(finishedAt)
+            stateStore.writeCheckpoint(null)
+            val hasPendingWork = trigger == Trigger.MANUAL ||
+                menuOutput != null ||
+                proposal.matchedSupport.isNotEmpty()
+            if (hasPendingWork) {
+                stateStore.writePendingProposal(proposal)
+                publish(
+                    Status(
+                        running = false,
+                        message = "Cook finished",
+                        proposal = proposal,
+                        trigger = checkpoint.trigger,
+                    ),
+                )
+                if (trigger == Trigger.AUTOMATIC) scheduleAutoApplyIfNeeded(proposal)
+            } else {
+                stateStore.writePendingProposal(null)
+                publish(
+                    Status(
+                        running = false,
+                        message = "Menu already up to date",
+                        trigger = checkpoint.trigger,
+                    ),
+                )
             }
             maybeRefreshDiscoveryQueries()
             Log.i(
                 TAG,
                 "Cook finished in ${proposal.millis}ms: " +
-                    "${menuPlan?.added ?: 0} menu item(s), ${menuPlan?.removed ?: 0} removed",
+                    "${menuPlan?.added ?: 0} menu item(s), ${menuPlan?.removed ?: 0} removed, " +
+                    "${proposal.matchedSupport.values.sum()} matched support",
             )
         } catch (cancelled: CancellationException) {
-            finishCancelled()
+            handleStopped(token)
             throw cancelled
         } catch (error: Exception) {
             Log.w(TAG, "Cook failed", error)
-            finishError(error.message ?: "Cook failed")
+            finishError(error.message ?: "Cook failed", clearCheckpoint = true)
+        } finally {
+            overallWatchdog.cancel()
+            if (cookToken === token) {
+                cookToken = null
+                if (activeToken === token) activeToken = null
+            }
         }
     }
 
@@ -420,9 +715,11 @@ class CookService private constructor(
     }
 
     private suspend fun runTask(
+        token: TaskToken,
         view: PromptView,
         expectedGeneration: Long?,
     ): TaskResult {
+        if (token.cancelled || token.timedOut) return TaskResult.Failure("cancelled")
         val request = AiRequest(
             task = view.task,
             promptId = view.promptId,
@@ -430,11 +727,13 @@ class CookService private constructor(
             user = view.text,
             temperature = 0.0,
         )
-        val first = generateBounded(request)
+        val first = generateBounded(token, request)
+        if (token.cancelled || token.timedOut) return TaskResult.Failure("cancelled")
         var lastRaw = first.text
-        if (abortRequested) return TaskResult.Failure("cancelled")
         if (first.text.isBlank()) {
-            return TaskResult.Failure(first.message.ifBlank { "the model returned nothing" })
+            return TaskResult.Failure(
+                first.message.ifBlank { "the model returned nothing" },
+            )
         }
         var validation = ModelOutputValidator.validate(
             view.task,
@@ -442,6 +741,7 @@ class CookService private constructor(
             expectedGeneration,
         )
         if (validation is ValidationResult.Rejected) {
+            if (token.cancelled || token.timedOut) return TaskResult.Failure("cancelled")
             Log.d(TAG, "Repairing ${view.task.id}: ${validation.reason}")
             val repair = request.copy(
                 user = view.text + "\n\nREPAIR: your previous JSON was rejected (" +
@@ -453,9 +753,9 @@ class CookService private constructor(
                         expectedGeneration,
                     ),
             )
-            val second = generateBounded(repair)
+            val second = generateBounded(token, repair)
+            if (token.cancelled || token.timedOut) return TaskResult.Failure("cancelled")
             lastRaw = second.text
-            if (abortRequested) return TaskResult.Failure("cancelled")
             if (second.text.isBlank()) {
                 return TaskResult.Failure(
                     second.message.ifBlank { "the model returned nothing" },
@@ -480,71 +780,67 @@ class CookService private constructor(
         }
     }
 
-    private suspend fun generateBounded(request: AiRequest): TextGenerationService.Result {
+    /**
+     * One bounded model call. The per-call watchdog only interrupts the native
+     * generation; the cook token stays alive so a later repair/polish/finish
+     * can still decide what to do. Overall cancellation is handled by [runCook].
+     */
+    private suspend fun generateBounded(
+        token: TaskToken,
+        request: AiRequest,
+    ): TextGenerationService.Result = generationMutex.withLock {
+        if (token.cancelled || token.timedOut) {
+            return@withLock TextGenerationService.Result(message = "cancelled")
+        }
+        activeToken = token
+        val timedOut = AtomicBoolean(false)
         val watchdog = scope.launch {
-            delay(AiUpdatePolicy.TASK_TIMEOUT_MS)
-            abortRequested = true
+            delay(CookPolicy.CALL_TIMEOUT_MS)
+            timedOut.set(true)
             textService.cancel()
         }
-        return try {
-            textService.generate(request)
+        try {
+            val result = textService.generate(request)
+            if (timedOut.get()) {
+                TextGenerationService.Result(
+                    message = "the model call timed out after ${CookPolicy.CALL_TIMEOUT_MS / 1000}s",
+                    cancelled = true,
+                )
+            } else {
+                result
+            }
         } finally {
             watchdog.cancel()
+            if (activeToken === token) activeToken = null
         }
     }
 
     // ------------------------------------------------------------------
-    // Status helpers
+    // Digest / menu helpers
     // ------------------------------------------------------------------
 
-    /**
-     * Second naming pass over a validated menu: entity as subcategory, leaf as
-     * topic. Returns null on failure (the first pass is kept).
-     */
-    private suspend fun polishMenu(output: MenuRebuildOutput): MenuRebuildOutput? {
-        if (output.items.isEmpty()) return null
-        val listing = output.items.joinToString("\n") {
-            "- ${it.topic} [${it.category} / ${it.subcategory}]"
-        }
-        val text = buildString {
-            append("POLISH THIS MENU (rename only, keep every item)\n")
-            append(listing).append("\n\n")
-            append("Rules: keep the same number of items and their category; ")
-            append("subcategory = the ENTITY (a game, show, creator, tool, animal; 1-3 words); ")
-            append("topic = the LEAF (the specific angle; 1-3 words, never repeats the entity). ")
-            append("Examples: \"Minecraft Speedrun World Record\" -> subcategory \"Minecraft\", topic \"speedrun\"; ")
-            append("\"Big Bang Theory Cold Opens\" -> subcategory \"Big Bang Theory\", topic \"cold opens\". ")
-            append("Never use gameplay, compilation, music, programming, technology or animal behavior as a subcategory. ")
-            append("Return {\"task\":\"menu_rebuild\",\"items\":[{\"topic\":...,\"subcategory\":...,")
-            append("\"category\":...,\"portion\":1-5,\"weight\":0.0-1.0}]} and nothing else.")
-        }
-        val view = PromptView(
-            task = AiTask.MenuRebuild,
-            promptId = PromptId("menu-polish", 1),
-            text = text,
-            estimatedTokens = text.length / 4,
-            truncated = false,
-            includedSections = listOf("polish"),
-        )
-        return when (val result = runTask(view, expectedGeneration = null)) {
-            is TaskResult.Success -> result.output as? MenuRebuildOutput
-            is TaskResult.Failure -> {
-                Log.w(TAG, "Menu polish skipped: ${result.reason}")
-                null
-            }
-        }
-    }
+    private data class DigestBuild(
+        val text: String,
+        val clusters: List<CookDigest.Cluster>,
+        val summary: String,
+    )
 
     /**
-     * Embeds every eat's compact text with the on-device MiniLM model and
-     * clusters the vectors into interests. Null when the embedding model is
-     * not installed (the caller then uses raw batches).
+     * Embeds eats with MiniLM and clusters them. For a single eat or whenever
+     * embeddings are missing/fail, falls back to bounded raw eat lines built by
+     * [CookPolicy.evidenceLine] - never a false "install embeddings" error.
      */
     private suspend fun buildDigest(
         events: List<StoredEatEvent>,
         evidenceFor: (StoredEatEvent) -> EatEvidence?,
-    ): String? {
-        if (events.size < 2) return null
+    ): DigestBuild {
+        if (events.size < 2) {
+            return DigestBuild(
+                text = CookPolicy.rawEatDigest(events, evidenceFor),
+                clusters = emptyList(),
+                summary = "raw fallback for ${events.size} eat(s)",
+            )
+        }
         val selected = events.takeLast(CookDigest.MAX_EATS)
         val texts = selected.map { event ->
             val evidence = evidenceFor(event)
@@ -557,36 +853,199 @@ class CookService private constructor(
             ).joinToString(" ").take(400)
         }
         val vectors = try {
-            EmbeddingService.getInstance(appContext, storage).embedTexts(texts)
+            embeddingService.embedTexts(texts)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
-            Log.w(TAG, "Digest embeddings failed", error)
+            Log.w(TAG, "Digest embeddings failed; using raw fallback", error)
             null
-        } ?: return null
-        if (vectors.size != selected.size) return null
-        val eats = selected.mapIndexed { index, event ->
-            val evidence = evidenceFor(event)
-            CookDigest.Eat(
-                vector = vectors[index],
-                title = event.title,
-                creator = event.creator,
-                platform = event.platform,
-                tags = evidence?.tags.orEmpty(),
-                language = evidence?.language.orEmpty(),
-                durationSec = evidence?.durationSec ?: 0,
-            )
         }
-        val digest = CookDigest.render(eats)
-        Log.i(
-            TAG,
-            "Digest: ${digest.clusters.size} interest(s) from ${digest.clustered} eats" +
-                " (${digest.withoutVector} without vector)",
+        if (vectors != null && vectors.size == selected.size) {
+            val eats = selected.mapIndexed { index, event ->
+                val evidence = evidenceFor(event)
+                CookDigest.Eat(
+                    vector = vectors[index],
+                    title = event.title,
+                    creator = event.creator,
+                    platform = event.platform,
+                    tags = evidence?.tags.orEmpty(),
+                    language = evidence?.language.orEmpty(),
+                    durationSec = evidence?.durationSec ?: 0,
+                )
+            }
+            val digest = CookDigest.render(eats)
+            if (digest.clusters.isNotEmpty()) {
+                Log.i(
+                    TAG,
+                    "Digest: ${digest.clusters.size} interest(s) from ${digest.clustered} eats" +
+                        " (${digest.withoutVector} without vector)",
+                )
+                return DigestBuild(
+                    text = digest.text,
+                    clusters = digest.clusters,
+                    summary = "${digest.clusters.size} cluster(s) from ${digest.clustered} eat(s)",
+                )
+            }
+        }
+        Log.i(TAG, "Digest fallback: raw lines for ${events.size} eat(s)")
+        return DigestBuild(
+            text = CookPolicy.rawEatDigest(events, evidenceFor),
+            clusters = emptyList(),
+            summary = "raw fallback for ${events.size} eat(s)",
         )
-        return digest.text.ifBlank { null }
     }
 
-    /** Eats after the stored cursor; a shrunken log means start over. */
-    private fun newEatList(events: List<StoredEatEvent>): List<StoredEatEvent> =
-        CookTriggerPolicy.newEats(events, prefs.getInt(KEY_EAT_COUNT, 0))
+    private suspend fun loadMenuVectors(menu: com.example.feeder.storage.StoredUserProfile): Map<String, FloatArray> {
+        val rows = storage.loadEmbeddings()
+        if (rows.isEmpty()) return emptyMap()
+        val byKey = rows.associateBy { it.key }
+        val vectors = HashMap<String, FloatArray>()
+        for (item in menu.menuItems) {
+            val row = byKey[EmbeddingBackfillPolicy.topicKey(item.id)] ?: continue
+            val vector = EmbeddingTable.decodeVector(
+                row.vector,
+                row.dim.takeIf { it > 0 },
+            ) ?: continue
+            vectors[item.id] = vector
+        }
+        return vectors
+    }
+
+    // ------------------------------------------------------------------
+    // Persistence / lifecycle helpers
+    // ------------------------------------------------------------------
+
+    private fun restorePendingProposal() {
+        if (_state.value.proposal != null || job?.isActive == true) return
+        val pending = stateStore.readPendingProposal() ?: return
+        _state.value = _state.value.copy(
+            running = false,
+            message = "Cook result ready",
+            error = "",
+            proposal = pending,
+            trigger = pending.trigger,
+            autoApplyAt = 0,
+        )
+    }
+
+    private suspend fun migrateLegacyCursorIfNeeded() {
+        if (stateStore.readCursor() != null) {
+            stateStore.clearLegacyEatCount()
+            return
+        }
+        val legacyCount = stateStore.readLegacyEatCount()
+        if (legacyCount <= 0) return
+        val events = repository.getEatEvents()
+        if (legacyCount <= events.size) {
+            stateStore.writeCursor(CookTriggerPolicy.cursorFor(events[legacyCount - 1]))
+        }
+        stateStore.clearLegacyEatCount()
+    }
+
+    private fun resumeCheckpointIfPresent(): Boolean {
+        if (job?.isActive == true) return true
+        if (!foreground) return false
+        val checkpoint = stateStore.readCheckpoint() ?: return false
+        val trigger = if (checkpoint.trigger.equals(TRIGGER_AUTO, ignoreCase = true)) {
+            Trigger.AUTOMATIC
+        } else {
+            Trigger.MANUAL
+        }
+        val token = TaskToken()
+        cookToken = token
+        job = scope.launch { runCook(trigger, token, checkpoint) }
+        return true
+    }
+
+    private fun scheduleAutoApplyIfNeeded(proposal: CookProposal) {
+        if (!proposal.trigger.equals(TRIGGER_AUTO, ignoreCase = true)) return
+        if (!foreground) return
+        if (_state.value.autoApplyAt > System.currentTimeMillis()) return
+        scheduleAutoApply(proposal)
+    }
+
+    private fun scheduleAutoApply(proposal: CookProposal) {
+        val at = System.currentTimeMillis() + CookTriggerPolicy.AUTO_APPLY_DELAY_MS
+        _state.value = _state.value.copy(autoApplyAt = at)
+        autoApplyJob?.cancel()
+        autoApplyJob = scope.launch {
+            delay(CookTriggerPolicy.AUTO_APPLY_DELAY_MS)
+            val pending = _state.value.proposal
+            if (foreground && pending?.id == proposal.id && _state.value.autoApplyAt == at) {
+                accept(
+                    pending,
+                    CookReview(acceptedTopics = CookReviewPolicy.allTopics(pending)),
+                )
+            }
+        }
+    }
+
+    private fun stopIfRequested(token: TaskToken): Boolean {
+        if (!token.cancelled && !token.timedOut) return false
+        handleStopped(token)
+        return true
+    }
+
+    private fun handleStopped(token: TaskToken) {
+        when {
+            token.timedOut -> finishError("Cook timed out - try again", clearCheckpoint = true)
+            token.preserveCheckpoint || !foreground -> finishPaused()
+            else -> finishCancelled()
+        }
+    }
+
+    private fun publishStage(stage: CookPolicy.Stage, message: String = stage.label) {
+        _state.value = _state.value.copy(
+            running = true,
+            message = message,
+            error = "",
+            progress = CookPolicy.stageProgress(
+                stage = stage,
+                startedAt = startedAt,
+                nowMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    private fun publish(status: Status) {
+        _state.value = status
+    }
+
+    private fun finishError(message: String, clearCheckpoint: Boolean) {
+        if (clearCheckpoint) stateStore.writeCheckpoint(null)
+        _state.value = _state.value.copy(
+            running = false,
+            message = "",
+            error = message,
+            progress = null,
+        )
+        Log.w(TAG, "Cook stopped: $message")
+    }
+
+    private fun finishPaused() {
+        _state.value = _state.value.copy(
+            running = false,
+            message = "Cook paused - reopen to resume",
+            error = "",
+            progress = null,
+        )
+        Log.i(TAG, "Cook paused for background; checkpoint kept")
+    }
+
+    private fun finishCancelled() {
+        stateStore.writeCheckpoint(null)
+        _state.value = _state.value.copy(
+            running = false,
+            message = "Cook cancelled",
+            error = "",
+            progress = null,
+        )
+        Log.i(TAG, "Cook cancelled")
+    }
+
+    // ------------------------------------------------------------------
+    // Environment helpers
+    // ------------------------------------------------------------------
 
     /** Debug-only testing switch; a release build always returns false. */
     fun ignoreThermal(): Boolean =
@@ -618,54 +1077,13 @@ class CookService private constructor(
         PromptRegistry.system(task).length,
     )
 
-    private fun publishProgress(stage: String) {
-        val progress = CookPolicy.progress(
-            stage = stage,
-            step = doneSteps,
-            totalSteps = totalSteps,
-            startedAt = startedAt,
-            nowMs = System.currentTimeMillis(),
-        )
-        _state.value = _state.value.copy(
-            running = true,
-            message = stage,
-            progress = progress,
-        )
-    }
-
-    private fun publish(status: Status) {
-        _state.value = status
-    }
-
-    private fun finishError(message: String) {
-        _state.value = _state.value.copy(
-            running = false,
-            message = "",
-            error = message,
-        )
-        Log.w(TAG, "Cook stopped: $message")
-    }
-
-    private fun finishCancelled() {
-        _state.value = _state.value.copy(
-            running = false,
-            message = "Cook cancelled",
-            error = "",
-        )
-        Log.i(TAG, "Cook cancelled")
-    }
-
     companion object {
         private const val TAG = "FeederCook"
-        private const val PREFS = "ai_cook_state"
-        private const val KEY_EAT_COUNT = "last_cooked_eat_count"
-        private const val KEY_LAST_COOK_AT = "last_cook_at"
-        private const val KEY_QUERIES_AT = "last_queries_at"
-        private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
-
-        /** Seeds needed before the 6 h cooldown starts (one full routed mix). */
-        private const val MIN_SEED_QUERIES = 60
+        private const val TRIGGER_AUTO = "automatic"
         private const val KEY_IGNORE_THERMAL = "ignore_thermal"
+        private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
+        /** Recent eaten titles/evidence included in the query prompt. */
+        private const val QUERY_PROMPT_EATS = 12
 
         @Volatile
         private var instance: CookService? = null
@@ -683,7 +1101,10 @@ class CookService private constructor(
                 .also { instance = it }
         }
 
-        /** ON_STOP: stop the cook and its timers before the model unloads. */
+        /**
+         * ON_STOP: pause the cook and its timers before the model unloads.
+         * The checkpoint and any pending proposal stay persisted for reopen.
+         */
         fun cancelIfInitialized() {
             instance?.let {
                 it.foreground = false
@@ -691,7 +1112,10 @@ class CookService private constructor(
                 it.autoApplyJob?.cancel()
                 it.autoApplyJob = null
                 it._state.value = it._state.value.copy(autoApplyAt = 0)
-                it.cancel()
+                it.cookToken?.cancel(preserve = true)
+                it.queryToken?.cancel(preserve = true)
+                it.activeToken?.cancel(preserve = true)
+                it.textService.cancel()
             }
         }
     }

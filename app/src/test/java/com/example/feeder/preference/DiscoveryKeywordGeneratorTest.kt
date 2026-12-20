@@ -37,13 +37,6 @@ class DiscoveryKeywordGeneratorTest {
     }
 
     @Test
-    fun `randomAccountHints produces account-style hints`() {
-        val hints = DiscoveryKeywordGenerator.randomAccountHints(5, Random(1))
-        assertEquals(5, hints.size)
-        assertTrue(hints.all { it.isNotEmpty() })
-    }
-
-    @Test
     fun `randomTags produces tag-style hints`() {
         val tags = DiscoveryKeywordGenerator.randomTags(5, Random(1))
         assertEquals(5, tags.size)

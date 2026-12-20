@@ -1,18 +1,26 @@
 package com.example.feeder.ai
 
+import com.example.feeder.storage.StoredEatEvent
+
 /**
  * Phase 3.2 - when an automatic cook is worth its time and heat.
  *
  * Automatic cooking happens only while the app is open (the user's choice), after
  * enough new eats, and only when the device is cool enough. There is deliberately
  * no battery-percentage rule; the thermal guard is what protects low-end phones.
+ * Embeddings are optional: without them the cook falls back to raw eat lines.
  *
  * Pure JVM: the Android thermal/battery values are passed in.
  */
 object CookTriggerPolicy {
 
-    /** New eats needed before an automatic cook (test 5 / 10 / 25 / 50). */
-    const val MIN_NEW_EATS: Int = 25
+    /**
+     * New eats needed before an automatic cook. Chosen after measuring the
+     * Fold 6 with thermal bypass: 5 eats ~20s, 10 eats ~21s, 25 eats ~32s,
+     * 50 eats ~34s. Ten keeps the menu fresh without paying the 25+ eat run
+     * on every small burst.
+     */
+    const val MIN_NEW_EATS: Int = 10
 
     /** Wait a little after an eat burst so one cook covers several eats. */
     const val DEBOUNCE_MS: Long = 15_000L
@@ -34,7 +42,6 @@ object CookTriggerPolicy {
         val running: Boolean = false,
         val foreground: Boolean = true,
         val modelInstalled: Boolean = false,
-        val embeddingInstalled: Boolean = false,
         /** PowerManager thermal status (0 = none ... 6 = shutdown). */
         val thermalStatus: Int = 0,
         /** Battery temperature in Celsius; NaN when unknown. */
@@ -43,6 +50,8 @@ object CookTriggerPolicy {
         val nowMs: Long = 0,
         /** Debug-only testing switch: ignore heat (never set in release). */
         val ignoreThermal: Boolean = false,
+        /** A finished proposal/checkpoint is already waiting for the user. */
+        val pendingProposal: Boolean = false,
     )
 
     sealed interface Decision {
@@ -50,22 +59,44 @@ object CookTriggerPolicy {
         data class Blocked(val reason: String) : Decision
     }
 
+    /** Stable eat identity used by the `timestamp|pageUrl` cursor. */
+    fun eventKey(event: StoredEatEvent): String =
+        CookCursor(event.timestamp, event.pageUrl).encode()
+
+    fun cursorFor(event: StoredEatEvent): CookCursor =
+        CookCursor(event.timestamp, event.pageUrl)
+
+    fun latestCursor(events: List<StoredEatEvent>): CookCursor? =
+        events.maxWithOrNull(
+            compareBy<StoredEatEvent> { it.timestamp }.thenBy { it.pageUrl },
+        )?.let(::cursorFor)
+
     /**
-     * Eats after the stored cursor. A shrunken log (reset/restore) or a fresh
-     * install returns everything, so nothing is ever silently skipped.
+     * Eats after the stored `timestamp|pageUrl` cursor. A shrunken log
+     * (reset/restore) or a fresh install returns everything, so nothing is
+     * ever silently skipped.
      */
-    fun newEats(events: List<com.example.feeder.storage.StoredEatEvent>, lastCount: Int): List<com.example.feeder.storage.StoredEatEvent> =
-        when {
-            lastCount <= 0 -> events
-            lastCount > events.size -> events
-            else -> events.drop(lastCount)
+    fun newEats(events: List<StoredEatEvent>, cursor: CookCursor?): List<StoredEatEvent> {
+        if (events.isEmpty() || cursor == null) return events
+        val maxTimestamp = events.maxOfOrNull { it.timestamp } ?: return emptyList()
+        if (cursor.timestamp > maxTimestamp) return events
+        val match = events.indexOfFirst {
+            it.timestamp == cursor.timestamp && it.pageUrl == cursor.pageUrl
         }
+        if (match >= 0) return events.drop(match + 1)
+        return events.filter { event ->
+            event.timestamp > cursor.timestamp ||
+                (event.timestamp == cursor.timestamp && event.pageUrl > cursor.pageUrl)
+        }
+    }
 
     fun decide(input: Input): Decision {
         if (input.running) return Decision.Blocked("A cook is already running")
+        if (input.pendingProposal) {
+            return Decision.Blocked("A cook result is waiting for review")
+        }
         if (!input.foreground) return Decision.Blocked("The app is not open")
         if (!input.modelInstalled) return Decision.Blocked("No language model installed")
-        if (!input.embeddingInstalled) return Decision.Blocked("No embedding model installed")
         if (input.newEats < MIN_NEW_EATS) {
             return Decision.Blocked("${MIN_NEW_EATS - input.newEats} more new eats needed")
         }

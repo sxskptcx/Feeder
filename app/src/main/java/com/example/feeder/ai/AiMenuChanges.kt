@@ -8,10 +8,10 @@ import kotlinx.serialization.Serializable
  * Phase 3.1b - recent AI menu changes plus their Undo snapshots.
  *
  * The model now edits the menu automatically, so the Menu needs a visible
- * history and a way back. Each entry keeps the complete previous menu (like
- * the profile revision ring), which makes Undo exact instead of a replay of a
- * diff. Only the newest entry can be undone, so a later manual edit is never
- * silently reverted by undoing an older change.
+ * history and a way back. Each entry keeps the complete previous menu, which
+ * makes Undo exact instead of a replay of a diff. Only the newest entry can be
+ * undone, so a later manual edit is never silently reverted by undoing an
+ * older change.
  */
 @Serializable
 data class StoredAiMenuChanges(
@@ -64,24 +64,6 @@ object AiMenuChangesPolicy {
 
     fun remove(items: List<AiMenuChange>, id: String): List<AiMenuChange> =
         items.filterNot { it.id == id }
-
-    /** Review lines for a planned menu change (the same text the dialog shows). */
-    fun summarize(plan: MenuProposalPolicy.MenuPlan): List<String> =
-        plan.changes
-            .map { change ->
-                val detail = change.detail.trim()
-                bound(
-                    change.title + if (detail.isEmpty()) "" else " - $detail",
-                )
-            }
-            .take(MAX_LINES)
-
-    fun summarizeSkipped(plan: MenuProposalPolicy.MenuPlan): List<String> =
-        plan.skipped
-            .map { skip ->
-                bound(skip.title + if (skip.detail.isBlank()) "" else ": ${skip.detail}")
-            }
-            .take(MAX_LINES)
 
     fun sanitize(change: AiMenuChange): AiMenuChange? {
         val id = clean(change.id, 80)

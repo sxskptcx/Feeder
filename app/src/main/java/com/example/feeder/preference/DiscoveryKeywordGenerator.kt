@@ -7,7 +7,7 @@ import kotlin.random.Random
  * ANY video — not just the popular ones that hardcoded pools keep returning
  * (mrbeast, top pop songs, ...).
  *
- * Instead of a fixed list of queries/subs/accounts/tags, we combine random
+ * Instead of a fixed list of queries/subs/tags, we combine random
  * words from broad, neutral banks to produce effectively infinite unique
  * search terms. On first run (no preferences yet) the discovery worker uses
  * these generated terms, so the user meets a truly random algorithm that
@@ -68,19 +68,6 @@ object DiscoveryKeywordGenerator {
             listOf(
                 NOUNS.random(random), ADJECTIVES.random(random), TOPICS.random(random),
             ).random(random)
-        }
-    }
-
-    /** Generate [count] random account-style hints. */
-    fun randomAccountHints(count: Int, random: Random = Random(SEED + 2)): List<String> {
-        return (1..count).map { _ ->
-            val a = ADJECTIVES.random(random)
-            val n = NOUNS.random(random)
-            when (random.nextInt(3)) {
-                0 -> "$a$n"
-                1 -> "${n}_${a}"
-                else -> "$a $n"
-            }
         }
     }
 

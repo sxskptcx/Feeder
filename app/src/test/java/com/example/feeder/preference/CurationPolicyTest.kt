@@ -190,6 +190,55 @@ class CurationPolicyTest {
     }
 
     @Test
+    fun `popularity dial prefers popular videos at the high end and niche at the low end`() {
+        val niche = item(id = 1, title = "same title", viewCount = 800)
+        val popular = item(id = 2, title = "same title", viewCount = 2_000_000)
+        val nicheContext = CurationContext(popularityMix = 0.0)
+        val popularContext = CurationContext(popularityMix = 1.0)
+
+        val nicheScore = CurationPolicy.score(niche, nicheContext, Random(5)).score
+        val popularInNiche = CurationPolicy.score(popular, nicheContext, Random(5)).score
+        assertTrue(nicheScore > popularInNiche)
+
+        val popularScore = CurationPolicy.score(popular, popularContext, Random(5)).score
+        val nicheInPopular = CurationPolicy.score(niche, popularContext, Random(5)).score
+        assertTrue(popularScore > nicheInPopular)
+    }
+
+    @Test
+    fun `popularity fit is neutral for unknown counts and symmetric around the dial`() {
+        assertEquals(
+            CurationPolicy.NEUTRAL_POPULARITY_FIT,
+            CurationPolicy.popularityFit(0, 1.0),
+            0.0,
+        )
+        assertEquals(
+            CurationPolicy.popularityFit(50_000, 0.0) + CurationPolicy.popularityFit(50_000, 1.0),
+            1.0,
+            1e-9,
+        )
+        assertEquals(
+            0.5,
+            CurationPolicy.popularityFit(50_000, 0.5),
+            1e-9,
+        )
+    }
+
+    @Test
+    fun `context from profile sanitizes popularity dial`() {
+        val sanitized = CurationContext.of(
+            StoredUserProfile(popularityMix = Double.NaN),
+        )
+        assertEquals(
+            MenuPolicy.DEFAULT_POPULARITY_MIX,
+            sanitized.popularityMix,
+            0.0,
+        )
+        val high = CurationContext.of(StoredUserProfile(popularityMix = 9.0))
+        assertEquals(1.0, high.popularityMix, 0.0)
+    }
+
+    @Test
     fun `unknown view count is never called a hidden gem`() {
         val breakdown = CurationPolicy.score(
             item(title = "rain world speedrun", viewCount = 0),

@@ -11,7 +11,7 @@ class TextGenerationPolicyTest {
     private val close = Qwen3Prompt.THINK_CLOSE
 
     private fun request(
-        task: AiTask = AiTask.ProfileUpdate,
+        task: AiTask = AiTask.MenuRebuild,
         temperature: Double = 0.0,
         maxOutputTokens: Int = task.maxOutputTokens,
     ) = AiRequest(
@@ -41,7 +41,7 @@ class TextGenerationPolicyTest {
 
     @Test
     fun `sampling clamps output tokens to the task cap`() {
-        val task = AiTask.GenerateQueries
+        val task = AiTask.RandomQueries
         assertEquals(task.maxOutputTokens, TextGenerationPolicy.samplingFor(request(task, maxOutputTokens = 0), false).maxTokens)
         assertEquals(task.maxOutputTokens, TextGenerationPolicy.samplingFor(request(task, maxOutputTokens = -5), false).maxTokens)
         assertEquals(task.maxOutputTokens, TextGenerationPolicy.samplingFor(request(task, maxOutputTokens = 99_999), false).maxTokens)

@@ -52,7 +52,6 @@ class EmbeddingService private constructor(
         val vectors: Int = 0,
         val videoVectors: Int = 0,
         val topicVectors: Int = 0,
-        val facetVectors: Int = 0,
         /** Interests the semantic index can match right now (3.0c). */
         val interests: Int = 0,
         val interestLabels: List<String> = emptyList(),
@@ -76,12 +75,10 @@ class EmbeddingService private constructor(
         val model = rows.firstOrNull()?.model.orEmpty()
         val dim = rows.firstOrNull()?.dim ?: 0
         val profile = storage.loadUserProfile()
-        val image = storage.loadUserImage()
         val eatLabels = storage.loadEatEvents().associate { it.pageUrl to it.title }
         val interests = SemanticProfilePolicy.aggregate(
             rows = rows,
             menuItems = profile.menuItems,
-            facets = image.facets.filter { it.state == FacetState.ACTIVE },
             eatLabels = eatLabels,
             modelId = model,
             dim = dim,
@@ -95,7 +92,6 @@ class EmbeddingService private constructor(
             vectors = rows.size,
             videoVectors = rows.count { it.kind == EmbeddingBackfillPolicy.KIND_VIDEO },
             topicVectors = rows.count { it.kind == EmbeddingBackfillPolicy.KIND_TOPIC },
-            facetVectors = rows.count { it.kind == EmbeddingBackfillPolicy.KIND_FACET },
             interests = interests.size,
             interestLabels = interests.take(3).map { it.label },
             lastUpdatedAt = rows.maxOfOrNull { it.updatedAt } ?: 0,
@@ -119,34 +115,48 @@ class EmbeddingService private constructor(
                 )
             }
             try {
-                val embedder = embedderFor(installed)
                 val enrichment = storage.loadEatEnrichment().associateBy { it.key }
                 val eats = storage.loadEatEvents().map { event ->
                     val merged = EatEnrichmentPolicy.overlay(event, enrichment)
                     if (merged == null) event else event.copy(evidence = merged)
                 }
                 val profile = storage.loadUserProfile()
-                val image = storage.loadUserImage()
                 val existing = storage.loadEmbeddings()
                 val modelId = vectorSpaceId(installed)
-                val plan = EmbeddingBackfillPolicy.plan(
+                // Plan with the known catalog dimension FIRST: a no-op
+                // backfill must not create/load the ONNX session at all.
+                val expectedDim = ModelCatalog.MINILM.dimension.takeIf { it > 0 }
+                    ?: existing.firstOrNull { it.model == modelId && it.dim > 0 }?.dim
+                    ?: OnnxEmbedder.DEFAULT_DIMENSION
+                var plan = EmbeddingBackfillPolicy.plan(
                     eats = eats,
                     menuItems = profile.menuItems,
                     menuUpdatedAt = profile.lastUpdated,
                     existing = existing,
                     modelId = modelId,
-                    dim = embedder.dimension,
-                    facets = image.facets.filter { it.state == FacetState.ACTIVE },
-                    imageUpdatedAt = image.updatedAt,
+                    dim = expectedDim,
                 )
                 if (!plan.needsWrite) {
                     Log.d(TAG, "Backfill: up to date (${existing.size} vectors)")
                     return@withContext Result(total = existing.size)
                 }
+                // The session only starts when vectors actually need computing.
+                val embedder = if (plan.jobs.isEmpty()) null else embedderFor(installed)
+                val dim = embedder?.dimension ?: expectedDim
+                if (dim != expectedDim) {
+                    plan = EmbeddingBackfillPolicy.plan(
+                        eats = eats,
+                        menuItems = profile.menuItems,
+                        menuUpdatedAt = profile.lastUpdated,
+                        existing = existing,
+                        modelId = modelId,
+                        dim = dim,
+                    )
+                }
                 val vectors: Map<String, FloatArray> = if (plan.jobs.isEmpty()) {
                     emptyMap()
                 } else {
-                    val embedded = embedder.embed(plan.jobs.map { it.text })
+                    val embedded = embedder!!.embed(plan.jobs.map { it.text })
                     plan.jobs.mapIndexedNotNull { index, job ->
                         embedded.getOrNull(index)?.let { job.key to it }
                     }.toMap()
@@ -156,9 +166,9 @@ class EmbeddingService private constructor(
                     plan = plan,
                     vectors = vectors,
                     modelId = modelId,
-                    dim = embedder.dimension,
+                    dim = dim,
                 )
-                storage.saveEmbeddings(rows, modelId, embedder.dimension)
+                storage.saveEmbeddings(rows, modelId, dim)
                 Log.i(
                     TAG,
                     "Backfill: embedded=${vectors.size} removed=${plan.droppedKeys.size} " +

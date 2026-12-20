@@ -82,8 +82,8 @@ object MenuTopicPolicy {
      * equal after canonicalization, or one contains the other as whole words.
      */
     fun sameInterest(a: String, b: String): Boolean {
-        val left = UserImagePolicy.canonicalLabel(canonicalize(a))
-        val right = UserImagePolicy.canonicalLabel(canonicalize(b))
+        val left = LabelPolicy.canonicalLabel(canonicalize(a))
+        val right = LabelPolicy.canonicalLabel(canonicalize(b))
         if (left.isEmpty() || right.isEmpty()) return false
         if (left == right) return true
         return containsWords(left, right) || containsWords(right, left)

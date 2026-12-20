@@ -1,7 +1,6 @@
 package com.example.feeder.discovery
 
-import com.example.feeder.ai.FacetState
-import com.example.feeder.ai.UserImage
+import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredUserProfile
 import kotlin.random.Random
@@ -15,9 +14,10 @@ data class TasteSeed(
 /**
  * Immutable preference snapshot for one discovery run (Phase 3.0d).
  *
- * Built ONLY from explicit signals: eat events, the menu learned from them and
- * the user image derived from them. Watchtime, completion, scroll depth and
- * play counts are unrepresentable here - there is no field for them.
+ * Built ONLY from explicit signals: menu topics, AI exploration seeds, the
+ * user-owned blacklist and eat events (plus their evidence cards). The retired
+ * user-image profile is never read here. Watchtime, completion, scroll depth
+ * and play counts are unrepresentable - there is no field for them.
  *
  * [subreddits], [accounts] and [creators] are real platform identities taken
  * from the evidence card of videos the user actually ate; they are the highest
@@ -48,7 +48,7 @@ data class DiscoveryTaste(
         /** How many recent eat titles join the seed pool. */
         const val MAX_EAT_SEEDS = 24
 
-        /** A raw eat title is weaker evidence than a menu topic or facet. */
+        /** A raw eat title is weaker evidence than a menu topic. */
         const val EAT_SEED_WEIGHT = 0.25
 
         /** AI-invented exploration queries: strong but bounded. */
@@ -58,29 +58,25 @@ data class DiscoveryTaste(
         /** A menu item exists because the user kept it; never weight it to zero. */
         const val MENU_WEIGHT_FLOOR = 0.05
 
-        /** Signature seeds are combinations, slightly more specific than facets. */
-        const val SIGNATURE_BOOST = 1.2
-
         val EMPTY = DiscoveryTaste()
 
         /**
          * Folds the persisted profile into the bounded discovery taste.
          *
-         * Suppressed (hidden / "not for me") labels are excluded everywhere,
-         * including from eat titles that contain them. Blank, duplicate and
-         * hostile rows are dropped by [DiscoveryQueryPolicy.cleanText].
+         * Blacklisted labels are excluded everywhere, including from eat
+         * titles that contain them. Blank, duplicate and hostile rows are
+         * dropped by [DiscoveryQueryPolicy.cleanText]. Only menu items, AI
+         * seeds and explicit eat evidence feed the taste.
          */
         fun from(
             profile: StoredUserProfile,
-            image: UserImage,
-            eats: List<StoredEatEvent>,
+            blacklist: Collection<String> = emptyList(),
+            eats: List<StoredEatEvent> = emptyList(),
             aiQueries: List<String> = emptyList(),
+            allowedLanguages: Collection<String> = emptyList(),
         ): DiscoveryTaste {
-            val suppressedIds = image.suppressed
-                .mapNotNull { it.facetId.trim().takeIf(String::isNotEmpty) }
-                .toSet()
-            val suppressedLabels = image.suppressed
-                .mapNotNull { DiscoveryQueryPolicy.cleanText(it.label)?.lowercase() }
+            val suppressedLabels = blacklist
+                .mapNotNull { DiscoveryQueryPolicy.cleanText(it)?.lowercase() }
                 .toSet()
 
             fun isSuppressed(text: String): Boolean {
@@ -95,6 +91,10 @@ data class DiscoveryTaste(
             fun addSeed(raw: String, rawWeight: Double) {
                 val text = DiscoveryQueryPolicy.cleanSeed(raw) ?: return
                 if (isSuppressed(text)) return
+                // Drop confidently off-language seeds from every source (AI,
+                // menu and eaten titles); unknown text / proper nouns pass so
+                // a strict filter never empties the seed pool.
+                if (!LanguagePolicy.allowsText(text, allowedLanguages)) return
                 val weight = if (rawWeight.isFinite()) rawWeight.coerceIn(0.0, 1.0) else 0.0
                 if (weight <= 0.0) return
                 val key = text.lowercase()
@@ -105,33 +105,12 @@ data class DiscoveryTaste(
             }
 
             for (item in profile.menuItems) {
-                if (item.id in suppressedIds) continue
                 val weight = if (item.weight.isFinite()) {
                     item.weight.coerceAtLeast(MENU_WEIGHT_FLOOR)
                 } else {
                     MENU_WEIGHT_FLOOR
                 }
                 addSeed(item.topic, weight)
-            }
-
-            val activeFacets = image.facets.filter { facet ->
-                facet.state == FacetState.ACTIVE &&
-                    facet.id !in suppressedIds &&
-                    DiscoveryQueryPolicy.cleanText(facet.label)
-                        ?.let { !isSuppressed(it) } == true
-            }
-            for (facet in activeFacets) addSeed(facet.label, facet.weight)
-
-            val facetsById = image.facets.associateBy { it.id }
-            for (signature in image.signatures.sortedByDescending { it.weight }.take(8)) {
-                val labels = signature.facets.mapNotNull { id ->
-                    facetsById[id]?.takeIf { it.state == FacetState.ACTIVE }?.label
-                }
-                if (labels.size < 2) continue
-                addSeed(
-                    labels.joinToString(" "),
-                    (signature.weight * SIGNATURE_BOOST).coerceAtMost(1.0),
-                )
             }
 
             for (query in aiQueries.take(MAX_AI_QUERIES)) {
@@ -240,24 +219,6 @@ object DiscoveryQueryPolicy {
         ),
         generated = DiscoverySources.randomRedditSubreddits(count, random),
         curated = DiscoverySources.REDDIT_SUBREDDITS.shuffled(random).take(2),
-        count = count,
-        random = random,
-    )
-
-    /** X accounts: eaten handle first, then a curated account match. */
-    fun xAccounts(
-        taste: DiscoveryTaste,
-        count: Int = 3,
-        random: Random = Random.Default,
-    ): List<String> = compose(
-        seeds = platformSeeds(
-            taste.seeds,
-            taste.accounts,
-            DiscoverySources.X_ACCOUNTS,
-            random,
-        ),
-        generated = DiscoverySources.randomXAccounts(count, random),
-        curated = DiscoverySources.X_ACCOUNTS.shuffled(random).take(2),
         count = count,
         random = random,
     )

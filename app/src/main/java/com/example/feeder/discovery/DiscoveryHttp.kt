@@ -11,10 +11,16 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * HTTP + JSON/HTML parsing layer for platform discovery.
@@ -28,7 +34,7 @@ import java.net.URLEncoder
  * on insert.
  */
 
-private const val DISCOVERY_UA =
+internal const val DISCOVERY_UA =
     "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
 
 /** Desktop UA for engines that serve richer HTML to desktop clients (Bing videos). */
@@ -43,101 +49,167 @@ internal class HttpStatusException(
     url: String,
 ) : IOException("HTTP $status for $url")
 
-/** GET [url] and return the body as a string. Throws IOException on non-2xx. */
-internal fun httpGetString(
+/** HTTP 429 or a message carrying it, used for telemetry throttled state. */
+internal fun Throwable.isHttpThrottle(): Boolean =
+    (this as? HttpStatusException)?.status == 429 ||
+        message?.contains("HTTP 429") == true
+
+/** True for connect/read timeouts, distinct from HTTP status failures. */
+internal fun Throwable.isHttpTimeout(): Boolean =
+    this is SocketTimeoutException ||
+        message?.contains("timeout", ignoreCase = true) == true ||
+        message?.contains("timed out", ignoreCase = true) == true
+
+/**
+ * Shared daemon pool for cancellable discovery HTTP. Keeping one pool reuses
+ * IO threads across fetchers; connections are closed on coroutine cancellation
+ * by disconnecting the active [HttpURLConnection], which unblocks reads.
+ */
+private val discoveryHttpExecutor = Executors.newCachedThreadPool { runnable ->
+    Thread(runnable, "feeder-discovery-http").apply { isDaemon = true }
+}
+
+/**
+ * Run one blocking connection operation on the shared pool and resume the
+ * coroutine when it completes. Cancellation interrupts the worker and calls
+ * [HttpURLConnection.disconnect] on the live connection so a slow/throttled
+ * source cannot keep an IO thread or a cancelled worker alive.
+ */
+private suspend fun <T> cancellableHttp(
+    url: String,
+    configure: (HttpURLConnection) -> Unit,
+    block: (HttpURLConnection) -> T,
+): T = suspendCancellableCoroutine { cont ->
+    val liveConnection = AtomicReference<HttpURLConnection?>(null)
+    val future = discoveryHttpExecutor.submit {
+        var conn: HttpURLConnection? = null
+        var healthy = false
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                useCaches = false
+                configure(this)
+            }
+            liveConnection.set(conn)
+            if (!cont.isActive) {
+                runCatching { conn.disconnect() }
+                return@submit
+            }
+            val result = block(conn)
+            healthy = true
+            if (cont.isActive) cont.resume(result)
+        } catch (error: Throwable) {
+            if (cont.isActive) cont.resumeWithException(error)
+        } finally {
+            liveConnection.set(null)
+            // Healthy GET/HEAD/POST bodies are fully consumed and closed in
+            // block(); leave the socket in the JDK keep-alive pool for reuse.
+            // Cancellation, errors and non-2xx responses disconnect instead.
+            if (!healthy) runCatching { conn?.disconnect() }
+        }
+    }
+    cont.invokeOnCancellation {
+        future.cancel(true)
+        liveConnection.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+    }
+}
+
+/**
+ * GET [url] and return the body as a string. Suspend + cancellation-aware.
+ * Throws [HttpStatusException] on non-2xx and [SocketTimeoutException] on
+ * connect/read timeouts (so callers can tell throttles from network timeouts).
+ */
+internal suspend fun httpGetString(
     url: String,
     accept: String = "application/json",
-    connectTimeoutMs: Int = 8_000,
-    readTimeoutMs: Int = 12_000,
+    connectTimeoutMs: Int = FetchBudgetPolicy.CONNECT_TIMEOUT_MS,
+    readTimeoutMs: Int = FetchBudgetPolicy.READ_TIMEOUT_MS,
     userAgent: String = DISCOVERY_UA,
 ): String {
     // C6: a repeated idempotent GET (same URL and client) is served from the
     // shared cache. Errors are never cached.
     val cacheKey = DiscoveryHttpCache.key(url, userAgent)
-    DiscoveryHttpCache.get(cacheKey)?.let { cached ->
-        android.util.Log.d("DiscoveryHttp", "cache hit ${url.take(120)}")
-        return cached
-    }
-    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-        requestMethod = "GET"
-        connectTimeout = connectTimeoutMs
-        readTimeout = readTimeoutMs
-        instanceFollowRedirects = true
-        setRequestProperty("User-Agent", userAgent)
-        setRequestProperty("Accept", accept)
-    }
-    try {
-        val code = conn.responseCode
-        if (code !in 200..299) throw HttpStatusException(code, url)
-        val body = conn.inputStream.use { it.bufferedReader().readText() }
-        DiscoveryHttpCache.put(cacheKey, body)
-        return body
-    } finally {
-        conn.disconnect()
-    }
+    DiscoveryHttpCache.get(cacheKey)?.let { cached -> return cached }
+    val body = cancellableHttp(
+        url = url,
+        configure = { conn ->
+            conn.requestMethod = "GET"
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", userAgent)
+            conn.setRequestProperty("Accept", accept)
+        },
+        block = { conn ->
+            val code = conn.responseCode
+            if (code !in 200..299) throw HttpStatusException(code, url)
+            conn.inputStream.use { it.bufferedReader().readText() }
+        },
+    )
+    DiscoveryHttpCache.put(cacheKey, body)
+    return body
 }
 
 /**
  * HEAD [url] without following redirects and return the Location header.
+ * Suspend + cancellation-aware.
  *
  * Used for Brave's opaque `/go/v1` wrappers: the token is never decoded, only
  * resolved, and the EXACT SERP URL must be the Referer - a bare
  * `https://search.brave.com/` gets a 200 cloak page with no Location.
  * Returns null when there is no redirect.
  */
-internal fun httpHeadLocation(
+internal suspend fun httpHeadLocation(
     url: String,
     referer: String,
-    connectTimeoutMs: Int = 8_000,
-    readTimeoutMs: Int = 12_000,
+    connectTimeoutMs: Int = FetchBudgetPolicy.CONNECT_TIMEOUT_MS,
+    readTimeoutMs: Int = FetchBudgetPolicy.READ_TIMEOUT_MS,
     userAgent: String = DISCOVERY_UA,
-): String? {
-    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-        requestMethod = "HEAD"
-        connectTimeout = connectTimeoutMs
-        readTimeout = readTimeoutMs
-        instanceFollowRedirects = false
-        setRequestProperty("User-Agent", userAgent)
-        setRequestProperty("Referer", referer)
-        setRequestProperty("Accept", "text/html")
-    }
-    try {
-        conn.responseCode
-        return conn.getHeaderField("Location")?.takeIf { it.startsWith("http") }
-    } finally {
-        conn.disconnect()
-    }
-}
+): String? = cancellableHttp(
+    url = url,
+    configure = { conn ->
+        conn.requestMethod = "HEAD"
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("User-Agent", userAgent)
+        conn.setRequestProperty("Referer", referer)
+        conn.setRequestProperty("Accept", "text/html")
+    },
+    block = { conn ->
+        val code = conn.responseCode
+        if (code >= 400) throw HttpStatusException(code, url)
+        conn.getHeaderField("Location")?.takeIf { it.startsWith("http") }
+    },
+)
 
 internal fun String.encodeQuery(): String = URLEncoder.encode(this, "UTF-8")
 
-/** POST a form body and return the response text. Throws IOException on non-2xx. */
-internal fun httpPostForm(
+/** POST a form body and return the response text. Suspend + cancellation-aware. */
+internal suspend fun httpPostForm(
     url: String,
     form: String,
-    connectTimeoutMs: Int = 8_000,
-    readTimeoutMs: Int = 12_000,
+    connectTimeoutMs: Int = FetchBudgetPolicy.CONNECT_TIMEOUT_MS,
+    readTimeoutMs: Int = FetchBudgetPolicy.READ_TIMEOUT_MS,
     userAgent: String = DISCOVERY_UA,
-): String {
-    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        doOutput = true
-        connectTimeout = connectTimeoutMs
-        readTimeout = readTimeoutMs
-        instanceFollowRedirects = true
-        setRequestProperty("User-Agent", userAgent)
-        setRequestProperty("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
-        setRequestProperty("Accept", "*/*")
-    }
-    try {
+): String = cancellableHttp(
+    url = url,
+    configure = { conn ->
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", userAgent)
+        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+        conn.setRequestProperty("Accept", "*/*")
+    },
+    block = { conn ->
         conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         if (code !in 200..299) throw HttpStatusException(code, url)
-        return conn.inputStream.use { it.bufferedReader().readText() }
-    } finally {
-        conn.disconnect()
-    }
-}
+        conn.inputStream.use { it.bufferedReader().readText() }
+    },
+)
 
 // ----------------------------------------------------------------------
 // Google News RSS -> X post URLs.
@@ -395,12 +467,86 @@ internal fun parseInvidiousVideoArray(body: String): List<FeedItem> {
 }
 
 // ----------------------------------------------------------------------
+// Piped — /search and /nextpage/search share this JSON shape:
+// { "items": [ { "type":"stream", "url":"/watch?v=ID", "title", "thumbnail",
+//   "uploaderName", "duration", "views", "shortDescription" } ],
+//   "nextpage": "..." }
+// Only real 11-char YouTube video ids are admitted.
+// ----------------------------------------------------------------------
+
+internal fun parsePipedSearch(body: String): List<FeedItem> {
+    val root = runCatching { discoveryJson.parseToJsonElement(body).obj() }.getOrNull()
+        ?: return emptyList()
+    val items = root["items"]?.arr() ?: return emptyList()
+    return items.mapNotNull { el ->
+        val o = el.obj() ?: return@mapNotNull null
+        val type = o.str("type")
+        if (type.isNotBlank() && type !in setOf("stream", "video", "shortVideo")) {
+            return@mapNotNull null
+        }
+        val rawUrl = o.str("url").ifBlank { o.str("uploaderUrl") }
+        val videoId = Regex("""(?:v=|/)([A-Za-z0-9_-]{11})(?:[&?/#]|$)""")
+            .find(rawUrl)?.groupValues?.get(1)
+            ?: o.str("id").takeIf { YT_VIDEO_ID_REGEX.matches(it) }
+            ?: return@mapNotNull null
+        if (!YT_VIDEO_ID_REGEX.matches(videoId)) return@mapNotNull null
+        val title = o.str("title")
+        if (title.isBlank() || title == "[Deleted video]" || title == "[Private video]") {
+            return@mapNotNull null
+        }
+        if (o.bool("isLive") || o.bool("livestream")) return@mapNotNull null
+        feedItem(
+            pageUrl = "https://www.youtube.com/watch?v=$videoId",
+            source = "YOUTUBE",
+            title = title,
+            creator = o.str("uploaderName").ifBlank { o.str("uploader") },
+            durationSec = o.int("duration"),
+            thumbnailUrl = o.str("thumbnail").ifBlank { o.str("thumbnailUrl") },
+            viewCount = o.long("views"),
+            description = o.str("shortDescription").ifBlank { o.str("description") },
+        )
+    }
+}
+
+// ----------------------------------------------------------------------
 // Reddit — Arctic Shift /api/posts/search response:
 // { "data": [ { permalink, title, author, score, is_video, url, thumbnail,
 //               media: { reddit_video: { duration, ... } } } ] }
 // Only posts that actually carry a reddit video are kept.
 // Note: Arctic Shift only supports sort_type=default|created_utc.
 // ----------------------------------------------------------------------
+
+/**
+ * Arctic Shift /api/subreddits/search response:
+ * { "data": [ { "display_name": "Minecraft", "subscribers": ... } ], "error": null }
+ * Returns clean, bounded, deduped subreddit names in response order.
+ */
+internal fun parseArcticShiftSubreddits(body: String, limit: Int = 10): List<String> {
+    if (limit <= 0) return emptyList()
+    val root = runCatching { discoveryJson.parseToJsonElement(body).obj() }.getOrNull()
+        ?: return emptyList()
+    if (root.str("error").isNotBlank()) return emptyList()
+    val data = root["data"]?.arr() ?: return emptyList()
+    val nameRegex = Regex("^[A-Za-z0-9_]{2,32}$")
+    return data.asSequence()
+        .mapNotNull { element ->
+            val obj = element.obj() ?: return@mapNotNull null
+            obj.str("display_name")
+                .ifBlank { obj.str("subreddit") }
+                .trim()
+                .trim('/')
+                .takeIf { nameRegex.matches(it) }
+        }
+        .distinct()
+        .take(limit)
+        .toList()
+}
+
+/** Piped `/nextpage/search` cursor token from a search response, or null. */
+internal fun parsePipedNextPageToken(body: String): String? =
+    runCatching {
+        discoveryJson.parseToJsonElement(body).obj()?.str("nextpage")
+    }.getOrNull()?.takeIf { it.isNotBlank() }
 
 internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
     val root = discoveryJson.parseToJsonElement(body).obj() ?: return emptyList()
@@ -436,138 +582,6 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             likeCount = p.long("score").takeIf { it > 0 } ?: p.long("ups"),
             description = VideoMetadata.cleanDescription(p.str("selftext")),
         )?.takeIf { playableUrl.isNotBlank() }
-    }
-}
-
-// ----------------------------------------------------------------------
-// X — two unauthenticated syndication shapes:
-//   a) JSON:  cdn.syndication.twimg.com/timeline/profile?screen_name=...
-//       { "body": { "items": [ tweet, ... ] } }
-//   b) HTML:  syndication.twitter.com/srv/timeline-profile/screen-name/<u>
-//       <script id="__NEXT_DATA__" type="application/json">{...}</script>
-//       -> props.pageProps.timeline.entries[].content.tweet
-// Tweets carry media under mediaDetails / extended_entities.media /
-// entities.media; videos have type "video" or a video_info object.
-// ----------------------------------------------------------------------
-
-private val NEXT_DATA_REGEX = Regex(
-    """<script\b[^>]*\bid\s*=\s*["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
-    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
-)
-
-internal fun parseSyndicationTimeline(body: String): List<FeedItem> {
-    val trimmed = body.trim()
-    val root: JsonObject = when {
-        trimmed.startsWith("{") ->
-            discoveryJson.parseToJsonElement(trimmed).obj() ?: return emptyList()
-        else -> {
-            val html = NEXT_DATA_REGEX.find(trimmed)?.groupValues?.get(1)
-                ?: return emptyList()
-            discoveryJson.parseToJsonElement(html).obj() ?: return emptyList()
-        }
-    }
-    val items: JsonArray = when {
-        // JSON variant: body.items
-        root["body"]?.obj()?.get("items")?.arr() != null ->
-            root["body"]!!.obj()!!["items"]!!.arr()!!
-        // HTML __NEXT_DATA__ variant: props.pageProps.timeline.entries
-        root["props"]?.obj()?.get("pageProps")?.obj()?.get("timeline")?.obj()?.get("entries")?.arr() != null ->
-            root["props"]!!.obj()!!["pageProps"]!!.obj()!!["timeline"]!!.obj()!!["entries"]!!.arr()!!
-        // JSON variant fallback: timeline.entries at root
-        root["timeline"]?.obj()?.get("entries")?.arr() != null ->
-            root["timeline"]!!.obj()!!["entries"]!!.arr()!!
-        else -> return emptyList()
-    }
-
-    return items.mapNotNull { el ->
-        val item = el.obj() ?: return@mapNotNull null
-        val tweet = item["content"]?.obj()?.get("tweet")?.obj() ?: item
-        val rawId = tweet.str("id_str").ifBlank { tweet.str("id") }
-        val entryId = item.str("entry_id").removePrefix("tweet-")
-        val id = rawId.takeIf { it.isNotBlank() && it != "0" }
-            ?: entryId.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
-            ?: return@mapNotNull null
-        val user = tweet["user"]?.obj() ?: tweet["legacy"]?.obj()?.get("user")?.obj()
-        val screenName = user?.str("screen_name").orEmpty().ifBlank {
-            // Older embed items omit user and carry permalink "<handle>/status/<id>".
-            tweet.str("permalink").substringBefore('/').takeIf { it.isNotBlank() && !it.contains(" ") }.orEmpty()
-        }
-        if (screenName.isBlank()) return@mapNotNull null
-
-        val legacy = tweet["legacy"]?.obj()
-        // Prefer non-empty media arrays: an empty mediaDetails must not hide
-        // the real video entries in extended_entities/entities.
-        val mediaLists = listOfNotNull(
-            tweet["mediaDetails"]?.arr(),
-            tweet["extended_entities"]?.obj()?.get("media")?.arr(),
-            tweet["entities"]?.obj()?.get("media")?.arr(),
-            legacy?.get("extended_entities")?.obj()?.get("media")?.arr(),
-            legacy?.get("entities")?.obj()?.get("media")?.arr(),
-        )
-        val video = mediaLists.asSequence()
-            .flatten()
-            .mapNotNull { it.obj() }
-            .firstOrNull { mo ->
-                val videoInfo = mo["video_info"] ?: mo["videoInfo"]
-                mo.str("type") == "video" || (videoInfo != null && videoInfo !is kotlinx.serialization.json.JsonNull)
-            } ?: return@mapNotNull null
-
-        val durationMs = (video["video_info"] ?: video["videoInfo"])?.obj()?.long("duration_millis") ?: 0L
-        val text = tweet.str("text").ifBlank { tweet.str("full_text") }
-            .ifBlank { legacy?.str("full_text").orEmpty() }
-        val thumb = video.str("media_url_https")
-        val viewCount = tweet.long("view_count").takeIf { it > 0 }
-            ?: tweet["views"]?.obj()?.long("count")
-            ?: tweet.long("views").takeIf { it > 0 }
-            ?: 0L
-        val likeCount = tweet.long("favorite_count").takeIf { it > 0 }
-            ?: tweet.long("likes").takeIf { it > 0 }
-            ?: legacy?.long("favorite_count")
-            ?: 0L
-
-        feedItem(
-            pageUrl = "https://x.com/$screenName/status/$id",
-            source = "X",
-            title = text,
-            creator = "@$screenName",
-            durationSec = (durationMs / 1000).toInt(),
-            thumbnailUrl = thumb,
-            viewCount = viewCount,
-            likeCount = likeCount,
-        )
-    }
-}
-
-// ----------------------------------------------------------------------
-// TikTok — kept for reference/utility: TikWM feed search is Cloudflare-
-// challenged from many IPs, so discovery uses yt-dlp creator pages instead
-// (see PlatformFetchers.fetchTikTok). Single-video resolution still uses
-// the TikWM /api/ endpoint in StreamResolver.
-// { "code": 0, "data": [ { video_id|aweme_id, title, cover, play_count,
-//     duration, author: { unique_id, nickname } } ] }
-// ----------------------------------------------------------------------
-
-internal fun parseTikwmSearch(body: String): List<FeedItem> {
-    val root = discoveryJson.parseToJsonElement(body).obj() ?: return emptyList()
-    if (root.int("code") != 0) return emptyList()
-    val data = root["data"]?.arr() ?: return emptyList()
-    return data.mapNotNull { el ->
-        val v = el.obj() ?: return@mapNotNull null
-        val videoId = v.str("video_id").ifBlank { v.str("aweme_id") }
-        val author = v["author"]?.obj()
-        val uniqueId = author?.str("unique_id").orEmpty()
-            .ifBlank { author?.str("uniqueId").orEmpty() }
-        if (videoId.isBlank() || uniqueId.isBlank()) return@mapNotNull null
-        feedItem(
-            pageUrl = "https://www.tiktok.com/@$uniqueId/video/$videoId",
-            source = "TIKTOK",
-            title = v.str("title"),
-            creator = "@$uniqueId",
-            durationSec = v.int("duration"),
-            thumbnailUrl = v.str("cover").ifBlank { v.str("origin_cover") },
-            viewCount = v.long("play_count"),
-            likeCount = v.long("digg_count"),
-        )
     }
 }
 
@@ -624,32 +638,61 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
 // one, through the yt-dlp single-post path at playback time.
 // ----------------------------------------------------------------------
 
-// Every post shape resolves the same way; /p/ can be a photo and is then
-// silently quarantined by the zero-error pipeline.
-private val IG_URL_REGEX = Regex("""instagram\.com/(reel|p|tv)/([A-Za-z0-9_-]+)""")
-// DDG result hrefs are often percent-encoded: instagram.com%2Freel%2F<code>
-private val IG_URL_ENCODED_REGEX = Regex(
-    """instagram\\?\\.com%2F(reel|p|tv)%2F([A-Za-z0-9_-]+)""",
+// Only video shapes are admitted at discovery: /p/ posts are frequently
+// photos and were a major source of quarantined Instagram candidates.
+private val IG_URL_REGEX = Regex(
+    """instagram\.com/(reel|tv|p)/([A-Za-z0-9_-]+)""",
     RegexOption.IGNORE_CASE,
 )
+// Search-engine result hrefs are often percent-encoded or JSON-escaped:
+// instagram.com%2Freel%2F<code> or instagram\.com%2Freel%2F<code>
+private val IG_URL_ENCODED_REGEX = Regex(
+    """instagram(?:\\?\\.|[.\\]+)com%2F(reel|tv|p)%2F([A-Za-z0-9_-]+)""",
+    RegexOption.IGNORE_CASE,
+)
+private val IG_BASE64_WRAPPER_REGEX = Regex("""[?&]u=a1([A-Za-z0-9_\-]+)""")
 
-internal fun parseInstagramLinks(body: String, limit: Int): List<FeedItem> {
+internal fun parseInstagramLinks(
+    body: String,
+    limit: Int,
+    /**
+     * Probe 2026-12-20: Bing video search indexes Instagram video posts under
+     * /p/ (no /reel/ or /tv/ links). Video-search callers opt in to admit /p/
+     * as candidates (photos are silently quarantined by the zero-error
+     * pipeline); the default stays reel/tv-only.
+     */
+    includePosts: Boolean = false,
+): List<FeedItem> {
+    if (limit <= 0) return emptyList()
+    val decoded = runCatching { java.net.URLDecoder.decode(body, "UTF-8") }.getOrElse { body }
     val reel = LinkedHashSet<String>()
     val other = LinkedHashSet<String>()
     fun add(shape: String, code: String) {
-        val url = "https://www.instagram.com/${shape.lowercase()}/$code/"
-        // Reels are videos and public far more often than /p/ posts (which are
-        // frequently photos or login-gated), so they fill the batch first.
+        val cleanCode = code.trim('/', '\\', '"', '%')
+        if (cleanCode.isEmpty()) return
+        if (shape.equals("p", ignoreCase = true) && !includePosts) return
+        val url = "https://www.instagram.com/${shape.lowercase()}/$cleanCode/"
         if (shape.equals("reel", ignoreCase = true)) reel += url else other += url
     }
-    IG_URL_REGEX.findAll(body).forEach { add(it.groupValues[1], it.groupValues[2]) }
-    IG_URL_ENCODED_REGEX.findAll(body).forEach { add(it.groupValues[1], it.groupValues[2]) }
+    for (source in listOf(body, decoded)) {
+        IG_URL_REGEX.findAll(source).forEach { add(it.groupValues[1], it.groupValues[2]) }
+        IG_URL_ENCODED_REGEX.findAll(source).forEach { add(it.groupValues[1], it.groupValues[2]) }
+    }
+    // Bing/Google redirect wrappers base64url-encode the destination in `u=a1...`.
+    IG_BASE64_WRAPPER_REGEX.findAll(body).forEach { match ->
+        runCatching {
+            val raw = java.util.Base64.getUrlDecoder().decode(match.groupValues[1])
+            String(raw, Charsets.UTF_8)
+        }.getOrNull()?.let { destination ->
+            IG_URL_REGEX.findAll(destination).forEach { add(it.groupValues[1], it.groupValues[2]) }
+        }
+    }
     return (reel + other).take(limit)
         .mapNotNull { url ->
             feedItem(
                 pageUrl = url,
                 source = "INSTAGRAM",
-                title = "Instagram post",
+                title = "Instagram reel",
                 creator = "Instagram",
                 durationSec = 0,
             )
@@ -673,6 +716,57 @@ internal fun extractTweetUrls(html: String): List<String> {
         .toList()
 }
 
+
+/**
+ * vxTwitter fallback answer as a FeedItem (video tweets only). Flat shape:
+ * { tweetID, tweetURL, author_screen_name, text, mediaURLs: [...],
+ *   media_extended: [{ url, thumbnail_url, duration_millis, type }] }
+ */
+internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedItem? {
+    return try {
+        val root = discoveryJson.parseToJsonElement(body) as? JsonObject ?: return null
+        fun str(key: String): String =
+            (root[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        fun strOf(obj: JsonObject?, key: String): String =
+            (obj?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val extendedList = (root["media_extended"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+        val isVideoUrl = { url: String ->
+            url.startsWith("http") && (
+                url.contains(".mp4", ignoreCase = true) ||
+                    url.contains(".m3u8", ignoreCase = true) ||
+                    url.contains(".webm", ignoreCase = true)
+                )
+        }
+        val videoExtended = extendedList.firstOrNull { obj ->
+            val type = strOf(obj, "type").lowercase()
+            val url = strOf(obj, "url")
+            type == "video" || type == "gif" || isVideoUrl(url)
+        }
+        val mediaUrl = videoExtended?.let { strOf(it, "url") }?.takeIf { it.startsWith("http") }
+            ?: (root["mediaURLs"] as? JsonArray)
+                ?.mapNotNull { el -> runCatching { el.jsonPrimitive.content }.getOrNull() }
+                ?.firstOrNull { isVideoUrl(it) }
+            ?: return null
+        val text = str("text")
+        val author = str("author_screen_name").ifBlank { str("user_screen_name") }
+        FeedItem(
+            id = 0L,
+            pageUrl = str("tweetURL").ifBlank { fallbackUrl },
+            source = "X",
+            title = text.take(180),
+            creator = author.takeIf { it.isNotBlank() }?.let { "@${it.removePrefix("@")}" }.orEmpty(),
+            durationSec = (strOf(videoExtended, "duration_millis").toLongOrNull() ?: 0L)
+                .let { (it / 1000L).toInt() },
+            thumbnailUrl = strOf(videoExtended, "thumbnail_url")
+                .ifBlank { mediaUrl },
+            description = text,
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
 
 /**
  * C3 - one FxTwitter answer as a FeedItem (video tweets only). Uses kotlinx
@@ -730,6 +824,101 @@ internal fun extractTikTokUrls(html: String): List<String> {
         found += "https://www.tiktok.com/@${it.groupValues[1]}/video/${it.groupValues[2]}"
     }
     return found.distinct()
+}
+
+/**
+ * Captured `/embed/v2/:id` player HTML carries its canonical `/player/v1/<id>`
+ * pathname in the SSR payload (or a numeric video id attribute). Returns that
+ * numeric id for display/validation; null for non-video HTML.
+ */
+internal fun parseTikTokEmbedV2Id(body: String): String? {
+    val normalized = body
+        .replace("\\u002F", "/")
+        .replace("\\u002f", "/")
+        .replace("\\/", "/")
+    Regex("""/player/v1/(\d{15,22})""").find(normalized)?.let { return it.groupValues[1] }
+    Regex(""""videoId"\s*:\s*"(\d{15,22})"""").find(normalized)?.let { return it.groupValues[1] }
+    return null
+}
+
+/**
+ * OEmbed metadata (TikTok official oEmbed / Meta tokenless Instagram oEmbed).
+ * Metadata/display validation only - never a discovery search surface.
+ */
+internal fun parseOEmbedMetadata(
+    body: String,
+    source: String,
+    fallbackUrl: String = "",
+): FeedItem? {
+    return try {
+        val root = discoveryJson.parseToJsonElement(body) as? JsonObject ?: return null
+        fun str(key: String): String =
+            (root[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val title = str("title")
+        val author = str("author_name")
+        val thumbnail = str("thumbnail_url")
+        val embedId = str("embed_product_id")
+        val html = str("html")
+        val iframeSrc = Regex("""src="([^"]+)"""").find(html)?.groupValues?.get(1).orEmpty()
+        val hasDisplay = title.isNotBlank() || author.isNotBlank() ||
+            thumbnail.isNotBlank() || embedId.isNotBlank() || html.isNotBlank()
+        if (!hasDisplay) return null
+        val providerUrl = str("provider_url")
+        val page = fallbackUrl.ifBlank {
+            iframeSrc.takeIf { it.startsWith("http") }
+                ?: providerUrl.takeIf { it.startsWith("http") }
+                ?: ""
+        }
+        val defaultTitle = if (source.equals("TIKTOK", ignoreCase = true)) "TikTok video" else "OEmbed video"
+        val defaultCreator = if (source.equals("TIKTOK", ignoreCase = true)) "TikTok" else source
+        feedItem(
+            pageUrl = page,
+            source = source,
+            title = title.ifBlank { defaultTitle },
+            creator = author.ifBlank { defaultCreator },
+            durationSec = 0,
+            thumbnailUrl = thumbnail,
+            description = html,
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * X syndication tweet-result shape (undocumented fallback, metadata/media
+ * resolution only): { text, user: { screen_name }, mediaDetails: [ {
+ * media_url_https, video_info: { variants: [{ url, bitrate }] } } ] }
+ */
+internal fun parseXSyndication(body: String, fallbackUrl: String = ""): FeedItem? {
+    return try {
+        val root = discoveryJson.parseToJsonElement(body) as? JsonObject ?: return null
+        fun str(obj: JsonObject, key: String): String =
+            (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val text = str(root, "text")
+        val media = root["mediaDetails"]?.arr()?.firstOrNull()?.obj() ?: return null
+        val variant = media["video_info"]?.obj()?.get("variants")?.arr()
+            ?.mapNotNull { it.obj() }
+            ?.filter { str(it, "url").startsWith("http") }
+            ?.maxByOrNull { it["bitrate"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L }
+            ?: return null
+        val mediaUrl = str(variant, "url")
+        if (mediaUrl.isBlank()) return null
+        val user = root["user"]?.obj()
+        val handle = user?.let { str(it, "screen_name") }.orEmpty()
+        FeedItem(
+            id = 0L,
+            pageUrl = fallbackUrl.ifBlank { "https://x.com/$handle/status/${str(root, "id_str")}" },
+            source = "X",
+            title = text.take(180),
+            creator = handle.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty(),
+            durationSec = 0,
+            thumbnailUrl = str(media, "media_url_https"),
+            description = text,
+        )
+    } catch (_: Exception) {
+        null
+    }
 }
 
 /** Normalizes any text containing a TikTok video URL, or null. */

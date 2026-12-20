@@ -186,6 +186,14 @@ class MenuPolicyTest {
             MenuPolicy.setFormatMix(profile, Double.NEGATIVE_INFINITY).formatMix,
             0.0001,
         )
+
+        assertEquals(0.0, MenuPolicy.setPopularityMix(profile, -0.2).popularityMix, 0.0001)
+        assertEquals(1.0, MenuPolicy.setPopularityMix(profile, 2.0).popularityMix, 0.0001)
+        assertEquals(
+            MenuPolicy.DEFAULT_POPULARITY_MIX,
+            MenuPolicy.setPopularityMix(profile, Double.NaN).popularityMix,
+            0.0001,
+        )
     }
 
     @Test
@@ -197,6 +205,10 @@ class MenuPolicyTest {
         assertTrue(MenuPolicy.formatMixLabel(0.0).contains("short reels"))
         assertTrue(MenuPolicy.formatMixLabel(1.0).contains("long documentaries"))
         assertTrue(MenuPolicy.formatMixLabel(Double.NaN).isNotBlank())
+
+        assertTrue(MenuPolicy.popularityMixLabel(0.0).contains("niche", ignoreCase = true))
+        assertTrue(MenuPolicy.popularityMixLabel(1.0).contains("popular", ignoreCase = true))
+        assertTrue(MenuPolicy.popularityMixLabel(Double.NaN).isNotBlank())
     }
 
     // ------------------------------------------------------------------
@@ -314,6 +326,11 @@ class MenuPolicyTest {
         assertEquals(0, safe.totalEats)
         assertEquals(MenuPolicy.DEFAULT_COMFORT_MIX, safe.comfortMix, 0.0001)
         assertEquals(1.0, safe.formatMix, 0.0001)
+        assertEquals(
+            MenuPolicy.DEFAULT_POPULARITY_MIX,
+            safe.popularityMix,
+            0.0001,
+        )
     }
 
     @Test
@@ -328,12 +345,14 @@ class MenuPolicyTest {
             totalEats = 12,
             comfortMix = 0.8,
             formatMix = 0.2,
+            popularityMix = 0.9,
         )
         val safe = MenuPolicy.sanitizeProfile(original)
         assertEquals(original.menuItems, safe.menuItems)
         assertEquals(12, safe.totalEats)
         assertEquals(0.8, safe.comfortMix, 0.0001)
         assertEquals(0.2, safe.formatMix, 0.0001)
+        assertEquals(0.9, safe.popularityMix, 0.0001)
     }
 
     @Test
@@ -412,5 +431,76 @@ class MenuPolicyTest {
             item("4", topic = "d", category = ""),
         )
         assertEquals(listOf("gaming", "Music"), MenuPolicy.categoryNames(items))
+    }
+
+    @Test
+    fun `sanitizeProfile cleans aliases and keeps AI and USER sources only`() {
+        val raw = StoredMenuItem(
+            id = "1",
+            topic = "  Minecraft ",
+            source = "AUTO",
+            aliases = listOf("  Minecraft ", "MC", "mc", "Block Game", ""),
+        )
+        val safe = MenuPolicy.sanitizeProfile(
+            StoredUserProfile(menuItems = listOf(raw)),
+        )
+        val item = safe.menuItems.single()
+        assertEquals("AI", item.source)
+        assertEquals("Minecraft", item.topic)
+        assertEquals(listOf("MC", "Block Game"), item.aliases)
+    }
+
+    @Test
+    fun `tierForSupport maps support to Core Regular Occasional`() {
+        assertEquals(MenuPolicy.MenuTier.CORE, MenuPolicy.tierForSupport(5))
+        assertEquals(MenuPolicy.MenuTier.CORE, MenuPolicy.tierForSupport(3))
+        assertEquals(MenuPolicy.MenuTier.REGULAR, MenuPolicy.tierForSupport(2))
+        assertEquals(MenuPolicy.MenuTier.OCCASIONAL, MenuPolicy.tierForSupport(1))
+        assertEquals(MenuPolicy.MenuTier.OCCASIONAL, MenuPolicy.tierForSupport(0))
+
+        val items = listOf(
+            item("regular").copy(support = 2),
+            item("core").copy(support = 3),
+            item("occasion").copy(support = 1),
+        )
+        val groups = MenuPolicy.groupByTier(items)
+        assertEquals(
+            listOf(
+                MenuPolicy.MenuTier.CORE,
+                MenuPolicy.MenuTier.REGULAR,
+                MenuPolicy.MenuTier.OCCASIONAL,
+            ),
+            groups.map { it.tier },
+        )
+        assertEquals(listOf("core"), groups[0].items.map { it.id })
+        assertEquals(listOf("regular"), groups[1].items.map { it.id })
+        assertEquals(listOf("occasion"), groups[2].items.map { it.id })
+    }
+
+    @Test
+    fun `splitOverflow keeps 40 AI visible and collapses the rest while protecting USER and locked`() {
+        val user = item("user", source = "USER", topic = "Mine").copy(support = 0)
+        val locked = item("locked", topic = "Kotlin").copy(support = 0, locked = true)
+        val ai = (1..45).map { index ->
+            item("ai$index", topic = "topic $index").copy(support = 1)
+        }
+        val split = MenuPolicy.splitOverflow(listOf(user, locked) + ai)
+        assertEquals(42, split.visible.size)
+        assertEquals(5, split.overflow.size)
+        assertTrue(split.visible.any { it.id == "user" })
+        assertTrue(split.visible.any { it.id == "locked" })
+        assertTrue(split.overflow.all { !MenuPolicy.isProtected(it) })
+    }
+
+    @Test
+    fun `overflow ranks by support before collapsing`() {
+        val ai = (1..44).map { index ->
+            item("ai$index", topic = "topic $index").copy(support = 1)
+        }
+        val hot = item("hot", topic = "zzz hottest").copy(support = 9)
+        val split = MenuPolicy.splitOverflow(ai + hot)
+        assertEquals(40, split.visible.size)
+        assertEquals(5, split.overflow.size)
+        assertTrue(split.visible.any { it.id == "hot" })
     }
 }

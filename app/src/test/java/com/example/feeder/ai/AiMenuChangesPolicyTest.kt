@@ -82,26 +82,6 @@ class AiMenuChangesPolicyTest {
     }
 
     @Test
-    fun summarizesPlanAndSkips() {
-        val plan = MenuProposalPolicy.MenuPlan(
-            profile = StoredUserProfile(),
-            changes = listOf(
-                MenuProposalPolicy.MenuChange("add", "rain world", "Gaming · 70% frequency"),
-                MenuProposalPolicy.MenuChange("merge", "a → b", "Merged into one item"),
-            ),
-            skipped = listOf(
-                MenuProposalPolicy.MenuChange("skip", "dupe", "Already on your menu"),
-            ),
-        )
-        val lines = AiMenuChangesPolicy.summarize(plan)
-        assertEquals(2, lines.size)
-        assertTrue(lines[0].contains("rain world"))
-        assertTrue(lines[0].contains("Gaming"))
-        val skipped = AiMenuChangesPolicy.summarizeSkipped(plan)
-        assertEquals(listOf("dupe: Already on your menu"), skipped)
-    }
-
-    @Test
     fun jsonRoundTrip() {
         val stored = StoredAiMenuChanges(items = listOf(change("a", 7)))
         val text = Json.encodeToString(StoredAiMenuChanges.serializer(), stored)

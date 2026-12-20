@@ -3,14 +3,15 @@ package com.example.feeder.ai
 import com.example.feeder.storage.EmbeddingTable
 import com.example.feeder.storage.StoredEmbedding
 import com.example.feeder.storage.StoredMenuItem
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * One weighted interest vector of the aggregated user profile (Phase 3.0c).
+ * One weighted interest vector of the aggregated semantic profile (Phase 3.0c).
  *
  * [vector] is already L2-normalized, so matching is a plain dot product.
- * [weight] is a 0..1 evidence strength (menu frequency, facet weight or a
- * fixed prior for a raw eat), used only to order and cap the index.
+ * [weight] is a 0..1 evidence strength (menu frequency or a fixed prior for a
+ * raw eat), used only to order and cap the index.
  */
 data class SemanticInterest(
     val key: String,
@@ -54,8 +55,8 @@ fun interface CandidateVectorSource {
  * a raw cosine becomes a 0..1 match score.
  *
  * Inputs are ONLY explicit signals: menu topics (learned from eats or edited by
- * the user), user-image facets (also derived from eats) and the vectors of
- * eaten videos. Nothing here can see watchtime, completion or scroll depth.
+ * the user) and the vectors of eaten videos. Nothing here can see watchtime,
+ * completion, scroll depth or facets from the retired user image.
  *
  * Invariants:
  *  - only rows from one vector space (same model id + dimension) are mixed;
@@ -67,7 +68,6 @@ fun interface CandidateVectorSource {
 object SemanticProfilePolicy {
 
     const val KIND_TOPIC = "topic"
-    const val KIND_FACET = "facet"
     const val KIND_VIDEO = "video"
 
     /** Hard cap on indexed interests; matching cost is linear in it. */
@@ -92,11 +92,20 @@ object SemanticProfilePolicy {
     /** Prior weight of a raw eat vector before recency is applied. */
     const val VIDEO_WEIGHT = 0.30
 
+    /** Half-life of an eaten-video vector's weight. */
+    const val VIDEO_HALF_LIFE_DAYS: Double = 180.0
+    private const val DAY_MS: Long = 24L * 60L * 60L * 1000L
+
     fun topicKey(menuItemId: String): String = "$KIND_TOPIC:$menuItemId"
 
-    fun facetKey(facetId: String): String = "$KIND_FACET:$facetId"
-
     fun videoKey(pageUrl: String): String = "$KIND_VIDEO:$pageUrl"
+
+    private fun recency(lastSeen: Long, nowMs: Long): Double {
+        if (lastSeen <= 0) return 1.0
+        val ageMs = (nowMs - lastSeen).coerceAtLeast(0)
+        val ageDays = ageMs.toDouble() / DAY_MS
+        return 0.5.pow(ageDays / VIDEO_HALF_LIFE_DAYS)
+    }
 
     /**
      * Text handed to the embedding model for one candidate. Bounded exactly
@@ -149,7 +158,6 @@ object SemanticProfilePolicy {
      *
      * @param menuItems labeled topics; a topic row whose item vanished is
      *   skipped (the backfill prunes it on the next run).
-     * @param facets user-image facets; only ACTIVE ones are indexed.
      * @param eatLabels pageUrl -> eat title, so a raw eat vector is readable.
      * @param nowMs when > 0, old eat vectors are down-weighted by the profile
      *   half-life; tests pass 0 for a time-independent result.
@@ -157,7 +165,6 @@ object SemanticProfilePolicy {
     fun aggregate(
         rows: List<StoredEmbedding>,
         menuItems: List<StoredMenuItem> = emptyList(),
-        facets: List<UserFacet> = emptyList(),
         eatLabels: Map<String, String> = emptyMap(),
         modelId: String = "",
         dim: Int = 0,
@@ -166,7 +173,6 @@ object SemanticProfilePolicy {
     ): List<SemanticInterest> {
         if (modelId.isBlank() || dim <= 0) return emptyList()
         val menuById = menuItems.filter { it.id.isNotBlank() }.associateBy { it.id }
-        val facetById = facets.filter { it.id.isNotBlank() }.associateBy { it.id }
 
         val base = ArrayList<SemanticInterest>()
         for (row in rows) {
@@ -178,22 +184,17 @@ object SemanticProfilePolicy {
                     interestOf(row.key, item.topic, KIND_TOPIC, item.weight, vector)
                 }
 
-                row.key.startsWith("$KIND_FACET:") -> {
-                    val facet = facetById[row.key.removePrefix("$KIND_FACET:")] ?: continue
-                    if (facet.state != FacetState.ACTIVE) continue
-                    interestOf(row.key, facet.label, KIND_FACET, facet.weight, vector)
-                }
-
                 row.key.startsWith("$KIND_VIDEO:") -> {
                     val title = eatLabels[row.key.removePrefix("$KIND_VIDEO:")].orEmpty()
                     val weight = if (nowMs > 0 && row.updatedAt > 0) {
-                        VIDEO_WEIGHT * UserImagePolicy.recency(row.updatedAt, nowMs)
+                        VIDEO_WEIGHT * recency(row.updatedAt, nowMs)
                     } else {
                         VIDEO_WEIGHT
                     }
                     interestOf(row.key, title, KIND_VIDEO, weight, vector)
                 }
 
+                // Legacy facet rows from the retired user image are ignored.
                 else -> null
             }
             if (interest != null) base += interest
@@ -217,8 +218,8 @@ object SemanticProfilePolicy {
     /**
      * Greedy merge of near-duplicates (highest weight first), then cap.
      * The merged vector is the weight-averaged direction; the label follows a
-     * stable kind priority (menu topic > facet > raw eat), so a noisy facet
-     * can never rename a topic the user actually sees in the menu.
+     * stable kind priority (menu topic > raw eat), so a noisy eat title can
+     * never rename a topic the user actually sees in the menu.
      */
     private fun merge(base: List<SemanticInterest>, max: Int): List<SemanticInterest> {
         if (max <= 0 || base.isEmpty()) return emptyList()
@@ -265,10 +266,9 @@ object SemanticProfilePolicy {
         )
     }
 
-    /** Label trust: an explicit menu topic beats a heuristic facet beats an eat. */
+    /** Label trust: an explicit menu topic beats a raw eat title. */
     private fun labelRank(kind: String): Int = when (kind) {
         KIND_TOPIC -> 3
-        KIND_FACET -> 2
         KIND_VIDEO -> 1
         else -> 0
     }

@@ -44,6 +44,19 @@ class BackupArchiveTest {
     }
 
     @Test
+    fun `user settings blacklist round-trips through backup`() {
+        val settings = """{"schema":2,"blacklistedTopics":["Spiders","Rain World"]}"""
+        val payloads = mapOf(StorageFiles.APP_SETTINGS to settings)
+        val export = ByteArrayOutputStream().also { out ->
+            StorageVault.writeExportZip(out, payloads)
+        }.toByteArray()
+        val imported = BackupArchive.read(ByteArrayInputStream(export))
+        assertNull(imported.error)
+        assertEquals(settings, imported.payloads[StorageFiles.APP_SETTINGS])
+        assertTrue(imported.payloads.getValue(StorageFiles.APP_SETTINGS).contains("blacklistedTopics"))
+    }
+
+    @Test
     fun `enveloped documents are imported as their payload`() {
         val envelope = StorageIntegrity.encode("""{"items":[1,2]}""", generation = 4)
         val imported = BackupArchive.read(

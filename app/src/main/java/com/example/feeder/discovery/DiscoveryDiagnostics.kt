@@ -1,0 +1,476 @@
+package com.example.feeder.discovery
+
+import com.example.feeder.storage.FeedItem
+import kotlinx.serialization.Serializable
+import kotlin.math.roundToInt
+
+/**
+ * Pure diagnostics model + policy for the developer observability overlay.
+ *
+ * Discovery runs in a WorkManager worker, so the UI cannot observe its local
+ * coroutine state directly. This snapshot is the single shared truth: the
+ * worker writes per-platform state, actual queries, insert counts, language
+ * filtering and skip reasons; the feed writes runtime quarantine errors; the
+ * overlay renders it. Android persistence lives in [DiscoveryTelemetry], while
+ * every state transition and formatting rule stays pure-JVM and testable.
+ */
+object PlatformState {
+    const val IDLE = "idle"
+    const val QUEUED = "queued"
+    const val RUNNING = "running"
+    const val COOLDOWN = "cooldown"
+    const val THROTTLED = "throttled"
+    const val ERROR = "error"
+    const val DONE = "done"
+}
+
+@Serializable
+data class PlatformDiagnostics(
+    val source: String = "",
+    val state: String = PlatformState.IDLE,
+    val cooldownRemainingMs: Long = 0,
+    val queries: List<String> = emptyList(),
+    val fetched: Int = 0,
+    val inserted: Int = 0,
+    val filteredOut: Int = 0,
+    val languageHistogram: Map<String, Int> = emptyMap(),
+    val lastError: String? = null,
+    val updatedAt: Long = 0,
+    val quota: Int = 0,
+    val current: Int = 0,
+    val deficit: Int = 0,
+    val deduped: Int = 0,
+    val elapsedMs: Long = 0,
+    val endpointsUsed: List<String> = emptyList(),
+    val skipReason: String? = null,
+)
+
+@Serializable
+data class SourceQuarantine(
+    val source: String = "",
+    val rejected: Int = 0,
+    val total: Int = 0,
+    val rate: Double = 0.0,
+    val lastError: String? = null,
+)
+
+@Serializable
+data class DiscoveryDiagnostics(
+    val workerRunning: Boolean = false,
+    val platforms: Map<String, PlatformDiagnostics> = emptyMap(),
+    val skipReason: String? = null,
+    val lastRunAt: Long = 0,
+    val languageFilter: List<String> = emptyList(),
+    val quarantine: Map<String, SourceQuarantine> = emptyMap(),
+    val runtimeErrors: Map<String, String> = emptyMap(),
+    val lastWorkerError: String? = null,
+)
+
+/** Fetchers report the queries they actually send and any failure into a run sink. */
+interface DiscoveryTelemetrySink {
+    fun queriesSent(queries: List<String>) {}
+    fun error(message: String) {}
+    fun throttled(message: String) {}
+    fun endpointOutcome(endpointId: String, outcome: EndpointBudgetPolicy.Outcome) {}
+
+    companion object {
+        val NONE: DiscoveryTelemetrySink = object : DiscoveryTelemetrySink {}
+    }
+}
+
+/** Per-platform run collector handed to [PlatformFetchers]. */
+class RecordingTelemetrySink : DiscoveryTelemetrySink {
+    private val sent = LinkedHashSet<String>()
+    var queries: List<String> = emptyList()
+        private set
+    var error: String? = null
+        private set
+    var throttled: Boolean = false
+        private set
+    val endpointOutcomes = LinkedHashMap<String, EndpointBudgetPolicy.Outcome>()
+
+    override fun queriesSent(queries: List<String>) {
+        for (query in queries) {
+            val clean = query.trim().take(120)
+            if (clean.isNotEmpty() && sent.size < 20) sent += clean
+        }
+        this.queries = sent.toList()
+    }
+
+    override fun error(message: String) {
+        if (message.isNotBlank()) error = message.trim().take(160)
+    }
+
+    override fun throttled(message: String) {
+        throttled = true
+    }
+
+    override fun endpointOutcome(endpointId: String, outcome: EndpointBudgetPolicy.Outcome) {
+        val existing = endpointOutcomes[endpointId]
+        endpointOutcomes[endpointId] = when {
+            existing == EndpointBudgetPolicy.Outcome.SUCCESS -> existing
+            outcome == EndpointBudgetPolicy.Outcome.SUCCESS -> outcome
+            existing == null -> outcome
+            existing.ordinal > outcome.ordinal -> existing
+            else -> outcome
+        }
+    }
+}
+
+object DiscoveryDiagnosticsPolicy {
+
+    fun empty(): DiscoveryDiagnostics = ensurePlatforms(DiscoveryDiagnostics())
+
+    fun ensurePlatforms(state: DiscoveryDiagnostics): DiscoveryDiagnostics {
+        val platforms = LinkedHashMap<String, PlatformDiagnostics>()
+        for (source in SourceWeightPolicy.SOURCES) {
+            platforms[source] = state.platforms[source] ?: PlatformDiagnostics(source = source)
+        }
+        return state.copy(platforms = platforms)
+    }
+
+    fun markQueued(state: DiscoveryDiagnostics, now: Long): DiscoveryDiagnostics {
+        // KEEP enqueue called while a run is already active is a no-op; never
+        // clobber the live per-platform state of the running worker.
+        if (state.workerRunning) return state
+        val base = ensurePlatforms(state)
+        val platforms = base.platforms.mapValues { (_, p) ->
+            p.copy(state = PlatformState.QUEUED, cooldownRemainingMs = 0, updatedAt = now)
+        }
+        return base.copy(platforms = platforms, skipReason = null)
+    }
+
+    fun runStarted(
+        state: DiscoveryDiagnostics,
+        now: Long,
+        languageFilter: List<String>,
+    ): DiscoveryDiagnostics {
+        val base = ensurePlatforms(state)
+        val platforms = base.platforms.mapValues { (_, p) ->
+            p.copy(
+                state = PlatformState.QUEUED,
+                cooldownRemainingMs = 0,
+                queries = emptyList(),
+                fetched = 0,
+                inserted = 0,
+                filteredOut = 0,
+                languageHistogram = emptyMap(),
+                lastError = null,
+                updatedAt = now,
+            )
+        }
+        return base.copy(
+            workerRunning = true,
+            platforms = platforms,
+            skipReason = null,
+            lastRunAt = now,
+            languageFilter = languageFilter.toList(),
+            lastWorkerError = null,
+        )
+    }
+
+    fun platformRunning(
+        state: DiscoveryDiagnostics,
+        source: String,
+        now: Long,
+    ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
+        p.copy(
+            state = PlatformState.RUNNING,
+            cooldownRemainingMs = 0,
+            queries = emptyList(),
+            fetched = 0,
+            inserted = 0,
+            filteredOut = 0,
+            languageHistogram = emptyMap(),
+            lastError = null,
+            updatedAt = now,
+        )
+    }
+
+    fun platformCooldown(
+        state: DiscoveryDiagnostics,
+        source: String,
+        waitMs: Long,
+        now: Long,
+    ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
+        p.copy(
+            state = PlatformState.COOLDOWN,
+            cooldownRemainingMs = waitMs.coerceAtLeast(0),
+            updatedAt = now,
+        )
+    }
+
+    fun platformSkipped(
+        state: DiscoveryDiagnostics,
+        source: String,
+        now: Long,
+    ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
+        p.copy(
+            state = PlatformState.IDLE,
+            cooldownRemainingMs = 0,
+            queries = emptyList(),
+            fetched = 0,
+            inserted = 0,
+            filteredOut = 0,
+            languageHistogram = emptyMap(),
+            updatedAt = now,
+        )
+    }
+
+    fun platformFinished(
+        state: DiscoveryDiagnostics,
+        source: String,
+        fetched: Int,
+        inserted: Int,
+        filteredOut: Int,
+        languageHistogram: Map<String, Int>,
+        queries: List<String>,
+        error: String?,
+        throttled: Boolean,
+        now: Long,
+        quota: Int = 0,
+        current: Int = 0,
+        deficit: Int = 0,
+        deduped: Int = 0,
+        elapsedMs: Long = 0,
+        endpointsUsed: List<String> = emptyList(),
+        skipReason: String? = null,
+    ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
+        val nextState = when {
+            throttled -> PlatformState.THROTTLED
+            error != null && skipReason != null -> PlatformState.IDLE
+            error != null -> PlatformState.ERROR
+            else -> PlatformState.DONE
+        }
+        p.copy(
+            state = nextState,
+            cooldownRemainingMs = 0,
+            queries = queries.distinct().take(20),
+            fetched = fetched.coerceAtLeast(0),
+            inserted = inserted.coerceAtLeast(0),
+            filteredOut = filteredOut.coerceAtLeast(0),
+            languageHistogram = languageHistogram.toMap(),
+            lastError = error?.trim()?.take(160)?.ifEmpty { null }
+                ?: if (throttled) "throttled" else null,
+            updatedAt = now,
+            quota = quota.coerceAtLeast(0),
+            current = current.coerceAtLeast(0),
+            deficit = deficit.coerceAtLeast(0),
+            deduped = deduped.coerceAtLeast(0),
+            elapsedMs = elapsedMs.coerceAtLeast(0),
+            endpointsUsed = endpointsUsed.distinct(),
+            skipReason = skipReason?.trim()?.take(120)?.ifEmpty { null },
+        )
+    }
+
+    /** Live quota/current/deficit update while a fill round is running. */
+    fun platformProgress(
+        state: DiscoveryDiagnostics,
+        source: String,
+        quota: Int,
+        current: Int,
+        deficit: Int,
+        now: Long,
+    ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
+        p.copy(
+            quota = quota.coerceAtLeast(0),
+            current = current.coerceAtLeast(0),
+            deficit = deficit.coerceAtLeast(0),
+            updatedAt = now,
+        )
+    }
+
+    fun runSkipped(
+        state: DiscoveryDiagnostics,
+        reason: String,
+        now: Long,
+    ): DiscoveryDiagnostics = state.copy(
+        workerRunning = false,
+        skipReason = reason,
+        lastRunAt = now,
+        platforms = ensurePlatforms(state).platforms.mapValues { (_, p) ->
+            if (p.state == PlatformState.RUNNING) {
+                p.copy(state = PlatformState.IDLE, updatedAt = now)
+            } else {
+                p
+            }
+        },
+    )
+
+    fun runFinished(
+        state: DiscoveryDiagnostics,
+        error: String? = null,
+        now: Long,
+    ): DiscoveryDiagnostics {
+        val base = ensurePlatforms(state)
+        val platforms = if (error == null) {
+            base.platforms
+        } else {
+            base.platforms.mapValues { (_, p) ->
+                if (p.state == PlatformState.RUNNING) {
+                    p.copy(
+                        state = PlatformState.ERROR,
+                        lastError = error.trim().take(160).ifEmpty { "discovery failed" },
+                        updatedAt = now,
+                    )
+                } else {
+                    p
+                }
+            }
+        }
+        return base.copy(
+            workerRunning = false,
+            lastWorkerError = error?.trim()?.take(160)?.ifEmpty { null },
+            platforms = platforms,
+        )
+    }
+
+    /** Stops a cancelled worker without inventing a fresh error. */
+    fun stopIfRunning(
+        state: DiscoveryDiagnostics,
+        now: Long,
+    ): DiscoveryDiagnostics {
+        if (!state.workerRunning) return state
+        val base = ensurePlatforms(state)
+        val platforms = base.platforms.mapValues { (_, p) ->
+            if (p.state == PlatformState.RUNNING) {
+                p.copy(state = PlatformState.IDLE, updatedAt = now)
+            } else {
+                p
+            }
+        }
+        return base.copy(workerRunning = false, platforms = platforms)
+    }
+
+    fun recordRuntimeError(
+        state: DiscoveryDiagnostics,
+        source: String,
+        reason: String,
+        now: Long,
+    ): DiscoveryDiagnostics {
+        val key = source.trim().uppercase().ifEmpty { "UNKNOWN" }
+        val message = reason.trim().take(200).ifEmpty { "runtime rejection" }
+        val errors = state.runtimeErrors + (key to message)
+        val base = ensurePlatforms(state)
+        val quarantine = base.quarantine.toMutableMap()
+        quarantine[key] = (quarantine[key] ?: SourceQuarantine(source = key)).copy(
+            lastError = message,
+        )
+        return base.copy(runtimeErrors = errors, quarantine = quarantine, lastRunAt = state.lastRunAt)
+    }
+
+    /**
+     * Computes per-source quarantine counts from persisted candidate rows,
+     * carrying the most recent runtime rejection reason forward.
+     */
+    fun quarantineStats(
+        candidates: List<FeedItem>,
+        runtimeErrors: Map<String, String>,
+    ): Map<String, SourceQuarantine> {
+        val result = LinkedHashMap<String, SourceQuarantine>()
+        for (source in SourceWeightPolicy.SOURCES) {
+            val rows = candidates.filter { it.source.uppercase() == source }
+            val rejected = rows.count { it.rejected }
+            val total = rows.size
+            val error = runtimeErrors[source]
+            if (total == 0 && error == null) continue
+            result[source] = SourceQuarantine(
+                source = source,
+                rejected = rejected,
+                total = total,
+                rate = if (total > 0) rejected.toDouble() / total else 0.0,
+                lastError = error,
+            )
+        }
+        return result
+    }
+
+    fun refreshQuarantine(
+        state: DiscoveryDiagnostics,
+        candidates: List<FeedItem>,
+    ): DiscoveryDiagnostics = ensurePlatforms(state).copy(
+        quarantine = quarantineStats(candidates, state.runtimeErrors),
+    )
+
+    /** Compact multiline overlay content, also unit-tested as the rendering truth. */
+    fun overlayLines(state: DiscoveryDiagnostics): List<String> {
+        val base = ensurePlatforms(state)
+        val lines = ArrayList<String>()
+        val header = buildString {
+            append("discovery ")
+            append(if (base.workerRunning) "RUNNING" else "idle")
+            append(" · skip=")
+            append(base.skipReason ?: "-")
+            if (base.languageFilter.isNotEmpty()) {
+                append(" · lang=")
+                append(base.languageFilter.joinToString(","))
+            }
+            if (!base.lastWorkerError.isNullOrBlank()) {
+                append(" · error=")
+                append(base.lastWorkerError.take(80))
+            }
+        }
+        lines += header
+        for (source in SourceWeightPolicy.SOURCES) {
+            val p = base.platforms[source] ?: PlatformDiagnostics(source = source)
+            val cooldown = if (p.cooldownRemainingMs > 0) {
+                " ${((p.cooldownRemainingMs + 999) / 1000)}s"
+            } else {
+                ""
+            }
+            lines += "${source.padEnd(9)} ${p.state.padEnd(9)}$cooldown " +
+                "q=${p.queries.size} fetch=${p.fetched} in=${p.inserted} drop=${p.filteredOut}"
+            if (p.quota > 0 || p.current > 0 || p.deficit > 0 || p.deduped > 0 || p.elapsedMs > 0) {
+                lines += "  quota=${p.quota} current=${p.current} deficit=${p.deficit} " +
+                    "dedup=${p.deduped} ${p.elapsedMs}ms"
+            }
+            if (p.endpointsUsed.isNotEmpty()) {
+                lines += "  endpoints: " + p.endpointsUsed.joinToString(",")
+            }
+            if (!p.skipReason.isNullOrBlank()) {
+                lines += "  skip: ${p.skipReason.take(100)}"
+            }
+            if (p.queries.isNotEmpty()) {
+                lines += "  queries: " + p.queries.joinToString(" | ").take(150)
+            }
+            if (p.languageHistogram.isNotEmpty()) {
+                val langs = p.languageHistogram.entries
+                    .sortedWith(
+                        compareByDescending<Map.Entry<String, Int>> { it.value }
+                            .thenBy { it.key },
+                    )
+                    .joinToString(" ") { "${it.key}=${it.value}" }
+                lines += "  langs: $langs"
+            }
+            if (!p.lastError.isNullOrBlank()) {
+                lines += "  error: ${p.lastError.take(100)}"
+            }
+        }
+        val quarantine = base.quarantine.values.filter {
+            it.rejected > 0 || !it.lastError.isNullOrBlank()
+        }
+        if (quarantine.isEmpty()) {
+            lines += "quarantine: none"
+        } else {
+            for (q in quarantine) {
+                val percent = (q.rate.coerceIn(0.0, 1.0) * 100).roundToInt()
+                val error = q.lastError?.take(80)?.let { " · $it" }.orEmpty()
+                lines += "${q.source} quarantine ${q.rejected}/${q.total} ($percent%)$error"
+            }
+        }
+        return lines
+    }
+
+    private fun updatePlatform(
+        state: DiscoveryDiagnostics,
+        source: String,
+        transform: (PlatformDiagnostics) -> PlatformDiagnostics,
+    ): DiscoveryDiagnostics {
+        val base = ensurePlatforms(state)
+        val key = source.trim().uppercase()
+        val current = base.platforms[key] ?: PlatformDiagnostics(source = key)
+        val platforms = LinkedHashMap(base.platforms)
+        platforms[key] = transform(current)
+        return base.copy(platforms = platforms)
+    }
+}

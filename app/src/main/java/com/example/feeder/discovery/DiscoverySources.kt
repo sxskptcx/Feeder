@@ -58,14 +58,51 @@ object DiscoverySources {
         "random", "clip", "short",
     )
 
-    /** Invidious instances tried in order (same fast-path family as StreamResolver). */
+    /**
+     * Invidious instances tried in order (same fast-path family as
+     * StreamResolver). Verified from the test phone 2026-12-20: the first two
+     * answered 200 with JSON; the others are hedged fallbacks (dynamic refresh
+     * can add more, bundled seeds always remain).
+     */
     val INVIDIOUS_BASES = listOf(
         "https://yt.chocolatemoo53.com",
+        "https://invidious.f5.si",
+        "https://invidious.tiekoetter.com",
         "https://invidious.nerdvpn.de",
         "https://inv.nadeko.net",
-        "https://invidious.privacyredirect.com",
-        "https://iv.melmac.space",
     )
+
+    /** Maps endpoint pool ids to the actual Invidious base they represent. */
+    fun invidiousBaseFor(endpointId: String): String? = when (endpointId) {
+        "invidious-1" -> INVIDIOUS_BASES[0]
+        "invidious-2" -> INVIDIOUS_BASES[1]
+        "invidious-3" -> INVIDIOUS_BASES[2]
+        "invidious-4" -> INVIDIOUS_BASES[3]
+        "invidious-5" -> INVIDIOUS_BASES[4]
+        else -> null
+    }
+
+    /**
+     * Keyless Piped API instances used as YouTube search backups. Bundled
+     * seeds are always kept; dynamic instance refresh is governed by
+     * [EndpointRegistryPolicy] (24 h TTL, never wipes working seeds).
+     */
+    val PIPED_BASES = listOf(
+        "https://api.piped.private.coffee",
+        "https://pipedapi.ducks.party",
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.leptons.xyz",
+        "https://pipedapi.adminforge.de",
+    )
+
+    fun pipedBaseFor(endpointId: String): String? = when (endpointId) {
+        "piped-1" -> PIPED_BASES[0]
+        "piped-2" -> PIPED_BASES[1]
+        "piped-3" -> PIPED_BASES[2]
+        "piped-4" -> PIPED_BASES[3]
+        "piped-5" -> PIPED_BASES[4]
+        else -> null
+    }
 
     // ------------------------------------------------------------------
     // Reddit — video-heavy public subreddits, fetched through the Arctic
@@ -98,31 +135,9 @@ object DiscoverySources {
     )
 
     // ------------------------------------------------------------------
-    // X — the embed-widget syndication timeline (cdn.syndication.twimg.com)
-    // is the only no-login profile feed left in 2026 (Nitter is dead).
-    // Broad mix of video-heavy accounts across topics/regions; tweets with
-    // video media become candidates resolved later via FxTwitter.
+    // X — query-driven only (search engines + Fx/vx/syndication resolution).
+    // No account-timeline scraping pool is kept here.
     // ------------------------------------------------------------------
-    val X_ACCOUNTS = listOf(
-        "SpaceX", "NASA", "veritasium", "MrBeast", "NASAHubble",
-        "NatGeo", "redbull", "GoPro", "WildEarth", "NASAEarth",
-        "Formula1", "NBA", "NFL", "MLB", "premierleague", "ChampionsLeague",
-        "espn", "BBCSport", "SkySports", "BBCEarth", "Discovery",
-        "Smithsonian", "historyinmemes", "wonderofscience",
-        "NatGeoTravel", "Reuters", "AP", "BBCWorld", "CNN", "nytimes",
-        "guardian", "TechCrunch", "TheVerge", "engadget", "WIRED",
-        "mashable", "IGN", "GameSpot", "Polygon", "Kotaku", "PCGamer",
-        "ArsTechnica", "github", "AndroidDev", "Google", "Apple", "Tesla",
-        "blueorigin", "ESA", "Firefly_Space", "RocketLab", "Space_Station",
-        "NOAA", "USGS", "NWS", "USInterior", "YellowstoneNPS",
-        "WWF", "Greenpeace", "Natures_Voice", "AudubonSociety",
-        "AMNH", "BritishMuseum", "Louvre", "TED", "TEDTalks",
-        "NatGeoWild", "AnimalPlanet", "history", "BBCNews",
-        "60Minutes", "TheDailyShow", "VICE", "NowThisNews", "AJEnglish",
-        "DWEnglish", "France24_en", "SkyNews", "FIFAWorldCup", "UEFA",
-        "F1", "MotoGP", "IndyCar", "NASCAR", "NHL", "PGATOUR", "UFC",
-        "PlayStation", "Xbox", "NintendoAmerica",
-    )
 
     // ------------------------------------------------------------------
     // Instagram — yt-dlp profile pages are login-gated/broken in 2026, so
@@ -143,11 +158,10 @@ object DiscoverySources {
     )
 
     // ------------------------------------------------------------------
-    // TikTok — small batches from random public creator pages via
-    // unauthenticated yt-dlp --flat-playlist (TikWM feed search is
-    // Cloudflare-challenged from many IPs). TikTok is the most
-    // rate-sensitive source: at most once per 3h and at most
-    // TikTokCooldown.MAX_PER_BATCH items per batch.
+    // TikTok — query search surfaces seed the snowball creator graph; once
+    // handles exist, official creator embed polling (up to ten videos per
+    // creator, zero search-engine calls) drives recurrence. Every endpoint is
+    // budgeted independently by EndpointBudgetPolicy (no legacy 3h platform lock).
     // ------------------------------------------------------------------
     val TIKTOK_USERS = listOf(
         "nasa", "tiktok", "khaby.lame", "charlidamelio", "bellapoarch",
@@ -176,10 +190,6 @@ object DiscoverySources {
     /** Returns [count] random Reddit community hints. */
     fun randomRedditSubreddits(count: Int, random: Random = Random.Default): List<String> =
         DiscoveryKeywordGenerator.randomCommunityHints(count, random)
-
-    /** Returns [count] random X account hints. */
-    fun randomXAccounts(count: Int, random: Random = Random.Default): List<String> =
-        DiscoveryKeywordGenerator.randomAccountHints(count, random)
 
     /** Returns [count] random Instagram tag hints. */
     fun randomInstagramTags(count: Int, random: Random = Random.Default): List<String> =

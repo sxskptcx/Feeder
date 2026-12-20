@@ -1,15 +1,21 @@
 package com.example.feeder.discovery
 
+import com.example.feeder.language.LanguagePolicy
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 /**
  * Phase 3.5h - routes the weighted query mix to the five platforms.
  *
  * The user's source weights decide how many queries each platform receives:
- * equal weights split the batch evenly, a 0% platform gets nothing, and a
- * single 100% platform takes them all (strict mode, capped per platform).
- * A query is routed to one platform (the request budget stays bounded);
- * the adapter for that platform decides how to turn it into candidates.
+ * equal weights split the slice counts evenly, a 0% platform gets nothing,
+ * and a single 100% platform takes all slots (strict mode, capped per source).
+ * Each source's slice is a stratified sample from the FULL eligible mix, so it
+ * preserves the global comfort/menu share by count and the menu item Frequency
+ * weight split instead of dealing arbitrary disjoint blocks.
+ *
+ * Routed values stay full [QueryMixPolicy.Query] objects (text + weight +
+ * reason + menu item identity/item weight) so fetchers can honor the mix.
  *
  * Pure JVM and deterministic.
  */
@@ -18,7 +24,7 @@ object SourceQueryRouter {
     const val MAX_PER_SOURCE: Int = 30
 
     data class Plan(
-        val routes: Map<String, List<String>>,
+        val routes: Map<String, List<QueryMixPolicy.Query>>,
         val strictSource: String?,
         /** Queries that did not fit under the per-source cap. */
         val dropped: Int,
@@ -31,21 +37,31 @@ object SourceQueryRouter {
         weights: Map<String, Double>,
         available: Set<String> = SourceWeightPolicy.SOURCES.toSet(),
         maxPerSource: Int = MAX_PER_SOURCE,
+        allowedLanguages: Collection<String> = emptyList(),
     ): Plan {
         val cap = maxPerSource.coerceAtLeast(0)
         val allowed = SourceWeightPolicy.SOURCES.filter { it in available }
-        val routes = SourceWeightPolicy.SOURCES.associateWith { emptyList<String>() }
+        val routes = SourceWeightPolicy.SOURCES
+            .associateWith { emptyList<QueryMixPolicy.Query>() }
             .toMutableMap()
-        if (queries.isEmpty() || allowed.isEmpty() || cap == 0) {
+        val eligible = if (allowedLanguages.isEmpty()) {
+            queries
+        } else {
+            // Confidently off-language queries are never sent to a platform;
+            // unknown ("und") / proper-noun queries pass so a filter cannot
+            // starve the routed mix. Insert-time filtering still applies.
+            queries.filter { LanguagePolicy.allowsText(it.text, allowedLanguages) }
+        }
+        if (eligible.isEmpty() || allowed.isEmpty() || cap == 0) {
             return Plan(routes, SourceWeightPolicy.strictSource(weights), 0)
         }
-        val ordered = queries.sortedWith(
+        val ordered = eligible.sortedWith(
             compareByDescending<QueryMixPolicy.Query> { it.weight }.thenBy { it.text },
         )
         val strict = SourceWeightPolicy.strictSource(weights)
             ?.takeIf { it in allowed }
         if (strict != null) {
-            val taken = ordered.take(cap).map { it.text }
+            val taken = ordered.take(cap)
             routes[strict] = taken
             return Plan(routes, strict, ordered.size - taken.size)
         }
@@ -62,25 +78,26 @@ object SourceQueryRouter {
                 .roundToInt()
                 .coerceIn(0, cap)
         }
-        // Deal round-robin in weight order: every platform receives a
-        // representative slice of the whole mix (menu, adjacent, AI)
-        // instead of an arbitrary contiguous block.
-        var cursor = 0
-        for (query in ordered) {
-            var tries = 0
-            while (tries < sources.size && (remaining[sources[cursor]] ?: 0) <= 0) {
-                cursor = (cursor + 1) % sources.size
-                tries++
-            }
-            val source = sources[cursor]
-            if ((remaining[source] ?: 0) <= 0) break
-            val already = routes[source].orEmpty()
-            if (query.text.lowercase() !in already.map { it.lowercase() }) {
-                routes[source] = already + query.text
-                remaining[source] = remaining[source]!! - 1
-            }
-            cursor = (cursor + 1) % sources.size
+        // Rounding can zero every share when a strict language filter leaves
+        // only a couple of queries. Never starve routing to zero when at least
+        // one eligible query exists.
+        if (remaining.values.all { it <= 0 }) {
+            remaining[sources.first()] = 1.coerceAtMost(cap)
         }
-        return Plan(routes, null, ordered.size - routes.values.sumOf { it.size })
+        // Every source receives a stratified sample from the FULL eligible mix
+        // (reason share + menu-item Frequency weights), not an arbitrary
+        // disjoint slice. Deterministic per source name for repeatable tests.
+        for (source in sources) {
+            val count = remaining[source] ?: 0
+            if (count <= 0) continue
+            val seed = source.hashCode() * 31 + 0x5EED
+            routes[source] = QuerySamplingPolicy.sampleStratified(
+                ordered,
+                count,
+                Random(seed),
+            )
+        }
+        val total = routes.values.sumOf { it.size }
+        return Plan(routes, null, (ordered.size - total).coerceAtLeast(0))
     }
 }

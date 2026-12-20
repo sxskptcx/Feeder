@@ -55,7 +55,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,7 +74,6 @@ import com.example.feeder.ai.InstallPlan
 import com.example.feeder.ai.ModelCatalogEntry
 import com.example.feeder.ai.ModelStore
 import com.example.feeder.ai.ModelStorePolicy
-import com.example.feeder.ai.UserImage
 import com.example.feeder.ai.VerifyResult
 import com.example.feeder.feed.FeedDebug
 import com.example.feeder.repository.FeedRepository
@@ -126,10 +124,6 @@ fun SettingsSheet(
     var busy by remember { mutableStateOf<String?>(null) }
     var resetMode by remember { mutableStateOf<ResetMode?>(null) }
     var restoreRequest by remember { mutableStateOf<RestoreRequest?>(null) }
-    // Phase 2.9d: taste-profile viewer + menu suggestion review.
-    var userImage by remember { mutableStateOf<UserImage?>(null) }
-    var revisionCount by remember { mutableIntStateOf(0) }
-    var viewerOpen by remember { mutableStateOf(false) }
     // Phase 3.0a: model store (catalog, download progress, delete/verify).
     var modelStates by remember { mutableStateOf<List<ModelStore.State>?>(null) }
     var downloadingModelId by remember { mutableStateOf<String?>(null) }
@@ -155,6 +149,7 @@ fun SettingsSheet(
     var ignoreThermal by remember { mutableStateOf(cookService.ignoreThermal()) }
     var forceTikTokEmbed by remember { mutableStateOf(FeedDebug.forceTikTokEmbed(context)) }
     var forceTikTokPage by remember { mutableStateOf(FeedDebug.forceTikTokPage(context)) }
+    var devOverlay by remember { mutableStateOf(FeedDebug.devOverlay(context)) }
     // Query Lab: inspect the weighted mix instead of scrolling.
     var queryLabText by remember { mutableStateOf("") }
     var queryLabSeed by remember { mutableStateOf("1") }
@@ -183,22 +178,6 @@ fun SettingsSheet(
             } catch (error: Exception) {
                 Log.w(SETTINGS_TAG, "Settings failed", error)
                 null
-            }
-        }
-        userImage = withContext(Dispatchers.IO) {
-            try {
-                repository.getUserImage()
-            } catch (error: Exception) {
-                Log.w(SETTINGS_TAG, "Taste profile failed", error)
-                null
-            }
-        }
-        revisionCount = withContext(Dispatchers.IO) {
-            try {
-                repository.getProfileRevisionCount()
-            } catch (error: Exception) {
-                Log.w(SETTINGS_TAG, "Revision count failed", error)
-                0
             }
         }
         modelStates = withContext(Dispatchers.IO) {
@@ -231,7 +210,7 @@ fun SettingsSheet(
 
     LaunchedEffect(Unit) { refresh() }
 
-    // A finished cook changes the profile, the menu or both: reload the cards.
+    // A finished cook changes the menu: reload the cards.
     LaunchedEffect(cookStatus.proposal?.id, cookStatus.lastResult) {
         if (cookStatus.proposal != null || cookStatus.lastResult != null) refresh()
     }
@@ -562,16 +541,11 @@ fun SettingsSheet(
     }
 
     BackHandler {
-        when {
-            cookReviewOpen -> {
-                // Keep the finished cook; the card can reopen the review.
-                cookReviewOpen = false
-            }
-            viewerOpen -> {
-                viewerOpen = false
-                scope.launch { refresh() }
-            }
-            else -> onClose()
+        if (cookReviewOpen) {
+            // Keep the finished cook; the card can reopen the review.
+            cookReviewOpen = false
+        } else {
+            onClose()
         }
     }
 
@@ -730,41 +704,6 @@ fun SettingsSheet(
                 }
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
                 item {
-                    Text(
-                        "Taste profile",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                item {
-                    TasteProfileCard(
-                        image = userImage,
-                        revisionCount = revisionCount,
-                        busy = busy,
-                        onOpen = { viewerOpen = true },
-                        onUndo = {
-                            scope.launch {
-                                busy = "Undoing…"
-                                try {
-                                    val restored = withContext(Dispatchers.IO) {
-                                        repository.undoLastUserImageRevision()
-                                    }
-                                    notify(
-                                        if (restored == null) {
-                                            "Nothing to undo"
-                                        } else {
-                                            "Profile change undone"
-                                        },
-                                    )
-                                } finally {
-                                    busy = null
-                                    refresh()
-                                }
-                            }
-                        },
-                    )
-                }
-                item {
                     CookCard(
                         status = cookStatus,
                         modelInstalled = textStatus?.modelInstalled == true,
@@ -922,6 +861,11 @@ fun SettingsSheet(
                                 forceTikTokPage = it
                                 FeedDebug.setForceTikTokPage(context, it)
                             },
+                            devOverlay = devOverlay,
+                            onDevOverlay = {
+                                devOverlay = it
+                                FeedDebug.setDevOverlay(context, it)
+                            },
                             onApply = { url ->
                                 textService.setDevServerUrl(url)
                                 scope.launch {
@@ -949,6 +893,7 @@ fun SettingsSheet(
                                     queryLabBusy = true
                                     try {
                                         val menu = repository.getUserProfile()
+                                        val allowedLanguages = repository.languageFilter()
                                         val mix = com.example.feeder.discovery.QueryMixPolicy.mix(
                                             menu = menu.menuItems.map {
                                                 com.example.feeder.discovery.QueryMixPolicy.MenuSeed(
@@ -960,28 +905,25 @@ fun SettingsSheet(
                                             comfort = menu.comfortMix,
                                             formatMix = menu.formatMix,
                                             blacklist = repository.getBlacklistedTopics(),
+                                            popularityMix = menu.popularityMix,
                                             aiSeeds = repository.discoveryQueries(),
                                             random = kotlin.random.Random(
                                                 queryLabSeed.toIntOrNull() ?: 1,
                                             ),
+                                            allowedLanguages = allowedLanguages,
                                         )
                                         val plan =
                                             com.example.feeder.discovery.SourceQueryRouter.route(
                                                 mix.queries,
                                                 repository.sourceWeights(),
+                                                allowedLanguages = allowedLanguages,
                                             )
-                                        val routing = plan.routes
-                                            .filterValues { it.isNotEmpty() }
-                                            .entries
-                                            .joinToString("\n") { (source, list) ->
-                                                "${source.padEnd(10)} ${list.size.toString().padStart(3)}  " +
-                                                    list.take(2).joinToString(" | ")
-                                            }
                                         queryLabText =
-                                            com.example.feeder.discovery.QueryLabReport.of(mix).text +
-                                                "\n\nROUTING (${plan.total} placed, ${plan.dropped} over cap)" +
-                                                (plan.strictSource?.let { " - strict $it" } ?: "") +
-                                                "\n" + routing
+                                            com.example.feeder.discovery.QueryLabReport.of(
+                                                mix = mix,
+                                                routing = plan,
+                                                allowedLanguages = allowedLanguages,
+                                            ).text
                                     } finally {
                                         queryLabBusy = false
                                     }
@@ -992,18 +934,6 @@ fun SettingsSheet(
                 }
             }
         }
-    }
-
-    // Phase 2.9d: full-screen taste-profile viewer over the settings sheet.
-    if (viewerOpen) {
-        ProfileViewer(
-            repository = repository,
-            onClose = {
-                viewerOpen = false
-                scope.launch { refresh() }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
     }
 
     // Phase 3.1c: review a finished cook before anything is written.
@@ -1501,68 +1431,6 @@ private suspend fun delayForSnackbar() {
     kotlinx.coroutines.delay(900)
 }
 
-// ---------------------------------------------------------------------------
-// Phase 2.9d - taste profile + menu suggestion review
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun TasteProfileCard(
-    image: UserImage?,
-    revisionCount: Int,
-    busy: String?,
-    onOpen: () -> Unit,
-    onUndo: () -> Unit,
-) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                "What Feeder learned about your taste",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (image == null) {
-                Text("Reading…", style = MaterialTheme.typography.bodySmall)
-            } else {
-                Text(
-                    image.summary.ifBlank { "No profile yet - eat videos to build one." },
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    "${image.facets.size} topics · ${image.signatures.size} patterns · " +
-                        "${image.builtFrom.eats} eats · ${image.suppressed.size} hidden",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onOpen,
-                    enabled = busy == null && image != null,
-                    modifier = Modifier.weight(1f),
-                ) { Text("Open profile") }
-                TextButton(onClick = onUndo, enabled = busy == null && revisionCount > 0) {
-                    Text(if (revisionCount > 0) "Undo ($revisionCount)" else "Undo")
-                }
-            }
-            Text(
-                "Read, rename, hide or delete anything. Only explicit eats and your " +
-                    "edits change it - never watch time.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
 /** 3.1c: which reset the confirmation dialog is for. */
 private enum class ResetMode { DATA, FACTORY }
 
@@ -1574,6 +1442,10 @@ private enum class ResetMode { DATA, FACTORY }
 private fun clearRuntimePreferences(context: Context) {
     listOf(
         "discovery_cooldowns",
+        "discovery_diagnostics",
+        "discovery_state",
+        "instagram_backlog",
+        "endpoint_registry",
         "eat_enrichment",
         "stream_resolver",
         "ai_update_state",

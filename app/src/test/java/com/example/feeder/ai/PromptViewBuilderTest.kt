@@ -5,71 +5,14 @@ import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PromptViewBuilderTest {
 
-    private fun image(vararg labels: String): UserImage {
-        var image = UserImage()
-        labels.forEachIndexed { index, label ->
-            image = UserImagePolicy.applyEat(
-                image,
-                EatObservation(
-                    observations = listOf(ProfileObservation(label, FacetKind.SUBJECT)),
-                    exemplar = "e$index",
-                    timestamp = 1_000L + index,
-                    format = "lets_play",
-                    durationSec = 600,
-                    language = "en",
-                    platform = "YOUTUBE",
-                ),
-                1_000L + index,
-            )
-        }
-        return image
-    }
-
     @Test
-    fun `profile update view starts with the summary and includes evidence`() {
-        val view = PromptViewBuilder.build(
-            AiTask.ProfileUpdate,
-            PromptContext(
-                image = image("Rain World", "Speedrun"),
-                evidence = listOf(
-                    PromptEvidence("A video", "Creator", "YOUTUBE", 120, listOf("tag"), "en"),
-                ),
-            ),
-        )
-        assertTrue(view.text.startsWith("PROFILE SUMMARY"))
-        assertTrue(view.text.contains("TOP FACETS"))
-        assertTrue(view.text.contains("NEW EATS"))
-        assertTrue(view.text.contains("\"A video\""))
-        assertTrue(view.text.contains("tags=tag"))
-        assertTrue(view.text.contains("lang=en"))
-        assertEquals(AiTask.ProfileUpdate.promptId, view.promptId)
-        assertTrue(view.estimatedTokens > 0)
-    }
-
-    @Test
-    fun `digest comes after the summary and before raw evidence`() {
-        val view = PromptViewBuilder.build(
-            AiTask.ProfileUpdate,
-            PromptContext(
-                image = UserImage(),
-                digest = "Clustered from 5 eaten videos\n- 5 eats: \"minecraft\"",
-            ),
-        )
-        assertTrue(view.text.startsWith("PROFILE SUMMARY"))
-        assertTrue(view.text.contains("WHAT THE EATS SHOW"))
-        assertTrue(view.text.contains("minecraft"))
-        assertTrue(
-            view.text.indexOf("WHAT THE EATS SHOW") < view.text.indexOf("NEW EATS"),
-        )
-    }
-
-    @Test
-    fun `menu view includes item ids and dials`() {
+    fun `menu rebuild view includes digest menu dials and blacklist`() {
         val menu = StoredUserProfile(
             menuItems = listOf(
                 StoredMenuItem(
@@ -85,56 +28,140 @@ class PromptViewBuilderTest {
             formatMix = 0.8,
         )
         val view = PromptViewBuilder.build(
-            AiTask.MenuProposal,
-            PromptContext(image = image("Rain World"), menu = menu),
+            AiTask.MenuRebuild,
+            PromptContext(
+                menu = menu,
+                digest = "Clustered from 5 eaten videos\n- 5 eats: \"minecraft\"",
+                blacklist = listOf("Spiders"),
+            ),
         )
+        assertTrue(view.text.startsWith("WHAT THE EATS SHOW"))
+        assertTrue(view.text.contains("minecraft"))
         assertTrue(view.text.contains("m1 [USER] Gaming"))
         assertTrue(view.text.contains("comfort=30%"))
         assertTrue(view.text.contains("long-form=80%"))
-        assertTrue(view.text.contains("COMBINATIONS"))
+        assertTrue(view.text.contains("popular=50%"))
+        assertTrue(view.text.contains("AVOID"))
+        assertTrue(view.text.contains("Spiders"))
+        assertEquals(AiTask.MenuRebuild.promptId, view.promptId)
+        assertTrue(view.estimatedTokens > 0)
     }
 
     @Test
-    fun `categorization view lists existing categories and pending topics`() {
+    fun `random queries view explains allowed languages paired with menu topics`() {
         val menu = StoredUserProfile(
             menuItems = listOf(
-                StoredMenuItem(id = "m1", topic = "Gaming", category = "Games"),
-                StoredMenuItem(id = "m2", topic = "Music"),
+                StoredMenuItem(id = "m1", topic = "Minecraft", category = "Gaming"),
             ),
         )
         val view = PromptViewBuilder.build(
-            AiTask.CategorizeTopics,
-            PromptContext(image = UserImage(), menu = menu),
+            AiTask.RandomQueries,
+            PromptContext(menu = menu, allowedLanguages = listOf("cs")),
         )
-        assertTrue(view.text.contains("EXISTING CATEGORIES\nGames"))
-        assertTrue(view.text.contains("- m2: Music"))
-
-        val explicit = PromptViewBuilder.build(
-            AiTask.CategorizeTopics,
-            PromptContext(
-                image = UserImage(),
-                topicsToCategorize = listOf(StoredMenuItem(id = "x", topic = "X")),
-            ),
+        assertTrue(view.text.contains("ALLOWED LANGUAGES"))
+        assertTrue(view.text.contains("Czech (cs)"))
+        assertTrue(view.text.contains("Pair CURRENT MENU topics", ignoreCase = true))
+        assertTrue(view.text.contains("instead of literally translating", ignoreCase = true))
+        assertTrue(view.includedSections.contains("languages"))
+        assertEquals(PromptRegistry.promptId(AiTask.RandomQueries), view.promptId)
+        assertTrue(
+            PromptRegistry.system(AiTask.RandomQueries)
+                .contains("ALLOWED LANGUAGES", ignoreCase = true),
         )
-        assertTrue(explicit.text.contains("- x: X"))
     }
 
     @Test
-    fun `query view shows seeds and suppressions`() {
-        var image = image("Rain World", "Cooking")
-        image = UserImagePolicy.suppress(image, "Cooking")
-        val view = PromptViewBuilder.build(
-            AiTask.GenerateQueries,
-            PromptContext(image = image),
+    fun `random queries view aligns menu dials format and recent eats`() {
+        val menu = StoredUserProfile(
+            menuItems = listOf(
+                StoredMenuItem(
+                    id = "m1",
+                    topic = "Minecraft",
+                    category = "Gaming",
+                    subcategory = "Minecraft",
+                    weight = 0.9,
+                ),
+                StoredMenuItem(
+                    id = "m2",
+                    topic = "Kotlin",
+                    category = "Tech",
+                    weight = 0.2,
+                ),
+            ),
+            comfortMix = 0.75,
+            formatMix = 0.9,
         )
-        assertTrue(view.text.contains("QUERY SEEDS"))
-        assertTrue(view.text.contains("Rain World"))
-        assertTrue(view.text.contains("Avoid: Cooking"))
+        val evidence = listOf(
+            PromptEvidence(
+                title = "Minecraft speedrun world record",
+                creator = "Runner",
+                platform = "YOUTUBE",
+                durationSec = 1200,
+                tags = listOf("speedrun"),
+                language = "en",
+            ),
+        )
+        val view = PromptViewBuilder.build(
+            AiTask.RandomQueries,
+            PromptContext(menu = menu, evidence = evidence),
+        )
+        assertTrue(view.text.contains("QUERY MIX DIALS"))
+        assertTrue(view.text.contains("Comfort 75%"))
+        assertTrue(view.text.contains("Format 90% long-form"))
+        assertTrue(view.text.contains("Popularity 50% popular"))
+        assertTrue(view.text.contains("long documentaries", ignoreCase = true))
+        assertTrue(view.text.contains("CURRENT MENU"))
+        assertTrue(view.text.contains("weight 0.90"))
+        assertTrue(view.text.contains("RECENT EATS"))
+        assertTrue(view.text.contains("Minecraft speedrun world record"))
+        assertTrue(view.text.contains("(tags: speedrun)"))
+        // Heavier menu items are listed before lighter ones.
+        assertTrue(view.text.indexOf("- Minecraft") < view.text.indexOf("- Kotlin"))
+    }
+
+    @Test
+    fun `random queries system prompt states dials and placeholder boundaries`() {
+        val system = PromptRegistry.system(AiTask.RandomQueries)
+        assertTrue(system.contains("QUERY MIX DIALS", ignoreCase = true))
+        assertTrue(system.contains("RECENT EATS", ignoreCase = true))
+        assertTrue(system.contains("placeholder", ignoreCase = true))
+        // Weak 0.6B models echo literal schema example strings verbatim.
+        assertFalse(system.contains("\"q1\"") || system.contains("[\"q1\""))
+        assertTrue(PromptRegistry.budgetChars(AiTask.RandomQueries) >= 2_400)
+        assertTrue(AiTask.RandomQueries.maxOutputTokens <= 400)
+    }
+
+    @Test
+    fun `random queries language rule survives a long menu budget`() {
+        val menu = StoredUserProfile(
+            menuItems = (0 until 40).map {
+                StoredMenuItem(
+                    id = "item-$it",
+                    topic = "A fairly long menu topic number $it",
+                    category = "Some Category $it",
+                )
+            },
+        )
+        val view = PromptViewBuilder.build(
+            AiTask.RandomQueries,
+            PromptContext(menu = menu, allowedLanguages = listOf("cs")),
+        )
+        assertTrue(view.text.length <= PromptRegistry.budgetChars(AiTask.RandomQueries))
+        assertTrue(view.includedSections.contains("languages"))
+        assertTrue(view.text.contains("Czech (cs)"))
     }
 
     @Test
     fun `budget is respected and rendering is deterministic`() {
-        val bigImage = image(*(0 until 100).map { "Topic $it" }.toTypedArray())
+        val menu = StoredUserProfile(
+            menuItems = (0 until 100).map {
+                StoredMenuItem(
+                    id = "item-$it",
+                    topic = "A fairly long menu topic number $it",
+                    category = "Some Category $it",
+                )
+            },
+        )
         val evidence = (0 until 100).map {
             PromptEvidence(
                 title = "t".repeat(500),
@@ -145,9 +172,9 @@ class PromptViewBuilderTest {
                 language = "en",
             )
         }
-        val context = PromptContext(image = bigImage, evidence = evidence)
-        val first = PromptViewBuilder.build(AiTask.ProfileUpdate, context, budgetChars = 500)
-        val second = PromptViewBuilder.build(AiTask.ProfileUpdate, context, budgetChars = 500)
+        val context = PromptContext(menu = menu, evidence = evidence)
+        val first = PromptViewBuilder.build(AiTask.RandomQueries, context, budgetChars = 500)
+        val second = PromptViewBuilder.build(AiTask.RandomQueries, context, budgetChars = 500)
         assertTrue(first.text.length <= 500)
         assertTrue(first.truncated)
         assertEquals(first, second)
@@ -156,11 +183,11 @@ class PromptViewBuilderTest {
     @Test
     fun `empty context still renders a usable view`() {
         val view = PromptViewBuilder.build(
-            AiTask.ProfileUpdate,
-            PromptContext(image = UserImage()),
+            AiTask.MenuRebuild,
+            PromptContext(),
         )
-        assertTrue(view.text.contains("(no profile yet)"))
-        assertTrue(view.text.contains("(none)"))
+        assertTrue(view.text.contains("CURRENT MENU"))
+        assertTrue(view.text.contains("(empty)"))
     }
 
     @Test
@@ -184,5 +211,23 @@ class PromptViewBuilderTest {
         assertEquals(10, mapped.durationSec)
         assertEquals(listOf("a"), mapped.tags)
         assertEquals("en", mapped.language)
+    }
+
+    @Test
+    fun `menu rebuild prompt is menu-only and polish view keeps every item`() {
+        val system = PromptRegistry.system(AiTask.MenuRebuild)
+        assertTrue(system.contains("eat evidence digest", ignoreCase = true))
+        assertFalse(system.contains("taste profile", ignoreCase = true))
+        val output = MenuRebuildOutput(
+            baseGeneration = 0,
+            categories = listOf("Gaming"),
+            items = listOf(
+                MenuRebuildItem("Minecraft parkour", "Gaming", 3, 0.8, subcategory = "Minecraft"),
+            ),
+        )
+        val view = PromptViewBuilder.polishMenu(output)
+        assertTrue(view.text.contains("POLISH THIS MENU"))
+        assertTrue(view.text.contains("Minecraft parkour [Gaming / Minecraft]"))
+        assertEquals(PromptId("menu-polish", 2), view.promptId)
     }
 }

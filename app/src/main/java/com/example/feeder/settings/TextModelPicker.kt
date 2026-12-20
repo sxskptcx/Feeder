@@ -44,8 +44,8 @@ fun TextModelPickerCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                "The model used for cooking your menu and profile. Bigger models " +
-                    "understand more but run slower. Only one runs at a time.",
+                "The model used for cooking your menu. Discovery queries use the " +
+                    "light abliterated 0.6B when installed. Only one runs at a time.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -67,6 +67,13 @@ fun TextModelPickerCard(
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
             )
+            if (status.queryModelName.isNotBlank()) {
+                Text(
+                    "Discovery queries: ${status.queryModelName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             for (entry in ModelCatalog.byKind(ModelKind.TEXT_GENERATION)) {
                 val installed = entry.id in status.installedModelIds
                 val active = entry.id == status.activeModelId

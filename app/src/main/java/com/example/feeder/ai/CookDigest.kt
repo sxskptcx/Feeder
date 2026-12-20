@@ -147,16 +147,27 @@ object CookDigest {
         val clusters = cluster(eats)
         val clustered = clusters.sumOf { it.size }
         val withoutVector = eats.size - clustered
+        val text = renderClusters(clusters, eats.size, withoutVector, maxChars)
+        return Digest(eats.size, clustered, withoutVector, clusters, text)
+    }
+
+    /** Renders only the supplied clusters (e.g. unmatched incremental clusters). */
+    fun renderClusters(
+        clusters: List<CookDigest.Cluster>,
+        totalEats: Int = clusters.sumOf { it.size },
+        withoutVector: Int = (totalEats - clusters.sumOf { it.size }).coerceAtLeast(0),
+        maxChars: Int = MAX_DIGEST_CHARS,
+    ): String {
+        if (clusters.isEmpty() && totalEats == 0) return ""
         val lines = ArrayList<String>()
         lines += buildString {
-            append("Clustered from ").append(eats.size).append(" eaten videos")
+            append("Clustered from ").append(totalEats).append(" eaten videos")
             if (withoutVector > 0) append(" (").append(withoutVector).append(" without embeddings)")
         }
         for (cluster in clusters) {
             lines += renderCluster(cluster)
         }
-        val text = bound(lines.joinToString("\n"), maxChars)
-        return Digest(eats.size, clustered, withoutVector, clusters, text)
+        return bound(lines.joinToString("\n"), maxChars)
     }
 
     fun renderCluster(cluster: Cluster): String = bound(

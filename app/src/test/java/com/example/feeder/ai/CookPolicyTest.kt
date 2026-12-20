@@ -135,4 +135,35 @@ class CookPolicyTest {
         assertTrue(CookPolicy.viewCharBudget(4096, 10_000) >= 2_000)
         assertTrue(CookPolicy.batchCharBudget(8192) > CookPolicy.batchCharBudget(4096))
     }
+
+    @Test
+    fun rawEatDigestUsesEvidenceLinesForOneEatAndFallback() {
+        val one = event(1, "Minecraft castle", timestamp = 10)
+        val text = CookPolicy.rawEatDigest(
+            listOf(one),
+            evidenceFor = { EatEvidence(tags = listOf("minecraft"), language = "en") },
+        )
+        assertTrue(text.startsWith("Raw eaten videos (1)"))
+        assertTrue(text.contains("\"Minecraft castle\""))
+        assertTrue(text.contains("tags=minecraft"))
+        assertTrue(text.contains("lang") || text.contains("en"))
+        assertEquals("", CookPolicy.rawEatDigest(emptyList()))
+    }
+
+    @Test
+    fun rawEatDigestIsBounded() {
+        val events = (1..100).map { event(it, "Title $it " + "x".repeat(200)) }
+        val text = CookPolicy.rawEatDigest(events, maxChars = 500)
+        assertTrue(text.length <= 500)
+    }
+
+    @Test
+    fun stagesReportRealStepCounts() {
+        val stage = CookPolicy.stageProgress(CookPolicy.Stage.POLISH, 1000, 5000)
+        assertEquals(CookPolicy.TOTAL_STAGES, stage.totalSteps)
+        assertEquals(2, stage.step)
+        assertEquals(50, stage.percent)
+        assertEquals(3, CookPolicy.stageProgress(CookPolicy.Stage.APPLY, 1000, 5000).step)
+        assertTrue(CookPolicy.OVERALL_TIMEOUT_MS > CookPolicy.CALL_TIMEOUT_MS)
+    }
 }

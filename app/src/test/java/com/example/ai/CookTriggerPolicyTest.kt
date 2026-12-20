@@ -1,5 +1,6 @@
 package com.example.ai
 
+import com.example.feeder.ai.CookCursor
 import com.example.feeder.ai.CookTriggerPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -12,13 +13,21 @@ class CookTriggerPolicyTest {
         running: Boolean = false,
         foreground: Boolean = true,
         model: Boolean = true,
-        embedding: Boolean = true,
         thermal: Int = 0,
         temp: Double = 30.0,
         lastCookAt: Long = 0,
         now: Long = 1_000_000,
+        pending: Boolean = false,
     ) = CookTriggerPolicy.Input(
-        newEats, running, foreground, model, embedding, thermal, temp, lastCookAt, now,
+        newEats = newEats,
+        running = running,
+        foreground = foreground,
+        modelInstalled = model,
+        thermalStatus = thermal,
+        batteryTempC = temp,
+        lastCookAt = lastCookAt,
+        nowMs = now,
+        pendingProposal = pending,
     )
 
     @Test
@@ -28,11 +37,15 @@ class CookTriggerPolicyTest {
 
     @Test
     fun needsEnoughNewEats() {
-        assertTrue(CookTriggerPolicy.decide(input(newEats = 24)) is CookTriggerPolicy.Decision.Blocked)
+        assertTrue(
+            CookTriggerPolicy.decide(input(newEats = CookTriggerPolicy.MIN_NEW_EATS - 1))
+                is CookTriggerPolicy.Decision.Blocked,
+        )
         assertEquals(
             CookTriggerPolicy.Decision.Ready,
             CookTriggerPolicy.decide(input(newEats = CookTriggerPolicy.MIN_NEW_EATS)),
         )
+        assertEquals(10, CookTriggerPolicy.MIN_NEW_EATS)
     }
 
     @Test
@@ -41,9 +54,13 @@ class CookTriggerPolicyTest {
     }
 
     @Test
-    fun needsBothModels() {
+    fun needsALanguageModelOnly() {
         assertTrue(CookTriggerPolicy.decide(input(model = false)) is CookTriggerPolicy.Decision.Blocked)
-        assertTrue(CookTriggerPolicy.decide(input(embedding = false)) is CookTriggerPolicy.Decision.Blocked)
+    }
+
+    @Test
+    fun waitsForAPendingProposal() {
+        assertTrue(CookTriggerPolicy.decide(input(pending = true)) is CookTriggerPolicy.Decision.Blocked)
     }
 
     @Test
@@ -70,7 +87,7 @@ class CookTriggerPolicyTest {
     }
 
     @Test
-    fun newEatsUsesTheCursorSafely() {
+    fun newEatsUsesTheTimestampPageUrlCursor() {
         val events = (1..10).map {
             com.example.feeder.storage.StoredEatEvent(
                 videoId = "$it",
@@ -82,11 +99,27 @@ class CookTriggerPolicyTest {
                 foodEmoji = "🍕",
             )
         }
-        assertEquals(10, CookTriggerPolicy.newEats(events, 0).size)
-        assertEquals(4, CookTriggerPolicy.newEats(events, 6).size)
-        assertEquals("t7", CookTriggerPolicy.newEats(events, 6).first().title)
-        // A shrunken log (reset/restore) starts over instead of skipping.
-        assertEquals(10, CookTriggerPolicy.newEats(events, 99).size)
-        assertTrue(CookTriggerPolicy.newEats(emptyList(), 5).isEmpty())
+        assertEquals(10, CookTriggerPolicy.newEats(events, null).size)
+        assertEquals(4, CookTriggerPolicy.newEats(events, CookCursor(6, "https://example.com/6")).size)
+        assertEquals(
+            "t7",
+            CookTriggerPolicy.newEats(events, CookCursor(6, "https://example.com/6")).first().title,
+        )
+        // Same timestamp disambiguates by pageUrl.
+        val sameTime = listOf(
+            events[0].copy(pageUrl = "https://example.com/a", timestamp = 50),
+            events[1].copy(pageUrl = "https://example.com/b", timestamp = 50),
+            events[2].copy(pageUrl = "https://example.com/c", timestamp = 50),
+        )
+        assertEquals(
+            listOf("https://example.com/c"),
+            CookTriggerPolicy.newEats(
+                sameTime,
+                CookCursor(50, "https://example.com/b"),
+            ).map { it.pageUrl },
+        )
+        // A shrunken/restored log starts over instead of skipping.
+        assertEquals(10, CookTriggerPolicy.newEats(events, CookCursor(99, "https://example.com/old")).size)
+        assertTrue(CookTriggerPolicy.newEats(emptyList(), CookCursor(1, "x")).isEmpty())
     }
 }

@@ -12,19 +12,35 @@ import com.example.feeder.storage.StoredEatEvent
  */
 object CookPolicy {
 
-    /** Eats per profile batch; measured against 10/100 during tuning. */
+    /** Eats per cook batch; measured against 10/100 during tuning. */
     const val DEFAULT_BATCH_EATS: Int = 100
     const val MIN_BATCH_EATS: Int = 5
     const val MAX_BATCH_EATS: Int = 100
 
     private const val CHARS_PER_TOKEN: Int = 3
-    /** The menu/profile answer plus JSON overhead. */
+    /** The menu answer plus JSON overhead. */
     const val OUTPUT_RESERVE_TOKENS: Int = 900
     private const val SAFETY_TOKENS: Int = 64
     /** Space for the system prompt, the image sections and JSON scaffolding. */
     private const val PROMPT_RESERVE_CHARS: Int = 6_000
     private const val MAX_LINE_CHARS: Int = 220
     private const val MAX_DESCRIPTION_CHARS: Int = 120
+
+    /** One LLM call cannot hold the cook for longer than this. */
+    const val CALL_TIMEOUT_MS: Long = 240_000L
+
+    /** The whole cook (digest + rebuild + optional polish + apply) is bounded. */
+    const val OVERALL_TIMEOUT_MS: Long = 480_000L
+
+    /** Every cook shows four real stages; skipped stages still advance cleanly. */
+    const val TOTAL_STAGES: Int = 4
+
+    enum class Stage(val label: String) {
+        DIGEST("Reading eats"),
+        REBUILD("Building your menu"),
+        POLISH("Polishing menu"),
+        APPLY("Preparing menu update"),
+    }
 
     data class Batch(
         val index: Int,
@@ -112,6 +128,26 @@ object CookPolicy {
         return result
     }
 
+    /**
+     * Short raw-eat fallback used when there is only one eat or embeddings are
+     * unavailable. Each line is built by [evidenceLine] so it stays bounded
+     * and carries no URLs/watch signals.
+     */
+    fun rawEatDigest(
+        events: List<StoredEatEvent>,
+        evidenceFor: (StoredEatEvent) -> EatEvidence? = { null },
+        maxChars: Int = CookDigest.MAX_DIGEST_CHARS,
+    ): String {
+        if (events.isEmpty()) return ""
+        val selected = events.takeLast(CookDigest.MAX_EATS)
+        val lines = ArrayList<String>(selected.size + 1)
+        lines += "Raw eaten videos (${events.size})"
+        for (event in selected) {
+            lines += "- " + evidenceLine(event, evidenceFor(event))
+        }
+        return bound(lines.joinToString("\n"), maxChars)
+    }
+
     // ------------------------------------------------------------------
     // Progress / ETA
     // ------------------------------------------------------------------
@@ -140,6 +176,19 @@ object CookPolicy {
         val percent = if (total == 0) 0 else (done * 100 / total).coerceIn(0, 100)
         return Progress(stage, done, total, elapsed, eta, percent)
     }
+
+    /** Progress while [stage] is active: its completed step index of 4. */
+    fun stageProgress(
+        stage: Stage,
+        startedAt: Long,
+        nowMs: Long,
+    ): Progress = progress(
+        stage = stage.label,
+        step = stage.ordinal,
+        totalSteps = TOTAL_STAGES,
+        startedAt = startedAt,
+        nowMs = nowMs,
+    )
 
     fun formatEta(etaMs: Long): String = when {
         etaMs < 0 -> "estimating…"

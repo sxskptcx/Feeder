@@ -5,13 +5,16 @@ import com.example.feeder.storage.StoredUserProfile
 import java.util.UUID
 
 /**
- * Pure, JVM-testable menu rules shared by the Menu UI and future model-backed
- * implementations. Keeps all edge-case clamping/normalization in one place so
+ * Pure, JVM-testable menu rules shared by the Menu UI and the model-backed
+ * menu policies. Keeps all edge-case clamping/normalization in one place so
  * the Compose layer only renders already-valid state.
  */
 object MenuPolicy {
 
     const val MAX_TOPIC_LENGTH = 60
+    const val MAX_ALIASES = 8
+    /** AI items visible before the rest collapse under "More". */
+    const val MAX_VISIBLE_AI_ITEMS = 40
 
     /**
      * Contract for model-assigned categories (Phase 3): the UI ellipsizes
@@ -27,6 +30,7 @@ object MenuPolicy {
     const val CATEGORY_SOURCE_USER = "USER"
     const val DEFAULT_COMFORT_MIX = 0.6
     const val DEFAULT_FORMAT_MIX = 0.4
+    const val DEFAULT_POPULARITY_MIX = 0.5
     const val DEFAULT_USER_WEIGHT = 0.5
 
     private val WHITESPACE = Regex("\\s+")
@@ -56,11 +60,85 @@ object MenuPolicy {
         val support: Int = 0,
     )
 
+    /** Support tiers shown in the Menu: repeated evidence ranks higher. */
+    enum class MenuTier(val label: String, val minSupport: Int) {
+        CORE("Core", 3),
+        REGULAR("Regular", 2),
+        OCCASIONAL("Occasional", 1),
+    }
+
+    data class TierGroup(
+        val tier: MenuTier,
+        val items: List<StoredMenuItem>,
+    )
+
+    /** Split of a menu into always-visible items and collapsed overflow. */
+    data class OverflowSplit(
+        val visible: List<StoredMenuItem>,
+        val overflow: List<StoredMenuItem>,
+    )
+
     sealed interface TopicValidation {
         data class Valid(val topic: String) : TopicValidation
         data object Blank : TopicValidation
         data object TooLong : TopicValidation
         data object Duplicate : TopicValidation
+    }
+
+    fun tierForSupport(support: Int): MenuTier = when {
+        support >= MenuTier.CORE.minSupport -> MenuTier.CORE
+        support >= MenuTier.REGULAR.minSupport -> MenuTier.REGULAR
+        else -> MenuTier.OCCASIONAL
+    }
+
+    /** Groups items by support tier, preserving tier order and ranking by support. */
+    fun groupByTier(items: List<StoredMenuItem>): List<TierGroup> =
+        MenuTier.entries.mapNotNull { tier ->
+            val rows = items
+                .filter { tierForSupport(it.support) == tier }
+                .sortedWith(
+                    compareByDescending<StoredMenuItem> { it.support }
+                        .thenBy { it.topic.lowercase() },
+                )
+            if (rows.isEmpty()) null else TierGroup(tier, rows)
+        }
+
+    /**
+     * USER and locked AI items are always visible. Unlocked AI items are sorted
+     * by support and only the first [limit] are shown; the rest collapse under
+     * "More" instead of being deleted.
+     */
+    fun splitOverflow(
+        items: List<StoredMenuItem>,
+        limit: Int = MAX_VISIBLE_AI_ITEMS,
+    ): OverflowSplit {
+        val safeLimit = limit.coerceAtLeast(0)
+        val alwaysVisible = items.filter { isProtected(it) }
+        val unlockedAi = items
+            .filterNot { isProtected(it) }
+            .sortedWith(
+                compareByDescending<StoredMenuItem> { it.support }
+                    .thenBy { it.topic.lowercase() },
+            )
+        val visibleIds = unlockedAi.take(safeLimit).mapTo(HashSet()) { it.id }
+        val visible = items.filter { isProtected(it) || it.id in visibleIds }
+        return OverflowSplit(visible = visible, overflow = unlockedAi.drop(safeLimit))
+    }
+
+    fun isProtected(item: StoredMenuItem): Boolean =
+        item.source.equals("USER", ignoreCase = true) || item.locked
+
+    /** Trims, dedupes and bounds alternate names, never repeating the topic itself. */
+    fun sanitizeAliases(raw: List<String>, topic: String): List<String> {
+        val own = normalizeTopic(topic).lowercase()
+        val out = LinkedHashMap<String, String>()
+        for (alias in raw) {
+            val label = normalizeTopic(alias).take(MAX_TOPIC_LENGTH).trim()
+            if (label.isEmpty() || label.lowercase() == own) continue
+            out.putIfAbsent(label.lowercase(), label)
+            if (out.size >= MAX_ALIASES) break
+        }
+        return out.values.toList()
     }
 
     fun normalizeTopic(raw: String): String =
@@ -177,9 +255,10 @@ object MenuPolicy {
             items += raw.copy(
                 id = id,
                 topic = topic,
+                aliases = sanitizeAliases(raw.aliases, topic),
                 weight = sanitizeUnit(raw.weight, 0.0),
-                // 3.1c: the menu is written either by a cook (AI) or by the
-                // user. Legacy AUTO rows are AI rows.
+                // The menu is written either by a cook (AI) or by the user.
+                // Legacy AUTO rows are AI rows.
                 source = if (raw.source.equals("USER", ignoreCase = true)) "USER" else "AI",
                 eatCount = raw.eatCount.coerceAtLeast(0),
                 lastEaten = raw.lastEaten.coerceAtLeast(0),
@@ -196,6 +275,7 @@ object MenuPolicy {
             totalEats = profile.totalEats.coerceAtLeast(0),
             comfortMix = sanitizeUnit(profile.comfortMix, DEFAULT_COMFORT_MIX),
             formatMix = sanitizeUnit(profile.formatMix, DEFAULT_FORMAT_MIX),
+            popularityMix = sanitizeUnit(profile.popularityMix, DEFAULT_POPULARITY_MIX),
         )
     }
 
@@ -331,6 +411,12 @@ object MenuPolicy {
             lastUpdated = System.currentTimeMillis(),
         )
 
+    fun setPopularityMix(profile: StoredUserProfile, value: Double): StoredUserProfile =
+        profile.copy(
+            popularityMix = sanitizeUnit(value, DEFAULT_POPULARITY_MIX),
+            lastUpdated = System.currentTimeMillis(),
+        )
+
     /** Human-readable description of the comfort ↔ chef's speciality dial. */
     fun comfortMixLabel(value: Double): String {
         val v = sanitizeUnit(value, DEFAULT_COMFORT_MIX)
@@ -352,6 +438,18 @@ object MenuPolicy {
             v >= 0.4 -> "A mix of short and long videos"
             v >= 0.15 -> "Leaning toward short reels"
             else -> "Mostly short reels"
+        }
+    }
+
+    /** Human-readable description of the niche ↔ popular dial. */
+    fun popularityMixLabel(value: Double): String {
+        val v = sanitizeUnit(value, DEFAULT_POPULARITY_MIX)
+        return when {
+            v >= 0.85 -> "Mostly very popular videos (millions of views)"
+            v >= 0.6 -> "Leaning toward popular videos"
+            v >= 0.4 -> "Balanced mix of popular and niche videos"
+            v >= 0.15 -> "Leaning toward niche, low-view videos"
+            else -> "Mostly niche, unknown videos with few views"
         }
     }
 

@@ -1,6 +1,7 @@
 package com.example.feeder.ai
 
 import com.example.feeder.storage.StoredUserProfile
+import kotlinx.serialization.Serializable
 
 /**
  * One finished cook, held in memory until the user applies or reviews it.
@@ -10,6 +11,7 @@ import com.example.feeder.storage.StoredUserProfile
  * cosmetic view of the user, but it cost a whole model call and steered
  * nothing the user controls - the menu is the algorithm.
  */
+@Serializable
 data class CookProposal(
     val id: String,
     val trigger: String,
@@ -23,6 +25,11 @@ data class CookProposal(
     val menuOutput: MenuRebuildOutput?,
     val menuPlan: MenuRebuildPolicy.Result?,
     val menuSkipped: List<String>,
+    /**
+     * Kotlin-matched support deltas applied with the proposal. Empty for
+     * manual full rebuilds; automatic cooks fill this without an LLM call.
+     */
+    val matchedSupport: Map<String, Int> = emptyMap(),
 ) {
     val millis: Long get() = (finishedAt - startedAt).coerceAtLeast(0)
 }
@@ -48,17 +55,17 @@ object CookReviewPolicy {
     /** All topics of the proposal, e.g. to initialize the checkboxes. */
     fun allTopics(proposal: CookProposal): Set<String> =
         proposal.menuOutput?.items.orEmpty().mapTo(LinkedHashSet()) {
-            UserImagePolicy.canonicalLabel(it.topic)
+            LabelPolicy.canonicalLabel(it.topic)
         }
 
     /** The proposal's items after removals and category edits. */
     fun reviewedMenu(proposal: CookProposal, review: CookReview): MenuRebuildOutput? {
         val output = proposal.menuOutput ?: return null
         val items = output.items
-            .filter { UserImagePolicy.canonicalLabel(it.topic) in review.acceptedTopics }
+            .filter { LabelPolicy.canonicalLabel(it.topic) in review.acceptedTopics }
             .map { item ->
                 val overrideCategory = review.categoryOverrides[
-                    UserImagePolicy.canonicalLabel(item.topic)
+                    LabelPolicy.canonicalLabel(item.topic)
                 ]
                 if (overrideCategory == null) item else item.copy(category = overrideCategory)
             }
@@ -70,5 +77,11 @@ object CookReviewPolicy {
         return output.copy(categories = categories, items = items)
     }
 
-    fun menuChanged(proposal: CookProposal): Boolean = proposal.menuPlan?.changed == true
+    fun menuChanged(proposal: CookProposal): Boolean =
+        proposal.menuPlan?.changed == true || proposal.matchedSupport.isNotEmpty()
+
+    /** True when accepting can still apply either a menu or support update. */
+    fun hasApplicableChanges(proposal: CookProposal): Boolean =
+        proposal.menuOutput?.items?.isNotEmpty() == true ||
+            proposal.matchedSupport.isNotEmpty()
 }

@@ -44,9 +44,9 @@ fun CookCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                "The on-device model reads ALL your eaten videos, builds a detailed taste " +
-                    "profile and proposes a complete menu with categories. Nothing changes " +
-                    "until you review and accept it. It never uses watch time.",
+                "The on-device model reads your eaten videos and proposes a menu " +
+                    "with categories. Nothing changes until you review and accept it. " +
+                    "It never uses watch time.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -103,14 +103,27 @@ fun CookCard(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
+            if (!status.running && status.message.isNotBlank()) {
+                Text(
+                    status.message,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (status.proposal != null) {
+                val proposal = status.proposal
                 OutlinedButton(
                     onClick = onReview,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        "Review cook result (${status.proposal.eats} eats, " +
-                            "${status.proposal.menuOutput?.items?.size ?: 0} menu items)",
+                        if (proposal.matchedSupport.isNotEmpty() && proposal.menuOutput == null) {
+                            "Review cook result (${proposal.eats} eats, " +
+                                "${proposal.matchedSupport.values.sum()} support updates)"
+                        } else {
+                            "Review cook result (${proposal.eats} eats, " +
+                                "${proposal.menuOutput?.items?.size ?: 0} menu items)"
+                        },
                     )
                 }
             }

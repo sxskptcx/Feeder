@@ -39,6 +39,8 @@ data class ModelCatalogEntry(
     val contextTokens: Int = 4096,
     /** Worker threads the app requests when this model is active. */
     val threads: Int = 4,
+    /** Embedding output dimension (0 for non-embedding models). */
+    val dimension: Int = 0,
 )
 
 /**
@@ -63,6 +65,57 @@ object ModelCatalog {
         license = "Apache-2.0",
         description = "Ultra-low-end text model. Small and fast, but easily confused.",
         minRamMb = 2048,
+        family = ModelFamily.QWEN3,
+        contextTokens = 4096,
+        threads = 4,
+    )
+
+    /**
+     * The abliterated 0.6B query generator: same tiny footprint as the base
+     * Qwen3 0.6B, but without the refusal direction so sensitive taste queries
+     * are still invented instead of moralized. Used for discovery seeds
+     * (RandomQueries) when installed; query batches stay well under 10 s.
+     *
+     * Publisher metadata verified from Hugging Face LFS (Dec 2026):
+     * mradermacher/Qwen3-0.6B-abliterated-GGUF, static Q4_K_M.
+     */
+    val QWEN3_0_6B_ABLITERATED: ModelCatalogEntry = ModelCatalogEntry(
+        id = "qwen3-0.6b-abliterated-q4-k-m",
+        displayName = "Qwen3 0.6B Abliterated (Q4_K_M)",
+        kind = ModelKind.TEXT_GENERATION,
+        version = 1,
+        fileName = "Qwen3-0.6B-abliterated.Q4_K_M.gguf",
+        sizeBytes = 396_704_896L,
+        sha256 = "405ecd904c83015cabaf2f30a8ecb52b5d71711752a78a363f7abad5fa1b5c97",
+        url = "https://huggingface.co/mradermacher/Qwen3-0.6B-abliterated-GGUF/resolve/main/Qwen3-0.6B-abliterated.Q4_K_M.gguf",
+        license = "Apache-2.0",
+        description = "Fast abliterated 0.6B for discovery queries. Low heat, low RAM.",
+        minRamMb = 2048,
+        family = ModelFamily.QWEN3,
+        contextTokens = 4096,
+        threads = 4,
+    )
+
+    /**
+     * Mid-tier abliterated cook candidate: Qwen3 1.7B abliterated Q4_K_M.
+     * Roughly 1.1 GB (less than half of the 4B), so it stays responsive on CPU
+     * mid-tier devices instead of dropping to ~1.5 tok/s on the 4B.
+     *
+     * Publisher metadata verified from Hugging Face LFS (Dec 2026):
+     * mradermacher/Qwen3-1.7B-abliterated-GGUF, static Q4_K_M.
+     */
+    val QWEN3_1_7B_ABLITERATED: ModelCatalogEntry = ModelCatalogEntry(
+        id = "qwen3-1.7b-abliterated-q4-k-m",
+        displayName = "Qwen3 1.7B Abliterated (Q4_K_M)",
+        kind = ModelKind.TEXT_GENERATION,
+        version = 1,
+        fileName = "Qwen3-1.7B-abliterated.Q4_K_M.gguf",
+        sizeBytes = 1_107_409_024L,
+        sha256 = "6fb5977ef935e2a54c0bd5ec45e841d5ba4256b2223c25b4f707553abac8f448",
+        url = "https://huggingface.co/mradermacher/Qwen3-1.7B-abliterated-GGUF/resolve/main/Qwen3-1.7B-abliterated.Q4_K_M.gguf",
+        license = "Apache-2.0",
+        description = "Abliterated 1.7B cook model for mid-tier phones. Faster and cooler than 4B.",
+        minRamMb = 6144,
         family = ModelFamily.QWEN3,
         contextTokens = 4096,
         threads = 4,
@@ -138,12 +191,15 @@ object ModelCatalog {
         license = "Apache-2.0",
         description = "384-dimension sentence embeddings for semantic ranking.",
         minRamMb = 1024,
+        dimension = 384,
     )
 
     /** Stable display order: text models smallest first, then embeddings. */
     val all: List<ModelCatalogEntry> = listOf(
         QWEN3_0_6B,
+        QWEN3_0_6B_ABLITERATED,
         LLAMA_3_2_1B,
+        QWEN3_1_7B_ABLITERATED,
         QWEN3_4B_ABLITERATED,
         GEMMA_4_E2B,
         MINILM,

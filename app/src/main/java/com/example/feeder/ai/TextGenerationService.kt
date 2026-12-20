@@ -73,6 +73,10 @@ class TextGenerationService private constructor(
         val loaded: Boolean = false,
         val contextTokens: Int = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
         val threads: Int = 0,
+        /** Routed model for discovery queries (light abliterated 0.6B when installed). */
+        val queryModelId: String = "",
+        val queryModelName: String = "",
+        val queryContextTokens: Int = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
         /** Debug-only: a host llama.cpp server replacing the on-device model. */
         val devServerUrl: String = "",
     )
@@ -80,6 +84,7 @@ class TextGenerationService private constructor(
     /** Outcome of one generation. Empty [message] means success. */
     data class Result(
         val text: String = "",
+        val modelId: String = "",
         val promptTokens: Int = 0,
         val outputTokens: Int = 0,
         val millis: Long = 0,
@@ -103,8 +108,16 @@ class TextGenerationService private constructor(
         val selected = runCatching { storage.loadAppSettings().activeTextModelId }
             .getOrDefault("")
         val ram = totalRamMb()
-        val choice = ModelSelectionPolicy.choose(selected, installedIds, ram)
+        val device = device()
+        val choice = ModelSelectionPolicy.choose(selected, installedIds, device)
+        val queryChoice = ModelSelectionPolicy.route(
+            AiTask.RandomQueries,
+            selected,
+            installedIds,
+            device,
+        )
         val active = choice.activeId?.let { ModelCatalog.find(it) }
+        val queryActive = queryChoice.activeId?.let { ModelCatalog.find(it) }
         if (devUrl.isNotEmpty()) {
             // The host server has no local file, but it can run every task.
             return@withContext Status(
@@ -115,35 +128,42 @@ class TextGenerationService private constructor(
                 selectionReason = "Developer host server: $devUrl",
                 installedModelIds = installedIds.sorted(),
                 deviceRamMb = ram,
-                recommendedModelId = ModelSelectionPolicy.recommendedId(ram),
+                recommendedModelId = ModelSelectionPolicy.recommendedId(device),
                 loaded = engine.isLoaded,
                 contextTokens = DEV_CONTEXT_TOKENS,
                 threads = 0,
+                queryModelId = DEV_MODEL_ID,
+                queryModelName = "Host server",
+                queryContextTokens = DEV_CONTEXT_TOKENS,
                 devServerUrl = devUrl,
             )
         }
         Status(
-            modelInstalled = active != null,
+            modelInstalled = active != null || queryActive != null,
             modelName = active?.displayName.orEmpty(),
             activeModelId = active?.id.orEmpty(),
             selectedModelId = choice.selectedId,
             selectionReason = choice.reason,
             installedModelIds = installedIds.sorted(),
             deviceRamMb = ram,
-            recommendedModelId = ModelSelectionPolicy.recommendedId(ram),
+            recommendedModelId = ModelSelectionPolicy.recommendedId(device),
             backend = active?.let {
-                DeviceBackendPolicy.backendFor(device(), it.sizeBytes, it.contextTokens)
+                DeviceBackendPolicy.backendFor(device, it.sizeBytes, it.contextTokens)
             }.orEmpty(),
             backendLabel = active?.let {
                 DeviceBackendPolicy.describe(
-                    device(),
-                    DeviceBackendPolicy.backendFor(device(), it.sizeBytes, it.contextTokens),
+                    device,
+                    DeviceBackendPolicy.backendFor(device, it.sizeBytes, it.contextTokens),
                 )
             }.orEmpty(),
             loaded = engine.isLoaded,
             contextTokens = active?.contextTokens
                 ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
             threads = active?.let { threadsFor(it) } ?: 0,
+            queryModelId = queryActive?.id.orEmpty(),
+            queryModelName = queryActive?.displayName.orEmpty(),
+            queryContextTokens = queryActive?.contextTokens
+                ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
         )
     }
 
@@ -151,6 +171,8 @@ class TextGenerationService private constructor(
     suspend fun generate(request: AiRequest): Result {
         val thinking = TextGenerationPolicy.thinkingFor(request.task)
         return generateInternal(
+            task = request.task,
+            requestedModelId = request.modelId,
             system = request.system,
             user = request.user,
             thinking = thinking,
@@ -168,6 +190,8 @@ class TextGenerationService private constructor(
         thinking: Boolean,
         maxTokens: Int = DEFAULT_SMOKE_TOKENS,
     ): Result = generateInternal(
+        task = null,
+        requestedModelId = "",
         system = system,
         user = user,
         thinking = thinking,
@@ -180,6 +204,8 @@ class TextGenerationService private constructor(
     )
 
     private suspend fun generateInternal(
+        task: AiTask?,
+        requestedModelId: String,
         system: String,
         user: String,
         thinking: Boolean,
@@ -189,7 +215,8 @@ class TextGenerationService private constructor(
             val devUrl = devServerUrl()
             if (devUrl.isEmpty()) {
                 if (unloadRequested) unloadLocked()
-                if (!ensureLoadedLocked()) {
+                val loaded = ensureLoadedLocked(task, requestedModelId)
+                if (loaded == null) {
                     Log.d(TAG, "Generation skipped: text model not installed")
                     return@withContext Result(
                         skippedNoModel = true,
@@ -198,6 +225,7 @@ class TextGenerationService private constructor(
                 }
             }
             val entry = if (devUrl.isEmpty()) activeEntry else null
+            val modelId = if (devUrl.isNotEmpty()) DEV_MODEL_ID else entry?.id.orEmpty()
             val charBudget = TextGenerationPolicy.promptCharBudget(
                 contextTokens = entry?.contextTokens
                     ?: if (devUrl.isNotEmpty()) DEV_CONTEXT_TOKENS else TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
@@ -234,10 +262,12 @@ class TextGenerationService private constructor(
                 Log.i(
                     TAG,
                     "Generated ${TextGenerationPolicy.estimateTokens(text)} tokens in " +
-                        "${elapsed}ms (thinking=$thinking)",
+                        "${elapsed}ms (task=${task?.id ?: "freeform"}, model=$modelId, " +
+                        "thinking=$thinking)",
                 )
                 Result(
                     text = text,
+                    modelId = modelId,
                     promptTokens = TextGenerationPolicy.estimateTokens(prompt),
                     outputTokens = TextGenerationPolicy.estimateTokens(text),
                     millis = elapsed,
@@ -247,7 +277,7 @@ class TextGenerationService private constructor(
                 throw error
             } catch (error: Exception) {
                 Log.w(TAG, "Text generation failed", error)
-                Result(message = error.message ?: "Generation failed")
+                Result(modelId = modelId, message = error.message ?: "Generation failed")
             } finally {
                 generating = false
                 cancelRequested = false
@@ -362,7 +392,15 @@ class TextGenerationService private constructor(
         }
     }
 
-    private suspend fun ensureLoadedLocked(): Boolean {
+    /**
+     * Loads the model routed for [task] (or [requestedModelId] when set).
+     * Only one session is kept alive at a time: switching tasks unloads the
+     * previous model first, preserving the single Hexagon session rule.
+     */
+    private suspend fun ensureLoadedLocked(
+        task: AiTask?,
+        requestedModelId: String,
+    ): ModelCatalogEntry? {
         val states = runCatching { modelStore.states() }.getOrNull().orEmpty()
             .filter { it.entry?.kind == ModelKind.TEXT_GENERATION }
         val installedIds = states
@@ -370,29 +408,42 @@ class TextGenerationService private constructor(
             .mapNotNullTo(HashSet()) { it.entry?.id }
         val selected = runCatching { storage.loadAppSettings().activeTextModelId }
             .getOrDefault("")
-        val choice = ModelSelectionPolicy.choose(selected, installedIds, totalRamMb())
+        val device = device()
+        val requested = requestedModelId.trim()
+        val override = requested.takeIf { it.isNotEmpty() }?.let { id ->
+            val entry = ModelCatalog.find(id)
+            if (entry != null && id in installedIds &&
+                ModelSelectionPolicy.fits(entry, device.totalRamMb)
+            ) {
+                ModelSelectionPolicy.Choice(id, id, fellBack = false, reason = "Requested model")
+            } else {
+                null
+            }
+        }
+        val choice = override ?: ModelSelectionPolicy.route(task, selected, installedIds, device)
         val entry = choice.activeId?.let { ModelCatalog.find(it) }
         val installed = states.firstOrNull { it.entry?.id == entry?.id }?.installed
         if (entry == null || installed == null) {
             unloadLocked()
-            return false
+            return null
         }
         val file = File(modelStore.directory(), installed.fileName)
         val key = "${entry.id}:${entry.version}:${entry.sha256}:" +
             "${file.length()}:${file.lastModified()}"
         if (key == loadedKey && engine.isLoaded) {
             activeEntry = entry
-            return true
+            return entry
         }
         unloadLocked()
         val backend = DeviceBackendPolicy.backendFor(
-            device(),
+            device,
             file.length(),
             entry.contextTokens,
         )
         Log.i(
             TAG,
-            "Loading ${entry.displayName} on ${DeviceBackendPolicy.describe(device(), backend)}",
+            "Loading ${entry.displayName} on ${DeviceBackendPolicy.describe(device, backend)} " +
+                "(task=${task?.id ?: "freeform"})",
         )
         val loaded = runCatching {
             engine.load(
@@ -408,7 +459,7 @@ class TextGenerationService private constructor(
         loadedKey = if (loaded) key else ""
         activeEntry = if (loaded) entry else null
         if (!loaded) Log.w(TAG, "The runtime rejected ${file.name}")
-        return loaded
+        return if (loaded) entry else null
     }
 
     private fun threadsFor(entry: ModelCatalogEntry): Int =

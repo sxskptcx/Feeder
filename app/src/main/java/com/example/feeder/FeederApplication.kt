@@ -3,7 +3,13 @@ package com.example.feeder
 import android.app.Application
 import android.content.pm.ApplicationInfo
 import com.example.feeder.ai.EvidenceEnrichmentWorker
+import com.example.feeder.discovery.DiscoveryLedger
+import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker
+import com.example.feeder.discovery.EndpointRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import com.example.feeder.feed.StreamResolver
 
 /**
@@ -20,6 +26,13 @@ class FeederApplication : Application() {
             android.webkit.WebView.setWebContentsDebuggingEnabled(true)
         }
         StreamResolver.initialize(this)
+        DiscoveryTelemetry.init(this)
+        DiscoveryLedger.init(this)
+        // Dynamic public instance lists refresh at most once/24h, cached in
+        // prefs; bundled seeds always remain available when offline.
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { EndpointRegistry.refreshIfStale(this@FeederApplication) }
+        }
         DiscoveryWorker.enqueuePeriodic(this)
         DiscoveryWorker.enqueue(this)
         // Best-effort backfill of evidence for eats captured before 2.9a.

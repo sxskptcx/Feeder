@@ -22,6 +22,22 @@ object LanguagePolicy {
         return code in allowed
     }
 
+    /**
+     * Language gate for search queries / AI seeds. [allows] already lets
+     * unknown ("und") text through, which keeps short topics and proper nouns
+     * searchable; only a confident off-language detection is dropped.
+     */
+    fun allowsText(text: String, allowed: Collection<String>): Boolean {
+        if (allowed.isEmpty()) return true
+        return allows(LanguageDetector.detect(text), allowed)
+    }
+
+    /** Drops confidently off-language entries; order is preserved. */
+    fun filterAllowed(texts: Collection<String>, allowed: Collection<String>): List<String> {
+        if (allowed.isEmpty()) return texts.toList()
+        return texts.filter { allowsText(it, allowed) }
+    }
+
     /** Valid, deduplicated, sorted codes; unknown codes are dropped. */
     fun sanitize(codes: Collection<String>): List<String> = codes
         .map { it.trim().lowercase() }

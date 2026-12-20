@@ -26,8 +26,8 @@ import java.util.Locale
  *
  * This card proves the runtime on device: load the installed GGUF, run one
  * bounded prompt with thinking on or off, and show the cleaned reply plus
- * tokens/second. It deliberately does not change the profile or menu - that is
- * 3.1b. Unload frees the model and its KV cache.
+ * tokens/second. It deliberately does not change the menu - cooking is the
+ * separate Cook card. Unload frees the model and its KV cache.
  */
 @Composable
 fun TextModelCard(
@@ -51,7 +51,7 @@ fun TextModelCard(
             Text(
                 "Runs Qwen3 0.6B fully on this device with llama.cpp. The model only ever " +
                     "reads your explicit eats and menu - never watchtime. This is a runtime " +
-                    "check: replies are not applied to your profile yet.",
+                    "check: replies are not applied to your menu.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

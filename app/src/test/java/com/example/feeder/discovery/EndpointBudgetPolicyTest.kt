@@ -78,7 +78,7 @@ class EndpointBudgetPolicyTest {
     }
 
     @Test
-    fun failuresBackOffExponentiallyAndDisable() {
+    fun failuresBackOffExponentiallyButNeverDisablePermanently() {
         var e = endpoint("a")
         e = EndpointBudgetPolicy.record(e, success = false, nowMs = 10)
         assertEquals(1, e.consecutiveFailures)
@@ -88,8 +88,24 @@ class EndpointBudgetPolicyTest {
         e = EndpointBudgetPolicy.record(e, success = false, nowMs = 30)
         assertEquals(240_000L, e.cooldownMs)
         repeat(10) { e = EndpointBudgetPolicy.record(e, success = false, nowMs = 40) }
-        assertTrue(e.disabled)
-        assertEquals(EndpointBudgetPolicy.MAX_BACKOFF_MS, e.cooldownMs)
+        assertTrue(!e.disabled)
+        assertEquals(
+            EndpointBudgetPolicy.backoff(30_000, EndpointBudgetPolicy.MAX_FAILURES),
+            e.cooldownMs,
+        )
+        assertTrue(e.cooldownMs <= EndpointBudgetPolicy.MAX_BACKOFF_MS)
+        // After the capped cooldown elapses, the endpoint is selectable again.
+        val decision = EndpointBudgetPolicy.choose(
+            "YOUTUBE",
+            listOf(e),
+            nowMs = 40 + e.cooldownMs,
+        )
+        assertEquals("a", decision.endpoint?.id)
+        // A success also recovers immediately and decays the backoff.
+        val recovered = EndpointBudgetPolicy.record(e, success = true, nowMs = 100)
+        assertTrue(!recovered.disabled)
+        assertEquals(0, recovered.consecutiveFailures)
+        assertTrue(recovered.cooldownMs < EndpointBudgetPolicy.MAX_BACKOFF_MS)
     }
 
     @Test
@@ -134,27 +150,107 @@ class EndpointBudgetPolicyTest {
     }
 
     @Test
-    fun transientFailuresBackOffButNeverDisable() {
+    fun transientThrottlesUseShortBackoffAndNeverDisable() {
         var e = endpoint("a", base = 30_000)
         repeat(12) {
             e = EndpointBudgetPolicy.record(e, success = false, nowMs = 10L * it, transient = true)
         }
         assertTrue(!e.disabled)
-        // Transient failures cap one step below the disable threshold.
-        assertEquals(
-            EndpointBudgetPolicy.backoff(
-                30_000,
-                EndpointBudgetPolicy.MAX_FAILURES - 1,
-            ),
-            e.cooldownMs,
-        )
-        // A hard failure still reaches the disable threshold.
+        // A 429 backs off briefly (capped at 2 min), never hours.
+        assertTrue(e.cooldownMs <= EndpointBudgetPolicy.TRANSIENT_MAX_BACKOFF_MS)
+        assertEquals(EndpointBudgetPolicy.TRANSIENT_MAX_BACKOFF_MS, e.cooldownMs)
+        // A hard failure grows to the hourly cap but still never disables.
         e = EndpointBudgetPolicy.record(e, success = false, nowMs = 300)
-        assertTrue(e.disabled)
-        // Success clears both the count and the disabled flag.
+        assertTrue(!e.disabled)
+        assertTrue(e.cooldownMs <= EndpointBudgetPolicy.MAX_BACKOFF_MS)
+        // Success clears the failure count and decays the cooldown.
         val recovered = EndpointBudgetPolicy.record(e, success = true, nowMs = 400)
         assertTrue(!recovered.disabled)
         assertEquals(0, recovered.consecutiveFailures)
+        assertTrue(recovered.cooldownMs < e.cooldownMs)
+    }
+
+    @Test
+    fun recordOutcomeSeparatesEmptyYieldFromThrottleAndNetworkErrors() {
+        val base = endpoint("a", base = 30_000)
+        val empty = EndpointBudgetPolicy.recordOutcome(
+            base,
+            EndpointBudgetPolicy.Outcome.EMPTY,
+            nowMs = 100,
+        )
+        assertEquals(100, empty.lastUsedAt)
+        assertEquals(0, empty.consecutiveFailures)
+        assertEquals(30_000L, empty.cooldownMs)
+        val throttled = EndpointBudgetPolicy.recordOutcome(
+            base,
+            EndpointBudgetPolicy.Outcome.THROTTLE,
+            nowMs = 100,
+        )
+        assertEquals(1, throttled.consecutiveFailures)
+        assertTrue(throttled.cooldownMs <= EndpointBudgetPolicy.TRANSIENT_MAX_BACKOFF_MS)
+        val network = EndpointBudgetPolicy.recordOutcome(
+            base,
+            EndpointBudgetPolicy.Outcome.NETWORK_ERROR,
+            nowMs = 100,
+        )
+        assertEquals(1, network.consecutiveFailures)
+        assertEquals(60_000L, network.cooldownMs)
+        val ok = EndpointBudgetPolicy.recordOutcome(
+            network,
+            EndpointBudgetPolicy.Outcome.SUCCESS,
+            nowMs = 200,
+        )
+        assertEquals(0, ok.consecutiveFailures)
+    }
+
+    @Test
+    fun repeatedLowYieldCoolsDownBrieflyAndRecoversOnSuccess() {
+        val now = 1_000_000L
+        var e = endpoint("a", base = 30_000)
+        e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now)
+        assertEquals(1, e.consecutiveLowYield)
+        assertEquals(30_000L, e.cooldownMs)
+        e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + 1)
+        assertEquals(2, e.consecutiveLowYield)
+        assertEquals(60_000L, e.cooldownMs)
+        e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + 2)
+        assertEquals(3, e.consecutiveLowYield)
+        assertEquals(120_000L, e.cooldownMs)
+        // Cooling surface is skipped until its short cooldown elapses.
+        assertNull(EndpointBudgetPolicy.choose("YOUTUBE", listOf(e), nowMs = now + 100).endpoint)
+        assertEquals(
+            "a",
+            EndpointBudgetPolicy.choose(
+                "YOUTUBE",
+                listOf(e),
+                nowMs = now + 2 + e.cooldownMs + 1,
+            ).endpoint?.id,
+        )
+        repeat(12) {
+            e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + 200 + it)
+        }
+        assertTrue(e.cooldownMs <= EndpointBudgetPolicy.LOW_YIELD_COOLDOWN_CAP_MS)
+        assertEquals(EndpointBudgetPolicy.LOW_YIELD_COOLDOWN_CAP_MS, e.cooldownMs)
+        assertTrue(!e.disabled)
+        val recovered = EndpointBudgetPolicy.recordOutcome(
+            e,
+            EndpointBudgetPolicy.Outcome.SUCCESS,
+            nowMs = now + 500,
+        )
+        assertEquals(0, recovered.consecutiveLowYield)
+        assertTrue(recovered.cooldownMs < e.cooldownMs)
+    }
+
+    @Test
+    fun chooseCanBypassCooldownForRefeed() {
+        val now = 1_000_000L
+        val cooling = endpoint("a", lastUsed = now - 1, cooldown = 3_600_000)
+        assertNull(EndpointBudgetPolicy.choose("YOUTUBE", listOf(cooling), now).endpoint)
+        assertEquals(
+            "a",
+            EndpointBudgetPolicy.choose("YOUTUBE", listOf(cooling), now, ignoreCooldown = true)
+                .endpoint?.id,
+        )
     }
 
     @Test
@@ -172,5 +268,19 @@ class EndpointBudgetPolicyTest {
         val ids = EndpointBudgetPolicy.DEFAULT_POOLS.getValue("X").map { it.id }
         assertEquals(EndpointBudgetPolicy.X_SEARCH_ENDPOINTS, ids)
         assertTrue(EndpointBudgetPolicy.X_RESOLVER !in ids)
+    }
+
+    @Test
+    fun vestigialEndpointsAreRemovedAndBingVideoSlotIsKept() {
+        val ids = EndpointBudgetPolicy.DEFAULT_POOLS.values.flatten().map { it.id }.toSet()
+        val removed = setOf(
+            "ytdlp-search",
+            "rxddit",
+            "ytdlp-reel",
+            "tiktok-creator-1",
+            "tiktok-creator-2",
+        )
+        assertTrue(ids.intersect(removed).isEmpty())
+        assertTrue(EndpointBudgetPolicy.TIKTOK_BING_VIDEOS in ids)
     }
 }

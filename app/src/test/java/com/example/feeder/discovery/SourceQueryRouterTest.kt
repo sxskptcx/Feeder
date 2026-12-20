@@ -81,7 +81,96 @@ class SourceQueryRouterTest {
         // Each platform's slice is deduped internally; the same query may
         // legitimately reach two platforms.
         first.routes.values.forEach { slice ->
-            assertEquals(slice.size, slice.distinctBy { it.lowercase() }.size)
+            assertEquals(slice.size, slice.distinctBy { it.text.lowercase() }.size)
+        }
+    }
+
+    @Test
+    fun carriesWeightAndReasonInsteadOfPlainStrings() {
+        val input = queries()
+        val plan = SourceQueryRouter.route(input, SourceWeightPolicy.EQUAL)
+        val routed = plan.routes.values.flatten()
+        val byText = input.associateBy { it.text }
+        assertTrue(routed.isNotEmpty())
+        for (query in routed) {
+            val original = byText.getValue(query.text)
+            assertEquals(original.weight, query.weight, 1e-9)
+            assertEquals(original.reason, query.reason)
+            assertTrue(query.reason.isNotBlank())
+            assertTrue(query.weight > 0.0)
+        }
+    }
+
+    @Test
+    fun strictModeKeepsTheHeaviestQueriesInOrder() {
+        val input = queries()
+        val tiktok = SourceWeightPolicy.SOURCES.associateWith {
+            if (it == "TIKTOK") 1.0 else 0.0
+        }
+        val plan = SourceQueryRouter.route(input, tiktok, maxPerSource = 5)
+        val routed = plan.routes.getValue("TIKTOK")
+        assertEquals(5, routed.size)
+        assertEquals(input.maxOf { it.weight }, routed.first().weight, 1e-9)
+        assertEquals(routed, routed.sortedByDescending { it.weight })
+    }
+
+    @Test
+    fun languageFilterDropsConfidentOffLanguageButKeepsUnknownProperNouns() {
+        val input = listOf(
+            QueryMixPolicy.Query(
+                "The best castle tutorial you will ever see",
+                0.5,
+                QueryMixPolicy.REASON_AI,
+            ),
+            QueryMixPolicy.Query("Nejlepší hrad v Minecraftu", 0.3, QueryMixPolicy.REASON_AI),
+            QueryMixPolicy.Query("Minecraft", 0.2, QueryMixPolicy.REASON_MENU),
+        )
+        val weights = SourceWeightPolicy.SOURCES.associateWith {
+            if (it == "YOUTUBE") 1.0 else 0.0
+        }
+        val plan = SourceQueryRouter.route(
+            input,
+            weights,
+            allowedLanguages = listOf("cs"),
+        )
+        val routed = plan.routes.values.flatten().map { it.text }
+        assertTrue(routed.contains("Nejlepší hrad v Minecraftu"))
+        assertTrue(routed.contains("Minecraft"))
+        assertTrue(routed.none { it.contains("The best", ignoreCase = true) })
+    }
+
+    @Test
+    fun everySourceSlicePreservesGlobalComfortShareByCountAndCarriesMenuIdentity() {
+        val input = QueryMixPolicy.mix(
+            menu = listOf(
+                QueryMixPolicy.MenuSeed("Minecraft", 0.8, "Gaming"),
+                QueryMixPolicy.MenuSeed("Kotlin", 0.2, "Tech"),
+            ),
+            comfort = 0.5,
+            formatMix = 0.5,
+            aiSeeds = listOf("deep sea gigantism", "medieval bread baking"),
+            count = 100,
+            random = Random(4),
+        ).queries
+        val plan = SourceQueryRouter.route(input, SourceWeightPolicy.EQUAL)
+        val active = plan.routes.filterValues { it.isNotEmpty() }
+        assertEquals(SourceWeightPolicy.SOURCES.toSet(), active.keys)
+        for ((source, slice) in active) {
+            assertEquals("$source slice size", 20, slice.size)
+            val menu = slice.count { it.reason == QueryMixPolicy.REASON_MENU }
+            assertEquals("$source menu count", 10, menu)
+            assertEquals("$source free count", 10, slice.size - menu)
+            assertEquals(slice.size, slice.distinctBy { it.text.lowercase() }.size)
+            assertTrue(slice.filter { it.reason == QueryMixPolicy.REASON_MENU }.all { it.menuItem.isNotBlank() })
+            // Menu item Frequency weights split the slice's menu share (~8/2).
+            val minecraft = slice.count {
+                it.reason == QueryMixPolicy.REASON_MENU && it.menuItem == "Minecraft"
+            }
+            val kotlin = slice.count {
+                it.reason == QueryMixPolicy.REASON_MENU && it.menuItem == "Kotlin"
+            }
+            assertTrue("$source minecraft=$minecraft kotlin=$kotlin", minecraft > kotlin)
+            assertEquals(10, minecraft + kotlin)
         }
     }
 

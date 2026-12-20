@@ -3,9 +3,9 @@ package com.example.feeder.language
 /**
  * The languages the user can pick in Menu -> Languages.
  *
- * This list is for DISPLAY and for validating stored codes; detection is
- * independent ([LanguageDetector]). "und" is unknown, "all" is the empty
- * selection (no filter).
+ * Only codes [LanguageDetector] can actually distinguish are offered; tests
+ * keep this list and [LanguageDetector.supportedLanguages] in sync. "und" is
+ * unknown, "all" is the empty selection (no filter).
  */
 object LanguageCatalog {
 

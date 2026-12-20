@@ -246,10 +246,20 @@ object StreamResolver {
                     context,
                     YoutubeDL.UpdateChannel.STABLE,
                 )
-                // Only successful attempts are throttled; offline/failed runs
-                // retry on a later process start.
-                prefs.edit().putLong(KEY_LAST_UPDATE_ATTEMPT, System.currentTimeMillis()).apply()
-                Log.i(RESOLVER_TAG, "yt-dlp update finished: $status")
+                // Only successful attempts are throttled; offline/null/failed
+                // runs retry on a later process start.
+                when (status) {
+                    YoutubeDL.UpdateStatus.DONE, YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> {
+                        prefs.edit()
+                            .putLong(KEY_LAST_UPDATE_ATTEMPT, System.currentTimeMillis())
+                            .apply()
+                        Log.i(RESOLVER_TAG, "yt-dlp update finished: $status")
+                    }
+                    null -> Log.w(
+                        RESOLVER_TAG,
+                        "yt-dlp update returned no status; will retry later",
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {

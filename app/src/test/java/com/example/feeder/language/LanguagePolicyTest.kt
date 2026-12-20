@@ -50,4 +50,30 @@ class LanguagePolicyTest {
         assertEquals("English", LanguagePolicy.summary(listOf("en")))
         assertEquals("3 languages", LanguagePolicy.summary(listOf("de", "en", "hi")))
     }
+
+    @Test
+    fun queryFilterDropsConfidentOffLanguageButKeepsUnknownAndProperNouns() {
+        val allowed = listOf("cs")
+        assertFalse(
+            LanguagePolicy.allowsText(
+                "The best minecraft castle tutorial you will ever see",
+                allowed,
+            ),
+        )
+        assertTrue(LanguagePolicy.allowsText("Nejlepší momenty z této sezóny", allowed))
+        // Unknown / proper nouns pass so filters never starve to zero.
+        assertTrue(LanguagePolicy.allowsText("Minecraft", allowed))
+        assertTrue(LanguagePolicy.allowsText("Rain World speedrun", allowed))
+        assertEquals(
+            listOf("Nejlepší momenty", "Minecraft"),
+            LanguagePolicy.filterAllowed(
+                listOf(
+                    "The best castle tutorial you will see today",
+                    "Nejlepší momenty",
+                    "Minecraft",
+                ),
+                allowed,
+            ),
+        )
+    }
 }

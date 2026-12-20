@@ -25,6 +25,8 @@ data class CurationContext(
     val comfortMix: Double = MenuPolicy.DEFAULT_COMFORT_MIX,
     /** 0 = short reels, 1 = long documentaries. */
     val formatMix: Double = MenuPolicy.DEFAULT_FORMAT_MIX,
+    /** 0 = niche/low-view videos, 1 = very popular videos; 0.5 = neutral. */
+    val popularityMix: Double = MenuPolicy.DEFAULT_POPULARITY_MIX,
     /**
      * Aggregated interest vectors (Phase 3.0c). Null = the semantic layer is
      * unavailable (no model, no vectors yet) and scoring stays purely lexical.
@@ -44,6 +46,10 @@ data class CurationContext(
                 menuItems = profile.menuItems,
                 comfortMix = sanitizeUnit(profile.comfortMix, MenuPolicy.DEFAULT_COMFORT_MIX),
                 formatMix = sanitizeUnit(profile.formatMix, MenuPolicy.DEFAULT_FORMAT_MIX),
+                popularityMix = sanitizeUnit(
+                    profile.popularityMix,
+                    MenuPolicy.DEFAULT_POPULARITY_MIX,
+                ),
             )
         }
     }
@@ -68,11 +74,14 @@ data class CurationBreakdown(
     val hiddenGem: Double = 0.0,
     /** 0..1 fit between the video's duration and the format dial. */
     val formatFit: Double = CurationPolicy.NEUTRAL_FORMAT_FIT,
+    /** 0..1 fit between public view count and the popularity dial. */
+    val popularityFit: Double = CurationPolicy.NEUTRAL_POPULARITY_FIT,
     /** The bounded random draw that gives every item an exploration chance. */
     val exploration: Double = 0.0,
     val score: Double = 0.0,
     val comfortMix: Double = MenuPolicy.DEFAULT_COMFORT_MIX,
     val formatMix: Double = MenuPolicy.DEFAULT_FORMAT_MIX,
+    val popularityMix: Double = MenuPolicy.DEFAULT_POPULARITY_MIX,
     val durationSec: Int = 0,
     val viewCount: Long = 0,
 ) {
@@ -120,10 +129,20 @@ data class CurationBreakdown(
         } else {
             add("Format fit: duration unknown (neutral)")
         }
+        if (viewCount > 0) {
+            add(
+                "Popularity fit ${CurationPolicy.percent(popularityFit)}%: " +
+                    "${VideoMetadata.compactCount(viewCount)} views vs " +
+                    "${CurationPolicy.percent(popularityMix)}% popular dial",
+            )
+        } else {
+            add("Popularity fit: view count unknown (neutral)")
+        }
         add("Exploration draw: ${CurationPolicy.percent(exploration)}%")
         add(
             "Dials: ${CurationPolicy.percent(comfortMix)}% comfort · " +
-                "${CurationPolicy.percent(formatMix)}% long-form",
+                "${CurationPolicy.percent(formatMix)}% long-form · " +
+                "${CurationPolicy.percent(popularityMix)}% popular",
         )
     }
 
@@ -182,6 +201,16 @@ object CurationPolicy {
     /** Format fit used when the duration is unknown. */
     const val NEUTRAL_FORMAT_FIT = 0.5
 
+    /** Popularity fit used when the view count is unknown. */
+    const val NEUTRAL_POPULARITY_FIT = 0.5
+
+    /** View-count range mapped log-linearly from niche to very popular. */
+    const val POPULARITY_MIN_VIEWS = 10.0
+    const val POPULARITY_MAX_VIEWS = 10_000_000.0
+
+    /** Popularity weight at either extreme of the dial (neutral = 0). */
+    const val POPULARITY_WEIGHT = 0.35
+
     /** At or below this many seconds a video is a "short clip" for pacing. */
     const val SHORT_CLIP_MAX_SEC = 60
 
@@ -228,14 +257,17 @@ object CurationPolicy {
         val topic = maxOf(lexical, semanticScore)
         val gem = gemCloseness(item.viewCount)
         val format = formatFit(item.durationSec, context.formatMix)
+        val popularity = popularityFit(item.viewCount, context.popularityMix)
         val luck = random.nextDouble().coerceIn(0.0, 1.0)
 
-        val weights = weights(context.comfortMix, context.formatMix)
-        val total = weights.topic + weights.gem + weights.format + weights.luck
+        val weights = weights(context.comfortMix, context.formatMix, context.popularityMix)
+        val total = weights.topic + weights.gem + weights.format +
+            weights.popularity + weights.luck
         val gemBoost = gem * (0.5 + 0.5 * topic)
         val raw = (weights.topic * topic +
             weights.gem * gemBoost +
             weights.format * format +
+            weights.popularity * popularity +
             weights.luck * luck) / total
 
         return CurationBreakdown(
@@ -250,10 +282,15 @@ object CurationPolicy {
                 .take(MAX_REASON_TOPICS),
             hiddenGem = gem,
             formatFit = format,
+            popularityFit = popularity,
             exploration = luck,
             score = raw.coerceIn(0.0, 1.0),
             comfortMix = sanitizeUnit(context.comfortMix, MenuPolicy.DEFAULT_COMFORT_MIX),
             formatMix = sanitizeUnit(context.formatMix, MenuPolicy.DEFAULT_FORMAT_MIX),
+            popularityMix = sanitizeUnit(
+                context.popularityMix,
+                MenuPolicy.DEFAULT_POPULARITY_MIX,
+            ),
             durationSec = item.durationSec,
             viewCount = item.viewCount.coerceAtLeast(0),
         )
@@ -268,16 +305,29 @@ object CurationPolicy {
      *    either end 0.40, so moving the dial visibly changes what is served
      *    instead of being a rounding error next to the exploration draw.
      */
-    private data class Weights(val topic: Double, val gem: Double, val format: Double, val luck: Double)
+    private data class Weights(
+        val topic: Double,
+        val gem: Double,
+        val format: Double,
+        val popularity: Double,
+        val luck: Double,
+    )
 
-    private fun weights(comfortMix: Double, formatMix: Double): Weights {
+    private fun weights(
+        comfortMix: Double,
+        formatMix: Double,
+        popularityMix: Double,
+    ): Weights {
         val c = sanitizeUnit(comfortMix, MenuPolicy.DEFAULT_COMFORT_MIX)
         val f = sanitizeUnit(formatMix, MenuPolicy.DEFAULT_FORMAT_MIX)
+        val p = sanitizeUnit(popularityMix, MenuPolicy.DEFAULT_POPULARITY_MIX)
         val formatIntensity = abs(2.0 * f - 1.0) // 0 balanced, 1 at either end
+        val popularityIntensity = abs(2.0 * p - 1.0) // 0 neutral, 1 at either end
         return Weights(
             topic = 0.20 + 0.55 * c,
             gem = 0.20 - 0.05 * c,
             format = 0.10 + 0.30 * formatIntensity,
+            popularity = POPULARITY_WEIGHT * popularityIntensity,
             luck = 0.20 - 0.05 * c,
         )
     }
@@ -340,6 +390,19 @@ object CurationPolicy {
         val ratio = durationSec.toDouble() / target
         if (!ratio.isFinite() || ratio <= 0.0) return NEUTRAL_FORMAT_FIT
         return (1.0 - abs(ln(ratio)) / ln(MAX_FORMAT_RATIO)).coerceIn(0.0, 1.0)
+    }
+
+    /** 0..1 fit between public view count and the popularity dial. */
+    fun popularityFit(viewCount: Long, popularityMix: Double): Double {
+        if (viewCount <= 0L) return NEUTRAL_POPULARITY_FIT
+        val popularity = sanitizeUnit(popularityMix, MenuPolicy.DEFAULT_POPULARITY_MIX)
+        val minLog = ln(POPULARITY_MIN_VIEWS)
+        val maxLog = ln(POPULARITY_MAX_VIEWS)
+        val norm = ((ln(viewCount.toDouble()) - minLog) / (maxLog - minLog))
+            .coerceIn(0.0, 1.0)
+        val popular = norm
+        val niche = 1.0 - norm
+        return (popularity * popular + (1.0 - popularity) * niche).coerceIn(0.0, 1.0)
     }
 
     /** True when the duration is known and short enough to count as a clip. */

@@ -48,14 +48,23 @@ object DeviceBackendPolicy {
         return listOf("SM", "SDM", "MSM", "QCM", "QRB", "QCS").any { soc.startsWith(it) }
     }
 
+    /**
+     * True when the device can actually open the one Hexagon session the app
+     * uses: arm64 native bridge, Qualcomm SoC and enough RAM. [backendFor]
+     * still checks the single-session model-size/context limits.
+     */
+    fun hexagonCapable(device: Device): Boolean =
+        device.nativeAvailable &&
+            isArm64(device) &&
+            isQualcomm(device) &&
+            device.totalRamMb >= MIN_RAM_MB
+
     fun backendFor(
         device: Device,
         modelSizeBytes: Long,
         contextTokens: Int,
     ): String {
-        if (!device.nativeAvailable || !isArm64(device)) return CPU
-        if (device.totalRamMb < MIN_RAM_MB) return CPU
-        if (!isQualcomm(device)) return CPU
+        if (!hexagonCapable(device)) return CPU
         // A normal app gets ONE Hexagon session on a retail device: opening a
         // second virtual session fails with EACCES (measured on the Fold 6).
         // HTP2 stays available for adb/CLI development only.

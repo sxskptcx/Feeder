@@ -1,0 +1,228 @@
+package com.example.feeder.discovery
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.example.feeder.storage.FeedItem
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/**
+ * Small runtime discovery ledger persisted in its own SharedPreferences file
+ * (`discovery_state`). It is never a StorageIntegrity document: it only holds
+ * derived refill/generation state so a process death mid-fill can resume the
+ * remaining deficits instead of restarting from scratch.
+ */
+/** Per-surface measured search yield (separate from platform cooldowns). */
+@Serializable
+data class SurfaceYieldEntry(
+    val attempts: Int = 0,
+    val successes: Int = 0,
+    val empties: Int = 0,
+    val throttles: Int = 0,
+    val items: Int = 0,
+)
+
+@Serializable
+data class DiscoveryLedgerState(
+    /** Bumped when a new pool generation is committed (including Refeed swaps). */
+    val generation: Long = 0L,
+    /** True while a refeed generation is staged and waiting to commit. */
+    val refeedPending: Boolean = false,
+    /** Missing slots per source from the last/active fill round (honest deficit). */
+    val pendingDeficits: Map<String, Int> = emptyMap(),
+    val round: Int = 0,
+    val updatedAt: Long = 0L,
+    val lastCommitAt: Long = 0L,
+    /** Per-query empty-yield/failure counts used to suppress dead queries. */
+    val queryFailures: Map<String, Int> = emptyMap(),
+    /**
+     * Staged candidates for an in-progress Refeed generation. Persisted across
+     * process death/background retries so slow sources accumulate to quota
+     * before the atomic pool swap; the old pool remains visible meanwhile.
+     */
+    val stagedItems: List<FeedItem> = emptyList(),
+    /** Measured per-endpoint search yield used to prefer productive surfaces. */
+    val surfaceYield: Map<String, SurfaceYieldEntry> = emptyMap(),
+)
+
+object DiscoveryLedger {
+    const val PREFS_NAME = "discovery_state"
+    private const val KEY_STATE = "state"
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val lock = Any()
+    private var prefs: SharedPreferences? = null
+    private val _state = MutableStateFlow(DiscoveryLedgerState())
+    val state: StateFlow<DiscoveryLedgerState> = _state.asStateFlow()
+
+    fun init(context: Context) {
+        synchronized(lock) {
+            if (prefs != null) return
+            val store = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val loaded = store.getString(KEY_STATE, null)?.let { raw ->
+                runCatching { json.decodeFromString<DiscoveryLedgerState>(raw) }.getOrNull()
+            }
+            prefs = store
+            _state.value = loaded ?: DiscoveryLedgerState()
+        }
+    }
+
+    fun current(): DiscoveryLedgerState = _state.value
+
+    fun recordRefeedPending(
+        context: Context,
+        deficits: Map<String, Int>,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                refeedPending = true,
+                pendingDeficits = deficits.filterValues { v -> v > 0 },
+                round = 0,
+                updatedAt = now,
+                // A fresh manual Refeed starts a brand-new staged generation.
+                stagedItems = emptyList(),
+            )
+        }
+    }
+
+    fun recordStaged(
+        context: Context,
+        stagedItems: List<FeedItem>,
+        deficits: Map<String, Int>,
+        round: Int,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                refeedPending = true,
+                stagedItems = stagedItems.take(200),
+                pendingDeficits = deficits.filterValues { v -> v > 0 },
+                round = round,
+                updatedAt = now,
+            )
+        }
+    }
+
+    fun recordPending(
+        context: Context,
+        deficits: Map<String, Int>,
+        round: Int,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                pendingDeficits = deficits.filterValues { v -> v > 0 },
+                round = round,
+                updatedAt = now,
+            )
+        }
+    }
+
+    fun recordCommit(
+        context: Context,
+        refeed: Boolean,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                generation = it.generation + 1L,
+                refeedPending = false,
+                pendingDeficits = emptyMap(),
+                round = 0,
+                updatedAt = now,
+                lastCommitAt = now,
+                stagedItems = emptyList(),
+            )
+        }
+    }
+
+    fun recordQueryOutcome(
+        context: Context,
+        query: String,
+        producedAny: Boolean,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        val key = query.trim().lowercase().take(80)
+        if (key.isEmpty()) return
+        init(context)
+        update { state ->
+            val failures = state.queryFailures.toMutableMap()
+            if (producedAny) {
+                failures.remove(key)
+            } else {
+                failures[key] = ((failures[key] ?: 0) + 1).coerceAtMost(10)
+            }
+            state.copy(queryFailures = failures, updatedAt = now)
+        }
+    }
+
+    /**
+     * Updates measured yield for one search surface. Outcomes are tracked
+     * separately per surface; success resets throttle status implicitly via the
+     * next successful record and never disables a surface.
+     */
+    fun recordSurfaceYield(
+        context: Context,
+        surfaceId: String,
+        itemsProduced: Int,
+        outcome: EndpointBudgetPolicy.Outcome,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        val key = surfaceId.trim().lowercase().take(80)
+        if (key.isEmpty()) return
+        init(context)
+        update { state ->
+            val next = SurfaceYieldPolicy.record(
+                state.surfaceYield[key],
+                itemsProduced.coerceAtLeast(0),
+                outcome,
+            )
+            state.copy(
+                surfaceYield = state.surfaceYield + (key to next),
+                updatedAt = now,
+            )
+        }
+    }
+
+    /** Pure-JVM codec helpers (unit-tested without Android SharedPreferences). */
+    internal fun encode(state: DiscoveryLedgerState): String = json.encodeToString(state)
+
+    internal fun decode(raw: String): DiscoveryLedgerState =
+        runCatching { json.decodeFromString<DiscoveryLedgerState>(raw) }
+            .getOrDefault(DiscoveryLedgerState())
+
+    /** Manual Refeed retries queries that previously yielded nothing. */
+    fun resetQueryFailures(context: Context, now: Long = System.currentTimeMillis()) {
+        init(context)
+        update { it.copy(queryFailures = emptyMap(), updatedAt = now) }
+    }
+
+    fun clear(context: Context) {
+        init(context)
+        synchronized(lock) {
+            prefs?.edit()?.remove(KEY_STATE)?.commit()
+            _state.value = DiscoveryLedgerState()
+        }
+    }
+
+    private fun update(transform: (DiscoveryLedgerState) -> DiscoveryLedgerState) {
+        synchronized(lock) {
+            val next = transform(_state.value)
+            _state.value = next
+            prefs?.edit()?.putString(KEY_STATE, json.encodeToString(next))?.apply()
+        }
+    }
+}

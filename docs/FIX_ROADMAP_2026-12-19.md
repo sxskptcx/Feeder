@@ -1,6 +1,12 @@
 # FEED FIX ROADMAP — Dec 19, 2026
 (Device-verified analysis of why the feed serves junk, the menu does nothing, and how to fix it)
 
+> **Stale-claim note (2026-12-20):** This document records the Dec 19 diagnosis and
+> original fix plan. Many "problem map" rows (e.g. chaos query pool, `LOW=60/HIGH=100/BATCH=60`
+> sizing, `SourceWeights`/`TikTokCooldown` vestiges, pick-time-only language filtering,
+> `saveDiscoveryQueries` overwriting AI seeds) have since been fixed or replaced. Treat the
+> current source and `docs/FETCH_STABILIZATION_ROADMAP_2026-12-20.md` as authoritative.
+
 ---
 
 ## PART 0 — EXECUTIVE SUMMARY: THE 4 ROOT CAUSES

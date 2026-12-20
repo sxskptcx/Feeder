@@ -111,6 +111,7 @@ private const val MENU_TAG = "FeederMenu"
  *  - portion: 1..5, tap item to increase (maps to target video length)
  *  - comfortMix: Chef's Speciality (random) ↔ Comfort Food (preferred)
  *  - formatMix: Short Reels ↔ Long Documentaries
+ *  - popularityMix: niche/few views ↔ very popular/millions of views
  *
  * Swipe right-to-left on the feed to slide this screen in.
  */
@@ -120,6 +121,8 @@ fun MenuScreen(
     repository: FeedRepository,
     onClose: () -> Unit,
     onRefeed: () -> Unit = {},
+    onConfigChanged: () -> Unit = {},
+    onLanguagesChanged: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -132,6 +135,7 @@ fun MenuScreen(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
     var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.EQUAL) }
+    var blacklistedTopics by remember { mutableStateOf(emptyList<String>()) }
     var categoryEditItem by remember { mutableStateOf<StoredMenuItem?>(null) }
     // 3.1c: delete asks whether to blacklist the topic as well.
     var removeTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
@@ -170,6 +174,12 @@ fun MenuScreen(
             Log.w(MENU_TAG, "Failed to load source weights", error)
             SourceWeightPolicy.EQUAL
         }
+        blacklistedTopics = try {
+            withContext(Dispatchers.IO) { repository.getBlacklistedTopics() }
+        } catch (error: Exception) {
+            Log.w(MENU_TAG, "Failed to load blacklisted topics", error)
+            emptyList()
+        }
     }
 
     fun updateLocal(transform: (StoredUserProfile) -> StoredUserProfile) {
@@ -179,17 +189,23 @@ fun MenuScreen(
         latestProfile.set(safe)
     }
 
-    fun scheduleSave() {
+    /** Persists the newest in-memory profile while holding the save mutex. */
+    suspend fun persistLatest() {
+        saveMutex.withLock {
+            val snapshot = latestProfile.get() ?: return@withLock
+            try {
+                withContext(Dispatchers.IO) { repository.updateUserMenu(snapshot) }
+            } catch (error: Exception) {
+                Log.w(MENU_TAG, "Failed to save menu changes", error)
+            }
+        }
+    }
+
+    fun scheduleSave(notifyEdit: Boolean = true) {
         if (latestProfile.get() == null) return
         scope.launch {
-            saveMutex.withLock {
-                val snapshot = latestProfile.get() ?: return@withLock
-                try {
-                    repository.updateUserMenu(snapshot)
-                } catch (error: Exception) {
-                    Log.w(MENU_TAG, "Failed to save menu changes", error)
-                }
-            }
+            persistLatest()
+            if (notifyEdit) onConfigChanged()
         }
     }
 
@@ -199,26 +215,24 @@ fun MenuScreen(
     }
 
     /** Reloads the menu and the AI history after an out-of-band change. */
-    fun reloadAfterAiChange() {
-        scope.launch {
-            val fresh = withContext(Dispatchers.IO) {
-                try {
-                    repository.getUserProfile()
-                } catch (error: Exception) {
-                    Log.w(MENU_TAG, "Reload failed", error)
-                    latestProfile.get() ?: StoredUserProfile()
-                }
+    suspend fun reloadAfterAiChangeSuspend() {
+        val fresh = withContext(Dispatchers.IO) {
+            try {
+                repository.getUserProfile()
+            } catch (error: Exception) {
+                Log.w(MENU_TAG, "Reload failed", error)
+                latestProfile.get() ?: StoredUserProfile()
             }
-            val safe = MenuPolicy.sanitizeProfile(fresh)
-            profile = safe
-            latestProfile.set(safe)
-            aiChanges = withContext(Dispatchers.IO) {
-                try {
-                    repository.getAiMenuChanges()
-                } catch (error: Exception) {
-                    Log.w(MENU_TAG, "AI history reload failed", error)
-                    emptyList()
-                }
+        }
+        val safe = MenuPolicy.sanitizeProfile(fresh)
+        profile = safe
+        latestProfile.set(safe)
+        aiChanges = withContext(Dispatchers.IO) {
+            try {
+                repository.getAiMenuChanges()
+            } catch (error: Exception) {
+                Log.w(MENU_TAG, "AI history reload failed", error)
+                emptyList()
             }
         }
     }
@@ -233,7 +247,8 @@ fun MenuScreen(
                     false
                 }
             }
-            reloadAfterAiChange()
+            reloadAfterAiChangeSuspend()
+            if (undone) onConfigChanged()
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(
                 if (undone) "AI change undone" else "Could not undo that change",
@@ -245,8 +260,9 @@ fun MenuScreen(
     fun deleteItem(item: StoredMenuItem, blacklist: Boolean) {
         val base = latestProfile.get()
         val index = base?.menuItems?.indexOfFirst { it.id == item.id } ?: -1
-        applyAndSave { MenuPolicy.removeMenuItem(it, item.id) }
+        updateLocal { MenuPolicy.removeMenuItem(it, item.id) }
         scope.launch {
+            persistLatest()
             if (blacklist) {
                 withContext(Dispatchers.IO) {
                     try {
@@ -255,7 +271,9 @@ fun MenuScreen(
                         Log.w(MENU_TAG, "Blacklist failed", error)
                     }
                 }
+                blacklistedTopics = BlacklistPolicy.add(blacklistedTopics, item.topic)
             }
+            onConfigChanged()
             snackbarHostState.currentSnackbarData?.dismiss()
             val shortName = if (item.topic.length > 40) item.topic.take(40) + "…" else item.topic
             if (blacklist) {
@@ -273,11 +291,37 @@ fun MenuScreen(
         }
     }
 
+    fun restoreBlacklisted(topic: String) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                try {
+                    repository.unblacklistMenuTopic(topic)
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "Restore from blacklist failed", error)
+                }
+            }
+            blacklistedTopics = BlacklistPolicy.remove(blacklistedTopics, topic)
+            onConfigChanged()
+            val shortName = if (topic.length > 40) topic.take(40) + "…" else topic
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar("Restored \"$shortName\" from blacklist")
+        }
+    }
+
     fun close() {
-        // Flush the latest slider value in case a drag ended right as the
-        // menu was dismissed.
-        scheduleSave()
-        onClose()
+        // Await the newest pending menu write before dismissing the sheet; the
+        // feed reloads filters and enqueues discovery only after it lands.
+        scope.launch {
+            persistLatest()
+            onClose()
+        }
+    }
+
+    fun refeed() {
+        scope.launch {
+            persistLatest()
+            onRefeed()
+        }
     }
 
     BackHandler { close() }
@@ -328,7 +372,7 @@ fun MenuScreen(
                     },
                     actions = {
                         Button(
-                            onClick = onRefeed,
+                            onClick = { refeed() },
                             enabled = current != null,
                             shape = RoundedCornerShape(8.dp),
                         ) {
@@ -414,6 +458,8 @@ fun MenuScreen(
                             MenuList(
                                 profile = current,
                                 aiChanges = aiChanges,
+                                blacklistedTopics = blacklistedTopics,
+                                onRestoreBlacklisted = { restoreBlacklisted(it) },
                                 onUndoAiChange = { undoAiChange(it) },
                                 onEditCategory = { categoryEditItem = it },
                                 onComfortMixChange = { value ->
@@ -424,6 +470,10 @@ fun MenuScreen(
                                     updateLocal { MenuPolicy.setFormatMix(it, value.toDouble()) }
                                 },
                                 onFormatMixCommit = { scheduleSave() },
+                                onPopularityMixChange = { value ->
+                                    updateLocal { MenuPolicy.setPopularityMix(it, value.toDouble()) }
+                                },
+                                onPopularityMixCommit = { scheduleSave() },
                                 onIncreasePortion = { item ->
                                     applyAndSave { MenuPolicy.incrementPortion(it, item.id) }
                                 },
@@ -446,7 +496,21 @@ fun MenuScreen(
                         allowed = allowedLanguages,
                         onSet = { codes ->
                             allowedLanguages = codes
-                            scope.launch { repository.updateLanguageFilter(codes) }
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    repository.updateLanguageFilter(codes)
+                                }
+                                // Language edits clear stale unplayed rows inside
+                                // updateLanguageFilter; also trim pages ahead of
+                                // the pager, reload filters, enqueue discovery
+                                // and ask the model for fresh same-language seeds.
+                                onConfigChanged()
+                                onLanguagesChanged()
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar(
+                                    "Feed language: ${LanguagePolicy.summary(codes)}",
+                                )
+                            }
                         },
                         modifier = Modifier.weight(1f),
                     )
@@ -455,9 +519,14 @@ fun MenuScreen(
                         weights = sourceWeights,
                         onCommit = { weights ->
                             sourceWeights = weights
-                            scope.launch { repository.updateSourceWeights(weights) }
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    repository.updateSourceWeights(weights)
+                                }
+                                onConfigChanged()
+                            }
                         },
-                        onRefeed = onRefeed,
+                        onRefeed = { refeed() },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -522,8 +591,8 @@ fun MenuScreen(
             text = {
                 Text(
                     "Delete it from the menu, or also blacklist it so the AI never " +
-                        "brings it back. A blacklisted topic can be restored in the " +
-                        "taste profile.",
+                        "brings it back. Blacklisted topics are stored in your settings " +
+                        "and can be restored from the Blacklist section of this menu.",
                 )
             },
             confirmButton = {
@@ -553,12 +622,16 @@ fun MenuScreen(
 private fun MenuList(
     profile: StoredUserProfile,
     aiChanges: List<AiMenuChange>,
+    blacklistedTopics: List<String>,
+    onRestoreBlacklisted: (String) -> Unit,
     onUndoAiChange: (AiMenuChange) -> Unit,
     onEditCategory: (StoredMenuItem) -> Unit,
     onComfortMixChange: (Float) -> Unit,
     onComfortMixCommit: () -> Unit,
     onFormatMixChange: (Float) -> Unit,
     onFormatMixCommit: () -> Unit,
+    onPopularityMixChange: (Float) -> Unit,
+    onPopularityMixCommit: () -> Unit,
     onIncreasePortion: (StoredMenuItem) -> Unit,
     onWeightChange: (StoredMenuItem, Float) -> Unit,
     onWeightCommit: () -> Unit,
@@ -566,8 +639,26 @@ private fun MenuList(
     onRemove: (StoredMenuItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val categories = remember(profile.menuItems) {
-        MenuPolicy.groupByCategory(profile.menuItems)
+    var query by rememberSaveable { mutableStateOf("") }
+    var showMore by rememberSaveable { mutableStateOf(false) }
+    val filteredItems = remember(profile.menuItems, query) {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) {
+            profile.menuItems
+        } else {
+            profile.menuItems.filter { item ->
+                item.topic.lowercase().contains(needle) ||
+                    item.category.lowercase().contains(needle) ||
+                    item.subcategory.lowercase().contains(needle) ||
+                    item.aliases.any { it.lowercase().contains(needle) }
+            }
+        }
+    }
+    val overflow = remember(filteredItems) {
+        MenuPolicy.splitOverflow(filteredItems)
+    }
+    val categories = remember(overflow.visible) {
+        MenuPolicy.groupByCategory(overflow.visible)
     }
     // Collapsible groups: rare one-off themes start closed so the menu stays
     // scannable as it grows.
@@ -579,6 +670,17 @@ private fun MenuList(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item(key = "menu-search") {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("Search menu") },
+                placeholder = { Text("Topic, category, alias…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
         item(key = "taste-controls") {
             TasteControlsCard(
                 profile = profile,
@@ -586,6 +688,8 @@ private fun MenuList(
                 onComfortMixCommit = onComfortMixCommit,
                 onFormatMixChange = onFormatMixChange,
                 onFormatMixCommit = onFormatMixCommit,
+                onPopularityMixChange = onPopularityMixChange,
+                onPopularityMixCommit = onPopularityMixCommit,
             )
         }
 
@@ -601,6 +705,14 @@ private fun MenuList(
         if (profile.menuItems.isEmpty()) {
             item(key = "empty-menu") {
                 EmptyMenuState()
+            }
+        } else if (filteredItems.isEmpty()) {
+            item(key = "no-menu-results") {
+                Text(
+                    text = "No menu items match \"${query.trim()}\"",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         } else {
             categories.forEach { category ->
@@ -628,28 +740,216 @@ private fun MenuList(
                             )
                         }
                         if (subOpen) {
-                            items(
-                                items = sub.items,
-                                key = { item -> "item:${item.id}" },
-                            ) { item ->
-                                MenuItemCard(
-                                    item = item,
-                                    onIncreasePortion = { onIncreasePortion(item) },
-                                    onWeightChange = { value -> onWeightChange(item, value) },
-                                    onWeightCommit = onWeightCommit,
-                                    onToggleLock = { onToggleLock(item) },
-                                    onRemove = { onRemove(item) },
-                                    onEditCategory = { onEditCategory(item) },
-                                )
+                            for (tierGroup in MenuPolicy.groupByTier(sub.items)) {
+                                item(key = "tier:$subKey:${tierGroup.tier.name}") {
+                                    TierHeader(
+                                        tier = tierGroup.tier,
+                                        count = tierGroup.items.size,
+                                    )
+                                }
+                                items(
+                                    items = tierGroup.items,
+                                    key = { item -> "item:${item.id}" },
+                                ) { item ->
+                                    MenuItemCard(
+                                        item = item,
+                                        onIncreasePortion = { onIncreasePortion(item) },
+                                        onWeightChange = { value -> onWeightChange(item, value) },
+                                        onWeightCommit = onWeightCommit,
+                                        onToggleLock = { onToggleLock(item) },
+                                        onRemove = { onRemove(item) },
+                                        onEditCategory = { onEditCategory(item) },
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+            if (overflow.overflow.isNotEmpty()) {
+                item(key = "more-header") {
+                    MoreHeader(
+                        count = overflow.overflow.size,
+                        expanded = showMore,
+                        onToggle = { showMore = !showMore },
+                    )
+                }
+                if (showMore) {
+                    items(
+                        items = overflow.overflow,
+                        key = { item -> "more-item:${item.id}" },
+                    ) { item ->
+                        MenuItemCard(
+                            item = item,
+                            onIncreasePortion = { onIncreasePortion(item) },
+                            onWeightChange = { value -> onWeightChange(item, value) },
+                            onWeightCommit = onWeightCommit,
+                            onToggleLock = { onToggleLock(item) },
+                            onRemove = { onRemove(item) },
+                            onEditCategory = { onEditCategory(item) },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (blacklistedTopics.isNotEmpty()) {
+            item(key = "blacklist") {
+                BlacklistCard(
+                    topics = blacklistedTopics,
+                    onRestore = onRestoreBlacklisted,
+                )
+            }
         }
 
         item(key = "bottom-spacer") {
             Spacer(modifier = Modifier.size(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun TierHeader(
+    tier: MenuPolicy.MenuTier,
+    count: Int,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = tier.label.uppercase(Locale.getDefault()),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun MoreHeader(
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        onClick = onToggle,
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (expanded) "Less" else "More",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "$count more AI item${if (count == 1) "" else "s"} " +
+                        "beyond the first ${MenuPolicy.MAX_VISIBLE_AI_ITEMS}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Icon(
+                imageVector = if (expanded) {
+                    Icons.Default.KeyboardArrowUp
+                } else {
+                    Icons.Default.KeyboardArrowDown
+                },
+                contentDescription = if (expanded) "Collapse more items" else "Show more items",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BlacklistCard(
+    topics: List<String>,
+    onRestore: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Blacklisted topics",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${topics.size} hidden from cooks and discovery · stored in your settings",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) {
+                        Icons.Default.KeyboardArrowUp
+                    } else {
+                        Icons.Default.KeyboardArrowDown
+                    },
+                    contentDescription = if (expanded) "Collapse blacklist" else "Show blacklist",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (expanded) {
+                for (topic in topics) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = topic,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { onRestore(topic) }) {
+                            Text("Restore")
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -661,6 +961,8 @@ private fun TasteControlsCard(
     onComfortMixCommit: () -> Unit,
     onFormatMixChange: (Float) -> Unit,
     onFormatMixCommit: () -> Unit,
+    onPopularityMixChange: (Float) -> Unit,
+    onPopularityMixCommit: () -> Unit,
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -674,12 +976,12 @@ private fun TasteControlsCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = "Taste controls",
+                text = "Menu controls",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Guide what the on-device model serves next. It learns only " +
+                text = "Guide what discovery serves from your menu. It learns only " +
                     "from explicit eats — never watch time.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -705,6 +1007,17 @@ private fun TasteControlsCard(
                 value = profile.formatMix.toFloat().coerceIn(0f, 1f),
                 onValueChange = onFormatMixChange,
                 onValueChangeFinished = onFormatMixCommit,
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+            DialSlider(
+                title = "Popularity",
+                startLabel = "Niche / few views",
+                endLabel = "Very popular / millions of views",
+                valueText = "${(profile.popularityMix * 100).roundToInt()}% popular",
+                description = MenuPolicy.popularityMixLabel(profile.popularityMix),
+                value = profile.popularityMix.toFloat().coerceIn(0f, 1f),
+                onValueChange = onPopularityMixChange,
+                onValueChangeFinished = onPopularityMixCommit,
             )
         }
     }
@@ -1365,7 +1678,8 @@ private fun LanguageList(
                     )
                     Text(
                         "Which languages you want in the feed. The AI never changes " +
-                            "this list - it is yours. Nothing selected means every language.",
+                            "this list - it is yours. Nothing selected means every language. " +
+                            "Changes refresh the feed automatically.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

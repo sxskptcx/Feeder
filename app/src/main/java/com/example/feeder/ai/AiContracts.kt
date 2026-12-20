@@ -15,9 +15,8 @@ data class PromptId(val name: String, val version: Int) {
 }
 
 /**
- * Every job the AI subsystem can do. Keeping them in one registry is what makes
- * the subsystem reusable for future tasks (search, summaries, Q&A) instead of
- * being hardwired to preference learning.
+ * Every job the local AI subsystem runs. Only the live product tasks stay in
+ * the registry: menu rebuilds (with optional polish) and discovery queries.
  *
  * [maxOutputTokens] is a hard request limit; the validator enforces the actual
  * structural caps.
@@ -27,24 +26,6 @@ sealed class AiTask(
     val promptId: PromptId,
     val maxOutputTokens: Int,
 ) {
-    data object ProfileUpdate : AiTask(
-        id = "profile_update",
-        promptId = PromptId("profile-update", 2),
-        maxOutputTokens = 1536,
-    )
-
-    data object MenuProposal : AiTask(
-        id = "menu_proposal",
-        promptId = PromptId("menu-proposal", 1),
-        maxOutputTokens = 768,
-    )
-
-    data object CategorizeTopics : AiTask(
-        id = "categorize_topics",
-        promptId = PromptId("categorize-topics", 1),
-        maxOutputTokens = 512,
-    )
-
     data object MenuRebuild : AiTask(
         id = "menu_rebuild",
         promptId = PromptId("menu-rebuild", 2),
@@ -53,16 +34,11 @@ sealed class AiTask(
 
     data object RandomQueries : AiTask(
         id = "random_queries",
-        promptId = PromptId("random-queries", 1),
-        // Up to 100 short queries need room; 256 truncated the JSON and made
-        // every large generation fail validation.
-        maxOutputTokens = 1_200,
-    )
-
-    data object GenerateQueries : AiTask(
-        id = "generate_queries",
-        promptId = PromptId("generate-queries", 1),
-        maxOutputTokens = 256,
+        promptId = PromptId("random-queries", 3),
+        // 10-20 short queries fit comfortably here. A hard cap keeps a
+        // small model from looping until the JSON is truncated (measured on
+        // Fold 6: 0.6B generated ~33 tok/s, so 400 tokens is ~12 s worst case).
+        maxOutputTokens = 400,
     )
 
     companion object {
@@ -73,14 +49,7 @@ sealed class AiTask(
          * always observes the finished objects.
          */
         val all: List<AiTask>
-            get() = listOf(
-                ProfileUpdate,
-                MenuProposal,
-                CategorizeTopics,
-                MenuRebuild,
-                GenerateQueries,
-                RandomQueries,
-            )
+            get() = listOf(MenuRebuild, RandomQueries)
 
         fun fromId(id: String): AiTask? = all.firstOrNull { it.id == id }
     }
@@ -95,6 +64,11 @@ data class AiRequest(
     val maxOutputTokens: Int = task.maxOutputTokens,
     val temperature: Double = 0.0,
     val seed: Long = 0,
+    /**
+     * Optional explicit model override. Blank means the service routes by task
+     * (light query model for RandomQueries, selected cook model otherwise).
+     */
+    val modelId: String = "",
 )
 
 /** Raw model text plus accounting. Never parsed here - the validator does. */

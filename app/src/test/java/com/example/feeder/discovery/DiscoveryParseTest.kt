@@ -1,6 +1,8 @@
 package com.example.feeder.discovery
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,110 +58,6 @@ class DiscoveryParseTest {
         assertEquals(0L, post.viewCount)
         assertEquals(50234L, post.likeCount)
     }
-
-    @Test
-    fun `syndication timeline keeps only tweets with video media`() {
-        val body = """
-            {"body":{"items":[
-              {"id_str":"2104595426099728734","text":"Starship reentering","favorite_count":9000,
-               "user":{"screen_name":"SpaceX","name":"SpaceX"},
-               "mediaDetails":[
-                 {"type":"photo","media_url_https":"https://pbs.twimg.com/p.jpg"},
-                 {"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","video_info":{"duration_millis":9516}}
-               ]},
-              {"id_str":"111","text":"text only tweet","user":{"screen_name":"SpaceX"}}
-            ]}}
-        """.trimIndent()
-        val items = parseSyndicationTimeline(body)
-        assertEquals(1, items.size)
-        val tweet = items[0]
-        assertEquals("X", tweet.source)
-        assertEquals("https://x.com/SpaceX/status/2104595426099728734", tweet.pageUrl)
-        assertEquals("@SpaceX", tweet.creator)
-        assertEquals(9, tweet.durationSec) // 9516 ms -> 9 s
-        assertEquals(0L, tweet.viewCount)
-        assertEquals(9000L, tweet.likeCount)
-    }
-
-    @Test
-    fun `tikwm search maps videos and rejects error codes`() {
-        val ok = """
-            {"code":0,"data":[
-              {"video_id":"7332342275151760642","title":"Summer","cover":"https://cdn.tikwm.com/c.jpg","play_count":80000000,"digg_count":1234567,"duration":30,"author":{"unique_id":"looooooooch","nickname":"Loch"}}
-            ]}
-        """.trimIndent()
-        val items = parseTikwmSearch(ok)
-        assertEquals(1, items.size)
-        val v = items[0]
-        assertEquals("TIKTOK", v.source)
-        assertEquals("https://www.tiktok.com/@looooooooch/video/7332342275151760642", v.pageUrl)
-        assertEquals("@looooooooch", v.creator)
-        assertEquals(30, v.durationSec)
-        assertEquals(80000000L, v.viewCount)
-        assertEquals(1234567L, v.likeCount)
-
-        val err = """{"code":-1,"msg":"rate limited"}"""
-        assertTrue(parseTikwmSearch(err).isEmpty())
-    }
-
-    @Test
-    fun `syndication next-data html variant parses video tweets`() {
-        val tweetJson = """
-            {"props":{"pageProps":{"timeline":{"entries":[
-              {"type":"tweet","content":{"tweet":{
-                "id_str":"2132163081526493577",
-                "full_text":"Close look at the launch pad",
-                "favorite_count":5300,
-                "user":{"screen_name":"NASA"},
-                "extended_entities":{"media":[
-                  {"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","video_info":{"duration_millis":12000}}
-                ]}
-              }}},
-              {"type":"tweet","content":{"tweet":{
-                "id_str":"2130037478379663637","full_text":"Seven images","user":{"screen_name":"NASA"},
-                "entities":{"media":[{"type":"photo","media_url_https":"https://pbs.twimg.com/p.jpg"}]}
-              }}}
-            ]}}}}
-        """.trimIndent()
-        val html = """<html><head></head><body><script id="__NEXT_DATA__" type="application/json">$tweetJson</script></body></html>"""
-        val items = parseSyndicationTimeline(html)
-        assertEquals(1, items.size)
-        val t = items[0]
-        assertEquals("X", t.source)
-        assertEquals("https://x.com/NASA/status/2132163081526493577", t.pageUrl)
-        assertEquals("@NASA", t.creator)
-        assertEquals(12, t.durationSec)
-        assertEquals(5300L, t.likeCount)
-        assertEquals("Close look at the launch pad", t.title)
-    }
-
-    @Test
-    fun `syndication real embed shape uses id_str and extended entities video`() {
-        val tweetJson = """
-            {"props":{"pageProps":{"timeline":{"entries":[
-              {"type":"tweet","entry_id":"tweet-2132551060375933140","content":{"tweet":{
-                "id":0,"id_str":"2132551060375933140","full_text":"Launch replay",
-                "favorite_count":12593,"user":{"screen_name":"SpaceX"},
-                "entities":{"media":[{"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg"}]},
-                "extended_entities":{"media":[
-                  {"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","video_info":{"duration_millis":9516}}
-                ]}
-              }}},
-              {"type":"tweet","entry_id":"tweet-999","content":{"tweet":{
-                "id":0,"id_str":"0","permalink":"NASA/status/999","full_text":"No user object",
-                "extended_entities":{"media":[
-                  {"type":"video","media_url_https":"https://pbs.twimg.com/v2.jpg"}
-                ]}
-              }}}
-            ]}}}}
-        """.trimIndent()
-        val html = """<html><body><script id="__NEXT_DATA__" type="application/json">$tweetJson</script></body></html>"""
-        val items = parseSyndicationTimeline(html)
-        assertEquals(2, items.size)
-        assertEquals("https://x.com/SpaceX/status/2132551060375933140", items[0].pageUrl)
-        assertEquals("https://x.com/NASA/status/999", items[1].pageUrl)
-    }
-
     @Test
     fun `arctic shift treats explicit null fields as absent not removed`() {
         val body = """
@@ -175,27 +73,6 @@ class DiscoveryParseTest {
         assertEquals(1, items.size)
         assertEquals("Has null removal", items[0].title)
     }
-
-    @Test
-    fun `syndication tolerates reordered script attributes and empty mediaDetails`() {
-        val tweetJson = """
-            {"props":{"pageProps":{"timeline":{"entries":[
-              {"type":"tweet","entry_id":"tweet-123","content":{"tweet":{
-                "id":0,"id_str":"0","full_text":"Fallback media","permalink":"NASA/status/123",
-                "mediaDetails":[],
-                "extended_entities":{"media":[
-                  {"type":"video","media_url_https":"https://pbs.twimg.com/v.jpg","video_info":{"duration_millis":5000}}
-                ]}
-              }}}
-            ]}}}}
-        """.trimIndent()
-        val html = """<html><body><script type="application/json" id='__NEXT_DATA__'>$tweetJson</script></body></html>"""
-        val items = parseSyndicationTimeline(html)
-        assertEquals(1, items.size)
-        assertEquals("https://x.com/NASA/status/123", items[0].pageUrl)
-        assertEquals(5, items[0].durationSec)
-    }
-
     @Test
     fun `instagram links are extracted in every post shape`() {
         val html = """
@@ -206,14 +83,99 @@ class DiscoveryParseTest {
             <a href="https://www.instagram.com/reel/DfrnryxvGcK/">dup</a>
         """.trimIndent()
         val items = parseInstagramLinks(html, 10)
-        assertEquals(4, items.size)
+        // /p/ photo posts are dropped at discovery; reels and /tv/ only.
+        assertEquals(3, items.size)
         assertTrue(items.all { it.source == "INSTAGRAM" })
-        // Reels fill the batch before /p/ and /tv/ posts.
         assertEquals("https://www.instagram.com/reel/DfuetMrCEud/", items[0].pageUrl)
+        assertEquals("https://www.instagram.com/reel/DfrnryxvGcK/", items[1].pageUrl)
+        assertEquals("https://www.instagram.com/tv/AbCdEf/", items[2].pageUrl)
         val urls = items.map { it.pageUrl }.toSet()
-        assertTrue(urls.contains("https://www.instagram.com/reel/DfuetMrCEud/"))
-        assertTrue(urls.contains("https://www.instagram.com/p/C65aP5srgwn/"))
-        assertTrue(urls.contains("https://www.instagram.com/tv/AbCdEf/"))
+        assertFalse(urls.any { it.contains("/p/") })
+    }
+
+    @Test
+    fun `instagram parser handles redirect wrappers and drops photo posts`() {
+        val html = """
+            <a href="https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly93d3cuaW5zdGFncmFtLmNvbS9yZWVsL0FiQ2RlRmdoSWprLw&ntb=1">wrapped</a>
+            <a href="https://www.google.com/url?q=https%3A%2F%2Fwww.instagram.com%2Ftv%2FZyXwVu12345%2F">encoded tv</a>
+            <a href="https://www.instagram.com/p/PhotoOnly123/">photo</a>
+        """.trimIndent()
+        val urls = parseInstagramLinks(html, 10).map { it.pageUrl }.toSet()
+        assertTrue(urls.contains("https://www.instagram.com/reel/AbCdeFghIjk/"))
+        assertTrue(urls.contains("https://www.instagram.com/tv/ZyXwVu12345/"))
+        assertFalse(urls.any { it.contains("/p/") })
+    }
+
+    @Test
+    fun `piped search and nextpage fixture parse into the same youtube item shape`() {
+        val body = """
+            {"nextpage":"tok123","items":[
+              {"type":"stream","url":"/watch?v=dQw4w9WgXcQ","title":"Piped Vi","uploaderName":"Uploader","thumbnail":"https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg","duration":213,"views":123456,"shortDescription":"  desc  "},
+              {"type":"channel","url":"/channel/UC123","name":"Channel"},
+              {"type":"stream","url":"/watch?v=short","title":"Bad id"},
+              {"type":"stream","url":"/watch?v=aaaaaaaaaaa","title":"[Private video]"}
+            ]}
+        """.trimIndent()
+        val items = parsePipedSearch(body)
+        assertEquals(1, items.size)
+        val item = items.single()
+        assertEquals("YOUTUBE", item.source)
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", item.pageUrl)
+        assertEquals("Piped Vi", item.title)
+        assertEquals("Uploader", item.creator)
+        assertEquals(213, item.durationSec)
+        assertEquals(123456L, item.viewCount)
+        assertEquals("desc", item.description)
+    }
+
+    @Test
+    fun `tiktok embed and oembed fixtures produce usable metadata without searching`() {
+        val embedHtml = """
+            <html><body>
+              <a href="https://www.tiktok.com/@nasa/video/7719178386123312398">Latest</a>
+              <a href="https://www.tiktok.com/@nasa/video/7719178386123312398">dup</a>
+            </body></html>
+        """.trimIndent()
+        assertEquals(
+            listOf("https://www.tiktok.com/@nasa/video/7719178386123312398"),
+            extractTikTokUrls(embedHtml),
+        )
+        val oembed = """
+            {"title":"Mars landing","author_name":"NASA","thumbnail_url":"https://p16.tiktokcdn.com/x.jpg","html":"<blockquote>...</blockquote>"}
+        """.trimIndent()
+        val item = parseOEmbedMetadata(oembed, "TIKTOK", "https://www.tiktok.com/@nasa/video/7719178386123312398")
+        assertNotNull(item)
+        assertEquals("TIKTOK", item!!.source)
+        assertEquals("Mars landing", item.title)
+        assertEquals("NASA", item.creator)
+        assertEquals("https://p16.tiktokcdn.com/x.jpg", item.thumbnailUrl)
+        // Meta Instagram oEmbed is display/metadata-only but parses the same shape.
+        val meta = parseOEmbedMetadata(
+            """{"title":"IG reel","author_name":"natgeo","thumbnail_url":"https://scontent/x.jpg"}""",
+            "INSTAGRAM",
+            "https://www.instagram.com/reel/DfuetMrCEud/",
+        )
+        assertNotNull(meta)
+        assertEquals("https://www.instagram.com/reel/DfuetMrCEud/", meta!!.pageUrl)
+    }
+
+    @Test
+    fun `x syndication fixture resolves media variant fallback`() {
+        val body = """
+            {"id_str":"123456789","text":"Launch video","user":{"screen_name":"SpaceX"},
+             "mediaDetails":[{"media_url_https":"https://pbs.twimg.com/media/x.jpg",
+               "video_info":{"variants":[
+                 {"url":"https://video.twimg.com/x.m3u8","bitrate":0},
+                 {"url":"https://video.twimg.com/x.mp4","bitrate":832000}
+               ]}}]}
+        """.trimIndent()
+        val item = parseXSyndication(body)
+        assertNotNull(item)
+        assertEquals("X", item!!.source)
+        assertEquals("@SpaceX", item.creator)
+        assertEquals("https://x.com/SpaceX/status/123456789", item.pageUrl)
+        assertEquals("https://pbs.twimg.com/media/x.jpg", item.thumbnailUrl)
+        assertNull(parseXSyndication("{}"))
     }
 
     @Test

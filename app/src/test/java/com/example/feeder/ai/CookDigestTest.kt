@@ -173,6 +173,24 @@ class CookDigestTest {
     }
 
     @Test
+    fun renderClustersRendersOnlySuppliedUnmatchedClusters() {
+        val all = CookDigest.render(
+            listOf(
+                eat("minecraft castle", floatArrayOf(1f, 0f)),
+                eat("jazz piano", floatArrayOf(0f, 1f)),
+            ),
+        )
+        val unmatched = all.clusters.filter { cluster ->
+            cluster.titles.any { it.contains("jazz") }
+        }
+        val text = CookDigest.renderClusters(unmatched)
+        assertTrue(text.contains("Clustered from 1 eaten videos"))
+        assertTrue(text.contains("jazz piano"))
+        assertTrue(!text.contains("minecraft castle"))
+        assertEquals("", CookDigest.renderClusters(emptyList(), totalEats = 0))
+    }
+
+    @Test
     fun normalizeHandlesHostileVectors() {
         assertEquals(null, CookDigest.normalize(FloatArray(0)))
         assertEquals(null, CookDigest.normalize(floatArrayOf(0f, 0f)))

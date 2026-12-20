@@ -18,18 +18,60 @@ object XDiscoveryPolicy {
     const val GOOGLE_NEWS_MIN_DECODES: Int = 24
     const val GOOGLE_NEWS_MAX_DECODES: Int = 80
 
-    const val BING_MAX_QUERIES: Int = 6
-    const val BING_MAX_PAGES: Int = 4
+    const val BING_MAX_QUERIES: Int = 24
+    const val BING_MAX_PAGES: Int = 3
     const val BRAVE_MAX_QUERIES: Int = 3
     const val DDG_MAX_QUERIES: Int = 2
 
-    const val FX_MIN_RESOLVES: Int = 40
-    const val FX_MAX_RESOLVES: Int = 120
+    const val FX_MIN_RESOLVES: Int = 60
+    const val FX_MAX_RESOLVES: Int = 360
 
     private val VIDEO_INTENT = Regex(
         """\b(video|videos|clip|clips|short|shorts|documentary|documentaries|trailer|compilation|highlights|episode|film|movie|reel|reels)\b""",
         RegexOption.IGNORE_CASE,
     )
+
+    private val GRAMMAR_STOP_WORDS = setOf(
+        "a", "an", "the", "and", "or", "how", "to", "for", "with", "without",
+        "no", "of", "in", "on", "at", "from", "your", "my", "is", "are",
+        "this", "that", "in", "into", "about", "by", "as", "it", "its",
+        "moments", "highlights", "clips", "shorts", "quick",
+    )
+
+    /**
+     * Compacts long natural-language fallback queries into a keyword search
+     * phrase search engines actually answer (max 5 content words).
+     */
+    fun compactQuery(query: String, maxWords: Int = 5): String {
+        val words = query.trim().split(Regex("[^\\p{L}\\p{N}']+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (words.isEmpty()) return ""
+        val content = words.filter { it.lowercase() !in GRAMMAR_STOP_WORDS }
+        val chosen = (content.ifEmpty { words }).take(maxWords.coerceAtLeast(1))
+        return chosen.joinToString(" ")
+    }
+
+    /**
+     * Broadens each query with a short 2-keyword variant so news/web indexes
+     * return more literal x.com status links per run (the resolver then filters
+     * to real video tweets). Variants preserve the query's reason/menu share.
+     */
+    fun queryVariants(queries: List<String>, maxVariants: Int = BING_MAX_QUERIES): List<String> {
+        val out = LinkedHashSet<String>()
+        for (raw in queries) {
+            val compact = compactQuery(raw, 5)
+            if (compact.isNotBlank() && isSearchableQuery(compact)) out += compact
+            val short = compactQuery(raw, 2)
+            if (short.isNotBlank() && short.lowercase() != compact.lowercase() &&
+                isSearchableQuery(short)
+            ) {
+                out += short
+            }
+            if (out.size >= maxVariants) break
+        }
+        return out.take(maxVariants)
+    }
 
     /** Searchable, trimmed, deduped queries from the routed slice. */
     fun searchableQueries(queries: List<String>): List<String> =
@@ -49,9 +91,9 @@ object XDiscoveryPolicy {
             GOOGLE_NEWS_MAX_DECODES,
         )
 
-    /** Enough FxTwitter validations for the requested target. */
+    /** Enough FxTwitter/vxTwitter validations for the requested target. */
     fun fxResolveBudget(limit: Int): Int =
-        (limit.coerceAtLeast(1) * 6).coerceIn(FX_MIN_RESOLVES, FX_MAX_RESOLVES)
+        (limit.coerceAtLeast(1) * 8).coerceIn(FX_MIN_RESOLVES, FX_MAX_RESOLVES)
 
     /**
      * Adds a video-intent word only when the query does not already carry
@@ -71,12 +113,40 @@ object XDiscoveryPolicy {
             ("site:x.com ${videoIntentQuery(query)}").encodeQuery() +
             "&first=${first.coerceAtLeast(1)}&setlang=en-US&cc=US&mkt=en-US"
 
+    /** vxTwitter fallback API URL for a normalized x.com status URL. */
+    fun vxTwitterApiUrl(tweetUrl: String): String =
+        tweetUrl.replaceFirst("https://x.com/", "https://api.vxtwitter.com/")
+
     /**
-     * One run's engine order: the budget-chosen primary endpoint first, then
-     * the other search endpoints that are ready now (no cooling/disabled one
-     * is ever touched). Unknown ids are ignored.
+     * Attributes decoded Google News destinations to their originating query.
+     * Response entries preserve request order; when counts match it is 1:1,
+     * otherwise queries are cycled in request order instead of blaming the
+     * first query for the whole batch.
      */
-    fun engineOrder(primary: String?, ready: Set<String>): List<String> {
+    fun attributeGoogleNewsUrls(
+        decodedUrls: List<String>,
+        articleQueries: List<String>,
+    ): List<Pair<String, String>> {
+        val urls = decodedUrls.map { it.trim() }.filter { it.isNotEmpty() }
+        if (urls.isEmpty() || articleQueries.isEmpty()) return emptyList()
+        return if (urls.size == articleQueries.size) {
+            urls.zip(articleQueries)
+        } else {
+            urls.mapIndexed { index, url -> url to articleQueries[index % articleQueries.size] }
+        }
+    }
+
+    /**
+     * One run's engine order: the ready search surfaces, preferring measured
+     * yield when stats exist; otherwise the budget-chosen primary first then
+     * the default surface order. No cooling/disabled surface is ever touched
+     * and unknown ids are ignored.
+     */
+    fun engineOrder(
+        primary: String?,
+        ready: Set<String>,
+        yieldScores: Map<String, Double> = emptyMap(),
+    ): List<String> {
         val usable = EndpointBudgetPolicy.X_SEARCH_ENDPOINTS.filter { it in ready }
         if (usable.isEmpty()) return emptyList()
         val ordered = ArrayList<String>(usable.size)
@@ -84,6 +154,12 @@ object XDiscoveryPolicy {
         for (id in usable) {
             if (id !in ordered) ordered += id
         }
-        return ordered
+        return SurfaceYieldPolicy.order(ordered, yieldScores)
     }
+
+    /**
+     * Measured-yield score for one surface from persisted stats. Exposed so
+     * callers and tests share the exact same smoothing rule.
+     */
+    fun yieldScore(entry: SurfaceYieldEntry?): Double = SurfaceYieldPolicy.score(entry)
 }

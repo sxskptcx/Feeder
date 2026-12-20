@@ -32,8 +32,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         FeedStorage.flushOnStopIfInitialized()
-        // Phase 3.1c: stop a running cook before the model is unloaded, so a
-        // partial answer is never treated as complete.
+        // Phase 3.1c: stop a running cook before the model is unloaded. The cook
+        // checkpoint or finished proposal is persisted, so reopening resumes it.
         CookService.cancelIfInitialized()
         // Phase 3.1a: the text model and its KV cache are hundreds of MB; do
         // not keep them resident in the background.

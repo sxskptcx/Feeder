@@ -36,10 +36,10 @@ fun EmbeddingCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                "Semantic vectors of your eats, menu topics and profile facets, computed " +
-                    "on this device with the embedding model. They power paraphrase-tolerant " +
-                    "matching in the feed. The algorithm still learns only from explicit " +
-                    "eats - vectors are derived data.",
+                "Semantic vectors of your eats and menu topics, computed on this device " +
+                    "with the embedding model. They power paraphrase-tolerant matching in " +
+                    "the feed. The algorithm still learns only from explicit eats - vectors " +
+                    "are derived data.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -60,7 +60,6 @@ fun EmbeddingCard(
                     buildString {
                         append("${status.vectors} vectors · ${status.videoVectors} videos · ")
                         append("${status.topicVectors} topics")
-                        if (status.facetVectors > 0) append(" · ${status.facetVectors} facets")
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,

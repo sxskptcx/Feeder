@@ -31,10 +31,8 @@ data class PromptEvidence(
 
 /** Everything a task view may read. Note: no watch history by type. */
 data class PromptContext(
-    val image: UserImage = UserImage(),
     val menu: StoredUserProfile = StoredUserProfile(),
     val evidence: List<PromptEvidence> = emptyList(),
-    val topicsToCategorize: List<StoredMenuItem> = emptyList(),
     /**
      * One-line-per-interest digest of ALL eats (3.1e). When present the model
      * reads the whole eat history through it instead of raw batches.
@@ -61,26 +59,20 @@ data class PromptView(
 )
 
 /**
- * Projects the user image into a task-specific, budgeted view (2.9c).
- *
- * The full image can hold hundreds of facets; a prompt never does. Sections
- * are priority-ordered and [PromptBudget] enforces the limit. Every string is
- * bounded before it can reach the model.
+ * Projects the user's menu and explicit eat evidence into a task-specific,
+ * budgeted view. Sections are priority-ordered and [PromptBudget] enforces the
+ * limit. Every string is bounded before it can reach the model.
  */
 object PromptViewBuilder {
 
-    private const val MAX_PROFILE_FACETS = 24
-    private const val MAX_MENU_FACETS = 30
-    private const val MAX_SIGNATURES = 12
     private const val MAX_EVIDENCE = 20
     private const val MAX_TAGS = 8
     private const val MAX_TAG_CHARS = 30
     private const val MAX_TITLE_CHARS = 120
     private const val MAX_CREATOR_CHARS = 60
     private const val MAX_MENU_ITEMS = 40
-    private const val MAX_TOPICS = 60
-    private const val MAX_CATEGORIES = 40
-    private const val MAX_QUERY_SEEDS = 12
+    private const val MAX_QUERY_MENU_ITEMS = 16
+    private const val MAX_QUERY_EVIDENCE = 8
     private const val WHITESPACE = "\\s+"
 
     fun build(
@@ -89,45 +81,20 @@ object PromptViewBuilder {
         budgetChars: Int = PromptRegistry.budgetChars(task),
     ): PromptView {
         val sections = when (task) {
-            AiTask.ProfileUpdate -> buildList {
-                add(summarySection(context.image))
-                if (context.digest.isNotBlank()) {
-                    add(digestSection(context.digest))
-                }
-                // The batch eats are the point of this call: keep them before
-                // the (already summarized) facets so a tight budget cannot cut them.
-                add(evidenceSection(context.evidence))
-                add(facetSection(context.image, MAX_PROFILE_FACETS))
-                add(formatSection(context.image))
-            }
-            AiTask.MenuProposal -> listOf(
-                summarySection(context.image),
-                facetSection(context.image, MAX_MENU_FACETS),
-                signatureSection(context.image, MAX_SIGNATURES),
-                menuSection(context.menu),
-            )
             AiTask.MenuRebuild -> buildList {
                 if (context.digest.isNotBlank()) add(digestSection(context.digest))
                 add(menuSection(context.menu))
                 if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
             }
-            AiTask.CategorizeTopics -> listOf(
-                summarySection(context.image),
-                topicSection(
-                    topics = context.topicsToCategorize.ifEmpty {
-                        context.menu.menuItems.filter { it.category.isBlank() }
-                    },
-                    menu = context.menu,
-                ),
-            )
-            AiTask.GenerateQueries -> listOf(
-                summarySection(context.image),
-                querySection(context.image),
-            )
             AiTask.RandomQueries -> buildList {
-                if (context.menu.menuItems.isNotEmpty()) add(menuSection(context.menu))
-                if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
+                // Language rules and dials come first so a long menu can never
+                // truncate them out of the bounded prompt.
                 if (context.allowedLanguages.isNotEmpty()) add(languagesSection(context.allowedLanguages))
+                add(queryDialsSection(context.menu))
+                add(queryOutputSection())
+                if (context.menu.menuItems.isNotEmpty()) add(queryMenuSection(context.menu))
+                if (context.evidence.isNotEmpty()) add(queryEvidenceSection(context.evidence))
+                if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
             }
         }
         val fitted = PromptBudget.fit(sections, budgetChars)
@@ -141,107 +108,169 @@ object PromptViewBuilder {
         )
     }
 
+    /**
+     * Conditional second naming pass over a validated menu. Only called when
+     * [MenuRebuildPolicy.needsPolish] says the menu is large or messy.
+     */
+    fun polishMenu(output: MenuRebuildOutput): PromptView {
+        val listing = output.items.joinToString("\n") {
+            "- ${it.topic} [${it.category} / ${it.subcategory}]"
+        }
+        val text = buildString {
+            append("POLISH THIS MENU (rename only, keep every item)\n")
+            append(listing).append("\n\n")
+            append("Rules: keep the same number of items and their category; ")
+            append("subcategory = the ENTITY (a game, show, creator, tool, animal; 1-3 words); ")
+            append("topic = the LEAF (the specific angle; 1-3 words, never repeats the entity). ")
+            append("Examples: \"Minecraft Speedrun World Record\" -> subcategory \"Minecraft\", topic \"speedrun\"; ")
+            append("\"Big Bang Theory Cold Opens\" -> subcategory \"Big Bang Theory\", topic \"cold opens\". ")
+            append("Never use gameplay, compilation, music, programming, technology or animal behavior as a subcategory. ")
+            append("Return {\"task\":\"menu_rebuild\",\"items\":[{\"topic\":...,\"subcategory\":...,")
+            append("\"category\":...,\"portion\":1-5,\"weight\":0.0-1.0}]} and nothing else.")
+        }
+        return PromptView(
+            task = AiTask.MenuRebuild,
+            promptId = PromptId("menu-polish", 2),
+            text = text,
+            estimatedTokens = text.length / 4,
+            truncated = false,
+            includedSections = listOf("polish"),
+        )
+    }
+
     // ------------------------------------------------------------------
     // Sections (priority order matters)
     // ------------------------------------------------------------------
 
-    private fun summarySection(image: UserImage): PromptBudget.Section =
-        PromptBudget.Section(
-            id = "summary",
+    private fun languagesSection(codes: List<String>): PromptBudget.Section {
+        val labels = codes.map { code ->
+            val option = com.example.feeder.language.LanguageCatalog.find(code)
+            if (option != null) "${option.name} ($code)" else code
+        }
+        return PromptBudget.Section(
+            id = "languages",
             required = true,
             text = buildString {
-                append("PROFILE SUMMARY\n")
-                append(image.summary.ifBlank { "(no profile yet)" })
-                append("\nEats processed: ").append(image.builtFrom.eats)
-                append(" | Generation: ").append(image.generation)
-                if (image.formats.isNotEmpty()) {
-                    append(" | Forms: ").append(formatDistribution(image.formats, 3))
-                }
-                if (image.languages.isNotEmpty()) {
-                    append(" | Languages: ").append(formatDistribution(image.languages, 3))
-                }
-            },
-        )
-
-    private fun facetSection(image: UserImage, max: Int): PromptBudget.Section {
-        val facets = image.facets
-            .sortedWith(compareByDescending<UserFacet> { it.weight }.thenBy { it.label })
-            .take(max)
-        return PromptBudget.Section(
-            id = "facets",
-            text = buildString {
-                append("TOP FACETS\n")
-                if (facets.isEmpty()) {
-                    append("(none)")
-                } else {
-                    facets.forEach {
-                        append("- ").append(bounded(it.label, 60))
-                        append(" [").append(it.kind).append("]")
-                        append(" w=").append(fmt(it.weight))
-                        append(" eats=").append(it.eats)
-                        append(" conf=").append(fmt(it.confidence))
-                        append('\n')
-                    }
-                }
+                append("ALLOWED LANGUAGES\n")
+                append(labels.joinToString(", "))
+                append("\nEvery query must be a real search phrase a speaker of one of ")
+                append("these languages would type, written in that language. ")
+                append("Pair CURRENT MENU topics with allowed-language phrasing ")
+                append("(keep topic names/proper nouns unchanged) instead of literally ")
+                append("translating menu jargon. Pair menu topics or recent eat ")
+                append("interests with natural wording; never invent off-language queries.")
             },
         )
     }
 
-    private fun signatureSection(image: UserImage, max: Int): PromptBudget.Section {
-        val labels = image.facets.associate { it.id to it.label }
-        val signatures = image.signatures
-            .sortedWith(compareByDescending<InterestSignature> { it.weight })
-            .take(max)
+    /**
+     * The user dials, stated explicitly for the query generator:
+     * comfortMix splits menu-derived vs unrelated queries; formatMix tunes
+     * pacing between quick clips and long documentaries; popularityMix tunes
+     * niche/low-view versus very popular queries.
+     */
+    private fun queryDialsSection(menu: StoredUserProfile): PromptBudget.Section {
+        val comfort = pct(menu.comfortMix)
+        val format = pct(menu.formatMix)
+        val popularity = pct(menu.popularityMix)
+        val menuShare = if (menu.menuItems.isEmpty()) 0 else comfort
+        val formatRule = when {
+            format >= 65 -> "mostly long documentaries, deep dives, full episodes, essays"
+            format <= 35 -> "mostly quick clips, shorts, highlights, fast moments"
+            else -> "a balanced mix of quick clips and long documentaries/deep dives"
+        }
+        val popularityRule = when {
+            popularity >= 65 -> "favor broadly popular, viral topics and mainstream hits"
+            popularity <= 35 -> "favor obscure, niche, low-view, hidden-gem discoveries"
+            else -> "mix popular and niche topics"
+        }
         return PromptBudget.Section(
-            id = "signatures",
+            id = "dials",
+            required = true,
             text = buildString {
-                append("COMBINATIONS\n")
-                if (signatures.isEmpty()) {
-                    append("(none)")
+                append("QUERY MIX DIALS\n")
+                if (menu.menuItems.isEmpty()) {
+                    append("Comfort ").append(comfort).append("%: menu is empty, so ")
+                    append("all queries should be unrelated random discoveries.\n")
                 } else {
-                    signatures.forEach { signature ->
-                        val names = signature.facets.mapNotNull { labels[it] }
-                        if (names.size < 2) return@forEach
-                        append("- ").append(names.joinToString(" + "))
-                        append(" w=").append(fmt(signature.weight))
-                        append(" eats=").append(signature.eats)
-                        append('\n')
-                    }
+                    append("Comfort ").append(comfort).append("%: about ").append(menuShare)
+                    append("% of queries grow from CURRENT MENU / RECENT EATS ")
+                    append("(heavier menu weight = more queries); about ")
+                    append((100 - menuShare).coerceAtLeast(0))
+                    append("% are unrelated random discoveries across other domains, eras and niches.\n")
                 }
+                append("Format ").append(format).append("% long-form: ").append(formatRule).append(".\n")
+                append("Popularity ").append(popularity).append("% popular: ")
+                append(popularityRule).append('.')
             },
         )
     }
 
-    private fun formatSection(image: UserImage): PromptBudget.Section =
+    /**
+     * Explicit output reminder placed before the data sections: small models
+     * otherwise answer an empty array or a nested array instead of the list.
+     */
+    private fun queryOutputSection(): PromptBudget.Section =
         PromptBudget.Section(
-            id = "formats",
+            id = "output",
+            required = true,
+            text = "OUTPUT FORMAT\nReturn ONLY one JSON object starting with " +
+                "{\"task\":\"random_queries\",\"queries\":[ and list 10 to 20 plain " +
+                "quoted real search phrases separated by commas, ending with ]}. " +
+                "Never use nested arrays or objects, and never copy menu or eat lines.",
+        )
+
+    /** Compact menu projection for the query task: weights lead the line. */
+    private fun queryMenuSection(menu: StoredUserProfile): PromptBudget.Section =
+        PromptBudget.Section(
+            id = "menu",
             text = buildString {
-                append("FORMAT & LENGTH\n")
-                append("Forms: ").append(
-                    if (image.formats.isEmpty()) "(unknown)" else formatDistribution(image.formats, 6),
-                )
-                append("\nLength: avg ").append(formatDuration(image.length.averageSec.roundToInt()))
-                append(" (n=").append(image.length.total).append(")")
-                if (image.length.buckets.isNotEmpty()) {
-                    append(" | ").append(
-                        image.length.buckets.entries
-                            .sortedByDescending { it.value }
-                            .joinToString(", ") { "${it.key} ${it.value}" },
+                append("CURRENT MENU (higher weight = more menu-derived queries)\n")
+                menu.menuItems
+                    .sortedWith(
+                        compareByDescending<StoredMenuItem> { it.weight }
+                            .thenBy { it.topic.lowercase() },
                     )
-                }
-                if (image.platforms.isNotEmpty()) {
-                    append("\nPlatform mix: ").append(formatDistribution(image.platforms, 5))
-                }
+                    .take(MAX_QUERY_MENU_ITEMS)
+                    .forEach {
+                        append("- ").append(bounded(it.topic, 60))
+                        append(" (weight ").append(fmt(it.weight))
+                        if (it.category.isNotBlank()) {
+                            append(", ").append(bounded(it.category, 40))
+                        }
+                        if (it.subcategory.isNotBlank()) {
+                            append(" / ").append(bounded(it.subcategory, 40))
+                        }
+                        append(")\n")
+                    }
             },
         )
 
-    private fun languagesSection(codes: List<String>): PromptBudget.Section =
+    /**
+     * Query-task evidence: just the eaten titles (plus tags), one per unique
+     * eat, without platform brackets or pipe separators. A small query model
+     * otherwise copies the menu/evidence formatting verbatim into seeds.
+     */
+    private fun queryEvidenceSection(evidence: List<PromptEvidence>): PromptBudget.Section =
         PromptBudget.Section(
-            id = "languages",
-            text = "LANGUAGES\nInvent queries a speaker of: " +
-                codes.joinToString(", ") +
-                ". Only content in these languages is served, so every query " +
-                "must be a search these speakers would type.",
+            id = "evidence",
+            text = buildString {
+                append("RECENT EATS (explicit interest evidence - write NEW queries, never copy these lines)\n")
+                evidence
+                    .distinctBy { it.title.trim().lowercase() to it.creator.trim().lowercase() }
+                    .take(MAX_QUERY_EVIDENCE)
+                    .forEach { item ->
+                        append("- ").append(bounded(item.title, MAX_TITLE_CHARS))
+                        if (item.tags.isNotEmpty()) {
+                            append(" (tags: ").append(
+                                item.tags.take(MAX_TAGS).joinToString(", ") {
+                                    bounded(it, MAX_TAG_CHARS)
+                                },
+                            ).append(')')
+                        }
+                        append('\n')
+                    }
+            },
         )
 
     private fun digestSection(digest: String): PromptBudget.Section =
@@ -249,37 +278,6 @@ object PromptViewBuilder {
             id = "digest",
             required = true,
             text = "WHAT THE EATS SHOW\n" + digest.take(6_500),
-        )
-
-    private fun evidenceSection(evidence: List<PromptEvidence>): PromptBudget.Section =        PromptBudget.Section(
-            id = "evidence",
-            text = buildString {
-                append("NEW EATS\n")
-                if (evidence.isEmpty()) {
-                    append("(none)")
-                } else {
-                    evidence.take(MAX_EVIDENCE).forEach { item ->
-                        append("- \"").append(bounded(item.title, MAX_TITLE_CHARS)).append("\" by ")
-                        append(bounded(item.creator, MAX_CREATOR_CHARS))
-                        append(" [").append(item.platform)
-                        if (item.durationSec > 0) {
-                            append(", ").append(formatDuration(item.durationSec))
-                        }
-                        append("]")
-                        if (item.tags.isNotEmpty()) {
-                            append(" tags=").append(
-                                item.tags.take(MAX_TAGS).joinToString(",") {
-                                    bounded(it, MAX_TAG_CHARS)
-                                },
-                            )
-                        }
-                        if (item.language.isNotBlank()) {
-                            append(" lang=").append(bounded(item.language, 16))
-                        }
-                        append('\n')
-                    }
-                }
-            },
         )
 
     private fun menuSection(menu: StoredUserProfile): PromptBudget.Section =
@@ -305,37 +303,10 @@ object PromptViewBuilder {
                     }
                 }
                 append("Dials: comfort=").append(pct(menu.comfortMix))
-                append("% long-form=").append(pct(menu.formatMix)).append('%')
+                append("% long-form=").append(pct(menu.formatMix))
+                append("% popular=").append(pct(menu.popularityMix)).append('%')
             },
         )
-
-    private fun topicSection(
-        topics: List<StoredMenuItem>,
-        menu: StoredUserProfile,
-    ): PromptBudget.Section {
-        val categories = menu.menuItems
-            .map { it.category.trim() }
-            .filter { it.isNotEmpty() }
-            .distinctBy { it.lowercase() }
-            .take(MAX_CATEGORIES)
-        return PromptBudget.Section(
-            id = "topics",
-            text = buildString {
-                append("EXISTING CATEGORIES\n")
-                append(if (categories.isEmpty()) "(none)" else categories.joinToString(", "))
-                append("\nTOPICS TO CATEGORIZE\n")
-                if (topics.isEmpty()) {
-                    append("(none)")
-                } else {
-                    topics.take(MAX_TOPICS).forEach {
-                        append("- ").append(bounded(it.id, 80))
-                        append(": ").append(bounded(it.topic, 60))
-                        append('\n')
-                    }
-                }
-            },
-        )
-    }
 
     private fun blacklistSection(blacklist: List<String>): PromptBudget.Section =
         PromptBudget.Section(
@@ -348,60 +319,15 @@ object PromptViewBuilder {
             },
         )
 
-    private fun querySection(image: UserImage): PromptBudget.Section =
-        PromptBudget.Section(
-            id = "query_seeds",
-            text = buildString {
-                append("QUERY SEEDS\n")
-                image.facets
-                    .sortedWith(compareByDescending<UserFacet> { it.weight }.thenBy { it.label })
-                    .take(MAX_QUERY_SEEDS)
-                    .forEach {
-                        append("- ").append(bounded(it.label, 60))
-                        append(" (").append(it.kind).append(", w=").append(fmt(it.weight))
-                        append(")\n")
-                    }
-                if (image.formats.isNotEmpty()) {
-                    append("Preferred forms: ").append(formatDistribution(image.formats, 4))
-                    append('\n')
-                }
-                if (image.suppressed.isNotEmpty()) {
-                    append("Avoid: ").append(
-                        image.suppressed.take(10).joinToString(", ") {
-                            bounded(it.label, 60)
-                        },
-                    )
-                }
-            },
-        )
-
     // ------------------------------------------------------------------
     // Formatting helpers
     // ------------------------------------------------------------------
-
-    private fun formatDistribution(
-        distribution: Map<String, Double>,
-        limit: Int,
-    ): String = distribution.entries
-        .sortedWith(
-            compareByDescending<Map.Entry<String, Double>> { it.value }
-                .thenBy { it.key },
-        )
-        .take(limit)
-        .joinToString(", ") { "${it.key} ${pct(it.value)}%" }
 
     private fun pct(value: Double): Int =
         ((if (value.isFinite()) value.coerceIn(0.0, 1.0) else 0.0) * 100).roundToInt()
 
     private fun fmt(value: Double): String =
         String.format(Locale.US, "%.2f", if (value.isFinite()) value else 0.0)
-
-    private fun formatDuration(seconds: Int): String = when {
-        seconds <= 0 -> "?"
-        seconds < 60 -> "${seconds}s"
-        seconds < 60 * 60 -> "${seconds / 60}m"
-        else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
-    }
 
     private fun bounded(raw: String, maxChars: Int): String {
         val text = raw.replace(Regex(WHITESPACE), " ").trim()

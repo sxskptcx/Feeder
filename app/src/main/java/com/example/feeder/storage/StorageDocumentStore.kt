@@ -193,7 +193,9 @@ object StorageFiles {
     const val EAT_EVENTS = "eat_events.json"
     const val EAT_ENRICHMENT = "eat_enrichment.json"
     const val USER_MENU = "user_menu.json"
+    /** Legacy retired profile document; read once for blacklist migration, never written. */
     const val USER_IMAGE = "user_image.json"
+    /** Legacy profile-revision log; never written. */
     const val AI_REVISIONS = "ai_revisions.json"
     const val AI_MENU_CHANGES = "ai_menu_changes.json"
     const val TIKTOK_GRAPH = "tiktok_graph.json"

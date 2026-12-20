@@ -1,10 +1,5 @@
 package com.example.feeder.discovery
 
-import com.example.feeder.ai.FacetState
-import com.example.feeder.ai.InterestSignature
-import com.example.feeder.ai.SuppressedFacet
-import com.example.feeder.ai.UserFacet
-import com.example.feeder.ai.UserImage
 import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem
@@ -28,19 +23,6 @@ class DiscoveryQueryPolicyTest {
     private fun profile(vararg items: StoredMenuItem) =
         StoredUserProfile(menuItems = items.toList())
 
-    private fun facet(
-        label: String,
-        weight: Double = 1.0,
-        id: String = label.lowercase().replace(" ", "_"),
-        state: String = FacetState.ACTIVE,
-    ) = UserFacet(id = id, label = label, weight = weight, state = state)
-
-    private fun image(
-        facets: List<UserFacet> = emptyList(),
-        signatures: List<InterestSignature> = emptyList(),
-        suppressed: List<SuppressedFacet> = emptyList(),
-    ) = UserImage(facets = facets, signatures = signatures, suppressed = suppressed)
-
     private fun eat(
         title: String,
         platform: String = "YOUTUBE",
@@ -59,10 +41,10 @@ class DiscoveryQueryPolicyTest {
 
     private fun taste(
         profile: StoredUserProfile = StoredUserProfile(),
-        image: UserImage = UserImage(),
+        blacklist: List<String> = emptyList(),
         eats: List<StoredEatEvent> = emptyList(),
         aiQueries: List<String> = emptyList(),
-    ) = DiscoveryTaste.from(profile, image, eats, aiQueries)
+    ) = DiscoveryTaste.from(profile, blacklist, eats, aiQueries)
 
     // ------------------------------------------------------------------
     // First-run fallback
@@ -81,16 +63,59 @@ class DiscoveryQueryPolicyTest {
     }
 
     @Test
+    fun `off-language AI seeds are dropped but unknown proper nouns pass`() {
+        val t = taste(
+            aiQueries = listOf(
+                "The best minecraft castle tutorial you will ever see",
+                "Nejlepší momenty z této sezóny",
+                "Minecraft",
+            ),
+        )
+        val filtered = DiscoveryTaste.from(
+            StoredUserProfile(),
+            aiQueries = listOf(
+                "The best minecraft castle tutorial you will ever see",
+                "Nejlepší momenty z této sezóny",
+                "Minecraft",
+            ),
+            allowedLanguages = listOf("cs"),
+        )
+        assertEquals(3, t.seeds.size)
+        assertEquals(
+            listOf("Minecraft", "Nejlepší momenty z této sezóny").sorted(),
+            filtered.seeds.map { it.text }.sorted(),
+        )
+    }
+
+    @Test
+    fun `off-language menu and eaten-title seeds are dropped without starving`() {
+        val filtered = DiscoveryTaste.from(
+            profile = profile(
+                menuItem("Minecraft"),
+                menuItem("The best minecraft castle tutorial you will ever see"),
+            ),
+            eats = listOf(
+                eat("Nejlepší momenty z této sezóny", timestamp = 5),
+                eat("Rain World", timestamp = 4),
+            ),
+            allowedLanguages = listOf("cs"),
+        )
+        assertEquals(
+            listOf("Minecraft", "Rain World", "Nejlepší momenty z této sezóny").sorted(),
+            filtered.seeds.map { it.text }.sorted(),
+        )
+    }
+
+    @Test
     fun `empty taste returns a full random batch for every platform`() {
         val random = Random(7)
         val batches = listOf(
             DiscoveryQueryPolicy.youtubeQueries(DiscoveryTaste.EMPTY, 3, random),
             DiscoveryQueryPolicy.redditCommunities(DiscoveryTaste.EMPTY, 4, random),
-            DiscoveryQueryPolicy.xAccounts(DiscoveryTaste.EMPTY, 3, random),
             DiscoveryQueryPolicy.instagramTags(DiscoveryTaste.EMPTY, 2, random),
             DiscoveryQueryPolicy.tiktokCreators(DiscoveryTaste.EMPTY, 2, random),
         )
-        assertEquals(listOf(3, 4, 3, 2, 2), batches.map { it.size })
+        assertEquals(listOf(3, 4, 2, 2), batches.map { it.size })
         for (batch in batches) {
             assertTrue(batch.all { it.isNotBlank() })
             assertEquals(batch.size, batch.distinctBy { it.lowercase() }.size)
@@ -116,7 +141,6 @@ class DiscoveryQueryPolicyTest {
                 val random = Random(seed)
                 assertEquals(3, DiscoveryQueryPolicy.youtubeQueries(source, 3, random).size)
                 assertEquals(4, DiscoveryQueryPolicy.redditCommunities(source, 4, random).size)
-                assertEquals(3, DiscoveryQueryPolicy.xAccounts(source, 3, random).size)
                 assertEquals(2, DiscoveryQueryPolicy.instagramTags(source, 2, random).size)
                 assertEquals(2, DiscoveryQueryPolicy.tiktokCreators(source, 2, random).size)
             }
@@ -185,10 +209,10 @@ class DiscoveryQueryPolicyTest {
     }
 
     @Test
-    fun `blank topics and facets produce no seeds`() {
+    fun `blank topics and blacklist entries produce no seeds`() {
         val source = taste(
             profile = profile(menuItem("   ")),
-            image = image(facets = listOf(facet(""), facet("  "))),
+            blacklist = listOf("", "   "),
         )
         assertTrue(source.seeds.isEmpty())
     }
@@ -210,42 +234,38 @@ class DiscoveryQueryPolicyTest {
     }
 
     @Test
-    fun `signature combines active facet labels`() {
-        val facets = listOf(facet("Rain World", id = "a"), facet("speedrun", id = "b"))
+    fun `menu AI and eats are the only taste seed sources`() {
         val source = taste(
-            image = image(
-                facets = facets,
-                signatures = listOf(
-                    InterestSignature(facets = listOf("a", "b"), weight = 0.8),
-                ),
-            ),
+            profile = profile(menuItem("rain world speedrun", 0.8)),
+            aiQueries = listOf("deep sea gigantism"),
+            eats = listOf(eat("Rain World part 12", timestamp = 1)),
         )
-        assertTrue(source.seeds.any { it.text.contains("Rain World") && it.text.contains("speedrun") })
+        val texts = source.seeds.map { it.text }
+        assertEquals(
+            setOf("rain world speedrun", "deep sea gigantism", "Rain World part 12"),
+            texts.toSet(),
+        )
     }
 
     // ------------------------------------------------------------------
-    // Suppression / facet state
+    // User-owned blacklist
     // ------------------------------------------------------------------
 
     @Test
-    fun `suppressed facet label is excluded from seeds`() {
+    fun `blacklisted label is excluded from menu and AI seeds`() {
         val source = taste(
-            image = image(
-                facets = listOf(facet("Rain World", id = "rain_world")),
-                suppressed = listOf(
-                    SuppressedFacet(facetId = "rain_world", label = "Rain World"),
-                ),
-            ),
+            profile = profile(menuItem("Rain World")),
+            blacklist = listOf("rain world"),
+            aiQueries = listOf("rain world speedrun", "space documentary"),
         )
-        assertTrue(source.seeds.isEmpty())
+        assertFalse(source.seeds.any { it.text.contains("Rain World", ignoreCase = true) })
+        assertTrue(source.seeds.any { it.text == "space documentary" })
     }
 
     @Test
-    fun `suppressed label also removes matching eat titles`() {
+    fun `blacklisted label also removes matching eat titles`() {
         val source = taste(
-            image = image(
-                suppressed = listOf(SuppressedFacet(facetId = "x", label = "rain world")),
-            ),
+            blacklist = listOf("rain world"),
             eats = listOf(
                 eat("Rain World speedrun", timestamp = 2),
                 eat("space documentary", timestamp = 1),
@@ -253,14 +273,6 @@ class DiscoveryQueryPolicyTest {
         )
         assertFalse(source.seeds.any { it.text.contains("Rain World", ignoreCase = true) })
         assertTrue(source.seeds.any { it.text == "space documentary" })
-    }
-
-    @Test
-    fun `dormant facet is excluded`() {
-        val source = taste(
-            image = image(facets = listOf(facet("Rain World", state = FacetState.DORMANT))),
-        )
-        assertTrue(source.seeds.isEmpty())
     }
 
     // ------------------------------------------------------------------
@@ -367,11 +379,9 @@ class DiscoveryQueryPolicyTest {
                 menuItem("infinite topic", Double.POSITIVE_INFINITY),
                 menuItem("negative topic", -1.0),
             ),
-            image = image(facets = listOf(facet("nan facet", Double.NaN))),
         )
         assertTrue(source.seeds.all { it.weight.isFinite() && it.weight in 0.0..1.0 })
         assertTrue(source.seeds.any { it.text == "nan topic" })
-        assertFalse(source.seeds.any { it.text == "nan facet" })
         assertEquals(3, DiscoveryQueryPolicy.youtubeQueries(source, 3, Random(1)).size)
     }
 

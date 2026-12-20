@@ -10,20 +10,19 @@ import kotlin.random.Random
 object DiscoveryPolicy {
 
     /**
-     * Rolling ring-buffer contract (section 20.5; the feed itself is unbounded):
-     *  - The UI asks the worker to refill whenever unplayed items drop below
-     *    [LOW_WATER_MARK] (target ~60 buffered pages).
-     *  - Each run fetches up to [BATCH_SIZE] new candidates, never exceeding
-     *    [HIGH_WATER_MARK] buffered unplayed items.
-     *  - The buffer is ephemeral by design: Refeed clears unplayed rows (the
-     *    played/rejected history stays) and it is refilled strictly from the
-     *    current query set. A big disk catalog would be stale by comparison.
+     * Pool contract (see [PoolQuotaPolicy]):
+     *  - Target [HIGH_WATER_MARK] = 100 unplayed candidates split by
+     *    normalized source weights (default equal = 20/20/20/20/20).
+     *  - Refill starts whenever an active source is below its quota or the
+     *    active total drops below [LOW_WATER_MARK] (~90).
+     *  - A fill computes exact per-source deficits and fills all of them; the
+     *    old 60/100/60 trap that stopped at 60-99 unplayed is gone.
      */
-    const val LOW_WATER_MARK = 60
-    const val HIGH_WATER_MARK = 100
-    const val BATCH_SIZE = 60
+    const val LOW_WATER_MARK = PoolQuotaPolicy.LOW_WATER_MARK
+    const val HIGH_WATER_MARK = PoolQuotaPolicy.TOTAL
+    const val BATCH_SIZE = PoolQuotaPolicy.TOTAL
 
-    /** Number of new candidates a worker run should request. */
+    /** Number of slots a worker run should request to reach the 100 target. */
     fun batchSizeFor(unplayedCount: Int): Int {
         val room = HIGH_WATER_MARK - unplayedCount.coerceAtLeast(0)
         if (room <= 0) return 0
@@ -65,64 +64,6 @@ object DiscoveryPolicy {
             allocated = raw.values.sum()
         }
         return raw
-    }
-
-    /**
-     * Allocates [totalNeeded] slots to close the gap between the current
-     * per-source pool counts and the weighted target share, instead of
-     * repeating the weights blindly. A platform that failed its last runs
-     * (or whose endpoint was cooling) is therefore behind and gets more slots
-     * next time, so an equal-weight pool actually converges to equal shares;
-     * a platform already above its share gets nothing extra.
-     *
-     * Falls back to [allocateSlots] when there is no information (empty pool)
-     * or no deficit. Sum is always exactly [totalNeeded] (clamped to >= 0).
-     */
-    fun allocateByDeficit(
-        totalNeeded: Int,
-        weights: Map<String, Int>,
-        current: Map<String, Int>,
-    ): Map<String, Int> {
-        val result = linkedMapOf<String, Int>()
-        weights.keys.forEach { result[it] = 0 }
-        if (totalNeeded <= 0 || weights.isEmpty()) return result
-        val totalWeight = weights.values.sum()
-        if (totalWeight <= 0) return result
-        val currentTotal = current.entries.sumOf { (key, value) ->
-            if (key in weights) value.coerceAtLeast(0) else 0
-        }
-        val poolAfter = currentTotal + totalNeeded
-        val deficits = linkedMapOf<String, Double>()
-        var deficitSum = 0.0
-        for ((source, weight) in weights) {
-            val target = poolAfter.toDouble() * weight.coerceAtLeast(0) / totalWeight
-            val have = current[source]?.coerceAtLeast(0) ?: 0
-            val deficit = (target - have).coerceAtLeast(0.0)
-            deficits[source] = deficit
-            deficitSum += deficit
-        }
-        if (deficitSum <= 0.0) return allocateSlots(totalNeeded, weights)
-
-        val raw = linkedMapOf<String, Int>()
-        var allocated = 0
-        for ((source, deficit) in deficits) {
-            val slots = (totalNeeded * deficit / deficitSum).toInt().coerceAtLeast(0)
-            raw[source] = slots
-            allocated += slots
-        }
-        // Remainder to the largest deficits, stable by source name.
-        val remainder = totalNeeded - allocated
-        if (remainder > 0) {
-            val sorted = deficits.entries.sortedWith(
-                compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key },
-            )
-            for (index in 0 until remainder) {
-                val source = sorted[index % sorted.size].key
-                raw[source] = (raw[source] ?: 0) + 1
-            }
-        }
-        for ((source, slots) in raw) result[source] = slots
-        return result
     }
 
     /** Earliest archive timestamp sampled for Reddit discovery: 2018-01-01 UTC.
