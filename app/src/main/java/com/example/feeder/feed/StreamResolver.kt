@@ -9,6 +9,7 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.YoutubeDLResponse
+import com.example.feeder.discovery.parseRedditEmbedPost
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -376,7 +377,7 @@ object StreamResolver {
     ): ResolvedStream = withContext(Dispatchers.IO) {
         when (val reddit = RedditUrl.parse(pageUrl)) {
             is RedditUrl.Post -> withLane(fastLane, ResolverLane.FAST, priority) {
-                resolveRedditPost(reddit.postId)
+                resolveRedditPost(reddit.postId, reddit.subreddit)
             }
             is RedditUrl.Video -> withLane(fastLane, ResolverLane.FAST, priority) {
                 resolveRedditVideo(reddit.videoId)
@@ -1072,25 +1073,66 @@ object StreamResolver {
 
     /**
      * Resolve a Reddit post without reddit.com's authenticated JSON endpoint.
-     * Arctic Shift is tried first; rxddit's public Open Graph metadata is the
-     * zero-auth fallback.
+     * Arctic Shift is tried first, then Reddit's official keyless embed post
+     * page (works while Arctic Shift is down), then rxddit Open Graph.
      */
-    private suspend fun resolveRedditPost(postId: String): ResolvedStream {
+    private suspend fun resolveRedditPost(postId: String, subreddit: String = ""): ResolvedStream {
         try {
             return resolveArcticShiftPost(postId)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (arcticError: Exception) {
             try {
-                return resolveRxdditPost(postId)
-            } catch (rxdditError: Exception) {
-                rxdditError.addSuppressed(arcticError)
-                throw IOException(
-                    "Unable to resolve Reddit post $postId via Arctic Shift or rxddit",
-                    rxdditError,
-                )
+                return resolveRedditEmbedPost(postId, subreddit)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (embedError: Exception) {
+                try {
+                    return resolveRxdditPost(postId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (rxdditError: Exception) {
+                    rxdditError.addSuppressed(embedError)
+                    rxdditError.addSuppressed(arcticError)
+                    throw IOException(
+                        "Unable to resolve Reddit post $postId via Arctic Shift, embed or rxddit",
+                        rxdditError,
+                    )
+                }
             }
         }
+    }
+
+    /** Official keyless embed page fallback for a Reddit video post. */
+    private suspend fun resolveRedditEmbedPost(postId: String, subreddit: String): ResolvedStream {
+        val url = if (subreddit.isNotBlank()) {
+            "https://embed.reddit.com/r/$subreddit/comments/$postId/?embed=true"
+        } else {
+            "https://embed.reddit.com/comments/$postId/?embed=true"
+        }
+        val html = httpGetString(
+            url = url,
+            accept = "text/html",
+            connectTimeoutMs = 4_000,
+            readTimeoutMs = 6_000,
+            userAgent = EMBED_UA,
+        )
+        val post = parseRedditEmbedPost(html)
+            ?: throw IOException("Reddit embed post $postId exposes no player media")
+        val ownerSub = post.subreddit.ifBlank { subreddit }
+        return createResolvedStream(
+            pageUrl = if (ownerSub.isNotBlank()) {
+                "https://www.reddit.com/r/$ownerSub/comments/$postId/"
+            } else {
+                "https://www.reddit.com/comments/$postId"
+            },
+            streamUrl = post.streamUrl,
+            title = post.title,
+            creator = "u/${post.author}",
+            durationSec = post.durationSec,
+            httpHeaders = REDDIT_MEDIA_HEADERS,
+            description = if (post.nsfw) "nsfw" else "",
+        )
     }
 
     /**
@@ -1118,6 +1160,14 @@ object StreamResolver {
                 throw cancelled
             } catch (error: Exception) {
                 lastError = error
+                val message = error.message.orEmpty()
+                // Only 422/timeout are transient cache-miss behavior worth
+                // retrying; HTTP 530/403 etc fail over immediately to embed.
+                val retryable = message.contains("422") ||
+                    error is java.net.SocketTimeoutException ||
+                    message.contains("timeout", ignoreCase = true) ||
+                    message.contains("timed out", ignoreCase = true)
+                if (!retryable) throw error
                 if (attempt < ARCTIC_SHIFT_ATTEMPTS - 1) {
                     delay(ARCTIC_SHIFT_RETRY_MS * (attempt + 1))
                 }
@@ -1434,8 +1484,9 @@ object StreamResolver {
         accept: String,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
+        userAgent: String = DEFAULT_HTTP_UA,
     ): String {
-        val conn = openConnection(url, accept, connectTimeoutMs, readTimeoutMs)
+        val conn = openConnection(url, accept, connectTimeoutMs, readTimeoutMs, userAgent = userAgent)
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code for $url")
@@ -1451,13 +1502,14 @@ object StreamResolver {
         connectTimeoutMs: Int = 15_000,
         readTimeoutMs: Int = 15_000,
         headers: Map<String, String> = emptyMap(),
+        userAgent: String = DEFAULT_HTTP_UA,
     ): HttpURLConnection {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             instanceFollowRedirects = true
         }
-        conn.setRequestProperty("User-Agent", DEFAULT_HTTP_UA)
+        conn.setRequestProperty("User-Agent", userAgent)
         conn.setRequestProperty("Accept", accept)
         // Per-call headers (Reddit media headers, yt-dlp headers, ...) must
         // only apply to the request they were resolved for — never globally.
@@ -1498,7 +1550,7 @@ object StreamResolver {
 
     /** Classifies a URL as a Reddit post or a v.redd.it video. */
     private sealed interface RedditUrl {
-        data class Post(val postId: String) : RedditUrl
+        data class Post(val postId: String, val subreddit: String = "") : RedditUrl
         data class Video(val videoId: String) : RedditUrl
 
         companion object {
@@ -1510,8 +1562,13 @@ object StreamResolver {
                     host == "v.redd.it" && segments.isNotEmpty() -> Video(segments[0])
                     host == "reddit.com" || host.endsWith(".reddit.com") || host == "redd.it" -> {
                         val idx = segments.indexOf("comments")
+                        val sub = if (idx >= 2 && segments.getOrNull(idx - 2).equals("r", ignoreCase = true)) {
+                            segments[idx - 1]
+                        } else {
+                            ""
+                        }
                         when {
-                            idx >= 0 && idx + 1 < segments.size -> Post(segments[idx + 1])
+                            idx >= 0 && idx + 1 < segments.size -> Post(segments[idx + 1], sub)
                             host == "redd.it" && segments.isNotEmpty() -> Post(segments[0])
                             else -> null
                         }
@@ -1583,6 +1640,9 @@ object StreamResolver {
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
     private const val YTDLP_CACHE_DIR = "yt-dlp-cache"
+    private const val EMBED_UA =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val UPDATE_PREFS = "stream_resolver"
     private const val KEY_LAST_UPDATE_ATTEMPT = "ytdlp_last_update_attempt_ms"
 

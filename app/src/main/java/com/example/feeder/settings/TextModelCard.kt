@@ -7,7 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.TextGenerationService
+import com.example.feeder.ui.components.FredLoadingMascot
 import java.util.Locale
 
 /**
@@ -130,7 +131,11 @@ fun TextModelCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.padding(4.dp))
+                    FredLoadingMascot(
+                        modifier = Modifier.padding(4.dp),
+                        size = 24.dp,
+                        color = LocalContentColor.current,
+                    )
                     Text(
                         "First run loads ~400 MB of weights, then generates…",
                         style = MaterialTheme.typography.bodySmall,

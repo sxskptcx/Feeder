@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -19,6 +19,7 @@ import com.example.feeder.ai.ModelCatalog
 import com.example.feeder.ai.ModelKind
 import com.example.feeder.ai.ModelStorePolicy
 import com.example.feeder.ai.TextGenerationService
+import com.example.feeder.ui.components.FredLoadingMascot
 
 /**
  * Phase 3.1c - which language model runs.
@@ -50,7 +51,11 @@ fun TextModelPickerCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (status == null) {
-                CircularProgressIndicator()
+                FredLoadingMascot(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    size = 28.dp,
+                    color = LocalContentColor.current,
+                )
                 return@Column
             }
             if (status.deviceRamMb > 0) {

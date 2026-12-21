@@ -845,6 +845,86 @@ object PlatformFetchers {
         return (pullpushBuckets + yahooBuckets) to pullpushOutcome
     }
 
+    /**
+     * Keyless fallback when Arctic Shift is unavailable: official Reddit
+     * subreddit embed pages (`embed.reddit.com/r/<sub>/?embed=true`) contain
+     * the recent posts with player/v.redd.it metadata. Uses ONLY the bundled
+     * matched subreddits; never touches accounts/handles or reddit.com JSON.
+     */
+    private suspend fun fetchRedditViaEmbedFeeds(
+        groups: List<RedditSubGroup>,
+        deadlineAtMs: Long?,
+        telemetry: DiscoveryTelemetrySink,
+    ): Pair<List<List<FeedItem>>, EndpointBudgetPolicy.Outcome?> {
+        if (groups.isEmpty()) return emptyList<List<FeedItem>>() to null
+        val produced = java.util.concurrent.atomic.AtomicInteger(0)
+        val hadError = AtomicBoolean(false)
+        val perGroup = Array(groups.size) { ConcurrentHashMap<String, FeedItem>() }
+        val semaphore = Semaphore(4)
+        coroutineScope {
+            val jobs = ArrayList<Deferred<Unit>>()
+            for ((groupIndex, group) in groups.withIndex()) {
+                for (sub in group.entries) {
+                    jobs += async {
+                        semaphore.withPermit {
+                            if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) {
+                                return@withPermit
+                            }
+                            val timeouts = FetchBudgetPolicy.requestTimeouts(
+                                connectTimeoutMs = 3_000,
+                                readTimeoutMs = 6_000,
+                                deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
+                                nowMs = System.currentTimeMillis(),
+                            )
+                            if (timeouts.second < 800) return@withPermit
+                            val started = System.currentTimeMillis()
+                            try {
+                                val html = httpGetString(
+                                    url = "https://embed.reddit.com/r/${sub.name}/?embed=true",
+                                    accept = "text/html",
+                                    connectTimeoutMs = timeouts.first,
+                                    readTimeoutMs = timeouts.second,
+                                    userAgent = DESKTOP_SEARCH_UA,
+                                )
+                                val items = parseRedditEmbedFeed(html, sub.name)
+                                val tagged = tagDiscoveryQuery(items, group.query.text)
+                                var added = 0
+                                for (item in tagged) {
+                                    if (perGroup[groupIndex].putIfAbsent(item.pageUrl, item) == null) {
+                                        added++
+                                        produced.incrementAndGet()
+                                    }
+                                }
+                                Log.i(
+                                    TAG,
+                                    "Reddit embed r/${sub.name}: raw=${items.size} added=$added " +
+                                        "latency=${System.currentTimeMillis() - started}ms",
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                hadError.set(true)
+                                Log.w(TAG, "Reddit embed r/${sub.name} failed (${error.message})")
+                                if (error.isHttpThrottle()) {
+                                    telemetry.throttled(error.message.orEmpty())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            jobs.awaitAll()
+        }
+        val buckets = perGroup.map { it.values.toList().shuffled(Random) }
+            .filter { it.isNotEmpty() }
+        val outcome = when {
+            produced.get() > 0 -> EndpointBudgetPolicy.Outcome.SUCCESS
+            hadError.get() -> EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+            else -> EndpointBudgetPolicy.Outcome.EMPTY
+        }
+        return buckets to outcome
+    }
+
     suspend fun fetchReddit(
         limit: Int,
         queries: List<QueryMixPolicy.Query> = emptyList(),
@@ -894,14 +974,29 @@ object PlatformFetchers {
                     "outcome=${primary.outcome}",
             )
 
-            // Secondary backup ONLY when a menu item has zero strong subreddit
-            // matches or the primary Arctic Shift fetch failed/returned nothing.
+            // Keyless official embed fallback for matched subreddits whenever
+            // Arctic Shift failed or left a deficit (e.g. HTTP 530 outage).
+            val embed = if (groups.isNotEmpty() && primary.produced < limit) {
+                val result = fetchRedditViaEmbedFeeds(groups, deadlineAtMs, telemetry)
+                result.second?.let { outcome ->
+                    telemetry.endpointOutcome(EndpointBudgetPolicy.REDDIT_EMBED, outcome)
+                }
+                result
+            } else {
+                emptyList<List<FeedItem>>() to null
+            }
+            val embedProduced = embed.first.sumOf { it.size }
+            val producedSoFar = primary.produced + embedProduced
+
+            // Global query backup ONLY when a menu item has zero strong
+            // subreddit matches or both subreddit paths returned nothing.
             val missingTargets = groups.size < targetKeys.size
-            val backupNeeded = groups.isEmpty() || missingTargets || primary.produced == 0
+            val backupNeeded = producedSoFar < limit &&
+                (groups.isEmpty() || missingTargets || producedSoFar == 0)
             val matchedItemLabels = groups.map { it.label.lowercase() }.toSet()
             val backupTerms = if (!backupNeeded) {
                 emptyList()
-            } else if (primary.produced == 0 || groups.isEmpty()) {
+            } else if (producedSoFar == 0 || groups.isEmpty()) {
                 searchTerms
             } else {
                 matchQueries.asSequence()
@@ -929,12 +1024,13 @@ object PlatformFetchers {
             backup.second?.let { pullpushOutcome ->
                 telemetry.endpointOutcome(EndpointBudgetPolicy.REDDIT_PULLPUSH, pullpushOutcome)
             }
-            val allBuckets = primary.buckets + backup.first
+            val allBuckets = primary.buckets + embed.first + backup.first
             interleaveBuckets(allBuckets, limit).also {
                 Log.i(
                     TAG,
                     "Reddit discovered ${it.size} candidates (asked $limit, " +
-                        "arctic=${primary.produced}, subs=${groups.sumOf { g -> g.entries.size }}, " +
+                        "arctic=${primary.produced}, embed=$embedProduced (${embed.second}), " +
+                        "subs=${groups.sumOf { g -> g.entries.size }}, " +
                         "backupNeeded=$backupNeeded, backup=${backup.first.sumOf { b -> b.size }}, " +
                         "queries=${searchTerms.joinToString(" | ")}, pullpush=${backup.second})",
                 )
@@ -960,9 +1056,9 @@ object PlatformFetchers {
         val hadError = java.util.concurrent.atomic.AtomicBoolean(false)
         val vlParam = if (vl.isNotBlank()) "&vl=$vl" else ""
 
-        // Step 1: Collect Reddit post IDs concurrently across paginated Yahoo Video
-        // ("reddit video <q>" b=1,31 + "reddit <q> clip" b=1) for all active queries.
+        // Step 1: Collect (subreddit, postId) refs across paginated Yahoo Video.
         val idToQuery = LinkedHashMap<String, String>()
+        val idToSub = LinkedHashMap<String, String>()
         val searchUrls = buildList {
             for (query in queries) {
                 add(query to "https://video.search.yahoo.com/search/video?p=${("reddit video $query").encodeQuery()}&b=1$vlParam")
@@ -983,7 +1079,7 @@ object PlatformFetchers {
                             deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
                             nowMs = System.currentTimeMillis(),
                         )
-                        if (timeouts.second < 600) return@async query to emptyList<String>()
+                        if (timeouts.second < 600) return@async query to emptyList<Pair<String, String>>()
                         try {
                             val html = httpGetString(
                                 url = url,
@@ -992,7 +1088,7 @@ object PlatformFetchers {
                                 readTimeoutMs = timeouts.second,
                                 userAgent = DESKTOP_SEARCH_UA,
                             )
-                            query to extractRedditPostIds(html, limit = 15)
+                            query to extractRedditPostRefs(html, limit = 15)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
@@ -1002,52 +1098,78 @@ object PlatformFetchers {
                         }
                     }
                 }.awaitAll()
-                for ((query, ids) in hits) {
-                    for (id in ids) {
+                for ((query, refs) in hits) {
+                    for ((sub, id) in refs) {
                         idToQuery.putIfAbsent(id, query)
+                        idToSub.putIfAbsent(id, sub)
                     }
                 }
             }
         }
 
-        // Step 2: Batch-verify collected post IDs through Arctic Shift `/api/posts/ids`
-        // in chunks of 25 (concurrently) to keep ONLY genuine v.redd.it video posts.
+        // Step 2: Keyless verify each post through embed.reddit.com (works when
+        // Arctic Shift's /api/posts/ids is down); only playable video posts pass.
         val byQuery = LinkedHashMap<String, MutableList<FeedItem>>()
         if (idToQuery.isNotEmpty() && (deadlineAtMs == null || System.currentTimeMillis() < deadlineAtMs)) {
-            val idChunks = idToQuery.keys.toList().chunked(25)
+            val semaphore = Semaphore(5)
             val verified = coroutineScope {
-                idChunks.map { chunk ->
+                idToQuery.keys.toList().take(20).map { postId ->
                     async {
-                        val timeouts = FetchBudgetPolicy.requestTimeouts(
-                            connectTimeoutMs = 3_000,
-                            readTimeoutMs = 5_000,
-                            deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
-                            nowMs = System.currentTimeMillis(),
-                        )
-                        if (timeouts.second < 600) return@async emptyList<FeedItem>()
-                        try {
-                            val body = httpGetString(
-                                url = "https://arctic-shift.photon-reddit.com/api/posts/ids?ids=${chunk.joinToString(",")}",
-                                accept = "application/json",
-                                connectTimeoutMs = timeouts.first,
-                                readTimeoutMs = timeouts.second,
-                                userAgent = X_RESOLVER_UA,
+                        semaphore.withPermit {
+                            if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) {
+                                return@withPermit null
+                            }
+                            val timeouts = FetchBudgetPolicy.requestTimeouts(
+                                connectTimeoutMs = 3_000,
+                                readTimeoutMs = 5_000,
+                                deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
+                                nowMs = System.currentTimeMillis(),
                             )
-                            parseArcticShiftPosts(body)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            hadError.set(true)
-                            Log.w(TAG, "Reddit ArcticShift batch (${chunk.size} ids) failed (${error.message})")
-                            emptyList()
+                            if (timeouts.second < 600) return@withPermit null
+                            val sub = idToSub[postId].orEmpty()
+                            val url = if (sub.isNotBlank()) {
+                                "https://embed.reddit.com/r/$sub/comments/$postId/?embed=true"
+                            } else {
+                                "https://embed.reddit.com/comments/$postId/?embed=true"
+                            }
+                            try {
+                                val html = httpGetString(
+                                    url = url,
+                                    accept = "text/html",
+                                    connectTimeoutMs = timeouts.first,
+                                    readTimeoutMs = timeouts.second,
+                                    userAgent = DESKTOP_SEARCH_UA,
+                                )
+                                val post = parseRedditEmbedPost(html) ?: return@withPermit null
+                                val page = if (sub.isNotBlank() && sub.equals(post.subreddit, ignoreCase = true)) {
+                                    "https://www.reddit.com/r/$sub/comments/$postId/"
+                                } else {
+                                    "https://www.reddit.com/r/${post.subreddit.ifBlank { sub }}/comments/$postId/"
+                                }
+                                feedItem(
+                                    pageUrl = page,
+                                    source = "REDDIT",
+                                    title = post.title,
+                                    creator = "u/${post.author}",
+                                    durationSec = post.durationSec,
+                                    thumbnailUrl = post.thumbnailUrl,
+                                    description = if (post.nsfw) "nsfw" else "",
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                hadError.set(true)
+                                Log.w(TAG, "Reddit embed post $postId failed (${error.message})")
+                                null
+                            }
                         }
                     }
-                }.awaitAll().flatten()
+                }.awaitAll().filterNotNull()
             }
-            val idRegex = Regex("""/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
             for (item in verified) {
-                val postId = idRegex.find(item.pageUrl)?.groupValues?.getOrNull(1)?.lowercase()
-                val query = (postId?.let { idToQuery[it] } ?: queries.first())
+                val postId = Regex("""/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
+                    .find(item.pageUrl)?.groupValues?.getOrNull(1)?.lowercase() ?: ""
+                val query = idToQuery[postId] ?: queries.first()
                 val tagged = tagDiscoveryQuery(listOf(item), query).first()
                 byQuery.getOrPut(query) { ArrayList() } += tagged
             }

@@ -49,7 +49,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -58,6 +57,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -107,6 +107,8 @@ import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
+import com.example.feeder.ui.components.FredLoadingMascot
+import com.example.feeder.ui.components.FredLoadingOverlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -569,12 +571,12 @@ fun MenuScreen(
                     )
                 }
                 if (current == null) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator()
-                    }
+                    FredLoadingOverlay(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        mascotSize = 80.dp,
+                    )
                 } else {
                     Box(
                         modifier = Modifier
@@ -1117,7 +1119,10 @@ private fun CookAndAiCard(
                         )
                     }
                 } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    FredLoadingMascot(
+                        size = 24.dp,
+                        color = LocalContentColor.current,
+                    )
                 }
             }
 

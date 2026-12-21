@@ -31,6 +31,8 @@ object EndpointBudgetPolicy {
 
     // Reddit endpoints: bundled subreddit index + Arctic Shift is primary.
     const val REDDIT_ARCTIC_SHIFT = "arctic-shift"
+    /** Official keyless subreddit/post embed fallback while Arctic Shift is down. */
+    const val REDDIT_EMBED = "reddit-embed"
     const val REDDIT_PULLPUSH = "pullpush"
     const val REDDIT_YAHOO_VIDEO = "yahoo-reddit"
 
@@ -180,6 +182,7 @@ object EndpointBudgetPolicy {
         ),
         "REDDIT" to listOf(
             Endpoint(REDDIT_ARCTIC_SHIFT, "REDDIT", COOLDOWN_SEARCH),
+            Endpoint(REDDIT_EMBED, "REDDIT", COOLDOWN_SEARCH),
             Endpoint(REDDIT_YAHOO_VIDEO, "REDDIT", COOLDOWN_SEARCH),
             Endpoint(REDDIT_PULLPUSH, "REDDIT", COOLDOWN_SEARCH),
         ),

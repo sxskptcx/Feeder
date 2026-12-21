@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -420,7 +421,7 @@ private val YT_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
 private fun safeHttp(url: String): String =
     url.takeIf { it.startsWith("http", ignoreCase = true) && it.none { c -> c.code < 0x20 || c.code == 0x7F } }.orEmpty()
 
-private fun feedItem(
+internal fun feedItem(
     pageUrl: String,
     source: String,
     title: String,
@@ -701,6 +702,215 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
 
     walk(root, 0)
     return InnerTubeSearchPage(found.values.toList(), continuation)
+}
+
+/**
+ * Decoded Reddit `embed.reddit.com` post metadata. Used only as a keyless
+ * fallback when Arctic Shift / rxddit are unavailable (e.g. Arctic Shift 530).
+ */
+internal data class RedditEmbedPost(
+    val postId: String,
+    val subreddit: String,
+    val title: String,
+    val author: String,
+    val streamUrl: String,
+    val durationSec: Int,
+    val thumbnailUrl: String = "",
+    val nsfw: Boolean = false,
+)
+
+private val HTML_ENTITY_REGEX = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);""")
+
+internal fun decodeHtmlEntities(raw: String, maxLength: Int = 1_000_000): String {
+    val input = if (raw.length > maxLength) raw.substring(0, maxLength) else raw
+    return HTML_ENTITY_REGEX.replace(input) { match ->
+        when (val entity = match.groupValues[1]) {
+            "amp" -> "&"
+            "quot" -> "\""
+            "apos", "#39", "#x27", "#X27" -> "'"
+            "lt" -> "<"
+            "gt" -> ">"
+            "nbsp" -> " "
+            else -> {
+                when {
+                    entity.startsWith("#x", ignoreCase = true) -> {
+                        entity.substring(2).toIntOrNull(16)
+                            ?.let { if (it in 0..0x10FFFF) String(Character.toChars(it)) else null }
+                            ?: match.value
+                    }
+                    entity.startsWith("#") -> {
+                        entity.substring(1).toIntOrNull()
+                            ?.let { if (it in 0..0x10FFFF) String(Character.toChars(it)) else null }
+                            ?: match.value
+                    }
+                    else -> match.value
+                }
+            }
+        }
+    }
+}
+
+private fun stripHtmlTags(raw: String): String = raw
+    .replace(Regex("""<script[^>]*>.*?</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+    .replace(Regex("""<style[^>]*>.*?</style>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+    .replace(Regex("""<[^>]+>"""), " ")
+    .let(::decodeHtmlEntities)
+    .replace(Regex("""\s+"""), " ")
+    .trim()
+
+/** Extracts the text of the first element carrying `attr="..."`, supporting nested tags. */
+private fun elementTextByAttr(html: String, attr: String): String? {
+    val attrIndex = html.indexOf(if (attr.endsWith("\"")) attr else "$attr=\"")
+    if (attrIndex < 0) return null
+    val tagStart = html.lastIndexOf('<', attrIndex)
+    if (tagStart < 0) return null
+    var nameEnd = tagStart + 1
+    while (nameEnd < html.length && (html[nameEnd].isLetterOrDigit() || html[nameEnd] == '-')) {
+        nameEnd++
+    }
+    val tagName = html.substring(tagStart + 1, nameEnd)
+    if (tagName.isEmpty()) return null
+    val openEnd = html.indexOf('>', attrIndex)
+    if (openEnd < 0) return null
+    val closeIndex = html.indexOf("</$tagName", openEnd + 1)
+    if (closeIndex < 0) return null
+    return stripHtmlTags(html.substring(openEnd + 1, closeIndex))
+}
+
+/**
+ * Parses the video posts out of `https://embed.reddit.com/r/<sub>/?embed=true`.
+ * Feed blocks carry `data-postdata` JSON, title text, and a `<shreddit-player>`
+ * (or v.redd.it preview) only for playable video/multi-media posts.
+ */
+internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<FeedItem> {
+    if (html.isBlank()) return emptyList()
+    val postDataMatches = Regex("""data-postdata="([^"]+)"""").findAll(html).toList()
+    if (postDataMatches.isEmpty()) return emptyList()
+    val out = ArrayList<FeedItem>()
+    val seen = HashSet<String>()
+    for ((index, match) in postDataMatches.withIndex()) {
+        val blockEnd = postDataMatches.getOrNull(index + 1)?.range?.first ?: html.length
+        val block = html.substring(match.range.first, blockEnd)
+        val rawJson = decodeHtmlEntities(match.groupValues[1])
+        val obj = runCatching {
+            discoveryJson.parseToJsonElement(rawJson).jsonObject
+        }.getOrNull() ?: continue
+        if (obj["promoted"]?.jsonPrimitive?.booleanOrNull == true) continue
+        val id = obj["id"]?.jsonPrimitive?.content.orEmpty().removePrefix("t3_")
+        if (id.isEmpty()) continue
+        val postUrl = obj["url"]?.jsonPrimitive?.content.orEmpty()
+        val effectiveSub = subreddit.ifBlank {
+            Regex("""/r/([A-Za-z0-9_]+)/comments/""").find(postUrl)?.groupValues?.get(1).orEmpty()
+        }
+        val pageUrl = postUrl.substringBefore('?').ifBlank {
+            "https://www.reddit.com/r/$effectiveSub/comments/$id/"
+        }
+        if (!pageUrl.contains("/comments/$id")) continue
+        val playerSrc = Regex("""<shreddit-player[^>]+src="([^"]+)"""").find(block)
+            ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
+        val previewVideoId = Regex("""preview="https?://v\.redd\.it/([A-Za-z0-9]+)""")
+            .find(block)?.groupValues?.get(1)
+        if (playerSrc.isNullOrBlank() && previewVideoId.isNullOrBlank()) continue
+        if (!seen.add(pageUrl)) continue
+        val title = elementTextByAttr(block, "data-testid=\"post-title\"")
+            ?.takeIf { it.isNotBlank() }
+            ?: "(Reddit video)"
+        val author = elementTextByAttr(block, "data-testid=\"user-name\"")
+            ?.removePrefix("u/")?.takeIf { it.isNotBlank() }
+            ?: "unknown"
+        val decodedBlock = decodeHtmlEntities(block)
+        val durationSec = Regex("""packaged-media-json="([^"]+)"""").find(block)
+            ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
+            ?.let { Regex(""""duration"\s*:\s*(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            ?: Regex(""""duration"\s*:\s*(\d+)""").find(decodedBlock)?.groupValues?.get(1)?.toIntOrNull()
+            ?: 0
+        val poster = Regex("""\bposter="([^"]+)"""").find(block)
+            ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+        val nsfw = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true
+        out += FeedItem(
+            id = 0L,
+            pageUrl = pageUrl,
+            source = "REDDIT",
+            title = title.take(180),
+            creator = "u/$author",
+            durationSec = durationSec.coerceAtLeast(0),
+            thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
+            description = if (nsfw) "nsfw" else "",
+        )
+        if (out.size >= 50) break
+    }
+    return out
+}
+
+/** Parses a single `embed.reddit.com/r/<sub>/comments/<id>/?embed=true` page. */
+internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
+    if (html.isBlank()) return null
+    val playerSrc = Regex("""<shreddit-player[^>]+src="([^"]+)"""").find(html)
+        ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
+        ?.takeIf { it.startsWith("http") }
+    val packagedRaw = Regex("""packaged-media-json="([^"]+)"""").find(html)
+        ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+    val previewVideoId = Regex("""preview="https?://v\.redd\.it/([A-Za-z0-9]+)""")
+        .find(html)?.groupValues?.get(1)
+    val mp4Url = if (packagedRaw.isNotBlank()) {
+        Regex(""""url"\s*:\s*"(https://packaged-media\.redd\.it/[^"]+)"""")
+            .findAll(packagedRaw)
+            .map { decodeHtmlEntities(it.groupValues[1]).replace("\\u0026", "&") }
+            .maxByOrNull { url ->
+                Regex("""res_(\d+)p""").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            }
+    } else null
+    val streamUrl = playerSrc
+        ?: mp4Url
+        ?: previewVideoId?.let { "https://v.redd.it/$it/HLSPlaylist.m3u8" }
+        ?: return null
+    val postId = Regex("""(?:t3_|/comments/)([a-z0-9]{5,8})""").find(html)
+        ?.groupValues?.get(1).orEmpty()
+    val subreddit = Regex("""/r/([A-Za-z0-9_]+)/comments/""").find(html)
+        ?.groupValues?.get(1).orEmpty()
+    val title = Regex("""<h1[^>]*>(.*?)</h1>""", RegexOption.DOT_MATCHES_ALL)
+        .find(html)?.groupValues?.get(1)?.let(::stripHtmlTags)
+        ?.takeIf { it.isNotBlank() }
+        ?: "(Reddit video)"
+    val author = Regex("""https?://(?:www\.)?reddit\.com/user/([A-Za-z0-9_-]+)""")
+        .find(html)?.groupValues?.get(1) ?: "unknown"
+    val durationSec = Regex(""""duration"\s*:\s*(\d+)""").find(packagedRaw)
+        ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    val decoded = decodeHtmlEntities(html)
+    val nsfw = Regex(""""nsfw"\s*:\s*true""").containsMatchIn(decoded)
+    val poster = Regex("""\bposter="([^"]+)"""").find(html)
+        ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+    return RedditEmbedPost(
+        postId = postId,
+        subreddit = subreddit,
+        title = title.take(180),
+        author = author,
+        streamUrl = streamUrl,
+        durationSec = durationSec.coerceAtLeast(0),
+        thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
+        nsfw = nsfw,
+    )
+}
+
+/** Extracts (subreddit, postId) pairs from search-engine HTML. */
+internal fun extractRedditPostRefs(html: String, limit: Int = 20): List<Pair<String, String>> {
+    if (limit <= 0) return emptyList()
+    val normalized = runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
+        .replace("&amp;", "&")
+        .replace("\\/", "/")
+    val regex = Regex(
+        """reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})""",
+        RegexOption.IGNORE_CASE,
+    )
+    val out = ArrayList<Pair<String, String>>()
+    val seen = HashSet<String>()
+    for (match in regex.findAll(normalized)) {
+        val sub = match.groupValues[1]
+        val id = match.groupValues[2].lowercase()
+        if (seen.add(id)) out += sub to id
+        if (out.size >= limit) break
+    }
+    return out
 }
 
 internal fun parseArcticShiftPosts(body: String): List<FeedItem> {

@@ -55,7 +55,6 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -160,6 +159,8 @@ import com.example.feeder.settings.CookReviewSheet
 import com.example.feeder.settings.SettingsSheet
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
+import com.example.feeder.ui.components.FredLoadingMascot
+import com.example.feeder.ui.components.FredLoadingOverlay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import androidx.lifecycle.Lifecycle
@@ -1412,24 +1413,11 @@ fun VideoFeedScreen(
         ) {
             // Loading-only initial cold-start state: never an error screen and
             // never shown by Refeed while a video is already playing.
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    CircularProgressIndicator(color = Color.White)
-                    Text(
-                        text = "Finding available videos…",
-                        color = Color.White.copy(alpha = 0.8f),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
+            FredLoadingOverlay(
+                modifier = Modifier.fillMaxSize(),
+                mascotSize = 88.dp,
+                label = "Finding available videos…",
+            )
         } else if (!useSplitLayout) {
             FeedPager(
                 feed = feed,
@@ -1554,10 +1542,9 @@ fun VideoFeedScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 ) {
-                    CircularProgressIndicator(
+                    FredLoadingMascot(
+                        size = 20.dp,
                         color = Color.White,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp),
                     )
                     Text(
                         DiscoveryDiagnosticsPolicy.refeedStatusText(
@@ -1586,10 +1573,9 @@ fun VideoFeedScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(start = 14.dp, end = 4.dp),
                 ) {
-                    CircularProgressIndicator(
+                    FredLoadingMascot(
+                        size = 20.dp,
                         color = Color.White,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp),
                     )
                     Text(
                         cookStatus.message.ifBlank { "Cooking…" },
@@ -2766,30 +2752,24 @@ private fun VideoPage(
 
         if (embedPostId != null) {
             if (!embedReady) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(36.dp),
+                FredLoadingOverlay(
+                    modifier = Modifier.fillMaxSize(),
+                    mascotSize = 72.dp,
                 )
             } else if (!embedPlaying) {
                 PlayAffordance(Modifier.align(Alignment.Center))
             }
         } else if (stream == null) {
             // Only shown transiently while the next validated item resolves.
-            CircularProgressIndicator(
-                color = Color.White,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(36.dp),
+            FredLoadingOverlay(
+                modifier = Modifier.fillMaxSize(),
+                mascotSize = 72.dp,
             )
         } else {
             if (feed.isBuffering || feed.playbackError != null) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(36.dp),
+                FredLoadingOverlay(
+                    modifier = Modifier.fillMaxSize(),
+                    mascotSize = 72.dp,
                 )
             }
             // Errors are never rendered: FeedController reports them and the
@@ -3038,7 +3018,10 @@ private fun InfoPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                FredLoadingMascot(
+                    size = 20.dp,
+                    color = LocalContentColor.current,
+                )
                 Text("Loading video…", style = MaterialTheme.typography.titleMedium)
             }
         } else {

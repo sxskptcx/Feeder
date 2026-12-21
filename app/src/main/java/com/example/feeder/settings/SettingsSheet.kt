@@ -33,11 +33,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
@@ -83,6 +83,7 @@ import com.example.feeder.storage.StorageStats
 import com.example.feeder.storage.StorageVault
 import com.example.feeder.storage.StoredAppSettings
 import com.example.feeder.storage.WatchHistoryRetention
+import com.example.feeder.ui.components.FredLoadingMascot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1125,7 +1126,10 @@ fun SettingsSheet(
                     modifier = Modifier.padding(20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(22.dp))
+                    FredLoadingMascot(
+                        size = 26.dp,
+                        color = LocalContentColor.current,
+                    )
                     Spacer(Modifier.width(14.dp))
                     Text(busy.orEmpty())
                 }

@@ -339,3 +339,34 @@ never blocks the fast lane.
   - `6fb5977ef935e2a54c0bd5ec45e841d5ba4256b2223c25b4f707553abac8f448  files/models/Qwen3-1.7B-abliterated.Q4_K_M.gguf`
   - `2ce8d9df06c01bdc6e17c5fa754bc31b6ee4fe9ea1634a8a20c3dfd84b18b317  files/models/Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf`
   - `4278337fd0ff3c68bfb6291042cad8ab363e1d9fbc43dcb499fe91c871902474  files/models/all-MiniLM-L6-v2-qint8.onnx`
+
+---
+
+## 6. Post-Fix Update — Reddit Arctic Shift Outage Fallback (2026-12-21)
+
+- Arctic Shift maintainer confirmed the server broke and is unavailable for the near term
+  (GitHub issue #99/#100, `issuecomment-7926427554`), and Fold 6/host still receive HTTP 530
+  Cloudflare 1033. PullPush returned one 19.8 s response then repeatedly timed out / rate-limited
+  (`Rate limit exceeded`), so it cannot fill the 30-video Reddit quota.
+- Added a keyless official-embed fallback (no login/backend/reddit JSON):
+  - Discovery: `PlatformFetchers.fetchRedditViaEmbedFeeds` fetches
+    `https://embed.reddit.com/r/<matched-sub>/?embed=true` for the bundled index matches and
+    parses video/multi-media posts with `<shreddit-player>`/`v.redd.it` (`parseRedditEmbedFeed` in
+    `DiscoveryHttp.kt`). Added `EndpointBudgetPolicy.REDDIT_EMBED` (`"reddit-embed"`).
+  - Resolution: `StreamResolver.resolveRedditPost` now tries Arctic Shift (fail-fast on non-422
+    HTTP errors), then `embed.reddit.com/r/<sub>/comments/<id>/?embed=true`
+    (`parseRedditEmbedPost`) for the signed `v.redd.it` HLS URL, then rxddit.
+  - Global Yahoo backup now verifies post refs through embed pages (`parseRedditEmbedPost`)
+    instead of Arctic Shift `/api/posts/ids`.
+- Live Fold 6 verification:
+  - Single menu item `Slovakia`: matcher `r/Slovakia, r/slovakiamemes` → **4 Reddit video
+    candidates** via embed (~0.5–0.8 s/sub); Reddit playback READY→PLAYING in **371 ms / 324 ms**
+    from `v.redd.it/.../HLSPlaylist.m3u8`.
+  - Five-item menu `Cars, Games, Minecraft, Slovakia, gonewild`: 14 matched subs → **44 embed
+    candidates → Reddit 30/30 inserted** in one Refeed (all 5 platforms 100/100).
+  - Honest ceiling: embed serves only the latest 25 posts per subreddit (~8% video rate; Slovakia
+    only has 4 current videos across its 2 matched subs). With Arctic Shift unavailable, a single
+    low-volume text subreddit cannot fill 30 slots until more historical/search surfaces are
+    available; no fake filler is inserted.
+- Unit test: `RedditEmbedParseTest` (feed filtering/metadata decoding, post HLS/title/NSFW parsing,
+  post-ref extraction) — **837 tests, 0 failures** after the update.

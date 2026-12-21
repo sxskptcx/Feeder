@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +49,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.feeder.ui.components.FredLoadingOverlay
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -243,11 +243,9 @@ internal fun FullscreenVideoOverlay(
         )
 
         if (feed.isBuffering) {
-            CircularProgressIndicator(
-                color = Color.White,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(36.dp),
+            FredLoadingOverlay(
+                modifier = Modifier.fillMaxSize(),
+                mascotSize = 88.dp,
             )
         } else if (!feed.isPlaying && feed.playbackError == null) {
             PlayAffordance(Modifier.align(Alignment.Center))
