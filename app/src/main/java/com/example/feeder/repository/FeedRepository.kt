@@ -476,6 +476,8 @@ class FeedRepository(
         incremental: Boolean = false,
         vectors: Map<String, FloatArray> = emptyMap(),
         supportDeltas: Map<String, Int> = emptyMap(),
+        maxNewAdditions: Int = Int.MAX_VALUE,
+        undoCursor: com.example.feeder.ai.CookCursor? = null,
     ): MenuRebuildPolicy.Result? = menuEditMutex.withLock {
         StorageBoundary.run(null, ::logStorageError) {
             val current = storage.loadUserProfile()
@@ -491,6 +493,7 @@ class FeedRepository(
                             now,
                             totalEats = totalEats,
                             vectors = vectors,
+                            maxNewAdditions = maxNewAdditions,
                         )
                     } else {
                         MenuRebuildPolicy.plan(
@@ -500,6 +503,7 @@ class FeedRepository(
                             now,
                             totalEats = totalEats,
                             vectors = vectors,
+                            maxNewAdditions = maxNewAdditions,
                         )
                     }
                 }
@@ -529,6 +533,7 @@ class FeedRepository(
                 summary = plan.changes,
                 skipped = plan.skipped,
                 previous = plan.previous,
+                previousCursor = undoCursor,
             )
             storage.commitAiMenuChange(plan.profile, change)
             syncPreferenceEngine(plan.profile)

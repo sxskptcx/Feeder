@@ -66,20 +66,43 @@ object CookTriggerPolicy {
     fun cursorFor(event: StoredEatEvent): CookCursor =
         CookCursor(event.timestamp, event.pageUrl)
 
-    fun latestCursor(events: List<StoredEatEvent>): CookCursor? =
-        events.maxWithOrNull(
-            compareBy<StoredEatEvent> { it.timestamp }.thenBy { it.pageUrl },
-        )?.let(::cursorFor)
+    /**
+     * Watermark for a batch: the newest timestamp, its max pageUrl, and the
+     * keys of ALL eats at that timestamp so same-second ties are remembered.
+     */
+    fun latestCursor(events: List<StoredEatEvent>): CookCursor? {
+        if (events.isEmpty()) return null
+        val maxTimestamp = events.maxOf { it.timestamp }
+        val atMax = events.filter { it.timestamp == maxTimestamp }
+        val last = atMax.maxByOrNull { it.pageUrl } ?: return null
+        val seen = atMax.map { cursorFor(it).encode() }.distinct().sorted()
+        return CookCursor(maxTimestamp, last.pageUrl, seen)
+    }
 
     /**
-     * Eats after the stored `timestamp|pageUrl` cursor. A shrunken log
-     * (reset/restore) or a fresh install returns everything, so nothing is
-     * ever silently skipped.
+     * Eats strictly newer than the stored cursor. Handles both the legacy
+     * `timestamp|pageUrl` cursor and the newer seen-keys cursor so
+     * same-timestamp eats are never dropped or repeated. A shrunken log
+     * (reset/restore) or a fresh install returns everything.
      */
     fun newEats(events: List<StoredEatEvent>, cursor: CookCursor?): List<StoredEatEvent> {
         if (events.isEmpty() || cursor == null) return events
         val maxTimestamp = events.maxOfOrNull { it.timestamp } ?: return emptyList()
         if (cursor.timestamp > maxTimestamp) return events
+        if (cursor.seenKeys.isNotEmpty()) {
+            val seenPages = HashSet<String>()
+            seenPages += cursor.pageUrl
+            for (key in cursor.seenKeys) {
+                val sep = key.indexOf('|')
+                if (sep >= 0 && sep < key.lastIndex) {
+                    seenPages += key.substring(sep + 1).trim()
+                }
+            }
+            return events.filter { event ->
+                event.timestamp > cursor.timestamp ||
+                    (event.timestamp == cursor.timestamp && event.pageUrl !in seenPages)
+            }
+        }
         val match = events.indexOfFirst {
             it.timestamp == cursor.timestamp && it.pageUrl == cursor.pageUrl
         }

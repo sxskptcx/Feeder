@@ -7,25 +7,71 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-/** Last processed eat: `timestamp|pageUrl`, stable across archive/reset. */
+/**
+ * Last processed eat: `timestamp|pageUrl`, stable across archive/reset.
+ *
+ * [seenKeys] holds the keys of every eat at [timestamp] that was part of the
+ * applied cook batch, so same-second/same-timestamp eats are neither dropped
+ * nor cooked twice. Legacy cursors decode with an empty list and keep the
+ * original timestamp|pageUrl behavior.
+ */
 @Serializable
 data class CookCursor(
     val timestamp: Long,
     val pageUrl: String,
+    val seenKeys: List<String> = emptyList(),
 ) {
-    fun encode(): String = "${timestamp.coerceAtLeast(0)}|$pageUrl"
+    fun encode(): String {
+        val base = "${timestamp.coerceAtLeast(0)}|$pageUrl"
+        if (seenKeys.isEmpty()) return base
+        return base + "\u0001" + seenKeys.joinToString("\u001F")
+    }
 
     companion object {
         fun parse(raw: String?): CookCursor? {
             if (raw.isNullOrBlank()) return null
-            val separator = raw.indexOf('|')
-            if (separator <= 0 || separator == raw.lastIndex) return null
-            val timestamp = raw.substring(0, separator).toLongOrNull() ?: return null
-            val pageUrl = raw.substring(separator + 1).trim()
+            val seenSeparator = raw.indexOf('\u0001')
+            val head = if (seenSeparator >= 0) raw.substring(0, seenSeparator) else raw
+            val seen = if (seenSeparator >= 0) {
+                raw.substring(seenSeparator + 1)
+                    .split('\u001F')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+            } else {
+                emptyList()
+            }
+            val separator = head.indexOf('|')
+            if (separator <= 0 || separator == head.lastIndex) return null
+            val timestamp = head.substring(0, separator).toLongOrNull() ?: return null
+            val pageUrl = head.substring(separator + 1).trim()
             if (pageUrl.isEmpty()) return null
-            return CookCursor(timestamp.coerceAtLeast(0), pageUrl)
+            return CookCursor(timestamp.coerceAtLeast(0), pageUrl, seen)
         }
     }
+}
+
+/**
+ * Pure cursor lifecycle rules. The cursor advances ONLY on Apply/Accept,
+ * explicit no-op acknowledgment, or remains unchanged on cancel/dismiss/error;
+ * Undo restores the snapshot captured before the AI change.
+ */
+object CookCursorPolicy {
+    fun onApply(current: CookCursor?, runWatermark: CookCursor?): CookCursor? =
+        runWatermark ?: current
+
+    fun onCancel(current: CookCursor?): CookCursor? = current
+
+    fun onDismiss(current: CookCursor?): CookCursor? = current
+
+    fun onError(current: CookCursor?): CookCursor? = current
+
+    fun onZeroChangesUnacknowledged(current: CookCursor?): CookCursor? = current
+
+    fun onAcknowledge(current: CookCursor?, runWatermark: CookCursor?): CookCursor? =
+        runWatermark ?: current
+
+    fun onUndo(current: CookCursor?, previousCursorSnapshot: CookCursor?): CookCursor? =
+        previousCursorSnapshot
 }
 
 /** Persisted progress through the four cook stages. */
@@ -58,6 +104,12 @@ data class CookCheckpoint(
     val menuOutput: MenuRebuildOutput? = null,
     val promptIds: List<String> = emptyList(),
     val menuSkipped: List<String> = emptyList(),
+    /** Max eat watermark of the delta batch that went into this cook run. */
+    val cursor: CookCursor? = null,
+    /** Hard cap on new menu additions for this delta-sized run. */
+    val maxNewAdditions: Int = Int.MAX_VALUE,
+    /** Already-cooked eats skipped before this run (diagnostics only). */
+    val skippedAlreadyCooked: Int = 0,
 )
 
 /** Pure JSON codec for persisted cook state (unit-testable without Android). */
@@ -101,6 +153,27 @@ class CookStateStore(context: Context) {
     fun writeCursor(cursor: CookCursor?) {
         prefs.edit().apply {
             if (cursor == null) remove(KEY_CURSOR) else putString(KEY_CURSOR, cursor.encode())
+        }.commit()
+    }
+
+    /**
+     * Atomically advances the cook cursor and clears the applied pending
+     * proposal/checkpoint in one SharedPreferences commit.
+     */
+    fun applyProposalCursor(cursor: CookCursor?) {
+        prefs.edit().apply {
+            if (cursor != null) putString(KEY_CURSOR, cursor.encode())
+            remove(KEY_PENDING_PROPOSAL)
+            remove(KEY_CHECKPOINT)
+        }.commit()
+    }
+
+    /** Marks a no-applicable-changes cook acknowledged and advances the cursor. */
+    fun acknowledgeNoOpCursor(cursor: CookCursor) {
+        prefs.edit().apply {
+            putString(KEY_CURSOR, cursor.encode())
+            remove(KEY_PENDING_PROPOSAL)
+            remove(KEY_CHECKPOINT)
         }.commit()
     }
 

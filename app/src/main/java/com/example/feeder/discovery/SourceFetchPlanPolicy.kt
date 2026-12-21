@@ -220,13 +220,63 @@ object SourceFetchPlanPolicy {
             }
             result
         }
-        val plannedQueries = withBareGuaranteed.sortedWith(
+        val orderedSampled = withBareGuaranteed.sortedWith(
             compareByDescending<QueryMixPolicy.Query> {
                 it.reason == QueryMixPolicy.REASON_MENU &&
                     it.menuItem.isNotBlank() &&
                     it.text.equals(it.menuItem, ignoreCase = true)
             }.thenByDescending { it.weight },
         )
+        val plannedQueries = if (sourceUpper == "REDDIT") {
+            // Subreddit matching is per menu item. Preserve the comfort-driven
+            // menu/free counts, but replace duplicate same-item menu queries
+            // with bare queries for missing active menu items so a multi-item
+            // Menu splits subreddits fairly across items (not only item #1).
+            val result = orderedSampled.toMutableList()
+            val menuIndices = result.indices.filter {
+                result[it].reason == QueryMixPolicy.REASON_MENU &&
+                    result[it].menuItem.isNotBlank()
+            }
+            val presentItems = menuIndices.mapTo(HashSet()) {
+                result[it].menuItem.lowercase()
+            }
+            val bareByItem = eligible.asSequence()
+                .filter {
+                    it.reason == QueryMixPolicy.REASON_MENU &&
+                        it.menuItem.isNotBlank() &&
+                        it.text.equals(it.menuItem, ignoreCase = true)
+                }
+                .sortedByDescending { it.itemWeight }
+                .distinctBy { it.menuItem.lowercase() }
+                .toList()
+            for (bare in bareByItem) {
+                val key = bare.menuItem.lowercase()
+                if (key in presentItems) continue
+                if (presentItems.size >= result.size) break
+                // Prefer replacing a duplicate same-item menu query; if every
+                // menu item is already unique, replace a free-slot query ONLY
+                // when at least one menu query is present (comfort > 0).
+                val replaceIdx = result.indices.lastOrNull { idx ->
+                    result[idx].reason == QueryMixPolicy.REASON_MENU &&
+                        result[idx].menuItem.isNotBlank() &&
+                        result.count {
+                            it.reason == QueryMixPolicy.REASON_MENU &&
+                                it.menuItem.equals(result[idx].menuItem, ignoreCase = true)
+                        } > 1
+                } ?: if (presentItems.isNotEmpty()) {
+                    result.indices.lastOrNull { idx ->
+                        result[idx].reason != QueryMixPolicy.REASON_MENU
+                    }
+                } else {
+                    null
+                } ?: continue
+                result[replaceIdx] = bare
+                presentItems += key
+            }
+            result
+        } else {
+            orderedSampled
+        }
 
         val params = LinkedHashMap<String, String>()
         if (capabilities.supportsDurationParam) {

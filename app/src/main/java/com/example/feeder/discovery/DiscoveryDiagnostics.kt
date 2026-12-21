@@ -161,13 +161,26 @@ object DiscoveryDiagnosticsPolicy {
         return state.copy(platforms = platforms)
     }
 
+    private fun hasCompletedStats(p: PlatformDiagnostics): Boolean =
+        p.fetched > 0 || p.inserted > 0 || p.queries.isNotEmpty() ||
+            p.languageHistogram.isNotEmpty() ||
+            p.state == PlatformState.DONE ||
+            p.state == PlatformState.THROTTLED ||
+            p.state == PlatformState.ERROR
+
     fun markQueued(state: DiscoveryDiagnostics, now: Long): DiscoveryDiagnostics {
         // KEEP enqueue called while a run is already active is a no-op; never
         // clobber the live per-platform state of the running worker.
         if (state.workerRunning) return state
         val base = ensurePlatforms(state)
+        // Follow-up queued fills must NOT replace the previous completed
+        // Refeed's per-platform rows with a bare "queued" state.
         val platforms = base.platforms.mapValues { (_, p) ->
-            p.copy(state = PlatformState.QUEUED, cooldownRemainingMs = 0, updatedAt = now)
+            if (hasCompletedStats(p)) {
+                p
+            } else {
+                p.copy(state = PlatformState.QUEUED, cooldownRemainingMs = 0, updatedAt = now)
+            }
         }
         return base.copy(platforms = platforms, skipReason = null)
     }
@@ -178,18 +191,18 @@ object DiscoveryDiagnosticsPolicy {
         languageFilter: List<String>,
     ): DiscoveryDiagnostics {
         val base = ensurePlatforms(state)
+        // Defer per-platform reset to platformRunning(source): a skipped fill
+        // run must leave the previous completed Refeed stats readable.
         val platforms = base.platforms.mapValues { (_, p) ->
-            p.copy(
-                state = PlatformState.QUEUED,
-                cooldownRemainingMs = 0,
-                queries = emptyList(),
-                fetched = 0,
-                inserted = 0,
-                filteredOut = 0,
-                languageHistogram = emptyMap(),
-                lastError = null,
-                updatedAt = now,
-            )
+            if (hasCompletedStats(p)) {
+                p
+            } else {
+                p.copy(
+                    state = PlatformState.QUEUED,
+                    cooldownRemainingMs = 0,
+                    updatedAt = now,
+                )
+            }
         }
         return base.copy(
             workerRunning = true,
@@ -237,16 +250,20 @@ object DiscoveryDiagnosticsPolicy {
         source: String,
         now: Long,
     ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
-        p.copy(
-            state = PlatformState.IDLE,
-            cooldownRemainingMs = 0,
-            queries = emptyList(),
-            fetched = 0,
-            inserted = 0,
-            filteredOut = 0,
-            languageHistogram = emptyMap(),
-            updatedAt = now,
-        )
+        if (hasCompletedStats(p)) {
+            p.copy(updatedAt = now)
+        } else {
+            p.copy(
+                state = PlatformState.IDLE,
+                cooldownRemainingMs = 0,
+                queries = emptyList(),
+                fetched = 0,
+                inserted = 0,
+                filteredOut = 0,
+                languageHistogram = emptyMap(),
+                updatedAt = now,
+            )
+        }
     }
 
     fun platformFinished(

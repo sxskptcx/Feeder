@@ -175,6 +175,7 @@ import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** Streaming targets a stable 10-30 s forward buffer with a 1 s startup. */
@@ -194,6 +195,13 @@ private const val DOUBLE_TAP_WINDOW_MS = 300L
  * serial pipeline leaves the pager with a single page after a cold start.
  */
 private const val RESOLVE_CONCURRENCY = 3
+
+/**
+ * Cap consecutive Instagram photo/login-wall resolution failures per Refeed so
+ * a 90%-photo /p/ pool cannot burn dozens of yt-dlp attempts; a single reel
+ * success resets the counter and a Refeed resets it too.
+ */
+private const val IG_MAX_CONSECUTIVE_FAILURES = 3
 
 /** Minimum delay between WorkManager refill requests from the UI. */
 private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
@@ -369,6 +377,7 @@ fun VideoFeedScreen(
     // the explainability panel (session-only, like resolvedStreams).
     val curationBreakdowns = remember { mutableStateMapOf<String, CurationBreakdown>() }
     val attemptedUrls = remember { mutableSetOf<String>() }
+    val igConsecutiveFailures = remember { AtomicInteger(0) }
     val rejectedUrls = remember { mutableSetOf<String>() }
     val eatenUrls = remember { mutableSetOf<String>() }
     // 3.2: user language filter (empty = all) + per-URL detection cache.
@@ -396,6 +405,9 @@ fun VideoFeedScreen(
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolCountsBySource by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val discoveryLedger by DiscoveryLedger.state.collectAsState()
+    LaunchedEffect(discoveryLedger.generation, discoveryLedger.refeedPending) {
+        igConsecutiveFailures.set(0)
+    }
     var refeedRequested by remember { mutableStateOf(false) }
     var refeedGenerationBefore by remember { mutableStateOf(0L) }
     // Adopt a refeed that was already pending when the process restarted so
@@ -705,7 +717,28 @@ fun VideoFeedScreen(
                 semanticIndex = semanticMatcher.interests,
                 semanticVectors = semanticMatcher,
             )
-            val curated = CurationPolicy.curate(remaining, curationContext, Random)
+            val rawCurated = CurationPolicy.curate(remaining, curationContext, Random)
+            val igCapReached = igConsecutiveFailures.get() >= IG_MAX_CONSECUTIVE_FAILURES
+            val curated = if (igCapReached && rawCurated.any {
+                    it.item.source.equals("INSTAGRAM", ignoreCase = true)
+                }
+            ) {
+                val deferredIg = rawCurated.filter {
+                    it.item.source.equals("INSTAGRAM", ignoreCase = true)
+                }
+                for (scored in deferredIg) attemptedUrls.add(scored.item.pageUrl)
+                Log.i(
+                    FEED_TAG,
+                    "Instagram churn cap ($IG_MAX_CONSECUTIVE_FAILURES consecutive " +
+                        "photo/login-wall failures) reached; deferring ${deferredIg.size} " +
+                        "IG candidate(s) to the next Refeed",
+                )
+                rawCurated.filterNot {
+                    it.item.source.equals("INSTAGRAM", ignoreCase = true)
+                }
+            } else {
+                rawCurated
+            }
             // Slice 8: weighted cross-source served-order mixing (strict
             // 100% stays single-source; equal weights stay balanced). The
             // base split stays balanced, but the platform whose fetched
@@ -815,6 +848,14 @@ fun VideoFeedScreen(
                             null
                         }
                         if (stream == null) {
+                            if (candidate.source.equals("INSTAGRAM", ignoreCase = true)) {
+                                val reason = resolveError.orEmpty().lowercase()
+                                if (reason.contains("instagram-photo-or-carousel") ||
+                                    reason.contains("instagram-login-wall")
+                                ) {
+                                    igConsecutiveFailures.incrementAndGet()
+                                }
+                            }
                             // C5: a TikTok page neither TikWM nor the page
                             // parser could resolve still plays through the
                             // official embed player. Playback only - never a
@@ -876,6 +917,9 @@ fun VideoFeedScreen(
                                 )
                                 return@launch
                             }
+                        }
+                        if (candidate.source.equals("INSTAGRAM", ignoreCase = true)) {
+                            igConsecutiveFailures.set(0)
                         }
                         withContext(Dispatchers.Main.immediate) {
                             resolvedStreams[candidate.pageUrl] = stream

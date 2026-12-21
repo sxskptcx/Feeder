@@ -711,6 +711,7 @@ fun SettingsSheet(
                         onCook = { cookService.cook() },
                         onCancel = { cookService.cancel() },
                         onReview = { cookReviewOpen = true },
+                        onAcknowledge = { cookService.acknowledgeNoOp() },
                     )
                 }
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }

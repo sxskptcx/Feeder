@@ -81,6 +81,7 @@ object MenuPolicy {
     sealed interface TopicValidation {
         data class Valid(val topic: String) : TopicValidation
         data object Blank : TopicValidation
+        data object TooShort : TopicValidation
         data object TooLong : TopicValidation
         data object Duplicate : TopicValidation
     }
@@ -173,6 +174,9 @@ object MenuPolicy {
     ): TopicValidation {
         val topic = normalizeTopic(raw)
         if (topic.isEmpty()) return TopicValidation.Blank
+        // Emoji/punctuation-only or single-letter topics never produce real
+        // discovery queries; require at least two letters.
+        if (topic.count { it.isLetter() } < 2) return TopicValidation.TooShort
         if (topic.length > MAX_TOPIC_LENGTH) return TopicValidation.TooLong
         val targetCanonical = com.example.feeder.ai.LabelPolicy.canonicalLabel(topic)
         val targetStem = com.example.feeder.ai.MenuTopicPolicy.stemPhrase(targetCanonical)
@@ -266,7 +270,16 @@ object MenuPolicy {
                 )
             }
             .sortedWith(
-                compareBy<CategoryGroup> { it.isUncategorized }
+                // USER groups first, then locked-AI/protected groups, then
+                // categorized AI groups by support, then Uncategorized last.
+                compareBy<CategoryGroup> { group ->
+                    when {
+                        group.items.any { it.source.equals("USER", ignoreCase = true) } -> 0
+                        group.items.any { isProtected(it) } -> 1
+                        !group.isUncategorized -> 2
+                        else -> 3
+                    }
+                }
                     .thenByDescending { it.support }
                     .thenBy { it.name.lowercase() },
             )
@@ -317,13 +330,15 @@ object MenuPolicy {
                 locked = raw.locked,
             )
         }
-        return profile.copy(
+        val sanitized = profile.copy(
             menuItems = items,
             totalEats = profile.totalEats.coerceAtLeast(0),
             comfortMix = sanitizeUnit(profile.comfortMix, DEFAULT_COMFORT_MIX),
             formatMix = sanitizeUnit(profile.formatMix, DEFAULT_FORMAT_MIX),
             popularityMix = sanitizeUnit(profile.popularityMix, DEFAULT_POPULARITY_MIX),
         )
+        // Heal legacy duplicate unlocked AI rows on load; USER/locked rows are kept.
+        return com.example.feeder.ai.MenuRebuildPolicy.dedupeForSanitize(sanitized)
     }
 
     /** Adds a USER topic. Returns null when validation fails. */

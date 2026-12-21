@@ -203,6 +203,7 @@ class DiscoveryWorker(
         DiscoveryTelemetry.init(applicationContext)
         DiscoveryLedger.init(applicationContext)
         PlatformFetchers.initNonVideoCache(applicationContext)
+        PlatformFetchers.initSubredditMatcher(applicationContext)
         val acquired = withTimeoutOrNull(RUN_WAIT_MS) {
             while (true) {
                 if (RUN_MUTEX.tryLock()) return@withTimeoutOrNull true
@@ -246,6 +247,7 @@ class DiscoveryWorker(
                     topic = com.example.feeder.menu.MenuPolicy.searchTopic(it),
                     weight = it.weight,
                     category = it.category,
+                    subcategory = it.subcategory,
                 )
             },
             comfort = profile.comfortMix,
@@ -358,13 +360,11 @@ class DiscoveryWorker(
             } else {
                 emptySet()
             }
-            val existingUrls = existingRows
-                .asSequence()
-                .filter { row ->
-                    !(refeed && !row.played && !row.rejected &&
-                        row.source.uppercase() in refeedActive)
-                }
-                .mapTo(HashSet()) { it.pageUrl }
+            val existingUrls = DiscoveryRefeedPolicy.existingUrlsFor(
+                rows = existingRows,
+                refeed = refeed,
+                activeSources = refeedActive,
+            ).toMutableSet()
             val currentCounts = existingRows
                 .asSequence()
                 .filter { !it.played && !it.rejected }
@@ -569,12 +569,11 @@ class DiscoveryWorker(
                     (targets[it] ?: 0) > 0 && it !in stagedBySource.keys
                 }
                 for (source in nonDelivering) {
-                    val retained = existingRows
-                        .filter {
-                            it.source.equals(source, ignoreCase = true) &&
-                                !it.played && !it.rejected
-                        }
-                        .take(targets[source] ?: 0)
+                    val retained = DiscoveryRefeedPolicy.retainedForNonDelivering(
+                        existingRows = existingRows,
+                        source = source,
+                        target = targets[source] ?: 0,
+                    )
                     if (retained.isNotEmpty()) {
                         stagedBySource[source] = retained.toMutableList()
                     }
@@ -698,6 +697,19 @@ class DiscoveryWorker(
             val results = fill.sourceResults[source].orEmpty()
             val last = results.lastOrNull()
             val target = targets[source] ?: 0
+            val notAttempted = results.isEmpty() || results.all { result ->
+                result.attempted == 0 && result.items.isEmpty() && (
+                    result.error == "cooldown" ||
+                        result.skipReason == "cooldown" ||
+                        result.skipReason == "no deficit" ||
+                        result.skipReason == "inactive source"
+                    )
+            }
+            if (!refeed && notAttempted) {
+                // Follow-up fill skipped this source (no deficit / cooldown /
+                // inactive): preserve the previous completed Refeed stats.
+                continue
+            }
             val deficit = if (committed) {
                 fill.deficits[source] ?: 0
             } else {

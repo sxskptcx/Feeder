@@ -21,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,6 +33,8 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * A video/post page resolved to a direct playable stream.
@@ -559,180 +562,15 @@ object StreamResolver {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (ytdlpError: Exception) {
+            // The old public Invidious bases are dead (HTTP 403 / timeout);
+            // fail fast with a clear diagnostic instead of burning latency.
             Log.w(
                 RESOLVER_TAG,
-                "yt-dlp resolution failed for $pageUrl, trying Invidious backup",
+                "yt-dlp resolution failed for $pageUrl (Invidious fallback disabled: dead 403 bases)",
                 ytdlpError,
             )
-            return try {
-                resolveYouTubeViaInvidious(pageUrl, videoId)
-            } catch (invError: Exception) {
-                ytdlpError.addSuppressed(invError)
-                throw ytdlpError
-            }
+            throw ytdlpError
         }
-    }
-
-    private suspend fun resolveYouTubeViaInvidious(
-        pageUrl: String,
-        videoId: String,
-    ): ResolvedStream {
-        var lastError: Exception? = null
-        for (baseUrl in YOUTUBE_API_BASES) {
-            try {
-                val body = httpGetString(
-                    url = "$baseUrl/api/v1/videos/$videoId",
-                    accept = "application/json",
-                    connectTimeoutMs = 1_500,
-                    readTimeoutMs = 2_500,
-                )
-                val root = JSONObject(body)
-                if (!root.isNull("error")) {
-                    throw IOException(
-                        "Invidious error: " + root.optString("error", "unknown error"),
-                    )
-                }
-                val title = root.optNonEmptyString("title").ifBlank { "(untitled)" }
-                val creator = root.optNonEmptyString("author").ifBlank { "YouTube" }
-                val duration = root.optInt("lengthSeconds", 0)
-                val selected = selectInvidiousStreams(root)
-                return createResolvedStream(
-                    pageUrl = pageUrl,
-                    streamUrl = selected.videoUrl,
-                    title = title,
-                    creator = creator,
-                    durationSec = duration,
-                    httpHeaders = emptyMap(),
-                    audioStreamUrl = selected.audioUrl,
-                    viewCount = root.optLong("viewCount", 0L),
-                    likeCount = root.optLong("likeCount", 0L)
-                        .takeIf { it > 0 }
-                        ?: root.optLong("likes", 0L),
-                    description = root.optNonEmptyString("description"),
-                    tags = root.optJSONArray("keywords").optStringList(),
-                    categories = listOfNotNull(
-                        root.optNonEmptyString("genre").takeIf { it.isNotBlank() },
-                    ),
-                    language = root.optNonEmptyString("language"),
-                    creatorSubscribers = root.optLong("subCount", 0L),
-                )
-            } catch (error: Exception) {
-                lastError = error
-            }
-        }
-        throw IOException(
-            "All Invidious instances failed for $videoId",
-            lastError,
-        )
-    }
-
-    private data class InvidiousStreams(
-        val videoUrl: String,
-        val audioUrl: String?,
-    )
-
-    /**
-     * Prefers an adaptive H.264 video track capped at 1080p / 5 Mbps and an AAC
-     * audio track. If the instance only exposes muxed formats, uses the best
-     * one directly.
-     */
-    private fun selectInvidiousStreams(root: JSONObject): InvidiousStreams {
-        val adaptive = root.optJSONArray("adaptiveFormats")
-        val adaptiveVideo = selectInvidiousVideo(adaptive)
-        if (adaptiveVideo != null) {
-            val audio = selectInvidiousAudio(adaptive)
-                ?: throw IOException("Invidious returned no AAC audio track")
-            return InvidiousStreams(adaptiveVideo, audio)
-        }
-
-        val muxed = selectInvidiousVideo(root.optJSONArray("formatStreams"))
-            ?: throw IOException("Invidious returned no MP4 video track")
-        return InvidiousStreams(muxed, null)
-    }
-
-    private fun selectInvidiousVideo(formats: JSONArray?): String? {
-        if (formats == null) return null
-        var cappedUrl: String? = null
-        var cappedHeight = -1
-        var cappedBitrate = -1L
-        var heightOnlyUrl: String? = null
-        var heightOnlyHeight = -1
-        var heightOnlyBitrate = -1L
-        var smallestUrl: String? = null
-        var smallestHeight = Int.MAX_VALUE
-        for (index in 0 until formats.length()) {
-            val format = formats.optJSONObject(index) ?: continue
-            val url = format.optNonEmptyString("url")
-            if (url.isBlank() || !isSafeHttpUrl(url)) continue
-            val type = format.optNonEmptyString("type").lowercase()
-            if (!type.startsWith("video/mp4")) continue
-            val encoding = format.optNonEmptyString("encoding").lowercase()
-            // H.264 is universally hardware-decoded; skip AV1/VP9 tracks here.
-            val isH264 = encoding == "h264" || type.contains("avc1")
-            if (!isH264) continue
-
-            val height = format.optInt("height", 0).takeIf { it > 0 }
-                ?: parseResolutionHeight(format.optNonEmptyString("size"))
-            if (height <= 0) continue
-            val bitrate = format.optNonEmptyString("bitrate").toLongOrNull() ?: 0L
-
-            if (height < smallestHeight) {
-                smallestHeight = height
-                smallestUrl = url
-            }
-            if (height > YOUTUBE_MAX_HEIGHT) continue
-
-            if (
-                height > heightOnlyHeight ||
-                (height == heightOnlyHeight && bitrate > heightOnlyBitrate)
-            ) {
-                heightOnlyUrl = url
-                heightOnlyHeight = height
-                heightOnlyBitrate = bitrate
-            }
-            if (bitrate in 1..YOUTUBE_MAX_VIDEO_BITRATE) {
-                if (
-                    height > cappedHeight ||
-                    (height == cappedHeight && bitrate > cappedBitrate)
-                ) {
-                    cappedUrl = url
-                    cappedHeight = height
-                    cappedBitrate = bitrate
-                }
-            }
-        }
-        return cappedUrl ?: heightOnlyUrl ?: smallestUrl
-    }
-
-    private fun selectInvidiousAudio(formats: JSONArray?): String? {
-        if (formats == null) return null
-        var bestUrl: String? = null
-        var bestBitrate = -1L
-        var fallbackUrl: String? = null
-        for (index in 0 until formats.length()) {
-            val format = formats.optJSONObject(index) ?: continue
-            val url = format.optNonEmptyString("url")
-            if (url.isBlank() || !isSafeHttpUrl(url)) continue
-            val type = format.optNonEmptyString("type").lowercase()
-            if (!type.startsWith("audio/mp4")) continue
-            val encoding = format.optNonEmptyString("encoding").lowercase()
-            if (encoding.isNotBlank() && encoding != "aac" && !type.contains("mp4a")) {
-                continue
-            }
-            val bitrate = format.optNonEmptyString("bitrate").toLongOrNull() ?: 0L
-            if (fallbackUrl == null) fallbackUrl = url
-            if (bitrate > bestBitrate) {
-                bestBitrate = bitrate
-                bestUrl = url
-            }
-        }
-        return bestUrl ?: fallbackUrl
-    }
-
-    private fun parseResolutionHeight(size: String): Int {
-        val parts = size.lowercase().split('x')
-        if (parts.size != 2) return 0
-        return parts[1].toIntOrNull() ?: 0
     }
 
     // ------------------------------------------------------------------
@@ -1290,7 +1128,7 @@ object StreamResolver {
      * Lightweight HTTP preflight: GET with Range 0-0, follow redirects, verify
      * a 200/206 media response (not a 403/404/5xx or HTML error page).
      */
-    private fun probeStream(
+    private suspend fun probeStream(
         url: String,
         headers: Map<String, String>,
         label: String,
@@ -1298,14 +1136,30 @@ object StreamResolver {
         val conn = openConnection(
             url = url,
             accept = "*/*",
-            connectTimeoutMs = 6_000,
-            readTimeoutMs = 8_000,
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = PROBE_READ_TIMEOUT_MS,
             headers = headers,
         )
         conn.setRequestProperty("Range", "bytes=0-0")
         try {
-            val code = conn.responseCode
-            val contentType = conn.contentType
+            val (code, contentType) = suspendCancellableCoroutine<Pair<Int, String?>> { cont ->
+                val worker = Thread({
+                    try {
+                        val responseCode = conn.responseCode
+                        val responseType = conn.contentType
+                        if (cont.isActive) cont.resume(responseCode to responseType)
+                    } catch (error: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(error)
+                    }
+                }, "feeder-stream-probe").apply {
+                    isDaemon = true
+                    start()
+                }
+                cont.invokeOnCancellation {
+                    runCatching { conn.disconnect() }
+                    runCatching { worker.interrupt() }
+                }
+            }
             if (!StreamValidation.isPlayableProbeResponse(code, contentType, url)) {
                 throw IOException(
                     "$label preflight failed: HTTP $code (${contentType ?: "no content-type"}) " +
@@ -1313,7 +1167,7 @@ object StreamResolver {
                 )
             }
         } finally {
-            conn.disconnect()
+            runCatching { conn.disconnect() }
         }
     }
 
@@ -1544,23 +1398,14 @@ object StreamResolver {
      * playback without pulling 4K/HLS variants.
      */
     private const val X_MAX_VIDEO_DIMENSION = 1080
-    private const val YOUTUBE_MAX_HEIGHT = 1080
-    private const val YOUTUBE_MAX_VIDEO_BITRATE = 5_000_000L
     private const val ARCTIC_SHIFT_ATTEMPTS = 3
     private const val ARCTIC_SHIFT_RETRY_MS = 1_500L
 
     /** Raw extractor metadata is bounded before it can reach storage. */
     private const val MAX_METADATA_LIST_ITEMS = 32
     private const val MAX_METADATA_LANGUAGE_CHARS = 16
-
-    /**
-     * Live-verified public Invidious instances used as the fast YouTube path.
-     * Any failure falls back to embedded yt-dlp.
-     */
-    private val YOUTUBE_API_BASES = listOf(
-        "https://yt.chocolatemoo53.com",
-        "https://invidious.f5.si",
-    )
+    private const val PROBE_CONNECT_TIMEOUT_MS = 3_000
+    private const val PROBE_READ_TIMEOUT_MS = 5_000
 
     private const val TIKTOK_DESKTOP_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +

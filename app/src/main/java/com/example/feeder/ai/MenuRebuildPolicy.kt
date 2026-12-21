@@ -146,6 +146,7 @@ object MenuRebuildPolicy {
         nowMs: Long = System.currentTimeMillis(),
         totalEats: Int = -1,
         vectors: Map<String, FloatArray> = emptyMap(),
+        maxNewAdditions: Int = Int.MAX_VALUE,
     ): Result {
         val previous = MenuPolicy.sanitizeProfile(current)
         val kept = previous.menuItems.filter { MenuPolicy.isProtected(it) }
@@ -183,6 +184,11 @@ object MenuRebuildPolicy {
                     }
                     if (existingIndex >= 0) {
                         proposed[existingIndex] = mergeItems(proposed[existingIndex], merged)
+                    } else if (carried.isEmpty() && addedCount >= maxNewAdditions.coerceAtLeast(0)) {
+                        notes.skip(
+                            "\"${merged.topic.take(40)}\": not enough new eats for more " +
+                                "additions (max $maxNewAdditions new per cook)",
+                        )
                     } else {
                         proposed += merged
                         if (carried.isNotEmpty()) {
@@ -263,6 +269,7 @@ object MenuRebuildPolicy {
         nowMs: Long = System.currentTimeMillis(),
         totalEats: Int = -1,
         vectors: Map<String, FloatArray> = emptyMap(),
+        maxNewAdditions: Int = Int.MAX_VALUE,
     ): Result {
         val previous = MenuPolicy.sanitizeProfile(current)
         val kept = previous.menuItems.filter { MenuPolicy.isProtected(it) }
@@ -289,6 +296,13 @@ object MenuRebuildPolicy {
                         sameInterestItems(mergedAi[it], candidate, vectors)
                     }
                     if (matches.isEmpty()) {
+                        if (addedCount >= maxNewAdditions.coerceAtLeast(0)) {
+                            notes.skip(
+                                "\"${candidate.topic.take(40)}\": not enough new eats for more " +
+                                    "additions (max $maxNewAdditions new per cook)",
+                            )
+                            continue
+                        }
                         mergedAi += candidate
                         addedCount++
                         notes.change("Added \"${candidate.topic}\"${suffix(candidate)}")
@@ -810,6 +824,23 @@ object MenuRebuildPolicy {
      * into one row, summing support and preserving aliases. Excludes USER and
      * locked items so sacred items are never merged or modified.
      */
+    /**
+     * Safe load/sanitize helper: collapses duplicate unlocked AI rows while
+     * leaving USER and locked items untouched and in place.
+     */
+    fun dedupeForSanitize(profile: StoredUserProfile): StoredUserProfile {
+        val protectedRows = profile.menuItems.filter { MenuPolicy.isProtected(it) }
+        val unlockedAi = profile.menuItems.filterNot { MenuPolicy.isProtected(it) }
+        if (unlockedAi.size < 2) return profile
+        val (deduped, merged) = dedupeUnlockedAi(
+            unlockedAi,
+            emptyMap(),
+            Notes(ArrayList(), ArrayList()),
+        )
+        if (merged <= 0) return profile
+        return profile.copy(menuItems = protectedRows + deduped)
+    }
+
     private fun dedupeUnlockedAi(
         items: List<StoredMenuItem>,
         vectors: Map<String, FloatArray>,

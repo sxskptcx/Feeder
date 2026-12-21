@@ -153,6 +153,7 @@ fun MenuScreen(
     var profile by remember { mutableStateOf<StoredUserProfile?>(null) }
     var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
     var eatCount by remember { mutableIntStateOf(0) }
+    var newEatCount by remember { mutableIntStateOf(0) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
     var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.BALANCED) }
@@ -196,12 +197,18 @@ fun MenuScreen(
                 emptyList()
             }
         }
-        eatCount = withContext(Dispatchers.IO) {
+        val events = withContext(Dispatchers.IO) {
             try {
-                repository.getEatEvents().size
+                repository.getEatEvents()
             } catch (_: Exception) {
-                safe.totalEats
+                emptyList()
             }
+        }
+        eatCount = if (events.isNotEmpty()) events.size else safe.totalEats
+        newEatCount = try {
+            cookService?.newEatCount(events) ?: events.size
+        } catch (_: Exception) {
+            events.size
         }
     }
 
@@ -231,7 +238,14 @@ fun MenuScreen(
     }
 
     // Keep Menu in sync if Cook applies a result while the sheet is open.
-    LaunchedEffect(cookStatus.lastResult, cookStatus.proposal?.id) {
+    LaunchedEffect(
+        cookStatus.running,
+        cookStatus.lastResult,
+        cookStatus.proposal?.id,
+        cookStatus.noOpCursor,
+        cookStatus.message,
+        cookStatus.error,
+    ) {
         if (profile != null && !cookStatus.running) {
             reloadMenuAndHistory()
             if (cookStatus.lastResult?.menu?.changed == true) {
@@ -292,6 +306,7 @@ fun MenuScreen(
         val base = latestProfile.get() ?: profile ?: return "Menu still loading"
         return when (val v = MenuPolicy.validateNewTopic(rawTopic, base.menuItems)) {
             MenuPolicy.TopicValidation.Blank -> "Enter a topic name"
+            MenuPolicy.TopicValidation.TooShort -> "Use at least two letters"
             MenuPolicy.TopicValidation.TooLong -> "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
             MenuPolicy.TopicValidation.Duplicate -> "That topic is already on your menu"
             is MenuPolicy.TopicValidation.Valid -> {
@@ -330,6 +345,11 @@ fun MenuScreen(
                     Log.w(MENU_TAG, "Undo failed", error)
                     false
                 }
+            }
+            if (undone) {
+                // Restore the pre-cook cursor BEFORE reloading so the Cook
+                // card immediately shows the re-cookable delta count.
+                cookService?.restoreCursor(change.previousCursor)
             }
             reloadMenuAndHistory()
             if (undone) {
@@ -570,6 +590,7 @@ fun MenuScreen(
                             0 -> MenuItemsTab(
                                 profile = current,
                                 eatCount = maxOf(eatCount, current.totalEats),
+                                newEatCount = newEatCount,
                                 cookAvailable = cookService != null,
                                 cookStatus = cookStatus,
                                 aiChanges = aiChanges,
@@ -580,6 +601,7 @@ fun MenuScreen(
                                 onReviewCook = onOpenCookReview,
                                 onApplyCook = { cookService?.applyPending() },
                                 onDismissCook = { cookService?.discardProposal() },
+                                onAcknowledgeCook = { cookService?.acknowledgeNoOp() },
                                 onUndoAiChange = ::undoAiChange,
                                 onRestoreBlacklisted = ::restoreBlacklisted,
                                 onEditItem = { editTarget = it },
@@ -724,6 +746,7 @@ fun MenuScreen(
 private fun MenuItemsTab(
     profile: StoredUserProfile,
     eatCount: Int,
+    newEatCount: Int,
     cookAvailable: Boolean,
     cookStatus: CookService.Status,
     aiChanges: List<AiMenuChange>,
@@ -734,6 +757,7 @@ private fun MenuItemsTab(
     onReviewCook: () -> Unit,
     onApplyCook: () -> Unit,
     onDismissCook: () -> Unit,
+    onAcknowledgeCook: () -> Unit,
     onUndoAiChange: (AiMenuChange) -> Unit,
     onRestoreBlacklisted: (String) -> Unit,
     onEditItem: (StoredMenuItem) -> Unit,
@@ -845,6 +869,7 @@ private fun MenuItemsTab(
             item(key = "cook-panel") {
                 CookAndAiCard(
                     eatCount = eatCount,
+                    newEatCount = newEatCount,
                     cookAvailable = cookAvailable,
                     status = cookStatus,
                     latestAiChange = aiChanges.firstOrNull(),
@@ -853,6 +878,7 @@ private fun MenuItemsTab(
                     onReview = onReviewCook,
                     onApply = onApplyCook,
                     onDismiss = onDismissCook,
+                    onAcknowledge = onAcknowledgeCook,
                     onUndo = onUndoAiChange,
                 )
             }
@@ -998,6 +1024,7 @@ private fun MenuItemsTab(
 @Composable
 private fun CookAndAiCard(
     eatCount: Int,
+    newEatCount: Int,
     cookAvailable: Boolean,
     status: CookService.Status,
     latestAiChange: AiMenuChange?,
@@ -1006,6 +1033,7 @@ private fun CookAndAiCard(
     onReview: () -> Unit,
     onApply: () -> Unit,
     onDismiss: () -> Unit,
+    onAcknowledge: () -> Unit,
     onUndo: (AiMenuChange) -> Unit,
 ) {
     Card(
@@ -1035,7 +1063,8 @@ private fun CookAndAiCard(
                             status.running -> status.message.ifBlank { "Cooking…" }
                             status.proposal != null -> CookReviewPolicy.summaryText(status.proposal)
                             eatCount == 0 -> "Double-tap videos you like to build eat signals"
-                            else -> "Suggests topics from $eatCount explicit eat${if (eatCount == 1) "" else "s"} · keeps USER & locked items"
+                            newEatCount == 0 -> "No new eats since last cook"
+                            else -> "$newEatCount new eat${if (newEatCount == 1) "" else "s"} ready to cook · keeps USER & locked items"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1055,7 +1084,7 @@ private fun CookAndAiCard(
                     } else {
                         Button(
                             onClick = onCook,
-                            enabled = eatCount > 0,
+                            enabled = newEatCount > 0,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(10.dp),
                         ) {
@@ -1104,6 +1133,17 @@ private fun CookAndAiCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
+            }
+
+            if (!status.running && status.noOpCursor != null) {
+                FilledTonalButton(
+                    onClick = onAcknowledge,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Mark these eats as seen (0 menu changes)")
+                }
             }
 
             status.proposal?.let { proposal ->
@@ -1903,6 +1943,7 @@ private fun EditItemDialog(
     fun submit() {
         when (val v = MenuPolicy.validateNewTopic(topic, existingItems, excludeId = item.id)) {
             MenuPolicy.TopicValidation.Blank -> error = "Enter a topic name"
+            MenuPolicy.TopicValidation.TooShort -> error = "Use at least two letters"
             MenuPolicy.TopicValidation.TooLong ->
                 error = "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
             MenuPolicy.TopicValidation.Duplicate -> error = "Another menu item already has that name"

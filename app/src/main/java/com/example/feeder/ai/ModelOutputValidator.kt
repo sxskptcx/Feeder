@@ -101,7 +101,8 @@ object ModelOutputValidator {
                     .ifEmpty { item.optionalString("entity", MAX_CATEGORY_CHARS) },
             )
         }
-        if (items.isEmpty()) return ValidationResult.Rejected("no items")
+        // An explicit empty array is valid and expected when the new delta eats
+        // are already covered by the existing menu (0 additions is a good answer).
         return ValidationResult.Accepted(
             MenuRebuildOutput(baseGeneration = base, categories = categories, items = items),
         )

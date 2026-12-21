@@ -30,6 +30,13 @@ data class CookProposal(
      * manual full rebuilds; automatic cooks fill this without an LLM call.
      */
     val matchedSupport: Map<String, Int> = emptyMap(),
+    /**
+     * Max eat watermark of the delta batch consumed by this cook. The cursor
+     * is advanced only when this proposal is applied/accepted.
+     */
+    val cursor: CookCursor? = null,
+    /** Proportional hard cap on NEW menu additions for this cook. */
+    val maxNewAdditions: Int = Int.MAX_VALUE,
 ) {
     val millis: Long get() = (finishedAt - startedAt).coerceAtLeast(0)
 }

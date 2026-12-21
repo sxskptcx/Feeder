@@ -35,6 +35,29 @@ object CookPolicy {
     /** Every cook shows four real stages; skipped stages still advance cleanly. */
     const val TOTAL_STAGES: Int = 4
 
+    /** Hard ceiling on NEW menu items a single delta cook may add. */
+    const val MAX_NEW_ADDITIONS_PER_COOK: Int = 3
+
+    /**
+     * Proportional cap on new menu additions for small delta batches:
+     * 1-3 eats -> at most 1 new item, 4-5 eats -> at most 2, 6+ -> at most 3
+     * (also bounded by distinct new cluster count when clusters are known).
+     * Four new eats can never dump five new menu items.
+     */
+    fun maxNewAdditions(newEatCount: Int, distinctNewClusters: Int = -1): Int {
+        if (newEatCount <= 0) return 0
+        val proportional = minOf(
+            MAX_NEW_ADDITIONS_PER_COOK,
+            maxOf(1, newEatCount / 2),
+        )
+        val cappedByClusters = if (distinctNewClusters > 0) {
+            minOf(proportional, maxOf(1, distinctNewClusters))
+        } else {
+            proportional
+        }
+        return cappedByClusters.coerceAtLeast(1)
+    }
+
     enum class Stage(val label: String) {
         DIGEST("Reading eats"),
         REBUILD("Building your menu"),

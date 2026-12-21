@@ -4,9 +4,60 @@
 # For more details, see
 #   https://d.android.com/r/tools/r8/keep-rules
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# ----------------------------------------------------------------------
+# Feeder 1.0.0 keep rules (JNI, serialization, ONNX, Llamatik, yt-dlp)
+# ----------------------------------------------------------------------
+
+# app.cpp JNI bridge: libfeeder_llama.so looks up com.example.feeder.ai.NativeLlama
+-keep class com.example.feeder.ai.NativeLlama { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+# kotlinx.serialization DTOs and generated serializers/envelopes
+-keepattributes *Annotation*, InnerClasses, Signature, Exceptions
+-dontnote kotlinx.serialization.**
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-if @kotlinx.serialization.Serializable class **
+-keepclassmembers class <1> {
+    static <1>$Companion Companion;
+}
+-if @kotlinx.serialization.Serializable class ** {
+    static **$* *;
+}
+-keepclassmembers class <2>$<3> {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-if @kotlinx.serialization.Serializable class ** {
+    public static ** INSTANCE;
+}
+-keepclassmembers class <1> {
+    public static <1> INSTANCE;
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,allowobfuscation @interface kotlinx.serialization.Serializable
+-keep class com.example.feeder.storage.** { *; }
+-keep class com.example.feeder.ai.** { *; }
+
+# ONNX Runtime (all-MiniLM-L6-v2 embeddings) JNI + reflective tensor APIs
+-keep class ai.onnxruntime.** { *; }
+-keep class ai.onnxruntime.providers.** { *; }
+
+# Llamatik 2.2.2 (Qwen3 via llama.cpp JNI)
+-keep class com.llamatik.** { *; }
+-keepclassmembers class com.llamatik.** { *; }
+
+# youtubedl-android / FFmpeg: Python assets and NIO/JNI bridges
+-keep class com.yausername.** { *; }
+-keepclassmembers class com.yausername.** { *; }
+-keep class org.python.** { *; }
+-keep class org.mozilla.** { *; }
+
+# WorkManager instantiates workers reflectively
+-keep class com.example.feeder.discovery.DiscoveryWorker { *; }
+-keep class com.example.feeder.ai.EvidenceEnrichmentWorker { *; }

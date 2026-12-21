@@ -32,6 +32,7 @@ fun CookCard(
     onCook: () -> Unit,
     onCancel: () -> Unit,
     onReview: () -> Unit,
+    onAcknowledge: (() -> Unit)? = null,
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -126,6 +127,12 @@ fun CookCard(
                         },
                     )
                 }
+            }
+            if (!status.running && status.noOpCursor != null && onAcknowledge != null) {
+                OutlinedButton(
+                    onClick = onAcknowledge,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Mark these eats as seen (0 menu changes)") }
             }
             status.lastResult?.let {
                 Text(

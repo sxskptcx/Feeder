@@ -59,6 +59,7 @@ object QueryMixPolicy {
         val topic: String,
         val weight: Double = 1.0,
         val category: String = "",
+        val subcategory: String = "",
     )
 
     data class Query(
@@ -70,6 +71,8 @@ object QueryMixPolicy {
         val menuItem: String = "",
         /** The originating menu item's Frequency weight (1.0 for free queries). */
         val itemWeight: Double = weight,
+        /** The originating menu item's entity/subcategory (for SubredditMatcher). */
+        val menuSubcategory: String = "",
     )
 
     data class Mix(
@@ -86,6 +89,7 @@ object QueryMixPolicy {
         val weight: Double,
         val menuItem: String = "",
         val bare: Boolean = false,
+        val menuSubcategory: String = "",
     )
 
     private data class Draft(
@@ -94,6 +98,7 @@ object QueryMixPolicy {
         val itemWeight: Double = 1.0,
         val menuItem: String = "",
         val bare: Boolean = false,
+        val menuSubcategory: String = "",
     )
 
     /**
@@ -109,6 +114,7 @@ object QueryMixPolicy {
         category: String,
         formatMix: Double,
         random: Random,
+        subcategory: String = "",
     ): List<MenuEntry> {
         val forms = LinkedHashMap<String, MenuEntry>()
         fun add(text: String, bare: Boolean = false) {
@@ -121,6 +127,7 @@ object QueryMixPolicy {
                 weight = if (bare) weight * BARE_TOPIC_BOOST else weight,
                 menuItem = topic,
                 bare = bare,
+                menuSubcategory = subcategory,
             )
         }
         // Always include the exact bare menu term first.
@@ -349,7 +356,7 @@ object QueryMixPolicy {
             val topic = seed.topic.replace(Regex("\\s+"), " ").trim()
             if (topic.isEmpty() || !isRealQuery(topic)) continue
             val weight = seedWeight(seed)
-            for (entry in menuForms(topic, weight, seed.category, format, random)) {
+            for (entry in menuForms(topic, weight, seed.category, format, random, seed.subcategory)) {
                 if (!allowed(entry.text) || !allowedLanguage(entry.text)) continue
                 if (entry.bare) bareMenuPool += entry else comboMenuPool += entry
             }
@@ -372,11 +379,12 @@ object QueryMixPolicy {
             itemWeight: Double = 1.0,
             menuItem: String = "",
             bare: Boolean = false,
+            menuSubcategory: String = "",
         ): Boolean {
             if (picked.size >= total) return false
             val key = text.lowercase()
             if (!seen.add(key)) return false
-            picked += Draft(text, reason, itemWeight, menuItem, bare)
+            picked += Draft(text, reason, itemWeight, menuItem, bare, menuSubcategory)
             return true
         }
 
@@ -385,7 +393,15 @@ object QueryMixPolicy {
         if (targetMenuCount > 0) {
             for (entry in bareMenuPool.sortedByDescending { it.weight }) {
                 if (menuDrawn >= targetMenuCount) break
-                if (addDraft(entry.text, REASON_MENU, entry.weight / BARE_TOPIC_BOOST, entry.menuItem, bare = true)) {
+                if (addDraft(
+                        entry.text,
+                        REASON_MENU,
+                        entry.weight / BARE_TOPIC_BOOST,
+                        entry.menuItem,
+                        bare = true,
+                        menuSubcategory = entry.menuSubcategory,
+                    )
+                ) {
                     menuDrawn++
                 }
             }
@@ -394,7 +410,15 @@ object QueryMixPolicy {
             while (menuDrawn < targetMenuCount && unvisited.isNotEmpty() && picked.size < total) {
                 val index = weightedIndex(unvisited.map { it.weight }, random)
                 val entry = unvisited.removeAt(index)
-                if (addDraft(entry.text, REASON_MENU, entry.weight, entry.menuItem, bare = false)) {
+                if (addDraft(
+                        entry.text,
+                        REASON_MENU,
+                        entry.weight,
+                        entry.menuItem,
+                        bare = false,
+                        menuSubcategory = entry.menuSubcategory,
+                    )
+                ) {
                     menuDrawn++
                 }
             }
@@ -467,6 +491,7 @@ object QueryMixPolicy {
                 reason = query.reason,
                 menuItem = query.menuItem,
                 itemWeight = query.itemWeight,
+                menuSubcategory = query.menuSubcategory,
             )
         }
         val sum = raw.sumOf { it.weight }

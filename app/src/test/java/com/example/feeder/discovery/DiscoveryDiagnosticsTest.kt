@@ -211,6 +211,54 @@ class DiscoveryDiagnosticsTest {
     }
 
     @Test
+    fun followUpQueuedAndSkippedFillPreservesCompletedRefeedStats() {
+        var state = DiscoveryDiagnosticsPolicy.runStarted(
+            DiscoveryDiagnosticsPolicy.empty(),
+            now = 1L,
+            languageFilter = listOf("en"),
+        )
+        state = DiscoveryDiagnosticsPolicy.platformFinished(
+            state = state,
+            source = "YOUTUBE",
+            fetched = 75,
+            inserted = 25,
+            filteredOut = 10,
+            languageHistogram = mapOf("en" to 75),
+            queries = listOf("minecraft"),
+            error = null,
+            throttled = false,
+            now = 2L,
+            quota = 25,
+            current = 25,
+            deficit = 0,
+            endpointsUsed = listOf("innertube"),
+        )
+        state = DiscoveryDiagnosticsPolicy.runFinished(state, now = 3L)
+
+        // Follow-up enqueue + skipped fill must not wipe the completed stats.
+        state = DiscoveryDiagnosticsPolicy.markQueued(state, now = 4L)
+        var yt = state.platforms.getValue("YOUTUBE")
+        assertEquals(PlatformState.DONE, yt.state)
+        assertEquals(75, yt.fetched)
+        assertEquals(25, yt.inserted)
+        assertEquals("minecraft", yt.queries.single())
+
+        state = DiscoveryDiagnosticsPolicy.runStarted(state, now = 5L, languageFilter = listOf("en"))
+        yt = state.platforms.getValue("YOUTUBE")
+        assertEquals(PlatformState.DONE, yt.state)
+        assertEquals(75, yt.fetched)
+        assertEquals(mapOf("en" to 75), yt.languageHistogram)
+
+        state = DiscoveryDiagnosticsPolicy.runSkipped(state, "pool balanced at quota", now = 6L)
+        yt = state.platforms.getValue("YOUTUBE")
+        assertEquals(PlatformState.DONE, yt.state)
+        assertEquals(75, yt.fetched)
+        assertEquals(25, yt.inserted)
+        assertEquals(mapOf("en" to 75), yt.languageHistogram)
+        assertEquals(listOf("minecraft"), yt.queries)
+    }
+
+    @Test
     fun quarantineStatsUseCandidateStorageAndRuntimeErrors() {
         val candidates = listOf(
             item(1, "YOUTUBE"),

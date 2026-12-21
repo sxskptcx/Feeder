@@ -58,6 +58,11 @@ class CookService private constructor(
         val trigger: String = "",
         /** When an automatic result will apply itself (0 = no pending timer). */
         val autoApplyAt: Long = 0,
+        /**
+         * Watermark waiting for explicit user acknowledgment after a cook
+         * found 0 applicable menu changes (cursor is NOT advanced silently).
+         */
+        val noOpCursor: CookCursor? = null,
     )
 
     private val appContext: Context = context.applicationContext
@@ -337,6 +342,34 @@ class CookService private constructor(
     }
 
     /**
+     * Explicit user acknowledgment for a cook that produced 0 applicable
+     * changes: only now is the cursor advanced past those eats.
+     */
+    fun acknowledgeNoOp() {
+        val cursor = _state.value.noOpCursor ?: return
+        val next = CookCursorPolicy.onAcknowledge(stateStore.readCursor(), cursor) ?: cursor
+        stateStore.acknowledgeNoOpCursor(next)
+        _state.value = _state.value.copy(
+            noOpCursor = null,
+            message = "Marked as seen",
+            error = "",
+        )
+        Log.i(TAG, "No-op cook acknowledged; cursor advanced to ${cursor.encode()}")
+    }
+
+    /** Restores the previous cursor after an AI menu change is undone. */
+    fun restoreCursor(cursor: CookCursor?) {
+        val restored = CookCursorPolicy.onUndo(stateStore.readCursor(), cursor)
+        stateStore.writeCursor(restored)
+        _state.value = _state.value.copy(noOpCursor = null, proposal = null)
+        Log.i(TAG, "Cook cursor restored on undo: ${restored?.encode() ?: "none"}")
+    }
+
+    /** Real delta count used by the Menu Cook card ("N new eats ready to cook"). */
+    fun newEatCount(events: List<StoredEatEvent>): Int =
+        CookTriggerPolicy.newEats(events, stateStore.readCursor()).size
+
+    /**
      * Applies the reviewed menu. Called from the UI; the commit is atomic and
      * records one undoable ai_menu_changes entry (including matched support).
      */
@@ -344,6 +377,7 @@ class CookService private constructor(
         val reviewedMenu = CookReviewPolicy.reviewedMenu(proposal, review)
         val supportDeltas = proposal.matchedSupport
         val vectors = buildTopicVectors(reviewedMenu)
+        val previousCursor = stateStore.readCursor()
         val menuResult = if (reviewedMenu == null && supportDeltas.isEmpty()) {
             null
         } else {
@@ -354,6 +388,8 @@ class CookService private constructor(
                 incremental = proposal.trigger.equals(TRIGGER_AUTO, ignoreCase = true),
                 vectors = vectors,
                 supportDeltas = supportDeltas,
+                maxNewAdditions = proposal.maxNewAdditions,
+                undoCursor = previousCursor,
             )
         }
         val message = when {
@@ -377,11 +413,18 @@ class CookService private constructor(
             .onFailure { Log.w(TAG, "Post-cook embedding backfill failed", it) }
         autoApplyJob?.cancel()
         autoApplyJob = null
-        stateStore.writePendingProposal(null)
+        // Apply/Accept advances the cursor only now, atomically with clearing
+        // the pending proposal; cancel/dismiss/error never advance it.
+        val nextCursor = CookCursorPolicy.onApply(stateStore.readCursor(), proposal.cursor)
+        stateStore.applyProposalCursor(nextCursor)
+        if (proposal.cursor != null) {
+            Log.i(TAG, "Cook cursor advanced on apply: ${proposal.cursor.encode()}")
+        }
         _state.value = _state.value.copy(
             proposal = null,
             lastResult = result,
             autoApplyAt = 0,
+            noOpCursor = null,
         )
         return result
     }
@@ -455,14 +498,10 @@ class CookService private constructor(
             textService.cancel()
         }
         try {
-            val modelStatus = textService.status()
-            if (!modelStatus.modelInstalled) {
-                finishError("Install a language model first", clearCheckpoint = true)
-                return
-            }
             val allEvents = repository.getEatEvents()
             var checkpoint: CookCheckpoint
             val events: List<StoredEatEvent>
+            val initialModelStatus: TextGenerationService.Status
             if (resume != null) {
                 val eventMap = allEvents.associateBy { CookTriggerPolicy.eventKey(it) }
                 events = resume.eventKeys.mapNotNull { eventMap[it] }
@@ -471,23 +510,43 @@ class CookService private constructor(
                     finishError("Eat some videos first", clearCheckpoint = true)
                     return
                 }
+                initialModelStatus = textService.status()
+                if (!initialModelStatus.modelInstalled) {
+                    finishError("Install a language model first", clearCheckpoint = true)
+                    return
+                }
             } else {
+                // Strict delta-only: BOTH manual and automatic cooks consume
+                // only eats strictly newer than the last APPLIED cursor.
+                val previousCursor = stateStore.readCursor()
+                val deltaEvents = CookTriggerPolicy.newEats(allEvents, previousCursor)
+                val skippedAlreadyCooked = (allEvents.size - deltaEvents.size).coerceAtLeast(0)
+                events = deltaEvents
+                Log.i(
+                    TAG,
+                    "Cook delta: ${events.size} new eat(s) since " +
+                        "cursor=${previousCursor?.encode() ?: "none"} " +
+                        "(skipped $skippedAlreadyCooked already-cooked eat(s))",
+                )
+                if (events.isEmpty()) {
+                    // 0 new eats: never load the LLM / run inference.
+                    val message = if (allEvents.isEmpty() && trigger == Trigger.MANUAL) {
+                        "Eat some videos first"
+                    } else {
+                        "No new eats since last cook"
+                    }
+                    finishNotice(message)
+                    return
+                }
+                initialModelStatus = textService.status()
+                if (!initialModelStatus.modelInstalled) {
+                    finishError("Install a language model first", clearCheckpoint = true)
+                    return
+                }
                 // A new cook replaces any old pending proposal only when it
                 // finishes; starting fresh has no stale checkpoint of its own.
                 stateStore.writePendingProposal(null)
-                events = if (trigger == Trigger.AUTOMATIC) {
-                    CookTriggerPolicy.newEats(allEvents, stateStore.readCursor())
-                } else {
-                    allEvents.toList()
-                }
-                if (events.isEmpty()) {
-                    finishError(
-                        if (trigger == Trigger.MANUAL) "Eat some videos first"
-                        else "No new eats since the last cook",
-                        clearCheckpoint = true,
-                    )
-                    return
-                }
+                val watermark = CookTriggerPolicy.latestCursor(events)
                 checkpoint = CookCheckpoint(
                     id = StableHash.short(
                         "cook|${startedAt}|${events.size}|${events.lastOrNull()?.pageUrl.orEmpty()}",
@@ -498,11 +557,15 @@ class CookService private constructor(
                     eventKeys = events.map(CookTriggerPolicy::eventKey),
                     eats = events.size,
                     stage = CookCheckpointStage.PREPARED,
-                    modelId = modelStatus.activeModelId,
+                    modelId = initialModelStatus.activeModelId,
                     menuBefore = repository.getUserProfile(),
+                    cursor = watermark,
+                    maxNewAdditions = CookPolicy.maxNewAdditions(events.size),
+                    skippedAlreadyCooked = skippedAlreadyCooked,
                 )
                 stateStore.writeCheckpoint(checkpoint)
             }
+            val modelStatus = initialModelStatus
 
             val enrichment = storage.loadEatEnrichment().associateBy { it.key }
             fun evidenceFor(event: StoredEatEvent): EatEvidence? =
@@ -516,6 +579,7 @@ class CookService private constructor(
                 var digestText: String
                 var matchedSupport: Map<String, Int>
                 var matchedLabels: List<String>
+                var maxNew = CookPolicy.maxNewAdditions(events.size, built.clusters.size)
                 if (trigger == Trigger.AUTOMATIC && built.clusters.isNotEmpty()) {
                     val vectors = loadMenuVectors(checkpoint.menuBefore)
                     val match = MenuRebuildPolicy.matchClusters(
@@ -527,6 +591,7 @@ class CookService private constructor(
                     )
                     matchedSupport = match.supportDeltas
                     matchedLabels = match.matchedLabels
+                    maxNew = CookPolicy.maxNewAdditions(events.size, match.unmatchedClusters.size)
                     digestText = if (match.unmatchedClusters.isEmpty()) {
                         ""
                     } else {
@@ -534,20 +599,26 @@ class CookService private constructor(
                             clusters = match.unmatchedClusters,
                             totalEats = match.unmatchedClusters.sumOf { it.size },
                         )
-                        "Incremental update from ${events.size} new eats. Keep the " +
-                            "current menu items that are still supported and only add " +
-                            "or refine what these new eats justify.\n$clusterText"
+                        "Delta cook: ${events.size} NEW eat(s) only. Propose at most " +
+                            "$maxNew new menu item(s) directly supported by these new " +
+                            "eats; 0 additions is expected if already covered. Never " +
+                            "invent items from old cooks. Keep existing menu items " +
+                            "that are still supported and only add or refine what " +
+                            "these new eats justify.\n$clusterText"
                     }
                     Log.i(
                         TAG,
                         "Incremental match: ${built.clusters.size - match.unmatchedClusters.size} " +
                             "cluster(s) matched, ${match.unmatchedClusters.size} unmatched, " +
-                            "${matchedSupport.values.sum()} support delta",
+                            "${matchedSupport.values.sum()} support delta, maxNew=$maxNew",
                     )
                 } else {
                     matchedSupport = emptyMap()
                     matchedLabels = emptyList()
-                    digestText = built.text
+                    digestText = "Delta cook: ${events.size} NEW eat(s) only. Propose at most " +
+                        "$maxNew new menu item(s) directly supported by these new eats; " +
+                        "0 additions is expected if already covered. Never invent items " +
+                        "from old cooks.\n" + built.text
                     Log.i(TAG, "Digest ready: ${built.summary}")
                 }
                 checkpoint = checkpoint.copy(
@@ -555,6 +626,7 @@ class CookService private constructor(
                     digestText = digestText,
                     matchedSupport = matchedSupport,
                     matchedLabels = matchedLabels,
+                    maxNewAdditions = maxNew,
                 )
                 stateStore.writeCheckpoint(checkpoint)
                 if (stopIfRequested(token)) return
@@ -660,6 +732,9 @@ class CookService private constructor(
             if (stopIfRequested(token)) return
             val finishedAt = System.currentTimeMillis()
             val menuOutput = checkpoint.menuOutput
+            val computedCap = CookPolicy.maxNewAdditions(events.size)
+            val deltaCap = checkpoint.maxNewAdditions
+                .takeIf { it in 1..computedCap } ?: computedCap
             val menuPlan = when {
                 trigger == Trigger.AUTOMATIC -> {
                     val base = if (menuOutput != null) {
@@ -669,6 +744,7 @@ class CookService private constructor(
                             blacklist = blacklist,
                             nowMs = finishedAt,
                             totalEats = allEvents.size,
+                            maxNewAdditions = deltaCap,
                         )
                     } else {
                         MenuRebuildPolicy.planSupportUpdates(
@@ -695,6 +771,7 @@ class CookService private constructor(
                     blacklist = blacklist,
                     nowMs = finishedAt,
                     totalEats = allEvents.size,
+                    maxNewAdditions = deltaCap,
                 )
                 else -> null
             }
@@ -702,13 +779,15 @@ class CookService private constructor(
                 .map { it.take(160) }
                 .distinct()
                 .take(30)
+            val watermark = checkpoint.cursor ?: CookTriggerPolicy.latestCursor(events)
             menuPlan?.let { plan ->
                 Log.i(
                     TAG,
                     "Menu plan added=${plan.added} updated=${plan.updated} " +
                         "removed=${plan.removed} keptUser=${plan.keptUser} " +
                         "keptLocked=${plan.keptLocked} keptExisting=${plan.keptExisting} " +
-                        "changes=${plan.changes} skipped=${plan.skipped}",
+                        "changes=${plan.changes} skipped=${plan.skipped} " +
+                        "deltaEats=${events.size} maxNewAdditions=$deltaCap",
                 )
             }
             val proposal = CookProposal(
@@ -725,9 +804,11 @@ class CookService private constructor(
                 menuPlan = menuPlan,
                 menuSkipped = menuSkipped,
                 matchedSupport = checkpoint.matchedSupport,
+                cursor = watermark,
+                maxNewAdditions = deltaCap,
             )
-            val cursor = CookTriggerPolicy.latestCursor(events)
-            if (cursor != null) stateStore.writeCursor(cursor)
+            // Cursor is NOT advanced here: it advances only on Apply/Accept
+            // (or explicit acknowledgment of a no-op).
             stateStore.writeLastCookAt(finishedAt)
             stateStore.writeCheckpoint(null)
             val hasApplicableWork = (menuPlan?.changed == true) ||
@@ -752,12 +833,18 @@ class CookService private constructor(
                         "Menu unchanged: ${menuSkipped.first()}"
                     else -> "Menu already up to date"
                 }
+                Log.i(
+                    TAG,
+                    "Cook delta produced 0 applicable changes (${events.size} new eats); " +
+                        "cursor NOT advanced until acknowledged",
+                )
                 publish(
                     Status(
                         running = false,
                         message = reason,
                         lastResult = CookApplyResult(menuPlan, reason),
                         trigger = checkpoint.trigger,
+                        noOpCursor = watermark,
                     ),
                 )
             }
@@ -766,7 +853,9 @@ class CookService private constructor(
                 TAG,
                 "Cook finished in ${proposal.millis}ms: " +
                     "${menuPlan?.added ?: 0} menu item(s), ${menuPlan?.removed ?: 0} removed, " +
-                    "${proposal.matchedSupport.values.sum()} matched support",
+                    "${proposal.matchedSupport.values.sum()} matched support, " +
+                    "deltaEats=${events.size} (${checkpoint.skippedAlreadyCooked} skipped), " +
+                    "maxNewAdditions=$deltaCap",
             )
         } catch (cancelled: CancellationException) {
             handleStopped(token)
@@ -1104,8 +1193,22 @@ class CookService private constructor(
             message = "",
             error = message,
             progress = null,
+            noOpCursor = null,
         )
         Log.w(TAG, "Cook stopped: $message")
+    }
+
+    /** Non-error informational status (e.g. "No new eats since last cook"). */
+    private fun finishNotice(message: String) {
+        stateStore.writeCheckpoint(null)
+        _state.value = _state.value.copy(
+            running = false,
+            message = message,
+            error = "",
+            progress = null,
+            noOpCursor = null,
+        )
+        Log.i(TAG, "Cook skipped: $message")
     }
 
     private fun finishPaused() {
@@ -1114,6 +1217,7 @@ class CookService private constructor(
             message = "Cook paused - reopen to resume",
             error = "",
             progress = null,
+            noOpCursor = null,
         )
         Log.i(TAG, "Cook paused for background; checkpoint kept")
     }
@@ -1125,6 +1229,7 @@ class CookService private constructor(
             message = "Cook cancelled",
             error = "",
             progress = null,
+            noOpCursor = null,
         )
         Log.i(TAG, "Cook cancelled")
     }

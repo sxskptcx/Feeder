@@ -28,7 +28,7 @@ sealed class AiTask(
 ) {
     data object MenuRebuild : AiTask(
         id = "menu_rebuild",
-        promptId = PromptId("menu-rebuild", 2),
+        promptId = PromptId("menu-rebuild", 3),
         maxOutputTokens = 1536,
     )
 

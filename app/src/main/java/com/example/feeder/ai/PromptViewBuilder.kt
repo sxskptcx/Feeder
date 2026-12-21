@@ -81,7 +81,7 @@ object PromptViewBuilder {
         val sections = when (task) {
             AiTask.MenuRebuild -> buildList {
                 if (context.digest.isNotBlank()) add(digestSection(context.digest))
-                add(menuSection(context.menu))
+                add(alreadyOnMenuSection(context.menu))
                 if (context.blacklist.isNotEmpty()) add(blacklistSection(context.blacklist))
             }
             AiTask.RandomQueries -> buildList {
@@ -278,31 +278,33 @@ object PromptViewBuilder {
             text = "WHAT THE EATS SHOW\n" + digest.take(6_500),
         )
 
-    private fun menuSection(menu: StoredUserProfile): PromptBudget.Section =
+    /**
+     * Menu context guard: only compact existing item labels are sent, so the
+     * model can avoid re-proposing them without reading old eat history.
+     */
+    private fun alreadyOnMenuSection(menu: StoredUserProfile): PromptBudget.Section =
         PromptBudget.Section(
             id = "menu",
             text = buildString {
-                append("CURRENT MENU\n")
+                append("ALREADY ON MENU — do NOT re-propose these\n")
                 if (menu.menuItems.isEmpty()) {
                     append("(empty)")
                 } else {
                     menu.menuItems.take(MAX_MENU_ITEMS).forEach {
-                        append("- ").append(bounded(it.id, 80))
-                        append(" [").append(it.source)
-                        if (it.locked) append(", locked")
-                        append("] ")
-                        append(bounded(it.topic, 60))
-                        append(" | weight=").append(fmt(it.weight))
-                        append(" | category=").append(
-                            bounded(it.category.ifBlank { "-" }, 40),
-                        )
-                        append(" | portion=").append(it.portion)
+                        append("- ").append(bounded(it.topic, 60))
+                        if (it.subcategory.isNotBlank()) {
+                            append(" (").append(bounded(it.subcategory, 40)).append(')')
+                        }
+                        if (it.aliases.isNotEmpty()) {
+                            append(" / ").append(
+                                it.aliases.take(3).joinToString(", ") { alias ->
+                                    bounded(alias, 40)
+                                },
+                            )
+                        }
                         append('\n')
                     }
                 }
-                append("Dials: comfort=").append(pct(menu.comfortMix))
-                append("% long-form=").append(pct(menu.formatMix))
-                append("% popular=").append(pct(menu.popularityMix)).append('%')
             },
         )
 

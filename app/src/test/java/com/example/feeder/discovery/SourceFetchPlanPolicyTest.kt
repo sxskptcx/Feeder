@@ -54,6 +54,31 @@ class SourceFetchPlanPolicyTest {
     }
 
     @Test
+    fun redditPlanIncludesBareQueryForEveryActiveMenuItem() {
+        val topics = listOf("Minecraft", "Formula 1", "Chess", "Cooking", "Space")
+        val queries = QueryMixPolicy.mix(
+            menu = topics.map { QueryMixPolicy.MenuSeed(it, 0.5, "Gaming") },
+            comfort = 0.6,
+            formatMix = 0.5,
+            count = 100,
+            random = Random(3),
+        ).queries
+        val plan = SourceFetchPlanPolicy.plan(
+            source = "REDDIT",
+            quota = 25,
+            queries = queries,
+            random = Random(7),
+        )
+        val plannedItems = plan.queries
+            .filter { it.reason == QueryMixPolicy.REASON_MENU }
+            .map { it.menuItem }
+            .toSet()
+        for (topic in topics) {
+            assertTrue("missing Reddit menu target $topic in $plannedItems", topic in plannedItems)
+        }
+    }
+
+    @Test
     fun bareMenuKeywordIsPrioritizedFirst() {
         val plan = SourceFetchPlanPolicy.plan(
             source = "YOUTUBE",

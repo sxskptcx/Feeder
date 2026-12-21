@@ -33,6 +33,8 @@ data class AiMenuChange(
     val skipped: List<String> = emptyList(),
     /** Exact menu before the change, for Undo. */
     val previous: StoredUserProfile = StoredUserProfile(),
+    /** Cook cursor before this AI change, restored on Undo so eats can be re-cooked. */
+    val previousCursor: CookCursor? = null,
 )
 
 /** Pure ring-buffer and formatting rules for the AI menu change log. */
@@ -76,6 +78,9 @@ object AiMenuChangesPolicy {
             summary = change.summary.map { bound(it) }.filter { it.isNotEmpty() }.take(MAX_LINES),
             skipped = change.skipped.map { bound(it) }.filter { it.isNotEmpty() }.take(MAX_LINES),
             previous = MenuPolicy.sanitizeProfile(change.previous),
+            previousCursor = change.previousCursor?.let {
+                CookCursor(it.timestamp.coerceAtLeast(0), it.pageUrl, it.seenKeys)
+            },
         )
     }
 

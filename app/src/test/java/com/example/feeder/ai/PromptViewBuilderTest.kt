@@ -37,10 +37,11 @@ class PromptViewBuilderTest {
         )
         assertTrue(view.text.startsWith("WHAT THE EATS SHOW"))
         assertTrue(view.text.contains("minecraft"))
-        assertTrue(view.text.contains("m1 [USER] Gaming"))
-        assertTrue(view.text.contains("comfort=30%"))
-        assertTrue(view.text.contains("long-form=80%"))
-        assertTrue(view.text.contains("popular=50%"))
+        assertTrue(view.text.contains("ALREADY ON MENU — do NOT re-propose these"))
+        assertTrue(view.text.contains("- Gaming"))
+        // Menu items are passed as compact labels only, not full IDs/weights.
+        assertFalse(view.text.contains("m1 [USER]"))
+        assertFalse(view.text.contains("comfort=30%"))
         assertTrue(view.text.contains("AVOID"))
         assertTrue(view.text.contains("Spiders"))
         assertEquals(AiTask.MenuRebuild.promptId, view.promptId)
@@ -186,7 +187,7 @@ class PromptViewBuilderTest {
             AiTask.MenuRebuild,
             PromptContext(),
         )
-        assertTrue(view.text.contains("CURRENT MENU"))
+        assertTrue(view.text.contains("ALREADY ON MENU"))
         assertTrue(view.text.contains("(empty)"))
     }
 

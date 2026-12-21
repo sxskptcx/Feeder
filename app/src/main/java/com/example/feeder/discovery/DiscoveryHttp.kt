@@ -710,6 +710,9 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
     val vReddItRegex = Regex("""^https?://v\.redd\.it/[A-Za-z0-9]+""", RegexOption.IGNORE_CASE)
     return data.mapNotNull { el ->
         val p = el.obj() ?: return@mapNotNull null
+        // NSFW posts are never eligible for the SFW feed, even when the API
+        // returns them despite the upstream over18 filter.
+        if (p.bool("over_18")) return@mapNotNull null
         // Reject posts that were removed/deleted after archiving: they resolve
         // to missing media and were the main source of Reddit playback errors.
         if (p.str("removed_by_category").isNotBlank()) return@mapNotNull null
@@ -741,6 +744,18 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             if (lang.isNotEmpty()) item.copy(videoLanguage = lang) else item
         }
     }
+}
+
+/** Oldest `created_utc` in an Arctic Shift posts page, for `before=` pagination. */
+internal fun oldestArcticShiftCreatedUtc(body: String): Long? {
+    val root = discoveryJson.parseToJsonElement(body).obj() ?: return null
+    val data = root["data"]?.arr() ?: return null
+    var oldest: Long? = null
+    for (el in data) {
+        val value = el.obj()?.long("created_utc") ?: 0L
+        if (value > 0 && (oldest == null || value < oldest)) oldest = value
+    }
+    return oldest
 }
 
 /** Extracts deduped Reddit post IDs from search-engine HTML (for Arctic Shift lookup). */

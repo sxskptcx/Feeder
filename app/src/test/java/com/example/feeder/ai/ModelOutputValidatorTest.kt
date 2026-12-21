@@ -33,7 +33,7 @@ class ModelOutputValidatorTest {
     }
 
     @Test
-    fun `menu rebuild rejects hostile or empty answers`() {
+    fun `menu rebuild accepts explicit empty items as no-op and rejects hostile answers`() {
         assertTrue(
             rejected(
                 ModelOutputValidator.validate(
@@ -58,15 +58,13 @@ class ModelOutputValidatorTest {
             """{"task":"menu_rebuild","items":[{"topic":"minecraft"}]}""",
         )
         assertTrue(accepted is ValidationResult.Accepted)
-        assertTrue(
-            rejected(
-                ModelOutputValidator.validate(
-                    AiTask.MenuRebuild,
-                    """{"task":"menu_rebuild","baseGeneration":3,"items":[]}""",
-                    3,
-                ),
-            ).contains("no items"),
+        val empty = ModelOutputValidator.validate(
+            AiTask.MenuRebuild,
+            """{"task":"menu_rebuild","baseGeneration":3,"items":[]}""",
+            3,
         )
+        assertTrue(empty is ValidationResult.Accepted)
+        assertTrue(((empty as ValidationResult.Accepted).output as MenuRebuildOutput).items.isEmpty())
         assertTrue(
             rejected(
                 ModelOutputValidator.validate(
