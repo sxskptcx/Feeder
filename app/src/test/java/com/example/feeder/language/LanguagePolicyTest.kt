@@ -77,4 +77,50 @@ class LanguagePolicyTest {
             ),
         )
     }
+
+    @Test
+    fun layeredEvaluatePrioritizesAudioAndPlatformAndRegionOverTitleText() {
+        // Foreign spoken audio with an English title must be rejected under ["en"].
+        val foreignAudioEnglishTitle = LanguagePolicy.evaluate(
+            allowed = listOf("en"),
+            audioLanguage = "es",
+            text = "Minecraft 100 Days Hardcore Survival",
+        )
+        assertFalse(foreignAudioEnglishTitle.allowed)
+        assertEquals("audio", foreignAudioEnglishTitle.layer)
+
+        // Platform lang overrides neutral/ambiguous title.
+        val xCzechTweet = LanguagePolicy.evaluate(
+            allowed = listOf("en"),
+            platformLanguage = "cs",
+            text = "Minecraft",
+        )
+        assertFalse(xCzechTweet.allowed)
+        assertEquals("platform", xCzechTweet.layer)
+
+        // Matching region allows short neutral title ("Minecraft 100 Days").
+        val usNeutral = LanguagePolicy.evaluate(
+            allowed = listOf("en"),
+            regionCode = "US",
+            text = "Minecraft 100 Days",
+        )
+        assertTrue(usNeutral.allowed)
+        assertEquals("region-match", usNeutral.layer)
+
+        // Foreign non-hub region rejects neutral/ambiguous title.
+        val myNeutral = LanguagePolicy.evaluate(
+            allowed = listOf("en"),
+            regionCode = "MY",
+            text = "DJ Borneo DJ salting",
+        )
+        assertFalse(myNeutral.allowed)
+        assertEquals("region-mismatch", myNeutral.layer)
+
+        // Locale mapping for Czech upstream search params.
+        val csLocale = LanguagePolicy.localeFor(listOf("cs"))
+        assertEquals("cs", csLocale?.hl)
+        assertEquals("CZ", csLocale?.gl)
+        assertEquals("cs-CZ", csLocale?.mkt)
+        assertEquals("lang_cs", csLocale?.yahooVl)
+    }
 }

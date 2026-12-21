@@ -33,9 +33,18 @@ object DiscoveryRelevancePolicy {
      * menu topics with the same token-boundary & specificity weights used by
      * curation; discovery provenance is never used to self-validate.
      */
+    private val REDDIT_SUBREDDIT_REGEX = Regex("""reddit\.com/r/([A-Za-z0-9_]+)""", RegexOption.IGNORE_CASE)
+
+    private fun subredditFor(item: FeedItem): String =
+        if (item.source.equals("REDDIT", ignoreCase = true)) {
+            REDDIT_SUBREDDIT_REGEX.find(item.pageUrl)?.groupValues?.getOrNull(1).orEmpty()
+        } else {
+            ""
+        }
+
     fun menuMatchScore(item: FeedItem, menuItems: List<StoredMenuItem>): Double {
         if (menuItems.isEmpty()) return 0.0
-        val text = listOf(item.title, item.creator, item.description)
+        val text = listOf(item.title, item.creator, item.description, subredditFor(item))
             .filter { it.isNotBlank() }
             .joinToString(" ")
         if (text.isBlank()) return 0.0
@@ -79,7 +88,7 @@ object DiscoveryRelevancePolicy {
         val tokens = topicTokens(menuTopic)
         if (tokens.isEmpty()) return true
         if (!hasSubstantiveMetadata(item)) return true
-        val haystack = listOf(item.title, item.creator, item.description)
+        val haystack = listOf(item.title, item.creator, item.description, subredditFor(item))
             .joinToString(" ")
             .lowercase()
         if (haystack.isBlank()) return false

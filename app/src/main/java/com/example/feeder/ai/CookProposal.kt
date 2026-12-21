@@ -77,11 +77,43 @@ object CookReviewPolicy {
         return output.copy(categories = categories, items = items)
     }
 
+    /**
+     * Items from [proposal] that do not collide with already-protected
+     * (USER / locked) menu items, so review UIs only ask about real additions
+     * or updates.
+     */
+    fun applicableItems(proposal: CookProposal): List<MenuRebuildItem> {
+        val output = proposal.menuOutput ?: return emptyList()
+        val kept = proposal.menuBefore.menuItems.filter {
+            com.example.feeder.menu.MenuPolicy.isProtected(it)
+        }
+        return output.items.filter { item ->
+            kept.none { keptItem ->
+                MenuRebuildPolicy.matches(keptItem, item.topic, item.subcategory)
+            }
+        }
+    }
+
+    /** Human-readable one-line summary of what a proposal will change. */
+    fun summaryText(proposal: CookProposal): String {
+        val plan = proposal.menuPlan
+        val parts = ArrayList<String>()
+        if (plan != null) {
+            if (plan.added > 0) parts += "+${plan.added} new"
+            if (plan.updated > 0) parts += "${plan.updated} updated"
+            if (plan.removed > 0) parts += "${plan.removed} removed"
+            if (plan.keptExisting > 0) parts += "${plan.keptExisting} already in menu"
+        }
+        val support = proposal.matchedSupport.values.sum()
+        if (support > 0) parts += "+$support support"
+        return if (parts.isEmpty()) "No menu changes" else parts.joinToString(" · ")
+    }
+
     fun menuChanged(proposal: CookProposal): Boolean =
         proposal.menuPlan?.changed == true || proposal.matchedSupport.isNotEmpty()
 
     /** True when accepting can still apply either a menu or support update. */
     fun hasApplicableChanges(proposal: CookProposal): Boolean =
-        proposal.menuOutput?.items?.isNotEmpty() == true ||
+        proposal.menuPlan?.changed == true ||
             proposal.matchedSupport.isNotEmpty()
 }

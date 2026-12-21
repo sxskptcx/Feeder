@@ -44,7 +44,7 @@ class MenuRebuildPolicyTest {
         StoredUserProfile(menuItems = items.toList())
 
     @Test
-    fun `replaces AI items and keeps USER and locked items`() {
+    fun `merges AI proposal while keeping USER locked and untouched AI items`() {
         val current = StoredUserProfile(
             menuItems = listOf(
                 item("1", "old ai"),
@@ -59,14 +59,15 @@ class MenuRebuildPolicyTest {
             nowMs = 100,
         )
         assertEquals(
-            listOf("my own", "kept ai", "new ai"),
-            plan.profile.menuItems.map { it.topic },
+            setOf("my own", "kept ai", "old ai", "new ai"),
+            plan.profile.menuItems.map { it.topic }.toSet(),
         )
+        assertEquals(4, plan.profile.menuItems.size)
         assertEquals(1, plan.keptUser)
         assertEquals(1, plan.keptLocked)
         assertEquals(1, plan.added)
-        assertEquals(1, plan.removed)
-        assertTrue(plan.changes.any { it.contains("Removed \"old ai\"") })
+        assertEquals(0, plan.removed)
+        assertFalse(plan.changes.any { it.contains("Removed \"old ai\"") })
         assertTrue(plan.changes.any { it.contains("Added \"new ai\"") })
         assertEquals(100, plan.profile.lastUpdated)
     }
@@ -220,6 +221,55 @@ class MenuRebuildPolicyTest {
             blacklist(),
         )
         assertEquals(2, plan.profile.menuItems.size)
+    }
+
+    @Test
+    fun `unlocked AI duplicate with drifted subcategory merges instead of duplicating`() {
+        val current = StoredUserProfile(
+            menuItems = listOf(
+                item("a1", "queen sacrifice", category = "Gaming").copy(
+                    subcategory = "Chess",
+                    support = 1,
+                ),
+            ),
+        )
+        val plan = MenuRebuildPolicy.plan(
+            current,
+            output(rebuild("queen sacrifice", "Gaming", subcategory = "chess tactics")),
+            blacklist(),
+        )
+        assertEquals(1, plan.profile.menuItems.size)
+        assertEquals(2, plan.profile.menuItems.single().support)
+        assertEquals(0, plan.added)
+        assertEquals(1, plan.updated)
+        assertEquals(0, plan.removed)
+        assertTrue(plan.changes.any { it.contains("Updated \"queen sacrifice\"") })
+    }
+
+    @Test
+    fun `vector merge catches reworded subcategory with identical topic`() {
+        val current = StoredUserProfile(
+            menuItems = listOf(
+                item("a1", "pc portability", category = "Gaming").copy(
+                    subcategory = "Forza Horizon",
+                    support = 1,
+                ),
+            ),
+        )
+        val vectors = mapOf(
+            "Forza Horizon pc portability" to floatArrayOf(0.6f, 0.8f),
+            "racing game portability pc portability" to floatArrayOf(0.6f, 0.8f),
+        )
+        val plan = MenuRebuildPolicy.plan(
+            current,
+            output(rebuild("pc portability", "Gaming", subcategory = "racing game portability")),
+            blacklist(),
+            vectors = vectors,
+        )
+        assertEquals(1, plan.profile.menuItems.size)
+        assertEquals(2, plan.profile.menuItems.single().support)
+        assertEquals(0, plan.added)
+        assertEquals(1, plan.updated)
     }
 
     @Test
@@ -392,7 +442,7 @@ class MenuRebuildPolicyTest {
     }
 
     @Test
-    fun `incremental plan merges and keeps untouched AI while full rebuild replaces it`() {
+    fun `incremental and full plans merge matches and keep untouched AI items`() {
         val current = StoredUserProfile(
             menuItems = listOf(
                 item("1", "Minecraft", category = "Gaming").copy(support = 1),
@@ -414,8 +464,11 @@ class MenuRebuildPolicyTest {
         assertEquals(2, incremental.profile.menuItems.first { it.topic == "Kotlin" }.support)
 
         val full = MenuRebuildPolicy.plan(current, proposal, blacklist())
-        assertFalse(full.profile.menuItems.any { it.topic == "Kotlin" })
+        assertTrue(full.profile.menuItems.any { it.topic == "Kotlin" })
         assertTrue(full.profile.menuItems.any { it.topic == "Minecraft" })
+        assertEquals(0, full.removed)
+        assertEquals(1, full.added)
+        assertEquals(1, full.updated)
     }
 
     @Test
@@ -578,5 +631,62 @@ class MenuRebuildPolicyTest {
         assertEquals(5, byId.getValue("1").support)
         assertTrue(byId.containsKey("rust") || byId.values.any { it.topic == "Rust" })
         assertTrue(combined.changed)
+    }
+
+    @Test
+    fun `existing duplicate unlocked AI rows collapse while USER and locked stay separate`() {
+        val current = StoredUserProfile(
+            menuItems = listOf(
+                item("a1", "queen sacrifice", category = "Gaming").copy(
+                    subcategory = "Chess",
+                    support = 1,
+                ),
+                item("a2", "queen sacrifice", category = "Gaming").copy(
+                    subcategory = "chess tactics",
+                    support = 1,
+                ),
+                item("u1", "Chess", source = "USER"),
+                item("l1", "queen sacrifice", locked = true),
+            ),
+        )
+        val plan = MenuRebuildPolicy.plan(
+            current,
+            output(rebuild("F1 realism", "Tech")),
+            blacklist(),
+        )
+        val queens = plan.profile.menuItems.filter {
+            it.topic == "queen sacrifice" && !it.locked
+        }
+        assertEquals(1, queens.size)
+        assertEquals(2, queens.single().support)
+        assertTrue(plan.profile.menuItems.any { it.id == "u1" && it.source == "USER" })
+        assertTrue(plan.profile.menuItems.any { it.id == "l1" && it.locked })
+        assertEquals(4, plan.profile.menuItems.size)
+    }
+
+    @Test
+    fun `cooking with colliding USER plural or subtopic preserves USER item and still applies non-colliding items`() {
+        val userMinecraft = item("u_mc", "Minecraft", source = "USER")
+        val userCats = item("u_cat", "Cat", source = "USER")
+        val current = profile(userMinecraft, userCats)
+        val plan = MenuRebuildPolicy.plan(
+            current = current,
+            output = output(
+                rebuild("minecraft", "Gaming"),
+                rebuild("Cats", "Animals"),
+                rebuild("Minecraft speedrun", "Gaming", subcategory = "Minecraft"),
+                rebuild("Cooking", "Food"),
+            ),
+            blacklist = blacklist(),
+        )
+        assertTrue(plan.changed)
+        assertEquals(2, plan.keptUser)
+        assertEquals(3, plan.keptExisting)
+        assertEquals(1, plan.added)
+        val topics = plan.profile.menuItems.map { it.topic }
+        assertTrue("Minecraft" in topics)
+        assertTrue("Cat" in topics)
+        assertTrue("Cooking" in topics)
+        assertEquals(3, topics.size)
     }
 }

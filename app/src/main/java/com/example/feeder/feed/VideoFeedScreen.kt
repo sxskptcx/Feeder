@@ -855,10 +855,38 @@ fun VideoFeedScreen(
                             }
                             return@launch
                         }
+                        if (allowedLanguages.isNotEmpty()) {
+                            val isAudioLangSource = candidate.source.equals("YOUTUBE", ignoreCase = true) ||
+                                candidate.source.equals("INSTAGRAM", ignoreCase = true)
+                            val langDecision = LanguagePolicy.evaluate(
+                                allowed = allowedLanguages,
+                                audioLanguage = if (isAudioLangSource) stream.language else "",
+                                platformLanguage = stream.language.ifBlank { candidate.videoLanguage },
+                                regionCode = stream.region,
+                                text = listOf(stream.title, stream.creator, stream.description)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" "),
+                            )
+                            if (!langDecision.allowed) {
+                                Log.i(
+                                    FEED_TAG,
+                                    "LANGUAGE_SKIP source=${candidate.source} url=${candidate.pageUrl} " +
+                                        "layer=${langDecision.layer} detected=${langDecision.effectiveLanguage} " +
+                                        "allowed=$allowedLanguages region=${stream.region.ifBlank { "-" }}",
+                                )
+                                return@launch
+                            }
+                        }
                         withContext(Dispatchers.Main.immediate) {
                             resolvedStreams[candidate.pageUrl] = stream
                             if (feedItems.none { it.pageUrl == candidate.pageUrl }) {
-                                feedItems = feedItems + VideoMetadata.merge(candidate, stream)
+                                val merged = VideoMetadata.merge(candidate, stream)
+                                val tagged = if (merged.videoLanguage.isBlank() && stream.language.isNotBlank()) {
+                                    merged.copy(videoLanguage = stream.language)
+                                } else {
+                                    merged
+                                }
+                                feedItems = feedItems + tagged
                             }
                         }
                     }
@@ -1447,6 +1475,11 @@ fun VideoFeedScreen(
         ) {
             MenuScreen(
                 repository = repository,
+                cookService = cookService,
+                onOpenCookReview = {
+                    cookService.reviewPending()
+                    cookReviewOpen = true
+                },
                 onClose = { menuOpen = false },
                 onRefeed = {
                     scope.launch {

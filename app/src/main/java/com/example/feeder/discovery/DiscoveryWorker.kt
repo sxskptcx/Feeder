@@ -202,6 +202,7 @@ class DiscoveryWorker(
     override suspend fun doWork(): Result {
         DiscoveryTelemetry.init(applicationContext)
         DiscoveryLedger.init(applicationContext)
+        PlatformFetchers.initNonVideoCache(applicationContext)
         val acquired = withTimeoutOrNull(RUN_WAIT_MS) {
             while (true) {
                 if (RUN_MUTEX.tryLock()) return@withTimeoutOrNull true
@@ -241,7 +242,11 @@ class DiscoveryWorker(
         val active = SourceWeightPolicy.activeSources(weights)
         val mix = QueryMixPolicy.mix(
             menu = profile.menuItems.map {
-                QueryMixPolicy.MenuSeed(it.topic, it.weight, it.category)
+                QueryMixPolicy.MenuSeed(
+                    topic = com.example.feeder.menu.MenuPolicy.searchTopic(it),
+                    weight = it.weight,
+                    category = it.category,
+                )
             },
             comfort = profile.comfortMix,
             formatMix = profile.formatMix,
@@ -344,7 +349,22 @@ class DiscoveryWorker(
             } catch (error: Exception) {
                 emptyList()
             }
-            val existingUrls = existingRows.mapTo(HashSet()) { it.pageUrl }
+            // During a refeed the active sources' old unplayed generation is
+            // being replaced, so its own URLs must not block re-inserting the
+            // same verified candidates (HTTP-cached SERPs often return them).
+            // Played/rejected rows still block reuse.
+            val refeedActive = if (refeed) {
+                SourceWeightPolicy.SOURCES.filter { (targets[it] ?: 0) > 0 }.toSet()
+            } else {
+                emptySet()
+            }
+            val existingUrls = existingRows
+                .asSequence()
+                .filter { row ->
+                    !(refeed && !row.played && !row.rejected &&
+                        row.source.uppercase() in refeedActive)
+                }
+                .mapTo(HashSet()) { it.pageUrl }
             val currentCounts = existingRows
                 .asSequence()
                 .filter { !it.played && !it.rejected }
@@ -542,21 +562,32 @@ class DiscoveryWorker(
                 },
             )
             if (refeed) {
-                // Any active source that never delivered keeps no stale
-                // old-generation rows once the refeed run finishes; the
-                // honest deficit is recorded and background fills top it up.
+                // Active sources that produced no new items keep their existing
+                // unplayed rows instead of being wiped (e.g. cached SERPs that
+                // returned the same candidates, or a transient timeout).
                 val nonDelivering = SourceWeightPolicy.SOURCES.filter {
                     (targets[it] ?: 0) > 0 && it !in stagedBySource.keys
                 }
+                for (source in nonDelivering) {
+                    val retained = existingRows
+                        .filter {
+                            it.source.equals(source, ignoreCase = true) &&
+                                !it.played && !it.rejected
+                        }
+                        .take(targets[source] ?: 0)
+                    if (retained.isNotEmpty()) {
+                        stagedBySource[source] = retained.toMutableList()
+                    }
+                }
                 if (nonDelivering.isNotEmpty()) {
-                    storage.replaceUnplayedForSources(nonDelivering, emptyList())
                     DiscoveryLedger.recordSourceMenuMatches(
                         applicationContext,
                         nonDelivering.associateWith { 0.0 },
                     )
                     android.util.Log.i(
                         WORKER_TAG,
-                        "Refeed cleared stale unplayed for non-delivering sources=$nonDelivering",
+                        "Refeed retained existing unplayed rows for non-delivering sources=" +
+                            "$nonDelivering (${nonDelivering.map { it to (stagedBySource[it]?.size ?: 0) }})",
                     )
                 }
                 val stagedCounts = stagedBySource.mapValues { it.value.size }
@@ -847,14 +878,15 @@ class DiscoveryWorker(
         var relevanceFiltered = 0
         val allowed = snapshot.allowedLanguages
         for (item in raw) {
-            val detected = languageCache.getOrPut(item.pageUrl) {
-                com.example.feeder.language.LanguageDetector.detect(
-                    listOfNotNull(item.title, item.creator, item.description)
-                        .joinToString(" "),
-                )
-            }
-            histogram[detected] = (histogram[detected] ?: 0) + 1
-            if (!com.example.feeder.language.LanguagePolicy.allows(detected, allowed)) {
+            val text = listOfNotNull(item.title, item.creator, item.description).joinToString(" ")
+            val decision = com.example.feeder.language.LanguagePolicy.evaluate(
+                allowed = allowed,
+                platformLanguage = item.videoLanguage,
+                text = text,
+            )
+            val effectiveLang = languageCache.getOrPut(item.pageUrl) { decision.effectiveLanguage }
+            histogram[effectiveLang] = (histogram[effectiveLang] ?: 0) + 1
+            if (!decision.allowed) {
                 languageFiltered++
                 continue
             }
@@ -868,7 +900,7 @@ class DiscoveryWorker(
                 continue
             }
             kept += item.copy(
-                videoLanguage = if (item.videoLanguage.isBlank()) detected else item.videoLanguage,
+                videoLanguage = if (item.videoLanguage.isBlank()) effectiveLang else item.videoLanguage,
             )
         }
         val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(0L)

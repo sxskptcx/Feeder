@@ -47,6 +47,7 @@ internal val discoveryJson = Json { ignoreUnknownKeys = true }
 internal class HttpStatusException(
     val status: Int,
     url: String,
+    val retryAfterSec: Long = 0L,
 ) : IOException("HTTP $status for $url")
 
 /** HTTP 429 or a message carrying it, used for telemetry throttled state. */
@@ -141,7 +142,10 @@ internal suspend fun httpGetString(
         },
         block = { conn ->
             val code = conn.responseCode
-            if (code !in 200..299) throw HttpStatusException(code, url)
+            if (code !in 200..299) {
+                val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull() ?: 0L
+                throw HttpStatusException(code, url, retryAfter)
+            }
             conn.inputStream.use { it.bufferedReader().readText() }
         },
     )
@@ -732,7 +736,10 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             viewCount = p.long("view_count"),
             likeCount = p.long("score").takeIf { it > 0 } ?: p.long("ups"),
             description = VideoMetadata.cleanDescription(p.str("selftext")),
-        )?.takeIf { playableUrl.isNotBlank() }
+        )?.takeIf { playableUrl.isNotBlank() }?.let { item ->
+            val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(p.str("language"))
+            if (lang.isNotEmpty()) item.copy(videoLanguage = lang) else item
+        }
     }
 }
 
@@ -940,38 +947,44 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
 }
 
 /**
- * C3 - one FxTwitter answer as a FeedItem (video tweets only). Uses kotlinx
- * JSON so it is testable on the JVM.
+ * C3 - one FxTwitter v1 (`/status/{id}` -> `tweet`) or v2 (`/2/status/{id}` ->
+ * `status`) answer as a FeedItem (video tweets only), preserving the platform
+ * `lang` field for layered language filtering. Uses kotlinx JSON so it is
+ * testable on the JVM.
  */
 internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedItem? {
     return try {
-    val root = kotlinx.serialization.json.Json.parseToJsonElement(body)
-        as? kotlinx.serialization.json.JsonObject ?: return null
-    val tweet = root["tweet"] as? kotlinx.serialization.json.JsonObject ?: return null
-    val media = tweet["media"] as? kotlinx.serialization.json.JsonObject ?: return null
-    val videos = media["videos"] as? kotlinx.serialization.json.JsonArray ?: return null
-    val video = videos.firstOrNull() as? kotlinx.serialization.json.JsonObject ?: return null
-    fun str(obj: kotlinx.serialization.json.JsonObject, key: String): String =
-        (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
-    val mediaUrl = str(video, "url")
-    if (mediaUrl.isBlank()) return null
-    val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
-    val text = str(tweet, "text")
-    FeedItem(
-        id = 0L,
-        pageUrl = str(tweet, "url").ifBlank { fallbackUrl },
-        source = "X",
-        title = text.take(180),
-        creator = author?.let { str(it, "screen_name") }?.takeIf { it.isNotBlank() }
-            ?.let { "@$it" }.orEmpty(),
-        durationSec = (video["duration"] as? kotlinx.serialization.json.JsonPrimitive)
-            ?.content?.toDoubleOrNull()?.toInt() ?: 0,
-        thumbnailUrl = str(video, "thumbnail_url"),
-        description = text,
-    )
-} catch (_: Exception) {
-    null
-}
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(body)
+            as? kotlinx.serialization.json.JsonObject ?: return null
+        val tweet = (root["status"] as? kotlinx.serialization.json.JsonObject)
+            ?: (root["tweet"] as? kotlinx.serialization.json.JsonObject)
+            ?: return null
+        val media = tweet["media"] as? kotlinx.serialization.json.JsonObject ?: return null
+        val videos = media["videos"] as? kotlinx.serialization.json.JsonArray ?: return null
+        val video = videos.firstOrNull() as? kotlinx.serialization.json.JsonObject ?: return null
+        fun str(obj: kotlinx.serialization.json.JsonObject, key: String): String =
+            (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val mediaUrl = str(video, "url")
+        if (mediaUrl.isBlank()) return null
+        val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
+        val text = str(tweet, "text")
+        val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(str(tweet, "lang"))
+        FeedItem(
+            id = 0L,
+            pageUrl = str(tweet, "url").ifBlank { fallbackUrl },
+            source = "X",
+            title = text.take(180),
+            creator = author?.let { str(it, "screen_name") }?.takeIf { it.isNotBlank() }
+                ?.let { "@$it" }.orEmpty(),
+            durationSec = (video["duration"] as? kotlinx.serialization.json.JsonPrimitive)
+                ?.content?.toDoubleOrNull()?.toInt() ?: 0,
+            thumbnailUrl = str(video, "thumbnail_url"),
+            description = text,
+            videoLanguage = lang,
+        )
+    } catch (_: Exception) {
+        null
+    }
 }
 
 

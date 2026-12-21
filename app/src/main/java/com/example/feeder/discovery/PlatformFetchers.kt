@@ -57,6 +57,34 @@ object PlatformFetchers {
     private const val TAG = "PlatformFetchers"
     private const val INNERTUBE_CLIENT_VERSION = "2.20250101.00.00"
 
+    /**
+     * Round-robin interleaves per-query candidate lists so multi-item menus
+     * distribute pool slots proportionally across ALL queried topics instead
+     * of letting query #1 fill 100% of the quota.
+     */
+    private fun interleaveBuckets(
+        buckets: List<List<FeedItem>>,
+        limit: Int,
+    ): List<FeedItem> {
+        if (limit <= 0 || buckets.isEmpty()) return emptyList()
+        val out = LinkedHashMap<String, FeedItem>(minOf(limit, 128))
+        val maxLen = buckets.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            if (out.size >= limit) break
+            for (bucket in buckets) {
+                if (out.size >= limit) break
+                val item = bucket.getOrNull(i) ?: continue
+                out.putIfAbsent(item.pageUrl, item)
+            }
+        }
+        return out.values.take(limit)
+    }
+
+    /** Optional persistent negative cache of known non-video X tweet IDs. */
+    fun initNonVideoCache(context: android.content.Context) {
+        XNonVideoCache.init(context)
+    }
+
     // ------------------------------------------------------------------
     // YouTube — direct keyless InnerTube WEB primary, Piped/Invidious backup
     // ------------------------------------------------------------------
@@ -77,7 +105,7 @@ object PlatformFetchers {
             val searchTerms = effective.map { it.text.trim() }
                 .filter { it.isNotBlank() }
                 .distinctBy { it.lowercase() }
-                .take(8)
+                .take(10)
             if (searchTerms.isEmpty()) {
                 Log.i(TAG, "YouTube skipped: query-only discovery needs queries")
                 return emptyList()
@@ -86,21 +114,22 @@ object PlatformFetchers {
             val duration = plan?.params?.get("duration") ?: "any"
             val sort = plan?.params?.get("sort") ?: SourceFetchPlanPolicy.sortFor(popularity)
             val hl = plan?.params?.get("hl") ?: "en"
-            val all = linkedMapOf<String, FeedItem>()
+            val gl = plan?.params?.get("gl") ?: "US"
+            val byQuery = LinkedHashMap<String, MutableList<FeedItem>>()
             val continuations = linkedMapOf<String, String>()
             val concurrency = FetchBudgetPolicy.concurrencyFor("YOUTUBE")
             var innerTubeOk = false
             var innerTubeError = false
             var innerTubeThrottled = false
 
-            // Pass 1: InnerTube WEB page 1 across planned queries (with Piped/Invidious backup).
+            // Pass 1: InnerTube WEB page 1 across ALL planned queries so every
+            // active menu topic gets fair representation (round-robin merged).
             for (chunk in searchTerms.chunked(concurrency)) {
-                if (all.size >= limit) break
                 if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
                 val chunkResults = coroutineScope {
                     chunk.map { query ->
                         async {
-                            val budget = remainingBudgetMs(deadlineAtMs, 7_000L)
+                            val budget = remainingBudgetMs(deadlineAtMs, 6_500L)
                             if (budget <= 0L) return@async Triple(query, emptyList<FeedItem>(), null as String?)
                             withTimeoutOrNull(budget) {
                                 val direct = fetchYoutubeInnerTube(
@@ -108,6 +137,7 @@ object PlatformFetchers {
                                     continuation = null,
                                     duration = duration,
                                     hl = hl,
+                                    gl = gl,
                                     deadlineAtMs = deadlineAtMs,
                                 )
                                 if (direct.items.isNotEmpty()) {
@@ -121,6 +151,7 @@ object PlatformFetchers {
                                         duration = duration,
                                         sort = sort,
                                         hl = hl,
+                                        gl = gl,
                                         preferredEndpointIds = endpointIds,
                                         deadlineAtMs = deadlineAtMs,
                                         telemetry = telemetry,
@@ -133,42 +164,43 @@ object PlatformFetchers {
                 }
                 for ((query, items, token) in chunkResults) {
                     if (!token.isNullOrBlank()) continuations[query] = token
-                    for (item in items) {
-                        if (all.size >= limit) break
-                        all.putIfAbsent(item.pageUrl, item)
+                    if (items.isNotEmpty()) {
+                        byQuery.getOrPut(query) { ArrayList() } += items
                     }
                 }
             }
 
-            // Pass 2: InnerTube continuations if still below target limit.
-            if (all.size < limit && continuations.isNotEmpty() &&
+            // Pass 2: InnerTube continuations if total unique items < limit.
+            val pass1Unique = byQuery.values.flatten().distinctBy { it.pageUrl }.size
+            if (pass1Unique < limit && continuations.isNotEmpty() &&
                 (deadlineAtMs == null || System.currentTimeMillis() < deadlineAtMs)
             ) {
                 for (chunk in continuations.entries.toList().chunked(concurrency)) {
-                    if (all.size >= limit) break
                     if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
                     val page2 = coroutineScope {
                         chunk.map { (query, token) ->
                             async {
-                                val budget = remainingBudgetMs(deadlineAtMs, 6_000L)
-                                if (budget <= 0L) return@async emptyList<FeedItem>()
-                                withTimeoutOrNull(budget) {
-                                    val next = fetchYoutubeInnerTube(
-                                        query = query,
-                                        continuation = token,
-                                        duration = duration,
-                                        hl = hl,
-                                        deadlineAtMs = deadlineAtMs,
+                                val budget = remainingBudgetMs(deadlineAtMs, 5_500L)
+                                if (budget <= 0L) return@async query to emptyList<FeedItem>()
+                                query to (
+                                    withTimeoutOrNull(budget) {
+                                        val next = fetchYoutubeInnerTube(
+                                            query = query,
+                                            continuation = token,
+                                            duration = duration,
+                                            hl = hl,
+                                            gl = gl,
+                                            deadlineAtMs = deadlineAtMs,
+                                        )
+                                        tagDiscoveryQuery(next.items, query)
+                                    } ?: emptyList()
                                     )
-                                    tagDiscoveryQuery(next.items, query)
-                                } ?: emptyList()
                             }
                         }.awaitAll()
                     }
-                    for (items in page2) {
-                        for (item in items) {
-                            if (all.size >= limit) break
-                            all.putIfAbsent(item.pageUrl, item)
+                    for ((query, items) in page2) {
+                        if (items.isNotEmpty()) {
+                            byQuery.getOrPut(query) { ArrayList() } += items
                         }
                     }
                 }
@@ -184,23 +216,25 @@ object PlatformFetchers {
                 },
             )
 
-            val candidates = all.values.toList()
-            val ordered = when {
-                popularity >= 0.65 -> candidates.sortedWith(
-                    compareByDescending<FeedItem> { it.viewCount }.thenBy { it.pageUrl },
-                )
-                popularity <= 0.35 -> candidates.sortedWith(
-                    compareBy<FeedItem> { if (it.viewCount <= 0L) Long.MAX_VALUE else it.viewCount }
-                        .thenBy { it.pageUrl },
-                )
-                else -> candidates.shuffled(Random)
+            val perQuerySorted = byQuery.values.map { list ->
+                when {
+                    popularity >= 0.65 -> list.sortedWith(
+                        compareByDescending<FeedItem> { it.viewCount }.thenBy { it.pageUrl },
+                    )
+                    popularity <= 0.35 -> list.sortedWith(
+                        compareBy<FeedItem> { if (it.viewCount <= 0L) Long.MAX_VALUE else it.viewCount }
+                            .thenBy { it.pageUrl },
+                    )
+                    else -> list.shuffled(Random)
+                }
             }
-            ordered.take(limit).also {
+            val interleaved = interleaveBuckets(perQuerySorted, limit)
+            interleaved.also {
                 Log.i(
                     TAG,
                     "YouTube discovered ${it.size} candidates (asked $limit, " +
                         "innertube=${if (innerTubeOk) "ok" else "fallback"}, " +
-                        "queries=${searchTerms.joinToString(" | ")})",
+                        "hl=$hl gl=$gl, queries=${searchTerms.joinToString(" | ")})",
                 )
             }
         } catch (e: CancellationException) {
@@ -225,6 +259,7 @@ object PlatformFetchers {
         continuation: String?,
         duration: String,
         hl: String,
+        gl: String,
         deadlineAtMs: Long?,
     ): InnerTubeAttempt {
         val timeouts = if (deadlineAtMs != null) {
@@ -242,7 +277,7 @@ object PlatformFetchers {
                         .put("clientName", "WEB")
                         .put("clientVersion", INNERTUBE_CLIENT_VERSION)
                         .put("hl", hl.ifBlank { "en" })
-                        .put("gl", "US"),
+                        .put("gl", gl.ifBlank { "US" }),
                 ),
             )
             if (!continuation.isNullOrBlank()) {
@@ -282,6 +317,7 @@ object PlatformFetchers {
         duration: String,
         sort: String,
         hl: String?,
+        gl: String?,
         preferredEndpointIds: List<String>,
         deadlineAtMs: Long?,
         telemetry: DiscoveryTelemetrySink,
@@ -308,7 +344,7 @@ object PlatformFetchers {
             append("&sort=").append(sort)
             append("&page=1")
             if (!hl.isNullOrBlank()) append("&hl=").append(hl)
-            append("&region=US")
+            append("&region=").append(gl?.ifBlank { "US" } ?: "US")
         }
         val invidiousTargets = buildList {
             val used = HashSet<String>()
@@ -464,6 +500,20 @@ object PlatformFetchers {
     //          strictly filtering to posts with real reddit_video / v.redd.it.
     // ------------------------------------------------------------------
 
+    /** Short entity keyword for Reddit global search (Yahoo Video/Arctic Shift). */
+    private fun redditSearchTerm(query: QueryMixPolicy.Query): String {
+        val base = query.menuItem.trim().ifEmpty { query.text.trim() }
+        val words = base.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty()) return ""
+        if (words.size <= 2) return words.joinToString(" ")
+        // Keep a leading numeric pair like "Formula 1"; otherwise the entity word.
+        return if (words[1].all { it.isDigit() }) {
+            "${words[0]} ${words[1]}"
+        } else {
+            words[0]
+        }
+    }
+
     suspend fun fetchReddit(
         limit: Int,
         queries: List<QueryMixPolicy.Query> = emptyList(),
@@ -475,29 +525,29 @@ object PlatformFetchers {
         if (limit <= 0) return emptyList()
         return try {
             val effective = plan?.queries?.takeIf { it.isNotEmpty() } ?: queries
-            val searchTerms = effective.map { it.text.trim() }
-                .filter { it.isNotBlank() }
+            val searchTerms = effective.map { redditSearchTerm(it) }
+                .filter { it.isNotBlank() && isSearchableQuery(it) }
                 .distinctBy { it.lowercase() }
-                .take(3)
+                .take(5)
             if (searchTerms.isEmpty()) {
                 Log.i(TAG, "Reddit skipped: query-only discovery needs queries")
                 return emptyList()
             }
             telemetry.queriesSent(searchTerms)
-            val all = linkedMapOf<String, FeedItem>()
+            val vl = plan?.params?.get("vl").orEmpty()
             var pullpushOutcome: EndpointBudgetPolicy.Outcome? = null
 
-            // Run PullPush AND Yahoo Video -> Arctic Shift concurrently so
-            // PullPush latency/timeouts never delay the verified backup.
-            val (pullpushItems, backupItems) = coroutineScope {
+            // Run capped best-effort PullPush (`size=15`, no `sort=score`) AND
+            // concurrent paginated Yahoo Video -> Arctic Shift `/api/posts/ids`
+            // so flaky PullPush never delays verified video hits.
+            val (pullpushBuckets, yahooBuckets) = coroutineScope {
                 val ppDeferred = async {
-                    val found = linkedMapOf<String, FeedItem>()
-                    for ((index, query) in searchTerms.withIndex()) {
-                        if (found.size >= limit) break
+                    val buckets = ArrayList<List<FeedItem>>()
+                    for ((index, query) in searchTerms.take(2).withIndex()) {
                         if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
                         val timeouts = FetchBudgetPolicy.requestTimeouts(
-                            connectTimeoutMs = 4_000,
-                            readTimeoutMs = 12_000,
+                            connectTimeoutMs = 3_000,
+                            readTimeoutMs = 8_000,
                             deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
                             nowMs = System.currentTimeMillis(),
                         )
@@ -505,7 +555,7 @@ object PlatformFetchers {
                         try {
                             val body = httpGetString(
                                 url = "https://api.pullpush.io/reddit/search/submission/?title=" +
-                                    query.encodeQuery() + "&size=25",
+                                    query.encodeQuery() + "&size=15",
                                 accept = "application/json",
                                 connectTimeoutMs = timeouts.first,
                                 readTimeoutMs = timeouts.second,
@@ -514,10 +564,7 @@ object PlatformFetchers {
                             val items = tagDiscoveryQuery(parseArcticShiftPosts(body), query)
                             if (items.isNotEmpty()) {
                                 pullpushOutcome = EndpointBudgetPolicy.Outcome.SUCCESS
-                                for (item in items.shuffled(Random)) {
-                                    if (found.size >= limit) break
-                                    found.putIfAbsent(item.pageUrl, item)
-                                }
+                                buckets += items.shuffled(Random)
                             } else if (pullpushOutcome == null) {
                                 pullpushOutcome = EndpointBudgetPolicy.Outcome.EMPTY
                             }
@@ -535,35 +582,41 @@ object PlatformFetchers {
                             }
                             if (error.isHttpTimeout()) break
                         }
-                        if (index < searchTerms.lastIndex && found.size < limit) {
-                            paceIfNeeded(found.size, limit, baseMs = 500L, jitterMs = 300L, deadlineAtMs = deadlineAtMs)
+                        if (index == 0) {
+                            paceIfNeeded(buckets.sumOf { it.size }, limit, baseMs = 400L, jitterMs = 200L, deadlineAtMs = deadlineAtMs)
                         }
                     }
-                    found.values.toList()
+                    buckets
                 }
                 val backupDeferred = async {
                     fetchRedditViaYahooAndArcticShift(
-                        queries = searchTerms.take(3),
+                        queries = searchTerms,
                         limit = limit,
+                        vl = vl,
                         deadlineAtMs = deadlineAtMs,
                         telemetry = telemetry,
                     )
                 }
-                ppDeferred.await() to backupDeferred.await()
+                val ppResult = withTimeoutOrNull(5_500L) { ppDeferred.await() }
+                if (ppResult == null) {
+                    ppDeferred.cancel()
+                    if (pullpushOutcome == null) {
+                        pullpushOutcome = EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+                    }
+                }
+                (ppResult ?: emptyList()) to backupDeferred.await()
             }
             telemetry.endpointOutcome(
                 EndpointBudgetPolicy.REDDIT_PULLPUSH,
                 pullpushOutcome ?: EndpointBudgetPolicy.Outcome.EMPTY,
             )
-            for (item in pullpushItems + backupItems) {
-                if (all.size >= limit) break
-                all.putIfAbsent(item.pageUrl, item)
-            }
-
-            all.values.shuffled(Random).take(limit).also {
+            val allBuckets = pullpushBuckets + yahooBuckets
+            interleaveBuckets(allBuckets, limit).also {
                 Log.i(
                     TAG,
                     "Reddit discovered ${it.size} candidates (asked $limit, " +
+                        "pp=${pullpushBuckets.sumOf { b -> b.size }}, " +
+                        "yahoo_as=${yahooBuckets.sumOf { b -> b.size }}, " +
                         "queries=${searchTerms.joinToString(" | ")}, pullpush=$pullpushOutcome)",
                 )
             }
@@ -580,66 +633,116 @@ object PlatformFetchers {
     private suspend fun fetchRedditViaYahooAndArcticShift(
         queries: List<String>,
         limit: Int,
+        vl: String,
         deadlineAtMs: Long?,
         telemetry: DiscoveryTelemetrySink,
-    ): List<FeedItem> {
+    ): List<List<FeedItem>> {
         if (limit <= 0 || queries.isEmpty()) return emptyList()
-        val found = linkedMapOf<String, FeedItem>()
-        var hadError = false
-        for (query in queries) {
-            if (found.size >= limit) break
-            val timeouts = FetchBudgetPolicy.requestTimeouts(
-                connectTimeoutMs = 3_000,
-                readTimeoutMs = 5_500,
-                deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
-                nowMs = System.currentTimeMillis(),
-            )
-            if (timeouts.second < 800) break
-            try {
-                val html = httpGetString(
-                    url = "https://video.search.yahoo.com/search/video?p=" +
-                        ("reddit video $query").encodeQuery(),
-                    accept = "text/html",
-                    connectTimeoutMs = timeouts.first,
-                    readTimeoutMs = timeouts.second,
-                    userAgent = DESKTOP_SEARCH_UA,
-                )
-                val ids = extractRedditPostIds(html, limit = 15)
-                if (ids.isEmpty()) continue
-                val verifyTimeouts = FetchBudgetPolicy.requestTimeouts(
-                    connectTimeoutMs = 3_000,
-                    readTimeoutMs = 5_000,
-                    deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
-                    nowMs = System.currentTimeMillis(),
-                )
-                if (verifyTimeouts.second < 800) break
-                val body = httpGetString(
-                    url = "https://arctic-shift.photon-reddit.com/api/posts/ids?ids=${ids.joinToString(",")}",
-                    accept = "application/json",
-                    connectTimeoutMs = verifyTimeouts.first,
-                    readTimeoutMs = verifyTimeouts.second,
-                    userAgent = X_RESOLVER_UA,
-                )
-                for (item in tagDiscoveryQuery(parseArcticShiftPosts(body), query)) {
-                    if (found.size >= limit) break
-                    found.putIfAbsent(item.pageUrl, item)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                hadError = true
-                Log.w(TAG, "Reddit Yahoo+ArcticShift \"$query\" failed (${error.message})")
+        val hadError = java.util.concurrent.atomic.AtomicBoolean(false)
+        val vlParam = if (vl.isNotBlank()) "&vl=$vl" else ""
+
+        // Step 1: Collect Reddit post IDs concurrently across paginated Yahoo Video
+        // ("reddit video <q>" b=1,31 + "reddit <q> clip" b=1) for all active queries.
+        val idToQuery = LinkedHashMap<String, String>()
+        val searchUrls = buildList {
+            for (query in queries) {
+                add(query to "https://video.search.yahoo.com/search/video?p=${("reddit video $query").encodeQuery()}&b=1$vlParam")
+                add(query to "https://video.search.yahoo.com/search/video?p=${("reddit $query clip").encodeQuery()}&b=1$vlParam")
+                add(query to "https://video.search.yahoo.com/search/video?p=${("reddit video $query").encodeQuery()}&b=31$vlParam")
             }
         }
+
+        coroutineScope {
+            searchUrls.chunked(6).forEach { chunk ->
+                if (idToQuery.size >= 50) return@forEach
+                if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) return@forEach
+                val hits = chunk.map { (query, url) ->
+                    async {
+                        val timeouts = FetchBudgetPolicy.requestTimeouts(
+                            connectTimeoutMs = 2_500,
+                            readTimeoutMs = 4_500,
+                            deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
+                            nowMs = System.currentTimeMillis(),
+                        )
+                        if (timeouts.second < 600) return@async query to emptyList<String>()
+                        try {
+                            val html = httpGetString(
+                                url = url,
+                                accept = "text/html",
+                                connectTimeoutMs = timeouts.first,
+                                readTimeoutMs = timeouts.second,
+                                userAgent = DESKTOP_SEARCH_UA,
+                            )
+                            query to extractRedditPostIds(html, limit = 15)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            hadError.set(true)
+                            Log.w(TAG, "Reddit Yahoo search \"$query\" failed (${error.message})")
+                            query to emptyList()
+                        }
+                    }
+                }.awaitAll()
+                for ((query, ids) in hits) {
+                    for (id in ids) {
+                        idToQuery.putIfAbsent(id, query)
+                    }
+                }
+            }
+        }
+
+        // Step 2: Batch-verify collected post IDs through Arctic Shift `/api/posts/ids`
+        // in chunks of 25 (concurrently) to keep ONLY genuine v.redd.it video posts.
+        val byQuery = LinkedHashMap<String, MutableList<FeedItem>>()
+        if (idToQuery.isNotEmpty() && (deadlineAtMs == null || System.currentTimeMillis() < deadlineAtMs)) {
+            val idChunks = idToQuery.keys.toList().chunked(25)
+            val verified = coroutineScope {
+                idChunks.map { chunk ->
+                    async {
+                        val timeouts = FetchBudgetPolicy.requestTimeouts(
+                            connectTimeoutMs = 3_000,
+                            readTimeoutMs = 5_000,
+                            deadlineAtMs = deadlineAtMs ?: Long.MAX_VALUE,
+                            nowMs = System.currentTimeMillis(),
+                        )
+                        if (timeouts.second < 600) return@async emptyList<FeedItem>()
+                        try {
+                            val body = httpGetString(
+                                url = "https://arctic-shift.photon-reddit.com/api/posts/ids?ids=${chunk.joinToString(",")}",
+                                accept = "application/json",
+                                connectTimeoutMs = timeouts.first,
+                                readTimeoutMs = timeouts.second,
+                                userAgent = X_RESOLVER_UA,
+                            )
+                            parseArcticShiftPosts(body)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            hadError.set(true)
+                            Log.w(TAG, "Reddit ArcticShift batch (${chunk.size} ids) failed (${error.message})")
+                            emptyList()
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+            val idRegex = Regex("""/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
+            for (item in verified) {
+                val postId = idRegex.find(item.pageUrl)?.groupValues?.getOrNull(1)?.lowercase()
+                val query = (postId?.let { idToQuery[it] } ?: queries.first())
+                val tagged = tagDiscoveryQuery(listOf(item), query).first()
+                byQuery.getOrPut(query) { ArrayList() } += tagged
+            }
+        }
+        val buckets = byQuery.values.map { it.shuffled(Random) }
         telemetry.endpointOutcome(
             EndpointBudgetPolicy.REDDIT_YAHOO_VIDEO,
             when {
-                found.isNotEmpty() -> EndpointBudgetPolicy.Outcome.SUCCESS
-                hadError -> EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+                buckets.any { it.isNotEmpty() } -> EndpointBudgetPolicy.Outcome.SUCCESS
+                hadError.get() -> EndpointBudgetPolicy.Outcome.NETWORK_ERROR
                 else -> EndpointBudgetPolicy.Outcome.EMPTY
             },
         )
-        return found.values.toList()
+        return buckets
     }
 
     // ------------------------------------------------------------------
@@ -671,11 +774,25 @@ object PlatformFetchers {
         val order = XDiscoveryPolicy.engineOrder(primaryEndpoint, ready, yieldScores)
             .ifEmpty { EndpointBudgetPolicy.X_SEARCH_ENDPOINTS }
 
-        val run = XDiscoveryRun(limit, searchable, telemetry, deadlineAtMs, excludedUrls)
+        val mkt = plan?.params?.get("mkt") ?: "en-US"
+        val cc = plan?.params?.get("gl") ?: "US"
+        val vl = plan?.params?.get("vl").orEmpty()
+        val run = XDiscoveryRun(
+            limit = limit,
+            queries = searchable,
+            telemetry = telemetry,
+            deadlineAtMs = deadlineAtMs,
+            excludedUrls = excludedUrls,
+            mkt = mkt,
+            cc = cc,
+            vl = vl,
+        )
         coroutineScope {
             val jobs = order.mapIndexed { index, engineId ->
                 async {
-                    if (index > 0) delay(150L * index)
+                    // Launch both Yahoo Video (higher video hit rate!) and Bing News
+                    // immediately with minimal stagger so FxTwitter pipeline stays saturated.
+                    if (index > 0) delay(50L * index)
                     if (run.done || run.resolveImpossible) return@async
                     try {
                         when (engineId) {
@@ -709,14 +826,15 @@ object PlatformFetchers {
             states[engineId] = state
             outcomes[engineId] = state == EndpointBudgetPolicy.Outcome.SUCCESS
         }
-        val items = run.items.values.shuffled(Random).take(limit)
+        val byQuery = run.items.values.groupBy { it.discoveryQuery.lowercase() }.values.map { it.shuffled(Random) }
+        val items = interleaveBuckets(byQuery, limit)
         if (run.resolverThrottled) telemetry.throttled("FxTwitter HTTP 429")
         Log.i(
             TAG,
             "X discovered ${items.size} candidates (asked $limit, " +
                 "engines=${states.entries.joinToString(",") { "${it.key}=${it.value}" }}, " +
                 "queries=${searchable.take(6).joinToString(" | ")}, " +
-                "fx=${run.resolverRequests} req/${run.resolverOk} ok)",
+                "fx=${run.resolverRequests} req/${run.resolverOk} ok/negSkip=${run.negativeCacheSkips})",
         )
         return XFetchOutcome(
             items = items,
@@ -755,35 +873,38 @@ object PlatformFetchers {
                 return emptyList()
             }
             telemetry.queriesSent(searchTerms)
-            val all = linkedMapOf<String, FeedItem>()
+            val mkt = plan?.params?.get("mkt") ?: "en-US"
+            val cc = plan?.params?.get("gl") ?: "US"
+            val vl = plan?.params?.get("vl").orEmpty()
+            val byQuery = LinkedHashMap<String, MutableList<FeedItem>>()
             val concurrency = FetchBudgetPolicy.concurrencyFor("INSTAGRAM")
             for (chunk in searchTerms.chunked(concurrency)) {
-                if (all.size >= limit) break
                 if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
                 val chunkResults = coroutineScope {
                     chunk.map { query ->
                         async {
                             val budget = remainingBudgetMs(deadlineAtMs, 5_500L)
-                            if (budget <= 0L) return@async emptyList<FeedItem>()
-                            withTimeoutOrNull(budget) {
-                                fetchInstagramQuery(query, limit, deadlineAtMs, telemetry)
-                            } ?: emptyList()
+                            if (budget <= 0L) return@async query to emptyList<FeedItem>()
+                            query to (
+                                withTimeoutOrNull(budget) {
+                                    fetchInstagramQuery(query, limit, mkt, cc, vl, deadlineAtMs, telemetry)
+                                } ?: emptyList()
+                                )
                         }
                     }.awaitAll()
                 }
-                for (items in chunkResults) {
-                    for (item in items) {
-                        if (all.size >= limit) break
-                        all.putIfAbsent(item.pageUrl, item)
+                for ((query, items) in chunkResults) {
+                    if (items.isNotEmpty()) {
+                        // Prefer /reel/ URLs strictly ahead of /p/ URLs within each query bucket.
+                        val ordered = items.sortedWith(
+                            compareBy<FeedItem> { if (it.pageUrl.contains("/reel/")) 0 else 1 }
+                                .thenBy { it.pageUrl },
+                        )
+                        byQuery.getOrPut(query) { ArrayList() } += ordered
                     }
                 }
             }
-            // Prefer /reel/ URLs strictly ahead of /p/ URLs.
-            val sorted = all.values.sortedWith(
-                compareBy<FeedItem> { if (it.pageUrl.contains("/reel/")) 0 else 1 }
-                    .thenBy { it.pageUrl },
-            )
-            sorted.take(limit).also {
+            interleaveBuckets(byQuery.values.toList(), limit).also {
                 val reelCount = it.count { item -> item.pageUrl.contains("/reel/") }
                 Log.i(
                     TAG,
@@ -805,10 +926,14 @@ object PlatformFetchers {
     private suspend fun fetchInstagramQuery(
         query: String,
         limit: Int,
+        mkt: String,
+        cc: String,
+        vl: String,
         deadlineAtMs: Long?,
         telemetry: DiscoveryTelemetrySink,
     ): List<FeedItem> {
         val termLimit = minOf(limit, 24)
+        val vlParam = if (vl.isNotBlank()) "&vl=$vl" else ""
         // Fetch Yahoo Video (which surfaces /reel/ + /p/) AND Bing Videos
         // concurrently and merge so fast Bing /p/-only hits never cancel Yahoo!
         val (yahooItems, bingItems) = coroutineScope {
@@ -822,7 +947,7 @@ object PlatformFetchers {
                 try {
                     val html = httpGetString(
                         url = "https://video.search.yahoo.com/search/video?p=" +
-                            ("instagram reels $query").encodeQuery(),
+                            ("instagram reels $query").encodeQuery() + vlParam,
                         accept = "text/html",
                         connectTimeoutMs = timeouts.first,
                         readTimeoutMs = timeouts.second,
@@ -852,7 +977,7 @@ object PlatformFetchers {
                     val html = httpGetString(
                         url = "https://www.bing.com/videos/search?q=" +
                             ("instagram reel $query").encodeQuery() +
-                            "&first=1&setlang=en-US&cc=US&mkt=en-US",
+                            "&first=1&setlang=$mkt&cc=$cc&mkt=$mkt",
                         accept = "text/html",
                         connectTimeoutMs = timeouts.first,
                         readTimeoutMs = timeouts.second,
@@ -907,13 +1032,13 @@ object PlatformFetchers {
             return emptyList()
         }
         telemetry.queriesSent(searchTerms)
-        val all = linkedMapOf<String, FeedItem>()
+        val vl = plan?.params?.get("vl").orEmpty()
 
         // Run TikTok tag embeds AND Yahoo Video concurrently for fast, high-yield discovery.
         val (tagItems, yahooItems) = coroutineScope {
             val tagDeferred = async {
                 fetchTikTokTagEmbed(
-                    tags = searchTerms.take(3),
+                    tags = searchTerms.take(5),
                     limit = limit,
                     telemetry = telemetry,
                     deadlineAtMs = deadlineAtMs,
@@ -921,23 +1046,21 @@ object PlatformFetchers {
             }
             val yahooDeferred = async {
                 fetchTikTokYahooVideo(
-                    queries = searchTerms.take(4),
+                    queries = searchTerms.take(5),
                     limit = limit,
+                    vl = vl,
                     telemetry = telemetry,
                     deadlineAtMs = deadlineAtMs,
                 )
             }
             tagDeferred.await() to yahooDeferred.await()
         }
-        // Interleave tag embed and Yahoo Video results for variety.
-        val maxLen = maxOf(tagItems.size, yahooItems.size)
-        for (i in 0 until maxLen) {
-            if (all.size >= limit) break
-            tagItems.getOrNull(i)?.let { all.putIfAbsent(it.pageUrl, it) }
-            if (all.size >= limit) break
-            yahooItems.getOrNull(i)?.let { all.putIfAbsent(it.pageUrl, it) }
-        }
-        return all.values.take(limit).also {
+        // Interleave fairly across queries AND surfaces.
+        val buckets = (tagItems + yahooItems)
+            .groupBy { it.discoveryQuery.lowercase() }
+            .values
+            .map { it.shuffled(Random) }
+        return interleaveBuckets(buckets, limit).also {
             Log.i(
                 TAG,
                 "TikTok discovered ${it.size} candidates (tag=${tagItems.size}, " +
@@ -1023,16 +1146,18 @@ object PlatformFetchers {
     private suspend fun fetchTikTokYahooVideo(
         queries: List<String>,
         limit: Int,
+        vl: String = "",
         telemetry: DiscoveryTelemetrySink,
         deadlineAtMs: Long?,
     ): List<FeedItem> {
         if (limit <= 0 || queries.isEmpty()) return emptyList()
+        val vlParam = if (vl.isNotBlank()) "&vl=$vl" else ""
         val all = LinkedHashMap<String, FeedItem>()
         var produced = false
         var throttled = false
         var hadError = false
         coroutineScope {
-            queries.chunked(2).forEach { chunk ->
+            queries.chunked(3).forEach { chunk ->
                 if (all.size >= limit) return@forEach
                 chunk.map { query ->
                     async {
@@ -1048,7 +1173,7 @@ object PlatformFetchers {
                             try {
                                 val html = httpGetString(
                                     url = "https://video.search.yahoo.com/search/video?p=" +
-                                        ("tiktok $query").encodeQuery() + "&b=$offset",
+                                        ("tiktok $query").encodeQuery() + "&b=$offset$vlParam",
                                     accept = "text/html",
                                     connectTimeoutMs = timeouts.first,
                                     readTimeoutMs = timeouts.second,
@@ -1113,10 +1238,81 @@ object PlatformFetchers {
 // ----------------------------------------------------------------------
 
 private const val X_TAG = "PlatformFetchers"
-private const val X_RESOLVER_UA = "Feeder/0.1.0"
-private const val X_FX_GLOBAL_CONCURRENCY = 6
-private const val X_RESOLVE_CONNECT_TIMEOUT_MS = 3_500
-private const val X_RESOLVE_READ_TIMEOUT_MS = 6_500
+private const val X_RESOLVER_UA = "Feeder/0.1.0 (+https://github.com/feeder)"
+private const val X_FX_GLOBAL_CONCURRENCY = 10
+private const val X_RESOLVE_CONNECT_TIMEOUT_MS = 2_500
+private const val X_RESOLVE_READ_TIMEOUT_MS = 4_500
+
+/**
+ * Bounded negative cache of X status IDs confirmed to contain NO video (text/photo
+ * tweets or 404/410), so repeated discovery rounds and background fills never
+ * waste FxTwitter calls re-checking them. Backed optionally by SharedPreferences.
+ */
+private object XNonVideoCache {
+    private const val PREFS_NAME = "x_non_video_cache"
+    private const val KEY_IDS = "ids_csv"
+    private const val MAX_ENTRIES = 1_200
+    private const val TTL_MS = 24L * 60L * 60L * 1000L
+
+    private val entries = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var prefs: android.content.SharedPreferences? = null
+    @Volatile
+    private var initialized = false
+
+    fun init(context: android.content.Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            prefs = sp
+            val now = System.currentTimeMillis()
+            val raw = sp.getString(KEY_IDS, "").orEmpty()
+            if (raw.isNotBlank()) {
+                for (token in raw.split(',')) {
+                    val sep = token.indexOf(':')
+                    if (sep <= 0) continue
+                    val id = token.substring(0, sep)
+                    val ts = token.substring(sep + 1).toLongOrNull() ?: continue
+                    if (now - ts < TTL_MS) entries[id] = ts
+                }
+            }
+            initialized = true
+        }
+    }
+
+    fun statusId(tweetUrl: String): String? =
+        Regex("""/status/(\d{5,25})""").find(tweetUrl)?.groupValues?.get(1)
+
+    fun contains(tweetUrl: String, now: Long = System.currentTimeMillis()): Boolean {
+        val id = statusId(tweetUrl) ?: return false
+        val ts = entries[id] ?: return false
+        if (now - ts >= TTL_MS) {
+            entries.remove(id)
+            return false
+        }
+        return true
+    }
+
+    fun markNonVideo(tweetUrl: String, now: Long = System.currentTimeMillis()) {
+        val id = statusId(tweetUrl) ?: return
+        entries[id] = now
+        if (entries.size > MAX_ENTRIES) {
+            val oldest = entries.entries.sortedBy { it.value }.take(entries.size - MAX_ENTRIES + 100)
+            for (e in oldest) entries.remove(e.key)
+        }
+        persist()
+    }
+
+    private fun persist() {
+        val sp = prefs ?: return
+        val serialized = entries.entries
+            .sortedByDescending { it.value }
+            .take(MAX_ENTRIES)
+            .joinToString(",") { "${it.key}:${it.value}" }
+        sp.edit().putString(KEY_IDS, serialized).apply()
+    }
+}
 
 private class XDiscoveryRun(
     val limit: Int,
@@ -1124,6 +1320,9 @@ private class XDiscoveryRun(
     val telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
     val deadlineAtMs: Long? = null,
     val excludedUrls: Set<String> = emptySet(),
+    val mkt: String = "en-US",
+    val cc: String = "US",
+    val vl: String = "",
 ) {
     val items = java.util.concurrent.ConcurrentHashMap<String, FeedItem>()
     private val attemptedTweetUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -1132,6 +1331,7 @@ private class XDiscoveryRun(
     private val resolverRequestsCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverOkCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverErrorsCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val negativeCacheSkipsCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverThrottledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
     private val surfaceCounts = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     val outcomes = java.util.concurrent.ConcurrentHashMap<String, EndpointBudgetPolicy.Outcome>()
@@ -1140,6 +1340,7 @@ private class XDiscoveryRun(
     val resolverRequests: Int get() = resolverRequestsCount.get()
     val resolverOk: Int get() = resolverOkCount.get()
     val resolverErrors: Int get() = resolverErrorsCount.get()
+    val negativeCacheSkips: Int get() = negativeCacheSkipsCount.get()
     val resolverThrottled: Boolean get() = resolverThrottledFlag.get()
     val surfaceItems: Map<String, Int> get() = surfaceCounts.mapValues { it.value.get() }
 
@@ -1150,7 +1351,7 @@ private class XDiscoveryRun(
         get() = resolverThrottled ||
             resolverRequests >= maxResolves ||
             deadlineReached ||
-            (resolverRequests >= 4 && resolverOk == 0 && resolverErrors >= 4)
+            (resolverRequests >= 6 && resolverOk == 0 && resolverErrors >= 6)
 
     private fun finishSurface(
         surfaceId: String,
@@ -1173,6 +1374,7 @@ private class XDiscoveryRun(
         val ok: Boolean = false,
         val throttled: Boolean = false,
         val error: Boolean = false,
+        val retryAfterSec: Long = 0L,
     )
 
     private fun isThrottle(error: Throwable): Boolean =
@@ -1187,7 +1389,14 @@ private class XDiscoveryRun(
         val fresh = urls.asSequence()
             .mapNotNull { extractTweetUrls(it).firstOrNull() ?: it.takeIf { u -> u.startsWith("https://x.com/") } }
             .distinct()
-            .filter { it !in excludedUrls && attemptedTweetUrls.add(it) }
+            .filter { url ->
+                if (url in excludedUrls) return@filter false
+                if (XNonVideoCache.contains(url)) {
+                    negativeCacheSkipsCount.incrementAndGet()
+                    return@filter false
+                }
+                attemptedTweetUrls.add(url)
+            }
             .toList()
         if (fresh.isEmpty()) return 0
         val allocated = synchronized(this) {
@@ -1208,9 +1417,17 @@ private class XDiscoveryRun(
                             result.throttled -> {
                                 resolverThrottledFlag.set(true)
                                 resolverErrorsCount.incrementAndGet()
+                                if (result.retryAfterSec > 0) {
+                                    Log.w(X_TAG, "FxTwitter Retry-After=${result.retryAfterSec}s")
+                                }
                             }
                             result.error -> resolverErrorsCount.incrementAndGet()
-                            result.ok -> resolverOkCount.incrementAndGet()
+                            result.ok -> {
+                                resolverOkCount.incrementAndGet()
+                                if (result.item == null) {
+                                    XNonVideoCache.markNonVideo(url)
+                                }
+                            }
                         }
                         result.item?.let { item ->
                             val tagged = tagDiscoveryQuery(listOf(item), viaQuery).first()
@@ -1231,7 +1448,7 @@ private class XDiscoveryRun(
     private suspend fun resolveOne(tweetUrl: String): FxResult {
         try {
             val body = httpGetString(
-                url = fxTwitterApiUrl(tweetUrl),
+                url = XDiscoveryPolicy.fxTwitterV2StatusUrl(tweetUrl),
                 accept = "application/json",
                 connectTimeoutMs = X_RESOLVE_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = X_RESOLVE_READ_TIMEOUT_MS,
@@ -1243,8 +1460,8 @@ private class XDiscoveryRun(
             return when (e.status) {
                 401, 403, 404, 410 -> FxResult(ok = true)
                 429 -> {
-                    Log.w(X_TAG, "FxTwitter rate-limited (HTTP 429)")
-                    FxResult(throttled = true)
+                    Log.w(X_TAG, "FxTwitter rate-limited (HTTP 429, retryAfter=${e.retryAfterSec}s)")
+                    FxResult(throttled = true, retryAfterSec = e.retryAfterSec)
                 }
                 else -> tryVxFallback(tweetUrl)
             }
@@ -1290,10 +1507,10 @@ private class XDiscoveryRun(
                             val first = 1 + page * 10
                             try {
                                 val html = httpGetString(
-                                    url = XDiscoveryPolicy.bingNewsUrl(query, first),
+                                    url = XDiscoveryPolicy.bingNewsUrl(query, first, mkt = mkt, cc = cc),
                                     accept = "text/html",
-                                    connectTimeoutMs = 3_500,
-                                    readTimeoutMs = 5_000,
+                                    connectTimeoutMs = 3_000,
+                                    readTimeoutMs = 4_500,
                                     userAgent = DESKTOP_SEARCH_UA,
                                 )
                                 pagesOk.incrementAndGet()
@@ -1336,37 +1553,51 @@ private class XDiscoveryRun(
 
     suspend fun discoverViaYahoo(): Boolean {
         val yahooQueries = queries.take(XDiscoveryPolicy.YAHOO_MAX_QUERIES)
-        val seenUrls = HashSet<String>()
-        var throttled = false
-        var errors = 0
-        for (query in yahooQueries) {
-            if (done || resolveImpossible || deadlineReached) break
-            try {
-                val html = httpGetString(
-                    url = XDiscoveryPolicy.yahooVideoUrl(query),
-                    accept = "text/html",
-                    connectTimeoutMs = 3_000,
-                    readTimeoutMs = 5_000,
-                    userAgent = DESKTOP_SEARCH_UA,
-                )
-                val fresh = extractTweetUrls(html).filter { seenUrls.add(it) }
-                if (fresh.isNotEmpty()) {
-                    resolve(fresh, query, EndpointBudgetPolicy.X_YAHOO_VIDEO)
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (isThrottle(e)) {
-                    throttled = true
-                    break
-                }
-                errors++
-                Log.w(X_TAG, "X yahoo video \"$query\" failed (${e.message})")
+        val seenUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val throttled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val errors = java.util.concurrent.atomic.AtomicInteger(0)
+        val resolveJobs = java.util.Collections.synchronizedList(ArrayList<Deferred<Int>>())
+
+        coroutineScope {
+            yahooQueries.chunked(3).forEach { chunk ->
+                if (done || resolveImpossible || deadlineReached || throttled.get()) return@coroutineScope
+                chunk.map { query ->
+                    async {
+                        for (offset in listOf(1, 31)) {
+                            if (done || resolveImpossible || deadlineReached || throttled.get()) break
+                            try {
+                                val html = httpGetString(
+                                    url = XDiscoveryPolicy.yahooVideoUrl(query, offset = offset, vl = vl),
+                                    accept = "text/html",
+                                    connectTimeoutMs = 2_500,
+                                    readTimeoutMs = 4_500,
+                                    userAgent = DESKTOP_SEARCH_UA,
+                                )
+                                val fresh = extractTweetUrls(html).filter { seenUrls.add(it) }
+                                if (fresh.isEmpty()) break
+                                resolveJobs += async {
+                                    resolve(fresh, query, EndpointBudgetPolicy.X_YAHOO_VIDEO)
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                if (isThrottle(e)) {
+                                    throttled.set(true)
+                                    break
+                                }
+                                errors.incrementAndGet()
+                                Log.w(X_TAG, "X yahoo video \"$query\" b=$offset failed (${e.message})")
+                                break
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
+            resolveJobs.toList().awaitAll()
         }
         return finishSurface(
             EndpointBudgetPolicy.X_YAHOO_VIDEO,
-            throttled = throttled,
-            hadError = errors > 0,
+            throttled = throttled.get(),
+            hadError = errors.get() > 0,
         )
     }
 }

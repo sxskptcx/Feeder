@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import com.example.feeder.language.LanguagePolicy
+import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.EmbeddingTable
@@ -342,6 +343,7 @@ class CookService private constructor(
     suspend fun accept(proposal: CookProposal, review: CookReview): CookApplyResult {
         val reviewedMenu = CookReviewPolicy.reviewedMenu(proposal, review)
         val supportDeltas = proposal.matchedSupport
+        val vectors = buildTopicVectors(reviewedMenu)
         val menuResult = if (reviewedMenu == null && supportDeltas.isEmpty()) {
             null
         } else {
@@ -350,14 +352,24 @@ class CookService private constructor(
                 repository.getBlacklistedTopics(),
                 proposal.promptIds.lastOrNull() ?: AiTask.MenuRebuild.promptId.toString(),
                 incremental = proposal.trigger.equals(TRIGGER_AUTO, ignoreCase = true),
+                vectors = vectors,
                 supportDeltas = supportDeltas,
             )
         }
         val message = when {
             menuResult == null -> "Menu unchanged"
-            menuResult.changed ->
-                "Menu updated (${menuResult.added} added, ${menuResult.removed} removed)"
-            else -> "Menu proposal had nothing applicable"
+            menuResult.changed -> {
+                val parts = buildList {
+                    if (menuResult.added > 0) add("${menuResult.added} added")
+                    if (menuResult.updated > 0) add("${menuResult.updated} updated")
+                    if (menuResult.removed > 0) add("${menuResult.removed} removed")
+                    if (menuResult.keptExisting > 0) add("${menuResult.keptExisting} kept")
+                }
+                if (parts.isEmpty()) "Menu updated" else "Menu updated (${parts.joinToString(", ")})"
+            }
+            menuResult.keptExisting > 0 ->
+                "Kept ${menuResult.keptExisting} item(s) already on your menu — nothing new to add"
+            else -> "Menu already up to date"
         }
         val result = CookApplyResult(menuResult, message)
         // Keep semantic scoring in step with the accepted menu.
@@ -372,6 +384,52 @@ class CookService private constructor(
             autoApplyAt = 0,
         )
         return result
+    }
+
+    /**
+     * Embeds existing menu labels and proposed topic/subcategory labels so
+     * [MenuRebuildPolicy] can merge reworded sub-hierarchies of the same
+     * interest instead of creating duplicate rows. Missing models return an
+     * empty map and the policy falls back to text matching.
+     */
+    private suspend fun buildTopicVectors(reviewedMenu: MenuRebuildOutput?): Map<String, FloatArray> {
+        val currentItems = repository.getUserProfile().menuItems
+        val labels = LinkedHashSet<String>()
+        for (item in currentItems) {
+            labels += item.topic
+            labels += MenuPolicy.searchTopic(item)
+            labels += item.subcategory
+            if (item.subcategory.isNotBlank()) {
+                labels += "${item.subcategory.trim()} ${item.topic.trim()}".trim()
+            }
+        }
+        if (reviewedMenu != null) {
+            for (item in reviewedMenu.items) {
+                labels += item.topic
+                labels += item.subcategory
+                if (item.subcategory.isNotBlank()) {
+                    labels += "${item.subcategory.trim()} ${item.topic.trim()}".trim()
+                }
+            }
+        }
+        val clean = labels.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return emptyMap()
+        val embedded = try {
+            embeddingService.embedTexts(clean)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Topic embedding for menu merge failed; using text matching", error)
+            null
+        } ?: return emptyMap()
+        val vectors = HashMap<String, FloatArray>()
+        clean.forEachIndexed { index, label ->
+            embedded.getOrNull(index)?.let { vector ->
+                vectors[label] = vector
+                vectors[LabelPolicy.canonicalLabel(label)] = vector
+            }
+        }
+        return vectors
     }
 
     // ------------------------------------------------------------------
@@ -644,6 +702,15 @@ class CookService private constructor(
                 .map { it.take(160) }
                 .distinct()
                 .take(30)
+            menuPlan?.let { plan ->
+                Log.i(
+                    TAG,
+                    "Menu plan added=${plan.added} updated=${plan.updated} " +
+                        "removed=${plan.removed} keptUser=${plan.keptUser} " +
+                        "keptLocked=${plan.keptLocked} keptExisting=${plan.keptExisting} " +
+                        "changes=${plan.changes} skipped=${plan.skipped}",
+                )
+            }
             val proposal = CookProposal(
                 id = checkpoint.id,
                 trigger = checkpoint.trigger,
@@ -663,15 +730,14 @@ class CookService private constructor(
             if (cursor != null) stateStore.writeCursor(cursor)
             stateStore.writeLastCookAt(finishedAt)
             stateStore.writeCheckpoint(null)
-            val hasPendingWork = trigger == Trigger.MANUAL ||
-                menuOutput != null ||
+            val hasApplicableWork = (menuPlan?.changed == true) ||
                 proposal.matchedSupport.isNotEmpty()
-            if (hasPendingWork) {
+            if (hasApplicableWork) {
                 stateStore.writePendingProposal(proposal)
                 publish(
                     Status(
                         running = false,
-                        message = "Cook finished",
+                        message = "Cook ready: ${CookReviewPolicy.summaryText(proposal)}",
                         proposal = proposal,
                         trigger = checkpoint.trigger,
                     ),
@@ -679,10 +745,18 @@ class CookService private constructor(
                 if (trigger == Trigger.AUTOMATIC) scheduleAutoApplyIfNeeded(proposal)
             } else {
                 stateStore.writePendingProposal(null)
+                val reason = when {
+                    menuPlan != null && menuPlan.keptExisting > 0 ->
+                        "Menu unchanged — your existing protected item(s) already cover these eats"
+                    menuSkipped.isNotEmpty() ->
+                        "Menu unchanged: ${menuSkipped.first()}"
+                    else -> "Menu already up to date"
+                }
                 publish(
                     Status(
                         running = false,
-                        message = "Menu already up to date",
+                        message = reason,
+                        lastResult = CookApplyResult(menuPlan, reason),
                         trigger = checkpoint.trigger,
                     ),
                 )
@@ -697,9 +771,12 @@ class CookService private constructor(
         } catch (cancelled: CancellationException) {
             handleStopped(token)
             throw cancelled
-        } catch (error: Exception) {
+        } catch (oom: OutOfMemoryError) {
+            Log.e(TAG, "Cook ran out of memory", oom)
+            finishError("Not enough memory to run the local model right now", clearCheckpoint = true)
+        } catch (error: Throwable) {
             Log.w(TAG, "Cook failed", error)
-            finishError(error.message ?: "Cook failed", clearCheckpoint = true)
+            finishError(error.message?.take(160) ?: "Cook failed", clearCheckpoint = true)
         } finally {
             overallWatchdog.cancel()
             if (cookToken === token) {

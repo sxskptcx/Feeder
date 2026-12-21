@@ -125,7 +125,10 @@ class SourceFetchPlanPolicyTest {
             dials = dials,
             random = Random(2),
         )
-        assertTrue(reddit.params.isEmpty())
+        assertNull(reddit.params["duration"])
+        assertNull(reddit.params["sort"])
+        assertEquals("en", reddit.params["hl"])
+        assertEquals("lang_en", reddit.params["vl"])
         assertFalse(reddit.queryModifiersApplied)
         assertTrue(reddit.queries.none { it.text.contains("popular", ignoreCase = true) })
         assertTrue(reddit.queries.none { it.text.contains("niche", ignoreCase = true) })

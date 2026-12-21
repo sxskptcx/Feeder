@@ -79,14 +79,39 @@ object MenuTopicPolicy {
 
     /**
      * True when two names denote the same interest without embeddings:
-     * equal after canonicalization, or one contains the other as whole words.
+     * equal after canonicalization (including simple English singular/plural
+     * and punctuation/hyphen normalization), or one contains the other as
+     * whole words.
      */
     fun sameInterest(a: String, b: String): Boolean {
         val left = LabelPolicy.canonicalLabel(canonicalize(a))
         val right = LabelPolicy.canonicalLabel(canonicalize(b))
         if (left.isEmpty() || right.isEmpty()) return false
         if (left == right) return true
-        return containsWords(left, right) || containsWords(right, left)
+        val leftStem = stemPhrase(left)
+        val rightStem = stemPhrase(right)
+        if (leftStem.isNotEmpty() && leftStem == rightStem) return true
+        return containsWords(left, right) ||
+            containsWords(right, left) ||
+            containsWords(leftStem, rightStem) ||
+            containsWords(rightStem, leftStem)
+    }
+
+    /** Normalizes simple English plurals word-by-word so "cats" matches "cat". */
+    fun stemPhrase(canonical: String): String = canonical
+        .split(' ')
+        .filter { it.isNotBlank() }
+        .joinToString(" ") { stemWord(it) }
+
+    private fun stemWord(word: String): String = when {
+        word.length > 4 && word.endsWith("ies") -> word.dropLast(3) + "y"
+        word.length > 4 && (
+            word.endsWith("ches") || word.endsWith("shes") ||
+                word.endsWith("xes") || word.endsWith("zes") || word.endsWith("ses")
+            ) -> word.dropLast(2)
+        word.length > 3 && word.endsWith("s") && !word.endsWith("ss") && !word.endsWith("us") ->
+            word.dropLast(1)
+        else -> word
     }
 
     private fun containsWords(haystack: String, needle: String): Boolean {

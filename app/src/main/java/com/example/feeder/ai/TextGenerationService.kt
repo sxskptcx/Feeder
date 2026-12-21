@@ -44,6 +44,15 @@ class TextGenerationService private constructor(
 
     /** The catalog entry backing the loaded session (null when unloaded). */
     private var activeEntry: ModelCatalogEntry? = null
+    private var activeBackend: String = ""
+    private var activeContextTokens: Int = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS
+
+    /**
+     * Set if Hexagon FastRPC mmap/load fails in this process (e.g. VA pressure
+     * after long uptime); subsequent loads automatically use CPU fallback.
+     */
+    @Volatile
+    private var hexagonFallbackToCpu: Boolean = false
 
     @Volatile
     private var generating: Boolean = false
@@ -226,12 +235,22 @@ class TextGenerationService private constructor(
             }
             val entry = if (devUrl.isEmpty()) activeEntry else null
             val modelId = if (devUrl.isNotEmpty()) DEV_MODEL_ID else entry?.id.orEmpty()
+            val effectiveContextTokens = if (devUrl.isNotEmpty()) {
+                DEV_CONTEXT_TOKENS
+            } else {
+                activeContextTokens.takeIf { it > 0 }
+                    ?: entry?.contextTokens
+                    ?: TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS
+            }
             val charBudget = TextGenerationPolicy.promptCharBudget(
-                contextTokens = entry?.contextTokens
-                    ?: if (devUrl.isNotEmpty()) DEV_CONTEXT_TOKENS else TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS,
+                contextTokens = effectiveContextTokens,
                 maxOutputTokens = sampling.maxTokens,
             )
-            val boundedSystem = TextGenerationPolicy.fitText(system, charBudget / 3)
+            val systemLimit = maxOf(
+                charBudget / 3,
+                minOf(system.length, charBudget * 3 / 5),
+            )
+            val boundedSystem = TextGenerationPolicy.fitText(system, systemLimit)
             val maxUserChars = (charBudget - boundedSystem.length - TURN_OVERHEAD_CHARS)
                 .coerceAtLeast(0)
             val family = entry?.family ?: ModelFamily.QWEN3
@@ -251,7 +270,25 @@ class TextGenerationService private constructor(
                 val raw = if (devUrl.isNotEmpty()) {
                     generateOverHttp(devUrl, prompt, sampling)
                 } else {
-                    engine.generate(prompt, sampling)
+                    try {
+                        engine.generate(prompt, sampling)
+                    } catch (nativeError: Exception) {
+                        if (activeBackend != DeviceBackendPolicy.CPU && !cancelRequested) {
+                            Log.w(
+                                TAG,
+                                "Accelerated generation on $activeBackend failed " +
+                                    "(${nativeError.message}); falling back to CPU",
+                                nativeError,
+                            )
+                            hexagonFallbackToCpu = true
+                            unloadLocked()
+                            val reloaded = ensureLoadedLocked(task, requestedModelId, forceCpu = true)
+                            if (reloaded == null) throw nativeError
+                            engine.generate(prompt, sampling)
+                        } else {
+                            throw nativeError
+                        }
+                    }
                 }
                 if (devUrl.isNotEmpty()) {
                     // Debug-only diagnosis: the host server is a development tool.
@@ -400,6 +437,7 @@ class TextGenerationService private constructor(
     private suspend fun ensureLoadedLocked(
         task: AiTask?,
         requestedModelId: String,
+        forceCpu: Boolean = false,
     ): ModelCatalogEntry? {
         val states = runCatching { modelStore.states() }.getOrNull().orEmpty()
             .filter { it.entry?.kind == ModelKind.TEXT_GENERATION }
@@ -428,37 +466,78 @@ class TextGenerationService private constructor(
             return null
         }
         val file = File(modelStore.directory(), installed.fileName)
+        val preferredBackend = if (forceCpu || hexagonFallbackToCpu) {
+            DeviceBackendPolicy.CPU
+        } else {
+            DeviceBackendPolicy.backendFor(
+                device,
+                file.length(),
+                entry.contextTokens,
+            )
+        }
         val key = "${entry.id}:${entry.version}:${entry.sha256}:" +
-            "${file.length()}:${file.lastModified()}"
+            "${file.length()}:${file.lastModified()}:$preferredBackend"
         if (key == loadedKey && engine.isLoaded) {
             activeEntry = entry
             return entry
         }
         unloadLocked()
-        val backend = DeviceBackendPolicy.backendFor(
-            device,
-            file.length(),
-            entry.contextTokens,
-        )
-        Log.i(
-            TAG,
-            "Loading ${entry.displayName} on ${DeviceBackendPolicy.describe(device, backend)} " +
-                "(task=${task?.id ?: "freeform"})",
-        )
-        val loaded = runCatching {
-            engine.load(
-                modelPath = file.absolutePath,
-                contextTokens = entry.contextTokens,
-                threads = threadsFor(entry),
-                backend = backend,
+        // A ~2.5 GB model (Qwen3 4B) plus 4096 f16 KV cache (~576 MB) plus HTP
+        // scratch (~163 MB) crowds the single ~3.5 GB Hexagon VA ceiling and
+        // triggers fastrpc_mmap EFAULT after app uptime. Capping HTP1 context
+        // to 2048 for >2 GB models cuts KV cache in half (~288 MB headroom).
+        fun contextFor(backend: String): Int =
+            if (backend == DeviceBackendPolicy.HTP1 && file.length() >= LARGE_HTP_MODEL_BYTES) {
+                minOf(entry.contextTokens, LARGE_HTP_SAFE_CONTEXT_TOKENS)
+            } else {
+                entry.contextTokens
+            }
+
+        fun tryLoad(backend: String): Boolean {
+            val ctx = contextFor(backend)
+            Log.i(
+                TAG,
+                "Loading ${entry.displayName} on ${DeviceBackendPolicy.describe(device, backend)} " +
+                    "(task=${task?.id ?: "freeform"}, ctx=$ctx)",
             )
-        }.getOrElse { error ->
-            Log.w(TAG, "Could not load the language model", error)
-            false
+            val ok = runCatching {
+                engine.load(
+                    modelPath = file.absolutePath,
+                    contextTokens = ctx,
+                    threads = threadsFor(entry),
+                    backend = backend,
+                )
+            }.getOrElse { error ->
+                Log.w(TAG, "Could not load the language model on $backend", error)
+                false
+            }
+            if (ok) {
+                activeBackend = backend
+                activeContextTokens = ctx
+            }
+            return ok
         }
-        loadedKey = if (loaded) key else ""
+
+        var chosenBackend = preferredBackend
+        var loaded = tryLoad(chosenBackend)
+        if (!loaded && chosenBackend != DeviceBackendPolicy.CPU) {
+            Log.w(TAG, "Accelerated load failed on $chosenBackend; retrying on CPU")
+            hexagonFallbackToCpu = true
+            chosenBackend = DeviceBackendPolicy.CPU
+            loaded = tryLoad(chosenBackend)
+        }
+        loadedKey = if (loaded) {
+            "${entry.id}:${entry.version}:${entry.sha256}:" +
+                "${file.length()}:${file.lastModified()}:$chosenBackend"
+        } else {
+            ""
+        }
         activeEntry = if (loaded) entry else null
-        if (!loaded) Log.w(TAG, "The runtime rejected ${file.name}")
+        if (!loaded) {
+            activeBackend = ""
+            activeContextTokens = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS
+            Log.w(TAG, "The runtime rejected ${file.name}")
+        }
         return if (loaded) entry else null
     }
 
@@ -490,6 +569,8 @@ class TextGenerationService private constructor(
         engine.unload()
         loadedKey = ""
         activeEntry = null
+        activeBackend = ""
+        activeContextTokens = TextGenerationPolicy.DEFAULT_CONTEXT_TOKENS
         unloadRequested = false
     }
 
@@ -499,6 +580,8 @@ class TextGenerationService private constructor(
 
     companion object {
         private const val TAG = "FeederTextGen"
+        private const val LARGE_HTP_MODEL_BYTES: Long = 2_000_000_000L
+        private const val LARGE_HTP_SAFE_CONTEXT_TOKENS: Int = 4_096
 
         /**
          * arm64 packages the accelerated llama.cpp bridge; everywhere else

@@ -28,6 +28,8 @@ object TikTokPagePolicy {
         val viewCount: Long = 0,
         val likeCount: Long = 0,
         val description: String = "",
+        val language: String = "",
+        val region: String = "",
     )
 
     /** Input/scan bounds: a page is ~300 KB and itemStruct a few KB. */
@@ -56,6 +58,8 @@ object TikTokPagePolicy {
             viewCount = number(stats, "playCount").coerceAtLeast(0.0).toLong(),
             likeCount = number(stats, "diggCount").coerceAtLeast(0.0).toLong(),
             description = desc,
+            language = string(obj, "textLanguage"),
+            region = string(obj, "locationCreated"),
         )
     }
 

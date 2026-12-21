@@ -62,6 +62,8 @@ data class ResolvedStream(
     val categories: List<String> = emptyList(),
     /** Language when the extractor exposes it (empty = unknown). */
     val language: String = "",
+    /** Origin/upload country code when exposed (e.g. TikWM region / TikTok locationCreated). */
+    val region: String = "",
     /** Channel/creator subscriber count when exposed (0 = unknown). */
     val creatorSubscribers: Long = 0,
     val httpHeaders: Map<String, String> = emptyMap(),
@@ -396,6 +398,7 @@ object StreamResolver {
                     ?.optNonEmptyString("title")
                     ?.takeIf { it.isNotBlank() },
             ),
+            region = data.optNonEmptyString("region"),
             creatorSubscribers = data.optJSONObject("author")
                 ?.optLong("follower_count", 0L) ?: 0L,
         )
@@ -448,6 +451,8 @@ object StreamResolver {
                     viewCount = parsed.viewCount,
                     likeCount = parsed.likeCount,
                     description = parsed.description,
+                    language = parsed.language,
+                    region = parsed.region,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -535,29 +540,36 @@ object StreamResolver {
     // ------------------------------------------------------------------
 
     /**
-     * YouTube's player JS challenge can take tens of seconds in QuickJS on
-     * mobile. Resolve through a public Invidious API first (one HTTP request,
-     * direct MP4 URLs) and keep yt-dlp as the offline/fallback extractor.
+     * Resolves YouTube directly via embedded yt-dlp first (fast with warm
+     * cache and returns real spoken/caption language metadata), avoiding the
+     * 5+ s dead Invidious HTTP 403 / timeout stall observed live on device.
+     * Invidious stays as a tight-timeout backup if yt-dlp ever fails.
      */
     private suspend fun resolveYouTube(pageUrl: String, videoId: String): ResolvedStream {
         val startedAt = SystemClock.elapsedRealtime()
         try {
-            val resolved = resolveYouTubeViaInvidious(pageUrl, videoId)
+            awaitInitialization().getOrThrow()
+            val resolved = resolveViaYoutubeDL(pageUrl)
             Log.i(
                 RESOLVER_TAG,
-                "Invidious resolved $videoId in ${SystemClock.elapsedRealtime() - startedAt} ms",
+                "YouTube yt-dlp resolved $videoId in ${SystemClock.elapsedRealtime() - startedAt} ms " +
+                    "(lang=${resolved.language.ifBlank { "und" }})",
             )
             return resolved
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (fastError: Exception) {
+        } catch (ytdlpError: Exception) {
             Log.w(
                 RESOLVER_TAG,
-                "Invidious resolution failed for $pageUrl, falling back to yt-dlp",
-                fastError,
+                "yt-dlp resolution failed for $pageUrl, trying Invidious backup",
+                ytdlpError,
             )
-            awaitInitialization().getOrThrow()
-            return resolveViaYoutubeDL(pageUrl)
+            return try {
+                resolveYouTubeViaInvidious(pageUrl, videoId)
+            } catch (invError: Exception) {
+                ytdlpError.addSuppressed(invError)
+                throw ytdlpError
+            }
         }
     }
 
@@ -571,8 +583,8 @@ object StreamResolver {
                 val body = httpGetString(
                     url = "$baseUrl/api/v1/videos/$videoId",
                     accept = "application/json",
-                    connectTimeoutMs = 3_000,
-                    readTimeoutMs = 5_000,
+                    connectTimeoutMs = 1_500,
+                    readTimeoutMs = 2_500,
                 )
                 val root = JSONObject(body)
                 if (!root.isNull("error")) {
@@ -746,19 +758,23 @@ object StreamResolver {
 
     private suspend fun resolveXStatus(statusId: String, pageUrl: String): ResolvedStream {
         val body = httpGetString(
-            "https://api.fxtwitter.com/status/$statusId",
+            "https://api.fxtwitter.com/2/status/$statusId",
             accept = "application/json",
+            connectTimeoutMs = 4_000,
+            readTimeoutMs = 6_000,
         )
         val root = try {
             JSONObject(body)
         } catch (error: Exception) {
             throw IOException("FxTwitter returned invalid JSON", error)
         }
-        if (root.optInt("code", -1) != 200) {
-            throw IOException("FxTwitter API failed (code ${root.optInt("code", -1)})")
+        val code = root.optInt("code", 200)
+        if (code != 200) {
+            throw IOException("FxTwitter API failed (code $code)")
         }
-        val tweet = root.optJSONObject("tweet")
-            ?: throw IOException("FxTwitter response has no tweet")
+        val tweet = root.optJSONObject("status")
+            ?: root.optJSONObject("tweet")
+            ?: throw IOException("FxTwitter response has no status")
         val videos = tweet.optJSONObject("media")?.optJSONArray("videos")
         val video = videos?.optJSONObject(0)
             ?: throw IOException("X status $statusId has no video")
@@ -801,28 +817,67 @@ object StreamResolver {
     /**
      * Picks the best progressive H.264 MP4 capped at 1920 px so X clips decode
      * smoothly while scrolling instead of forcing a 4K/HLS stream.
+     *
+     * Supports both FxTwitter API v1 (`media.videos[].variants[]` with
+     * `content_type`) and API v2 (`media.videos[].formats[]` container/codec +
+     * top-level `url`).
      */
     private fun selectXVideoStream(video: JSONObject): String {
-        val variants = video.optJSONArray("variants") ?: return ""
+        val candidates = ArrayList<Pair<String, Long>>()
+        val variants = video.optJSONArray("variants")
+        if (variants != null) {
+            for (index in 0 until variants.length()) {
+                val variant = variants.optJSONObject(index) ?: continue
+                val url = variant.optNonEmptyString("url")
+                if (url.isBlank()) continue
+                if (!variant.optNonEmptyString("content_type").equals("video/mp4", ignoreCase = true)) {
+                    continue
+                }
+                candidates += url to variant.optLong("bitrate", 0L)
+            }
+        }
+        val formats = video.optJSONArray("formats")
+        if (formats != null) {
+            for (index in 0 until formats.length()) {
+                val fmt = formats.optJSONObject(index) ?: continue
+                val url = fmt.optNonEmptyString("url")
+                if (url.isBlank()) continue
+                val container = fmt.optNonEmptyString("container").lowercase()
+                if (container != "mp4" && !url.contains(".mp4", ignoreCase = true)) continue
+                val codec = fmt.optNonEmptyString("codec").lowercase()
+                if (codec.isNotEmpty() && !codec.contains("h264") && !codec.contains("avc")) continue
+                candidates += url to fmt.optLong("bitrate", 0L)
+            }
+        }
+        if (candidates.isEmpty()) {
+            val direct = video.optNonEmptyString("url")
+            val type = video.optNonEmptyString("format").ifBlank {
+                video.optNonEmptyString("content_type")
+            }
+            if (direct.isNotBlank() &&
+                (type.equals("video/mp4", ignoreCase = true) || direct.contains(".mp4", ignoreCase = true))
+            ) {
+                candidates += direct to video.optLong("bitrate", 0L)
+            }
+        }
+        if (candidates.isEmpty()) return ""
+
         var bestUrl = ""
         var bestArea = -1L
         var bestBitrate = -1L
         var smallestUrl = ""
         var smallestArea = Long.MAX_VALUE
         var smallestBitrate = Long.MAX_VALUE
-        for (index in 0 until variants.length()) {
-            val variant = variants.optJSONObject(index) ?: continue
-            val url = variant.optNonEmptyString("url")
-            if (url.isBlank()) continue
-            if (!variant.optNonEmptyString("content_type").equals("video/mp4", ignoreCase = true)) {
-                continue
-            }
-            val resolution = X_RESOLUTION_REGEX.find(url) ?: continue
-            val width = resolution.groupValues[1].toIntOrNull() ?: continue
-            val height = resolution.groupValues[2].toIntOrNull() ?: continue
+        for ((url, bitrate) in candidates) {
+            val resolution = X_RESOLUTION_REGEX.find(url)
+            val width = resolution?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: video.optInt("width", 0).takeIf { it > 0 }
+                ?: continue
+            val height = resolution?.groupValues?.getOrNull(2)?.toIntOrNull()
+                ?: video.optInt("height", 0).takeIf { it > 0 }
+                ?: continue
             if (width <= 0 || height <= 0) continue
             val area = width.toLong() * height.toLong()
-            val bitrate = variant.optLong("bitrate", 0L)
             if (area < smallestArea || (area == smallestArea && bitrate < smallestBitrate)) {
                 smallestUrl = url
                 smallestArea = area
@@ -848,6 +903,7 @@ object StreamResolver {
             addOption("--no-playlist")
             addOption("--ignore-config")
             addOption("--no-warnings")
+            addOption("--dump-json")
             // Bound network stalls so a flaky CDN cannot hold a swipe hostage.
             addOption("--socket-timeout", "10")
             addOption("--retries", "3")
@@ -866,37 +922,113 @@ object StreamResolver {
         try {
             // Blocking call — safe here because we are already on
             // Dispatchers.IO and the extraction mutex serializes processes.
-            val info = YoutubeDL.getInstance().getInfo(request)
-            val direct = info.url
-            val manifest = info.manifestUrl
+            val response = YoutubeDL.getInstance().execute(request, null, null)
+            val rawOut = response.out?.trim().orEmpty()
+            val jsonLine = rawOut.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("{") }
+                ?: throw IOException("Extractor returned no JSON for $pageUrl")
+            val json = JSONObject(jsonLine)
+            val direct = json.optNonEmptyString("url")
+            val manifest = json.optNonEmptyString("manifest_url")
             val streamUrl = when {
-                !direct.isNullOrBlank() -> direct
-                !manifest.isNullOrBlank() -> manifest // HLS/DASH manifest
+                direct.isNotBlank() -> direct
+                manifest.isNotBlank() -> manifest // HLS/DASH manifest
                 else -> throw IOException("Extractor returned no stream URL for $pageUrl")
             }
-            val extractedHeaders = info.httpHeaders ?: emptyMap()
+            val extractedHeaders = LinkedHashMap<String, String>()
+            json.optJSONObject("http_headers")?.let { hdr ->
+                val keys = hdr.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = hdr.optNonEmptyString(k)
+                    if (v.isNotBlank()) extractedHeaders[k] = v
+                }
+            }
+            val detectedAudioLang = extractYoutubeDlLanguage(json)
             Log.i(
                 RESOLVER_TAG,
-                "yt-dlp resolved $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms",
+                "yt-dlp resolved $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms " +
+                    "(lang=${detectedAudioLang.ifBlank { "und" }})",
             )
             createResolvedStream(
-                pageUrl = info.webpageUrl ?: pageUrl,
+                pageUrl = json.optNonEmptyString("webpage_url").ifBlank { pageUrl },
                 streamUrl = streamUrl,
-                title = info.title ?: info.fulltitle ?: "(untitled)",
-                creator = info.uploader ?: info.uploaderId ?: "Unknown creator",
-                durationSec = info.duration,
+                title = json.optNonEmptyString("title")
+                    .ifBlank { json.optNonEmptyString("fulltitle") }
+                    .ifBlank { "(untitled)" },
+                creator = json.optNonEmptyString("uploader")
+                    .ifBlank { json.optNonEmptyString("uploader_id") }
+                    .ifBlank { "Unknown creator" },
+                durationSec = json.optDouble("duration", 0.0).toInt().coerceAtLeast(0),
                 // Forward yt-dlp's headers so User-Agent/Referer/Cookie survive and
                 // CDNs (X, Instagram) accept ExoPlayer's requests.
                 httpHeaders = extractedHeaders,
-                viewCount = info.viewCount?.toLongOrNull() ?: 0L,
-                likeCount = info.likeCount?.toLongOrNull() ?: 0L,
-                description = info.description.orEmpty(),
-                tags = info.tags.orEmpty(),
-                categories = info.categories.orEmpty(),
+                viewCount = json.optLong("view_count", 0L),
+                likeCount = json.optLong("like_count", 0L),
+                description = json.optNonEmptyString("description"),
+                tags = json.optJSONArray("tags").optStringList(),
+                categories = json.optJSONArray("categories").optStringList(),
+                language = detectedAudioLang,
             )
         } finally {
             activeExtractions.decrementAndGet()
         }
+    }
+
+    /**
+     * Extracts real spoken/original caption language from yt-dlp's raw JSON:
+     *  1. top-level `language` (YouTube's `defaultAudioLanguage`)
+     *  2. audio track `language` in `requested_formats` / `formats`
+     *  3. original (non-`tlang=` auto-translated) track in `automatic_captions`
+     *     (preferring `*-orig` keys that YouTube marks as the spoken track)
+     */
+    private fun extractYoutubeDlLanguage(json: JSONObject): String {
+        val top = com.example.feeder.language.LanguagePolicy.normalizeCode(
+            json.optNonEmptyString("language"),
+        )
+        if (top.isNotEmpty()) return top
+
+        for (arrayKey in listOf("requested_formats", "formats")) {
+            val arr = json.optJSONArray(arrayKey) ?: continue
+            for (i in 0 until arr.length()) {
+                val fmt = arr.optJSONObject(i) ?: continue
+                val acodec = fmt.optNonEmptyString("acodec")
+                if (acodec == "none") continue
+                val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(
+                    fmt.optNonEmptyString("language"),
+                )
+                if (lang.isNotEmpty()) return lang
+            }
+        }
+
+        // YouTube puts ALL auto-translated languages in `automatic_captions`,
+        // but marks the original spoken ASR track with `-orig` (e.g. `cs-orig`,
+        // `en-orig`) or omits `tlang=` from its track URLs.
+        val autoCaps = json.optJSONObject("automatic_captions")
+        if (autoCaps != null) {
+            val keys = autoCaps.keys()
+            var fallbackNonTranslated = ""
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key.endsWith("-orig", ignoreCase = true)) {
+                    val code = com.example.feeder.language.LanguagePolicy.normalizeCode(
+                        key.removeSuffix("-orig"),
+                    )
+                    if (code.isNotEmpty()) return code
+                }
+                if (fallbackNonTranslated.isEmpty()) {
+                    val tracks = autoCaps.optJSONArray(key)
+                    val firstUrl = tracks?.optJSONObject(0)?.optNonEmptyString("url").orEmpty()
+                    if (firstUrl.isNotBlank() && !firstUrl.contains("tlang=", ignoreCase = true)) {
+                        val code = com.example.feeder.language.LanguagePolicy.normalizeCode(key)
+                        if (code.isNotEmpty()) fallbackNonTranslated = code
+                    }
+                }
+            }
+            if (fallbackNonTranslated.isNotEmpty()) return fallbackNonTranslated
+        }
+        return ""
     }
 
     // ------------------------------------------------------------------
@@ -1105,6 +1237,7 @@ object StreamResolver {
         tags: List<String> = emptyList(),
         categories: List<String> = emptyList(),
         language: String = "",
+        region: String = "",
         creatorSubscribers: Long = 0,
     ): ResolvedStream {
         val safeStreamUrl = streamUrl.trim()
@@ -1146,6 +1279,7 @@ object StreamResolver {
             categories = categories.filter { it.isNotBlank() }.distinct()
                 .take(MAX_METADATA_LIST_ITEMS),
             language = language.trim().take(MAX_METADATA_LANGUAGE_CHARS),
+            region = region.trim().uppercase().take(8),
             creatorSubscribers = creatorSubscribers.coerceAtLeast(0),
             httpHeaders = safeHeaders,
             audioStreamUrl = safeAudioUrl,

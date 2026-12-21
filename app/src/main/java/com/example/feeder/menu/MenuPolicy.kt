@@ -162,17 +162,64 @@ object MenuPolicy {
     }
 
     /**
-     * Validate a new user-authored topic. Case-insensitive duplicate check
-     * against existing items so the menu never gets two identical entries.
+     * Validate a user-authored topic (new or edited). Rejects blank, overly
+     * long, or case/whitespace/plural duplicates against [existing] (excluding
+     * [excludeId] when editing an existing item).
      */
-    fun validateNewTopic(raw: String, existing: List<StoredMenuItem>): TopicValidation {
+    fun validateNewTopic(
+        raw: String,
+        existing: List<StoredMenuItem>,
+        excludeId: String? = null,
+    ): TopicValidation {
         val topic = normalizeTopic(raw)
         if (topic.isEmpty()) return TopicValidation.Blank
         if (topic.length > MAX_TOPIC_LENGTH) return TopicValidation.TooLong
-        if (existing.any { normalizeTopic(it.topic).equals(topic, ignoreCase = true) }) {
-            return TopicValidation.Duplicate
+        val targetCanonical = com.example.feeder.ai.LabelPolicy.canonicalLabel(topic)
+        val targetStem = com.example.feeder.ai.MenuTopicPolicy.stemPhrase(targetCanonical)
+        val isDup = existing.any { item ->
+            if (excludeId != null && item.id == excludeId) return@any false
+            val itemTopic = normalizeTopic(item.topic)
+            if (itemTopic.equals(topic, ignoreCase = true)) return@any true
+            val itemCanonical = com.example.feeder.ai.LabelPolicy.canonicalLabel(itemTopic)
+            if (itemCanonical.isNotEmpty() && itemCanonical == targetCanonical) return@any true
+            val itemStem = com.example.feeder.ai.MenuTopicPolicy.stemPhrase(itemCanonical)
+            targetStem.isNotEmpty() && itemStem == targetStem
         }
+        if (isDup) return TopicValidation.Duplicate
         return TopicValidation.Valid(topic)
+    }
+
+    /**
+     * Effective search keyword for one menu item: preserves subcategory entity
+     * context when [StoredMenuItem.topic] was shortened to a leaf (e.g.
+     * subcategory "Minecraft" + topic "parkour" -> "Minecraft parkour").
+     */
+    fun searchTopic(item: StoredMenuItem): String {
+        val topic = normalizeTopic(item.topic)
+        val sub = normalizeTopic(item.subcategory)
+        if (sub.isEmpty() || sub.equals(GENERAL_SUBCATEGORY, ignoreCase = true)) return topic
+        if (topic.isEmpty()) return sub
+        if (topic.contains(sub, ignoreCase = true)) return topic
+        if (sub.contains(topic, ignoreCase = true)) return sub
+        return normalizeTopic("$sub $topic").take(MAX_TOPIC_LENGTH)
+    }
+
+    /**
+     * Normalized relative share (0.0..1.0, summing to 1.0) for each item id so
+     * multi-item menus show exact proportional frequency shares.
+     */
+    fun normalizedShares(items: List<StoredMenuItem>): Map<String, Double> {
+        if (items.isEmpty()) return emptyMap()
+        val weights = items.associate { item ->
+            val w = if (item.weight.isFinite()) item.weight.coerceIn(0.0, 1.0) else 0.0
+            item.id to w
+        }
+        val total = weights.values.sum()
+        if (total <= 0.0) {
+            val equal = 1.0 / items.size
+            return items.associate { it.id to equal }
+        }
+        return weights.mapValues { (_, w) -> w / total }
     }
 
     /**
@@ -334,6 +381,58 @@ object MenuPolicy {
         return profile.copy(
             menuItems = profile.menuItems.map {
                 if (it.id == itemId) it.copy(weight = safeWeight) else it
+            },
+            lastUpdated = System.currentTimeMillis(),
+        )
+    }
+
+    /**
+     * Edits an existing menu item's topic, category, portion, and lock state.
+     * Returns null if [rawTopic] fails validation (blank/too long/duplicate).
+     */
+    fun editMenuItem(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawTopic: String,
+        rawCategory: String,
+        portion: Int,
+        locked: Boolean,
+    ): StoredUserProfile? {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return null
+        val validTopic = when (val v = validateNewTopic(rawTopic, profile.menuItems, excludeId = itemId)) {
+            is TopicValidation.Valid -> v.topic
+            else -> return null
+        }
+        val existing = profile.menuItems[index]
+        val category = rawCategory.trim().replace(WHITESPACE, " ").take(MAX_CATEGORY_LENGTH)
+        val categorySource = when {
+            category.isEmpty() -> ""
+            category == existing.category && existing.categorySource.isNotBlank() -> existing.categorySource
+            else -> CATEGORY_SOURCE_USER
+        }
+        val updatedItem = existing.copy(
+            topic = validTopic,
+            category = category,
+            categorySource = categorySource,
+            portion = portion.coerceIn(MIN_PORTION, MAX_PORTION),
+            locked = if (existing.source.equals("USER", ignoreCase = true)) existing.locked else locked,
+        )
+        val updatedList = profile.menuItems.toMutableList()
+        updatedList[index] = updatedItem
+        return profile.copy(
+            menuItems = updatedList,
+            lastUpdated = System.currentTimeMillis(),
+        )
+    }
+
+    /** Sets one item's portion directly (1..5). */
+    fun setPortion(profile: StoredUserProfile, itemId: String, portion: Int): StoredUserProfile {
+        if (profile.menuItems.none { it.id == itemId }) return profile
+        val clamped = portion.coerceIn(MIN_PORTION, MAX_PORTION)
+        return profile.copy(
+            menuItems = profile.menuItems.map {
+                if (it.id == itemId) it.copy(portion = clamped) else it
             },
             lastUpdated = System.currentTimeMillis(),
         )

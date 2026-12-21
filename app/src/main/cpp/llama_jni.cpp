@@ -121,11 +121,11 @@ std::string native_lib_dir() {
 
 void configure_backend_env(const std::string &backend) {
     if (backend.rfind("htp", 0) != 0) return;
-    // Always register two virtual sessions: the registry is initialized once
-    // per process, and a later switch from a small to a large model must not
-    // need a second session that was never created. The model's device list
-    // still decides whether one or both are used.
-    setenv("GGML_HEXAGON_DEVICES", "2", 1);
+    // Retail Android devices allow only one Hexagon virtual session per app.
+    // Requesting 1 device for htp1 avoids reserving an unusable second HTP
+    // slot while keeping htp2 available for CLI/dev testing.
+    const char *device_count = (backend == "htp2") ? "2" : "1";
+    setenv("GGML_HEXAGON_DEVICES", device_count, 1);
     // The FastRPC driver loads libggml-htp-vNN.so from ADSP_LIBRARY_PATH.
     // NativeLlama.prepareHexagon() points it at the extracted assets; the
     // native library dir is only a fallback for the adb/CLI setup.
@@ -133,8 +133,29 @@ void configure_backend_env(const std::string &backend) {
         const std::string dir = native_lib_dir();
         if (!dir.empty()) setenv("ADSP_LIBRARY_PATH", dir.c_str(), 1);
     }
-    LOGI("Hexagon env: devices=2 adsp=%s", getenv("ADSP_LIBRARY_PATH"));
+    LOGI("Hexagon env: devices=%s adsp=%s", device_count, getenv("ADSP_LIBRARY_PATH"));
 }
+
+void throw_java_exception(JNIEnv *env, const char *message) {
+    if (env == nullptr || env->ExceptionCheck()) return;
+    jclass ex_class = env->FindClass("java/lang/IllegalStateException");
+    if (ex_class != nullptr) {
+        env->ThrowNew(ex_class, message != nullptr ? message : "Native llama.cpp error");
+        env->DeleteLocalRef(ex_class);
+    }
+}
+
+struct SamplerGuard {
+    llama_sampler *ptr = nullptr;
+    ~SamplerGuard() {
+        if (ptr != nullptr) {
+            try {
+                llama_sampler_free(ptr);
+            } catch (...) {
+            }
+        }
+    }
+};
 
 }  // namespace
 
@@ -174,6 +195,9 @@ Java_com_example_feeder_ai_NativeLlama_nativeInit(
     } catch (const std::exception &error) {
         LOGE("Model load threw: %s", error.what());
         session->model = nullptr;
+    } catch (...) {
+        LOGE("Model load threw unknown native exception");
+        session->model = nullptr;
     }
     if (session->model == nullptr) {
         LOGE("Could not load model %s", model_path.c_str());
@@ -182,10 +206,13 @@ Java_com_example_feeder_ai_NativeLlama_nativeInit(
     }
     session->vocab = llama_model_get_vocab(session->model);
 
+    const bool is_htp = backend.rfind("htp", 0) == 0;
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = static_cast<uint32_t>(std::max(512, context_tokens));
-    ctx_params.n_batch = 512;
-    ctx_params.n_ubatch = 256;
+    // Smaller batch/ubatch on Hexagon NPU keeps the FastRPC compute buffer
+    // well inside the single-session ~3.5 GB VA ceiling.
+    ctx_params.n_batch = is_htp ? 256 : 512;
+    ctx_params.n_ubatch = is_htp ? 128 : 256;
     ctx_params.n_threads = threads;
     ctx_params.n_threads_batch = threads;
     ctx_params.abort_callback = abort_callback;
@@ -195,15 +222,21 @@ Java_com_example_feeder_ai_NativeLlama_nativeInit(
     } catch (const std::exception &error) {
         LOGE("Context init threw: %s", error.what());
         session->ctx = nullptr;
+    } catch (...) {
+        LOGE("Context init threw unknown native exception");
+        session->ctx = nullptr;
     }
     if (session->ctx == nullptr) {
         LOGE("Could not create context");
-        llama_model_free(session->model);
+        try {
+            llama_model_free(session->model);
+        } catch (...) {
+        }
         delete session;
         return 0;
     }
-    LOGI("Loaded %s on %s (%d ctx, %d threads)",
-         model_path.c_str(), backend.c_str(), context_tokens, threads);
+    LOGI("Loaded %s on %s (%d ctx, %d batch, %d threads)",
+         model_path.c_str(), backend.c_str(), context_tokens, ctx_params.n_batch, threads);
     return reinterpret_cast<jlong>(session);
 }
 
@@ -216,66 +249,85 @@ Java_com_example_feeder_ai_NativeLlama_nativeGenerate(
     session->cancel.store(false);
     const std::string prompt = to_utf8(env, jprompt);
 
-    llama_memory_clear(llama_get_memory(session->ctx), true);
+    try {
+        llama_memory_clear(llama_get_memory(session->ctx), true);
 
-    int32_t count = llama_tokenize(
-        session->vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-        nullptr, 0, false, true);
-    if (count < 0) count = -count;
-    std::vector<llama_token> tokens(count);
-    if (count > 0 &&
-        llama_tokenize(session->vocab, prompt.c_str(),
-                       static_cast<int32_t>(prompt.size()),
-                       tokens.data(), count, false, true) < 0) {
-        return from_utf8(env, "");
-    }
-
-    const int32_t batch = 512;
-    for (int32_t i = 0; i < count; i += batch) {
-        const int32_t chunk = std::min(batch, count - i);
-        if (llama_decode(session->ctx,
-                         llama_batch_get_one(tokens.data() + i, chunk)) != 0) {
+        int32_t count = llama_tokenize(
+            session->vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+            nullptr, 0, false, true);
+        if (count < 0) count = -count;
+        std::vector<llama_token> tokens(count);
+        if (count > 0 &&
+            llama_tokenize(session->vocab, prompt.c_str(),
+                           static_cast<int32_t>(prompt.size()),
+                           tokens.data(), count, false, true) < 0) {
             return from_utf8(env, "");
         }
-    }
 
-    llama_sampler *sampler =
-        llama_sampler_chain_init(llama_sampler_chain_default_params());
-    if (repeat_penalty > 0.0f && repeat_penalty != 1.0f) {
-        llama_sampler_chain_add(
-            sampler,
-            llama_sampler_init_penalties(
-                llama_vocab_n_tokens(session->vocab), 64, repeat_penalty, 0.0f, 0.0f));
-    }
-    if (temperature <= 0.0f) {
-        llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
-    } else {
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(top_k));
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(top_p, 1));
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature));
-        llama_sampler_chain_add(
-            sampler,
-            llama_sampler_init_dist(static_cast<uint32_t>(std::time(nullptr))));
-    }
-
-    std::string out;
-    std::vector<char> piece(512);
-    for (int32_t i = 0; i < max_tokens && !session->cancel.load(); ++i) {
-        llama_token id = llama_sampler_sample(sampler, session->ctx, -1);
-        llama_sampler_accept(sampler, id);
-        if (llama_vocab_is_eog(session->vocab, id)) break;
-        int32_t length = llama_token_to_piece(
-            session->vocab, id, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
-        if (length < 0) {
-            piece.resize(-length);
-            length = llama_token_to_piece(
-                session->vocab, id, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
+        const int32_t max_prompt = static_cast<int32_t>(llama_n_ctx(session->ctx)) - 16;
+        if (max_prompt > 0 && count > max_prompt) {
+            LOGI("Truncating prompt from %d to %d tokens to fit context", count, max_prompt);
+            count = max_prompt;
         }
-        if (length > 0) out.append(piece.data(), length);
-        if (llama_decode(session->ctx, llama_batch_get_one(&id, 1)) != 0) break;
+
+        const int32_t batch = std::max<int32_t>(1, static_cast<int32_t>(llama_n_batch(session->ctx)));
+        for (int32_t i = 0; i < count; i += batch) {
+            if (session->cancel.load()) return from_utf8(env, "");
+            const int32_t chunk = std::min(batch, count - i);
+            if (llama_decode(session->ctx,
+                             llama_batch_get_one(tokens.data() + i, chunk)) != 0) {
+                return from_utf8(env, "");
+            }
+        }
+
+        SamplerGuard sampler_guard;
+        sampler_guard.ptr = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler *sampler = sampler_guard.ptr;
+        if (repeat_penalty > 0.0f && repeat_penalty != 1.0f) {
+            llama_sampler_chain_add(
+                sampler,
+                llama_sampler_init_penalties(
+                    llama_vocab_n_tokens(session->vocab), 64, repeat_penalty, 0.0f, 0.0f));
+        }
+        if (temperature <= 0.0f) {
+            llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+        } else {
+            llama_sampler_chain_add(sampler, llama_sampler_init_top_k(top_k));
+            llama_sampler_chain_add(sampler, llama_sampler_init_top_p(top_p, 1));
+            llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature));
+            llama_sampler_chain_add(
+                sampler,
+                llama_sampler_init_dist(static_cast<uint32_t>(std::time(nullptr))));
+        }
+
+        std::string out;
+        std::vector<char> piece(512);
+        for (int32_t i = 0; i < max_tokens && !session->cancel.load(); ++i) {
+            llama_token id = llama_sampler_sample(sampler, session->ctx, -1);
+            llama_sampler_accept(sampler, id);
+            if (llama_vocab_is_eog(session->vocab, id)) break;
+            int32_t length = llama_token_to_piece(
+                session->vocab, id, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
+            if (length < 0) {
+                piece.resize(-length);
+                length = llama_token_to_piece(
+                    session->vocab, id, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
+            }
+            if (length > 0) out.append(piece.data(), length);
+            if (llama_decode(session->ctx, llama_batch_get_one(&id, 1)) != 0) break;
+        }
+        return from_utf8(env, out);
+    } catch (const std::exception &error) {
+        // Never allow C++ exceptions (e.g. ggml-hex: fastrpc_mmap failed) to
+        // cross the JNI boundary and trigger std::terminate / SIGABRT.
+        LOGE("nativeGenerate threw: %s", error.what());
+        throw_java_exception(env, error.what());
+        return nullptr;
+    } catch (...) {
+        LOGE("nativeGenerate threw unknown native exception");
+        throw_java_exception(env, "Unknown native error during generation");
+        return nullptr;
     }
-    llama_sampler_free(sampler);
-    return from_utf8(env, out);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -288,7 +340,17 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_example_feeder_ai_NativeLlama_nativeFree(JNIEnv *, jobject, jlong handle) {
     auto *session = reinterpret_cast<Session *>(handle);
     if (session == nullptr) return;
-    if (session->ctx != nullptr) llama_free(session->ctx);
-    if (session->model != nullptr) llama_model_free(session->model);
+    try {
+        if (session->ctx != nullptr) llama_free(session->ctx);
+    } catch (const std::exception &error) {
+        LOGE("llama_free threw: %s", error.what());
+    } catch (...) {
+    }
+    try {
+        if (session->model != nullptr) llama_model_free(session->model);
+    } catch (const std::exception &error) {
+        LOGE("llama_model_free threw: %s", error.what());
+    } catch (...) {
+    }
     delete session;
 }

@@ -46,10 +46,11 @@ object FetchBudgetPolicy {
     }
 
     fun sourceDeadlineMs(source: String): Long = when (source.uppercase()) {
-        // PullPush global Reddit query search can take ~15-18 s; still bounded
-        // below the 20 s hard cap so other platforms commit progressively.
+        // PullPush global Reddit query search + Yahoo/ArcticShift and X video
+        // validation run concurrently with fast sources (which commit in ~3-5 s).
         "REDDIT" -> 19_000L
-        "X", "INSTAGRAM" -> 15_000L
+        "X" -> 18_000L
+        "INSTAGRAM" -> 15_000L
         else -> 12_000L
     }
 

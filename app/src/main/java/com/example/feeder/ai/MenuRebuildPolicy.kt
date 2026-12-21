@@ -114,6 +114,8 @@ object MenuRebuildPolicy {
         val keptLocked: Int = 0,
         val added: Int = 0,
         val removed: Int = 0,
+        val updated: Int = 0,
+        val keptExisting: Int = 0,
     ) {
         val changed: Boolean get() = profile.menuItems != previous.menuItems
     }
@@ -155,10 +157,16 @@ object MenuRebuildPolicy {
         val proposed = ArrayList<StoredMenuItem>()
         val matchedOldIds = HashSet<String>()
         val notes = Notes(changes, skipped)
+        var keptExistingCount = 0
+        var updatedCount = 0
+        var addedCount = 0
 
         for (item in output.items) {
             when (val prepared = prepare(item, kept, suppressed, vectors)) {
-                is Prepared.Skip -> notes.skip(prepared.reason)
+                is Prepared.Skip -> {
+                    if (prepared.protectedCollision) keptExistingCount++
+                    notes.skip(prepared.reason)
+                }
                 is Prepared.Ok -> {
                     val candidate = prepared.item
                     var merged = candidate
@@ -177,6 +185,11 @@ object MenuRebuildPolicy {
                         proposed[existingIndex] = mergeItems(proposed[existingIndex], merged)
                     } else {
                         proposed += merged
+                        if (carried.isNotEmpty()) {
+                            updatedCount++
+                        } else {
+                            addedCount++
+                        }
                         notes.change(
                             (if (carried.isNotEmpty()) "Updated" else "Added") +
                                 " \"${merged.topic}\"" + suffix(merged),
@@ -194,20 +207,27 @@ object MenuRebuildPolicy {
                 skipped = skipped.ifEmpty { listOf("The model proposed no usable topics") },
                 keptUser = kept.count { it.source == "USER" },
                 keptLocked = kept.count { it.locked },
+                keptExisting = keptExistingCount,
             )
         }
 
-        // Never cap/delete overflow: keep every item, ranked by support. The UI
-        // shows the top MAX_ITEMS and collapses the rest under "More".
-        val ordered = proposed
+        // Non-destructive (manual) apply: untouched unlocked AI items are kept
+        // rather than wiped when the model's new proposal varies in wording.
+        // Never cap/delete overflow: keep every item, ranked by support.
+        val untouchedOldAi = oldAi.filter { it.id !in matchedOldIds }
+        val (dedupedAi, dedupeCount) = dedupeUnlockedAi(
+            proposed + untouchedOldAi,
+            vectors,
+            notes,
+        )
+        val ordered = dedupedAi
             .map { it.copy(eatCount = maxOf(it.eatCount, it.support)) }
             .sortedWith(
                 compareByDescending<StoredMenuItem> { it.support }
                     .thenBy { it.topic.lowercase() }
                     .thenBy { it.subcategory.lowercase() },
             )
-        val removedOld = oldAi.filter { it.id !in matchedOldIds }
-        removedOld.take(MAX_CHANGE_LINES).forEach { notes.change("Removed \"${it.topic}\"") }
+        val removedOld = emptyList<StoredMenuItem>()
 
         val profile = MenuPolicy.sanitizeProfile(
             previous.copy(
@@ -223,8 +243,10 @@ object MenuRebuildPolicy {
             skipped = skipped,
             keptUser = kept.count { it.source == "USER" },
             keptLocked = kept.count { it.locked },
-            added = ordered.size,
+            added = addedCount,
             removed = removedOld.size,
+            updated = updatedCount + dedupeCount,
+            keptExisting = keptExistingCount,
         )
     }
 
@@ -252,10 +274,15 @@ object MenuRebuildPolicy {
         val mergedAi = oldAi.toMutableList()
         val notes = Notes(changes, skipped)
         var addedCount = 0
+        var updatedCount = 0
+        var keptExistingCount = 0
 
         for (item in output.items) {
             when (val prepared = prepare(item, kept, suppressed, vectors)) {
-                is Prepared.Skip -> notes.skip(prepared.reason)
+                is Prepared.Skip -> {
+                    if (prepared.protectedCollision) keptExistingCount++
+                    notes.skip(prepared.reason)
+                }
                 is Prepared.Ok -> {
                     val candidate = prepared.item
                     val matches = mergedAi.indices.filter {
@@ -274,6 +301,7 @@ object MenuRebuildPolicy {
                             mergedAi.removeAt(index)
                         }
                         mergedAi.add(matches.first(), merged)
+                        updatedCount++
                         notes.change("Updated \"${merged.topic}\"")
                     }
                 }
@@ -287,19 +315,23 @@ object MenuRebuildPolicy {
                 skipped = listOf("The model proposed no usable topics"),
                 keptUser = kept.count { it.source == "USER" },
                 keptLocked = kept.count { it.locked },
+                keptExisting = keptExistingCount,
             )
         }
 
-        val ordered = mergedAi
-            .map { it.copy(eatCount = maxOf(it.eatCount, it.support)) }
-            .sortedWith(
-                compareByDescending<StoredMenuItem> { it.support }
-                    .thenBy { it.topic.lowercase() }
-                    .thenBy { it.subcategory.lowercase() },
-            )
+        val ordered = dedupeUnlockedAi(mergedAi, vectors, notes).let { (deduped, dedupeCount) ->
+            val sorted = deduped
+                .map { it.copy(eatCount = maxOf(it.eatCount, it.support)) }
+                .sortedWith(
+                    compareByDescending<StoredMenuItem> { it.support }
+                        .thenBy { it.topic.lowercase() }
+                        .thenBy { it.subcategory.lowercase() },
+                )
+            sorted to dedupeCount
+        }
         val profile = MenuPolicy.sanitizeProfile(
             previous.copy(
-                menuItems = kept + ordered,
+                menuItems = kept + ordered.first,
                 totalEats = if (totalEats >= 0) totalEats else previous.totalEats,
                 lastUpdated = nowMs.coerceAtLeast(0),
             ),
@@ -313,6 +345,8 @@ object MenuRebuildPolicy {
             keptLocked = kept.count { it.locked },
             added = addedCount,
             removed = 0,
+            updated = updatedCount + ordered.second,
+            keptExisting = keptExistingCount,
         )
     }
 
@@ -480,11 +514,18 @@ object MenuRebuildPolicy {
         subcategory: String,
         vectors: Map<String, FloatArray> = emptyMap(),
     ): Boolean {
-        if (!subcategoriesCompatible(item.subcategory, subcategory)) return false
+        val topicCanonical = LabelPolicy.canonicalLabel(topic)
         val itemLabels = listOf(item.topic) + item.aliases
+        if (topicCanonical.isNotEmpty() &&
+            itemLabels.any { LabelPolicy.canonicalLabel(it) == topicCanonical }
+        ) {
+            return true
+        }
+        if (!subcategoriesCompatible(item.subcategory, subcategory)) return false
         if (itemLabels.any { MenuTopicPolicy.sameInterest(it, topic) }) return true
-        val left = vectorFor(itemLabels, vectors) ?: return false
-        val right = vectorFor(listOf(topic), vectors) ?: return false
+        val left = vectorFor(combinedLabels(item), vectors) ?: return false
+        val right = vectorFor(listOf(topic) + subcategoryLabel(topic, subcategory), vectors)
+            ?: return false
         return EmbeddingTable.cosine(left, right) >= MERGE_COSINE
     }
 
@@ -494,18 +535,53 @@ object MenuRebuildPolicy {
         right: StoredMenuItem,
         vectors: Map<String, FloatArray> = emptyMap(),
     ): Boolean {
-        if (!subcategoriesCompatible(left.subcategory, right.subcategory)) return false
         val leftLabels = listOf(left.topic) + left.aliases
         val rightLabels = listOf(right.topic) + right.aliases
-        if (leftLabels.any { a ->
-                rightLabels.any { b -> MenuTopicPolicy.sameInterest(a, b) }
+        val topicCanonicalLeft = LabelPolicy.canonicalLabel(left.topic)
+        val topicCanonicalRight = LabelPolicy.canonicalLabel(right.topic)
+        val topicExact = topicCanonicalLeft == topicCanonicalRight ||
+            (topicCanonicalLeft.isNotEmpty() &&
+                MenuTopicPolicy.stemPhrase(topicCanonicalLeft) ==
+                MenuTopicPolicy.stemPhrase(topicCanonicalRight))
+        val subcatsRelated = subcategoriesCompatible(left.subcategory, right.subcategory) ||
+            shareSubcategoryWord(left.subcategory, right.subcategory)
+        if (topicExact && subcatsRelated) return true
+        // Alias matching only needs compatible subcategories so unrelated
+        // entities sharing a generic leaf keep their hierarchy.
+        if (subcategoriesCompatible(left.subcategory, right.subcategory)) {
+            if (leftLabels.any { a ->
+                    rightLabels.any { b -> MenuTopicPolicy.sameInterest(a, b) }
+                }
+            ) {
+                return true
             }
-        ) {
-            return true
         }
-        val leftVector = vectorFor(leftLabels, vectors) ?: return false
-        val rightVector = vectorFor(rightLabels, vectors) ?: return false
+        // Semantic vectors can merge reworded sub-hierarchies of the same
+        // interest (e.g. "Forza Horizon pc portability" ~ "racing game
+        // portability pc portability") when embeddings are supplied.
+        val leftVector = vectorFor(combinedLabels(left), vectors) ?: return false
+        val rightVector = vectorFor(combinedLabels(right), vectors) ?: return false
         return EmbeddingTable.cosine(leftVector, rightVector) >= MERGE_COSINE
+    }
+
+    private fun combinedLabels(item: StoredMenuItem): List<String> = buildList {
+        add(item.topic)
+        addAll(item.aliases)
+        addAll(subcategoryLabel(item.topic, item.subcategory))
+    }
+
+    private fun subcategoryLabel(topic: String, subcategory: String): List<String> {
+        val sub = subcategory.trim()
+        if (sub.isEmpty()) return emptyList()
+        return listOf("$sub ${topic.trim()}".trim(), sub)
+    }
+
+    private fun shareSubcategoryWord(left: String, right: String): Boolean {
+        val leftWords = LabelPolicy.canonicalLabel(left)
+            .split(' ').filter { it.length >= 3 }.toSet()
+        val rightWords = LabelPolicy.canonicalLabel(right)
+            .split(' ').filter { it.length >= 3 }.toSet()
+        return leftWords.isNotEmpty() && rightWords.any { it in leftWords }
     }
 
     /**
@@ -604,7 +680,10 @@ object MenuRebuildPolicy {
 
     private sealed interface Prepared {
         data class Ok(val item: StoredMenuItem) : Prepared
-        data class Skip(val reason: String) : Prepared
+        data class Skip(
+            val reason: String,
+            val protectedCollision: Boolean = false,
+        ) : Prepared
     }
 
     private fun prepare(
@@ -621,6 +700,10 @@ object MenuRebuildPolicy {
         val topic = hierarchy.topic
         val category = hierarchy.category
         val subcategory = hierarchy.subcategory
+        val protectedMatch = kept.firstOrNull { keptItem ->
+            matches(keptItem, topic, subcategory, vectors) ||
+                matches(keptItem, input.topic, input.subcategory, vectors)
+        }
         return when {
             topic.isEmpty() -> Prepared.Skip("A blank topic")
             !AiUpdatePolicy.isPlausibleTopic(topic) ->
@@ -634,8 +717,11 @@ object MenuRebuildPolicy {
                 (category.isNotEmpty() &&
                     LabelPolicy.canonicalLabel(category) in suppressed) ->
                 Prepared.Skip("\"${topic.take(40)}\": blacklisted")
-            kept.any { matches(it, topic, subcategory, vectors) } ->
-                Prepared.Skip("\"${topic.take(40)}\": you already have it")
+            protectedMatch != null ->
+                Prepared.Skip(
+                    "\"${topic.take(40)}\": you already have \"${protectedMatch.topic.take(40)}\" (kept)",
+                    protectedCollision = true,
+                )
             else -> {
                 val portion = input.portion.coerceIn(
                     MenuPolicy.MIN_PORTION,
@@ -718,6 +804,35 @@ object MenuRebuildPolicy {
 
     private fun suppressedSet(blacklist: Collection<String>): Set<String> =
         blacklist.mapTo(HashSet()) { LabelPolicy.canonicalLabel(it) }
+
+    /**
+     * Merges duplicate unlocked AI rows (same interest by text/aliases/vector)
+     * into one row, summing support and preserving aliases. Excludes USER and
+     * locked items so sacred items are never merged or modified.
+     */
+    private fun dedupeUnlockedAi(
+        items: List<StoredMenuItem>,
+        vectors: Map<String, FloatArray>,
+        notes: Notes,
+    ): Pair<List<StoredMenuItem>, Int> {
+        val out = ArrayList<StoredMenuItem>()
+        var mergedCount = 0
+        for (item in items) {
+            val existingIndex = out.indexOfFirst { sameInterestItems(it, item, vectors) }
+            if (existingIndex >= 0) {
+                val merged = mergeItems(out[existingIndex], item).copy(
+                    source = "AI",
+                    locked = false,
+                )
+                out[existingIndex] = merged
+                mergedCount++
+                notes.change("Merged duplicate \"${merged.topic}\"")
+            } else {
+                out += item
+            }
+        }
+        return out to mergedCount
+    }
 
     private fun subcategoriesCompatible(left: String, right: String): Boolean {
         val a = LabelPolicy.canonicalLabel(left)

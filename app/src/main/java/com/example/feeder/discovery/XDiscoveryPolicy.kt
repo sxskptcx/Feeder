@@ -8,11 +8,11 @@ package com.example.feeder.discovery
 object XDiscoveryPolicy {
 
     const val BING_MAX_QUERIES: Int = 12
-    const val BING_MAX_PAGES: Int = 2
-    const val YAHOO_MAX_QUERIES: Int = 4
+    const val BING_MAX_PAGES: Int = 3
+    const val YAHOO_MAX_QUERIES: Int = 6
 
-    const val FX_MIN_RESOLVES: Int = 24
-    const val FX_MAX_RESOLVES: Int = 90
+    const val FX_MIN_RESOLVES: Int = 32
+    const val FX_MAX_RESOLVES: Int = 120
 
     private val VIDEO_INTENT = Regex(
         """\b(video|videos|clip|clips|short|shorts|documentary|trailer|compilation|highlights|episode|film|movie|reel|reels)\b""",
@@ -54,14 +54,38 @@ object XDiscoveryPolicy {
         return if (trimmed.isEmpty() || VIDEO_INTENT.containsMatchIn(trimmed)) trimmed else "$trimmed video"
     }
 
-    fun bingNewsUrl(query: String, first: Int): String =
-        "https://www.bing.com/news/search?q=" +
+    fun bingNewsUrl(
+        query: String,
+        first: Int,
+        mkt: String = "en-US",
+        cc: String = "US",
+    ): String {
+        val safeMkt = mkt.ifBlank { "en-US" }
+        val safeCc = cc.ifBlank { "US" }
+        return "https://www.bing.com/news/search?q=" +
             ("site:x.com ${videoIntentQuery(query)}").encodeQuery() +
-            "&first=${first.coerceAtLeast(1)}&setlang=en-US&cc=US&mkt=en-US"
+            "&first=${first.coerceAtLeast(1)}&setlang=$safeMkt&cc=$safeCc&mkt=$safeMkt"
+    }
 
-    fun yahooVideoUrl(query: String): String =
-        "https://video.search.yahoo.com/search/video?p=" +
-            ("x.com $query").encodeQuery()
+    fun yahooVideoUrl(
+        query: String,
+        offset: Int = 1,
+        vl: String = "",
+    ): String = buildString {
+        append("https://video.search.yahoo.com/search/video?p=")
+        append(("x.com $query").encodeQuery())
+        if (offset > 1) append("&b=").append(offset)
+        if (vl.isNotBlank()) append("&vl=").append(vl)
+    }
+
+    fun fxTwitterV2StatusUrl(tweetUrl: String): String {
+        val id = Regex("""/status/(\d{5,25})""").find(tweetUrl)?.groupValues?.get(1)
+        return if (id != null) {
+            "https://api.fxtwitter.com/2/status/$id"
+        } else {
+            tweetUrl.replaceFirst("https://x.com/", "https://api.fxtwitter.com/")
+        }
+    }
 
     fun vxTwitterApiUrl(tweetUrl: String): String =
         tweetUrl.replaceFirst("https://x.com/", "https://api.vxtwitter.com/")

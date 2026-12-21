@@ -2,12 +2,16 @@ package com.example.feeder.menu
 
 import android.util.Log
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -22,10 +27,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -35,35 +42,42 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -82,6 +96,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.ai.AiMenuChange
+import com.example.feeder.ai.CookPolicy
+import com.example.feeder.ai.CookReviewPolicy
+import com.example.feeder.ai.CookService
+import com.example.feeder.discovery.DiscoveryLedger
+import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageCatalog
 import com.example.feeder.language.LanguagePolicy
@@ -102,18 +121,19 @@ import kotlin.math.roundToInt
 private const val MENU_TAG = "FeederMenu"
 
 /**
- * Phase 2.6 — User Menu UI (UI-only layer).
+ * User Menu & Feed Control Sheet.
  *
- * The menu shows the model-generated items (auto topics learned from eats and
- * user-added items), grouped by model-assigned categories. Every control here
- * persists into [StoredUserProfile] so the future local LLM can consume it:
- *  - topic weight: per-item content frequency slider (0..1)
- *  - portion: 1..5, tap item to increase (maps to target video length)
- *  - comfortMix: Chef's Speciality (random) ↔ Comfort Food (preferred)
- *  - formatMix: Short Reels ↔ Long Documentaries
- *  - popularityMix: niche/few views ↔ very popular/millions of views
+ * Four focused tabs:
+ *  - Menu: instant inline topic add, Cook & AI Changes card (with live state,
+ *    Review/Apply/Dismiss and 1-tap Undo), and clean, scannable item cards with
+ *    accurate normalized share badges, frequency slider, explicit portion chips,
+ *    Edit dialog, Lock toggle, and Delete (+ optional Blacklist).
+ *  - Dials: Comfort (Random ↔ Menu), Format (Short ↔ Long), Popularity (Niche ↔ Viral).
+ *  - Languages: searchable user-owned language filter.
+ *  - Sources: per-platform weights with live deficit/health hints and Refeed.
  *
- * Swipe right-to-left on the feed to slide this screen in.
+ * Every mutation serializes through [saveMutex] so fast edits, rapid tab
+ * switching, or closing immediately after an edit can never drop changes.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -123,44 +143,70 @@ fun MenuScreen(
     onRefeed: () -> Unit = {},
     onConfigChanged: () -> Unit = {},
     onLanguagesChanged: () -> Unit = {},
+    cookService: CookService? = null,
+    onOpenCookReview: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var profile by remember { mutableStateOf<StoredUserProfile?>(null) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    // Phase 3.1b: AI history with Undo + manual category editing.
     var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
+    var eatCount by remember { mutableIntStateOf(0) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
     var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.BALANCED) }
     var blacklistedTopics by remember { mutableStateOf(emptyList<String>()) }
-    var categoryEditItem by remember { mutableStateOf<StoredMenuItem?>(null) }
-    // 3.1c: delete asks whether to blacklist the topic as well.
+    var editTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
     var removeTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
+    var dirty by remember { mutableStateOf(false) }
 
-    // Serializes saves and always writes the newest state, so dragging a
-    // slider or tapping quickly can never persist an older snapshot last.
+    val cookStatus by (cookService?.state?.collectAsState() ?: remember {
+        mutableStateOf(CookService.Status())
+    })
+    val telemetryState by DiscoveryTelemetry.state.collectAsState()
+    val ledgerState by DiscoveryLedger.state.collectAsState()
+
+    // Single save serializer across Menu, Languages, and Sources so closing or
+    // hitting Refeed ALWAYS awaits the latest write.
     val latestProfile = remember { AtomicReference<StoredUserProfile?>(null) }
+    val latestLanguages = remember { AtomicReference<List<String>?>(null) }
+    val latestSourceWeights = remember { AtomicReference<Map<String, Double>?>(null) }
     val saveMutex = remember { Mutex() }
 
+    suspend fun reloadMenuAndHistory() {
+        val fresh = withContext(Dispatchers.IO) {
+            try {
+                repository.getUserProfile()
+            } catch (error: Exception) {
+                Log.w(MENU_TAG, "Failed to reload menu profile", error)
+                latestProfile.get() ?: StoredUserProfile()
+            }
+        }
+        val safe = MenuPolicy.sanitizeProfile(fresh)
+        saveMutex.withLock {
+            profile = safe
+            latestProfile.set(safe)
+        }
+        aiChanges = withContext(Dispatchers.IO) {
+            try {
+                repository.getAiMenuChanges()
+            } catch (error: Exception) {
+                Log.w(MENU_TAG, "Failed to load AI changes", error)
+                emptyList()
+            }
+        }
+        eatCount = withContext(Dispatchers.IO) {
+            try {
+                repository.getEatEvents().size
+            } catch (_: Exception) {
+                safe.totalEats
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
-        val loaded = try {
-            withContext(Dispatchers.IO) { repository.getUserProfile() }
-        } catch (error: Exception) {
-            Log.w(MENU_TAG, "Failed to load menu profile; starting empty", error)
-            StoredUserProfile()
-        }
-        val safe = MenuPolicy.sanitizeProfile(loaded)
-        profile = safe
-        latestProfile.set(safe)
-        aiChanges = try {
-            withContext(Dispatchers.IO) { repository.getAiMenuChanges() }
-        } catch (error: Exception) {
-            Log.w(MENU_TAG, "Failed to load AI changes", error)
-            emptyList()
-        }
+        reloadMenuAndHistory()
         allowedLanguages = try {
             withContext(Dispatchers.IO) { repository.languageFilter() }
         } catch (error: Exception) {
@@ -168,11 +214,10 @@ fun MenuScreen(
             emptyList()
         }
         sourceWeights = try {
-            withContext(Dispatchers.IO) { repository.sourceWeights() }
-                .let {
-                    if (it.isEmpty()) SourceWeightPolicy.BALANCED
-                    else SourceWeightPolicy.sanitize(it)
-                }
+            withContext(Dispatchers.IO) { repository.sourceWeights() }.let {
+                if (it.isEmpty()) SourceWeightPolicy.BALANCED
+                else SourceWeightPolicy.sanitize(it)
+            }
         } catch (error: Exception) {
             Log.w(MENU_TAG, "Failed to load source weights", error)
             SourceWeightPolicy.BALANCED
@@ -185,21 +230,47 @@ fun MenuScreen(
         }
     }
 
+    // Keep Menu in sync if Cook applies a result while the sheet is open.
+    LaunchedEffect(cookStatus.lastResult, cookStatus.proposal?.id) {
+        if (profile != null && !cookStatus.running) {
+            reloadMenuAndHistory()
+            if (cookStatus.lastResult?.menu?.changed == true) {
+                dirty = true
+                onConfigChanged()
+            }
+        }
+    }
+
     fun updateLocal(transform: (StoredUserProfile) -> StoredUserProfile) {
         val base = latestProfile.get() ?: profile ?: return
         val safe = MenuPolicy.sanitizeProfile(transform(base))
         profile = safe
         latestProfile.set(safe)
+        dirty = true
     }
 
-    /** Persists the newest in-memory profile while holding the save mutex. */
-    suspend fun persistLatest() {
+    suspend fun persistAllPending() {
         saveMutex.withLock {
-            val snapshot = latestProfile.get() ?: return@withLock
-            try {
-                withContext(Dispatchers.IO) { repository.updateUserMenu(snapshot) }
-            } catch (error: Exception) {
-                Log.w(MENU_TAG, "Failed to save menu changes", error)
+            latestProfile.get()?.let { snapshot ->
+                try {
+                    withContext(Dispatchers.IO) { repository.updateUserMenu(snapshot) }
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "Failed to save menu changes", error)
+                }
+            }
+            latestLanguages.getAndSet(null)?.let { langs ->
+                try {
+                    withContext(Dispatchers.IO) { repository.updateLanguageFilter(langs) }
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "Failed to save language filter", error)
+                }
+            }
+            latestSourceWeights.getAndSet(null)?.let { weights ->
+                try {
+                    withContext(Dispatchers.IO) { repository.updateSourceWeights(weights) }
+                } catch (error: Exception) {
+                    Log.w(MENU_TAG, "Failed to save source weights", error)
+                }
             }
         }
     }
@@ -207,7 +278,7 @@ fun MenuScreen(
     fun scheduleSave(notifyEdit: Boolean = true) {
         if (latestProfile.get() == null) return
         scope.launch {
-            persistLatest()
+            persistAllPending()
             if (notifyEdit) onConfigChanged()
         }
     }
@@ -217,31 +288,41 @@ fun MenuScreen(
         scheduleSave()
     }
 
-    /** Reloads the menu and the AI history after an out-of-band change. */
-    suspend fun reloadAfterAiChangeSuspend() {
-        val fresh = withContext(Dispatchers.IO) {
-            try {
-                repository.getUserProfile()
-            } catch (error: Exception) {
-                Log.w(MENU_TAG, "Reload failed", error)
-                latestProfile.get() ?: StoredUserProfile()
+    fun addTopic(rawTopic: String): String? {
+        val base = latestProfile.get() ?: profile ?: return "Menu still loading"
+        return when (val v = MenuPolicy.validateNewTopic(rawTopic, base.menuItems)) {
+            MenuPolicy.TopicValidation.Blank -> "Enter a topic name"
+            MenuPolicy.TopicValidation.TooLong -> "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
+            MenuPolicy.TopicValidation.Duplicate -> "That topic is already on your menu"
+            is MenuPolicy.TopicValidation.Valid -> {
+                val updated = MenuPolicy.addUserMenuItem(base, v.topic) ?: return "Already on your menu"
+                val safe = MenuPolicy.sanitizeProfile(updated)
+                profile = safe
+                latestProfile.set(safe)
+                dirty = true
+                scheduleSave()
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    val shortName = if (v.topic.length > 36) v.topic.take(36) + "…" else v.topic
+                    snackbarHostState.showSnackbar("Added \"$shortName\"")
+                }
+                null
             }
         }
-        val safe = MenuPolicy.sanitizeProfile(fresh)
-        profile = safe
-        latestProfile.set(safe)
-        aiChanges = withContext(Dispatchers.IO) {
-            try {
-                repository.getAiMenuChanges()
-            } catch (error: Exception) {
-                Log.w(MENU_TAG, "AI history reload failed", error)
-                emptyList()
-            }
+    }
+
+    fun startCookFromMenu() {
+        val service = cookService ?: return
+        scope.launch {
+            // Persist any pending Menu edits FIRST so Cook snapshots the exact current Menu.
+            persistAllPending()
+            service.cook(CookService.Trigger.MANUAL)
         }
     }
 
     fun undoAiChange(change: AiMenuChange) {
         scope.launch {
+            persistAllPending()
             val undone = withContext(Dispatchers.IO) {
                 try {
                     repository.undoAiMenuChange(change.id)
@@ -250,8 +331,11 @@ fun MenuScreen(
                     false
                 }
             }
-            reloadAfterAiChangeSuspend()
-            if (undone) onConfigChanged()
+            reloadMenuAndHistory()
+            if (undone) {
+                dirty = true
+                onConfigChanged()
+            }
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(
                 if (undone) "AI change undone" else "Could not undo that change",
@@ -259,13 +343,12 @@ fun MenuScreen(
         }
     }
 
-    /** 3.1c: plain delete (with Undo) or delete + blacklist (no re-add). */
     fun deleteItem(item: StoredMenuItem, blacklist: Boolean) {
         val base = latestProfile.get()
         val index = base?.menuItems?.indexOfFirst { it.id == item.id } ?: -1
         updateLocal { MenuPolicy.removeMenuItem(it, item.id) }
         scope.launch {
-            persistLatest()
+            persistAllPending()
             if (blacklist) {
                 withContext(Dispatchers.IO) {
                     try {
@@ -278,7 +361,7 @@ fun MenuScreen(
             }
             onConfigChanged()
             snackbarHostState.currentSnackbarData?.dismiss()
-            val shortName = if (item.topic.length > 40) item.topic.take(40) + "…" else item.topic
+            val shortName = if (item.topic.length > 36) item.topic.take(36) + "…" else item.topic
             if (blacklist) {
                 snackbarHostState.showSnackbar("Removed and blacklisted \"$shortName\"")
             } else {
@@ -304,25 +387,25 @@ fun MenuScreen(
                 }
             }
             blacklistedTopics = BlacklistPolicy.remove(blacklistedTopics, topic)
+            dirty = true
             onConfigChanged()
-            val shortName = if (topic.length > 40) topic.take(40) + "…" else topic
+            val shortName = if (topic.length > 36) topic.take(36) + "…" else topic
             snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar("Restored \"$shortName\" from blacklist")
+            snackbarHostState.showSnackbar("Restored \"$shortName\"")
         }
     }
 
     fun close() {
-        // Await the newest pending menu write before dismissing the sheet; the
-        // feed reloads filters and enqueues discovery only after it lands.
         scope.launch {
-            persistLatest()
+            persistAllPending()
             onClose()
         }
     }
 
     fun refeed() {
         scope.launch {
-            persistLatest()
+            persistAllPending()
+            dirty = false
             onRefeed()
         }
     }
@@ -332,8 +415,7 @@ fun MenuScreen(
     Surface(
         modifier = modifier
             .fillMaxSize()
-            // Become the hit target so touches on empty space can never fall
-            // through to the video feed underneath.
+            .imePadding()
             .pointerInput(Unit) { detectTapGestures { } },
         color = MaterialTheme.colorScheme.background,
     ) {
@@ -345,8 +427,9 @@ fun MenuScreen(
                     title = {
                         Column {
                             Text(
-                                text = "Your menu",
+                                text = "Menu",
                                 style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -354,12 +437,18 @@ fun MenuScreen(
                                 text = if (current == null) {
                                     "Loading…"
                                 } else {
-                                    val items = current.menuItems.size
-                                    val itemLabel = if (items == 1) "item" else "items"
-                                    "$items $itemLabel · ${current.totalEats} eats"
+                                    val count = current.menuItems.size
+                                    val label = if (count == 1) "item" else "items"
+                                    val eats = maxOf(eatCount, current.totalEats)
+                                    val statusSuffix = if (dirty) " · saved, updates on close" else ""
+                                    "$count $label · $eats eats$statusSuffix"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (dirty) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -374,17 +463,20 @@ fun MenuScreen(
                         }
                     },
                     actions = {
-                        Button(
+                        FilledTonalButton(
                             onClick = { refeed() },
                             enabled = current != null,
-                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.padding(end = 8.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Refresh,
                                 contentDescription = null,
+                                modifier = Modifier.size(16.dp),
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Refeed")
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Refeed", style = MaterialTheme.typography.labelLarge)
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -393,35 +485,38 @@ fun MenuScreen(
                 )
             },
             bottomBar = {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    tonalElevation = 3.dp,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                if (dirty && current != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 2.dp,
                     ) {
-                        Button(
-                            onClick = { showAddDialog = true },
-                            enabled = current != null,
-                            shape = RoundedCornerShape(16.dp),
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 56.dp),
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = null,
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Add your own item",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "Changes saved · feed updates on close",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
+                            Button(
+                                onClick = { refeed() },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Update now", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
+                } else {
+                    Spacer(modifier = Modifier.navigationBarsPadding())
                 }
             },
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -432,16 +527,25 @@ fun MenuScreen(
                     .padding(innerPadding),
             ) {
                 TabRow(selectedTabIndex = tab) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Menu") })
+                    Tab(
+                        selected = tab == 0,
+                        onClick = { tab = 0 },
+                        text = { Text("Items", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
                     Tab(
                         selected = tab == 1,
                         onClick = { tab = 1 },
-                        text = { Text("Languages") },
+                        text = { Text("Dials", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                     Tab(
                         selected = tab == 2,
                         onClick = { tab = 2 },
-                        text = { Text("Sources") },
+                        text = { Text("Languages", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
+                    Tab(
+                        selected = tab == 3,
+                        onClick = { tab = 3 },
+                        text = { Text("Sources", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                 }
                 if (current == null) {
@@ -451,34 +555,36 @@ fun MenuScreen(
                     ) {
                         CircularProgressIndicator()
                     }
-                } else if (tab == 0) {
+                } else {
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
                         contentAlignment = Alignment.TopCenter,
                     ) {
-                            MenuList(
+                        val contentModifier = Modifier
+                            .widthIn(max = 840.dp)
+                            .fillMaxWidth()
+                            .fillMaxHeight()
+                        when (tab) {
+                            0 -> MenuItemsTab(
                                 profile = current,
+                                eatCount = maxOf(eatCount, current.totalEats),
+                                cookAvailable = cookService != null,
+                                cookStatus = cookStatus,
                                 aiChanges = aiChanges,
                                 blacklistedTopics = blacklistedTopics,
-                                onRestoreBlacklisted = { restoreBlacklisted(it) },
-                                onUndoAiChange = { undoAiChange(it) },
-                                onEditCategory = { categoryEditItem = it },
-                                onComfortMixChange = { value ->
-                                    updateLocal { MenuPolicy.setComfortMix(it, value.toDouble()) }
-                                },
-                                onComfortMixCommit = { scheduleSave() },
-                                onFormatMixChange = { value ->
-                                    updateLocal { MenuPolicy.setFormatMix(it, value.toDouble()) }
-                                },
-                                onFormatMixCommit = { scheduleSave() },
-                                onPopularityMixChange = { value ->
-                                    updateLocal { MenuPolicy.setPopularityMix(it, value.toDouble()) }
-                                },
-                                onPopularityMixCommit = { scheduleSave() },
-                                onIncreasePortion = { item ->
-                                    applyAndSave { MenuPolicy.incrementPortion(it, item.id) }
+                                onAddTopic = ::addTopic,
+                                onStartCook = ::startCookFromMenu,
+                                onCancelCook = { cookService?.cancel() },
+                                onReviewCook = onOpenCookReview,
+                                onApplyCook = { cookService?.applyPending() },
+                                onDismissCook = { cookService?.discardProposal() },
+                                onUndoAiChange = ::undoAiChange,
+                                onRestoreBlacklisted = ::restoreBlacklisted,
+                                onEditItem = { editTarget = it },
+                                onSetPortion = { item, portion ->
+                                    applyAndSave { MenuPolicy.setPortion(it, item.id, portion) }
                                 },
                                 onWeightChange = { item, value ->
                                     updateLocal { MenuPolicy.setWeight(it, item.id, value.toDouble()) }
@@ -487,102 +593,90 @@ fun MenuScreen(
                                 onToggleLock = { item ->
                                     applyAndSave { MenuPolicy.setLocked(it, item.id, !item.locked) }
                                 },
-                                onRemove = { item -> removeTarget = item },
-                                modifier = Modifier
-                                    .widthIn(max = 840.dp)
-                                    .fillMaxWidth()
-                                    .fillMaxHeight(),
+                                onRemove = { removeTarget = it },
+                                modifier = contentModifier,
                             )
+                            1 -> DialsTab(
+                                profile = current,
+                                onComfortMixChange = { v ->
+                                    updateLocal { MenuPolicy.setComfortMix(it, v.toDouble()) }
+                                },
+                                onComfortMixCommit = { scheduleSave() },
+                                onFormatMixChange = { v ->
+                                    updateLocal { MenuPolicy.setFormatMix(it, v.toDouble()) }
+                                },
+                                onFormatMixCommit = { scheduleSave() },
+                                onPopularityMixChange = { v ->
+                                    updateLocal { MenuPolicy.setPopularityMix(it, v.toDouble()) }
+                                },
+                                onPopularityMixCommit = { scheduleSave() },
+                                modifier = contentModifier,
+                            )
+                            2 -> LanguageTab(
+                                allowed = allowedLanguages,
+                                onSet = { codes ->
+                                    allowedLanguages = codes
+                                    latestLanguages.set(codes)
+                                    dirty = true
+                                    scope.launch {
+                                        persistAllPending()
+                                        onConfigChanged()
+                                        onLanguagesChanged()
+                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                        snackbarHostState.showSnackbar(
+                                            "Language: ${LanguagePolicy.summary(codes)}",
+                                        )
+                                    }
+                                },
+                                modifier = contentModifier,
+                            )
+                            else -> SourcesTab(
+                                weights = sourceWeights,
+                                telemetry = telemetryState,
+                                deficits = ledgerState.pendingDeficits,
+                                onCommit = { weights ->
+                                    sourceWeights = weights
+                                    latestSourceWeights.set(weights)
+                                    dirty = true
+                                    scope.launch {
+                                        persistAllPending()
+                                        onConfigChanged()
+                                    }
+                                },
+                                onRefeed = { refeed() },
+                                modifier = contentModifier,
+                            )
+                        }
                     }
-                } else if (tab == 1) {
-                    LanguageList(
-                        allowed = allowedLanguages,
-                        onSet = { codes ->
-                            allowedLanguages = codes
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    repository.updateLanguageFilter(codes)
-                                }
-                                // Language edits clear stale unplayed rows inside
-                                // updateLanguageFilter; also trim pages ahead of
-                                // the pager, reload filters, enqueue discovery
-                                // and ask the model for fresh same-language seeds.
-                                onConfigChanged()
-                                onLanguagesChanged()
-                                snackbarHostState.currentSnackbarData?.dismiss()
-                                snackbarHostState.showSnackbar(
-                                    "Feed language: ${LanguagePolicy.summary(codes)}",
-                                )
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    SourcesList(
-                        weights = sourceWeights,
-                        onCommit = { weights ->
-                            sourceWeights = weights
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    repository.updateSourceWeights(weights)
-                                }
-                                onConfigChanged()
-                            }
-                        },
-                        onRefeed = { refeed() },
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
     }
 
-    if (showAddDialog && profile != null) {
-        AddItemDialog(
-            existingItems = profile?.menuItems.orEmpty(),
-            onDismiss = { showAddDialog = false },
-            onAdd = { rawTopic ->
-                val base = latestProfile.get()
-                val updated = base?.let { MenuPolicy.addUserMenuItem(it, rawTopic) }
-                if (updated == null) {
-                    false
-                } else {
-                    val addedTopic = updated.menuItems.lastOrNull()?.topic ?: rawTopic
-                    val safe = MenuPolicy.sanitizeProfile(updated)
-                    profile = safe
-                    latestProfile.set(safe)
-                    scheduleSave()
-                    showAddDialog = false
-                    scope.launch {
-                        snackbarHostState.currentSnackbarData?.dismiss()
-                        val shortName = if (addedTopic.length > 40) {
-                            addedTopic.take(40) + "…"
-                        } else {
-                            addedTopic
-                        }
-                        snackbarHostState.showSnackbar("Added \"$shortName\"")
-                    }
-                    true
-                }
-            },
-        )
-    }
-
-    categoryEditItem?.let { item ->
-        CategoryEditDialog(
+    editTarget?.let { item ->
+        val existingItems = profile?.menuItems.orEmpty()
+        EditItemDialog(
             item = item,
-            categories = MenuPolicy.categoryNames(profile?.menuItems.orEmpty()),
-            onDismiss = { categoryEditItem = null },
-            onSave = { category ->
-                categoryEditItem = null
-                applyAndSave {
-                    MenuPolicy.setCategory(
-                        it,
-                        item.id,
-                        category,
-                        MenuPolicy.CATEGORY_SOURCE_USER,
-                    )
-                }
+            existingItems = existingItems,
+            categories = MenuPolicy.categoryNames(existingItems),
+            onDismiss = { editTarget = null },
+            onSave = { topic, category, portion, locked ->
+                val base = latestProfile.get() ?: profile ?: return@EditItemDialog false
+                val updated = MenuPolicy.editMenuItem(
+                    profile = base,
+                    itemId = item.id,
+                    rawTopic = topic,
+                    rawCategory = category,
+                    portion = portion,
+                    locked = locked,
+                ) ?: return@EditItemDialog false
+                val safe = MenuPolicy.sanitizeProfile(updated)
+                profile = safe
+                latestProfile.set(safe)
+                dirty = true
+                editTarget = null
+                scheduleSave()
+                true
             },
         )
     }
@@ -593,13 +687,12 @@ fun MenuScreen(
             title = { Text("Remove \"${item.topic}\"?") },
             text = {
                 Text(
-                    "Delete it from the menu, or also blacklist it so the AI never " +
-                        "brings it back. Blacklisted topics are stored in your settings " +
-                        "and can be restored from the Blacklist section of this menu.",
+                    "Remove it from your menu, or also blacklist it so Cook and discovery " +
+                        "never suggest it again.",
                 )
             },
             confirmButton = {
-                Row {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = {
                             removeTarget = null
@@ -611,7 +704,9 @@ fun MenuScreen(
                             removeTarget = null
                             deleteItem(item, blacklist = true)
                         },
-                    ) { Text("Delete & blacklist") }
+                    ) {
+                        Text("Delete & blacklist", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             },
             dismissButton = {
@@ -621,31 +716,44 @@ fun MenuScreen(
     }
 }
 
+// =========================================================================
+// Tab 0 — Menu Items + Quick Add + Cook & AI Changes
+// =========================================================================
+
 @Composable
-private fun MenuList(
+private fun MenuItemsTab(
     profile: StoredUserProfile,
+    eatCount: Int,
+    cookAvailable: Boolean,
+    cookStatus: CookService.Status,
     aiChanges: List<AiMenuChange>,
     blacklistedTopics: List<String>,
-    onRestoreBlacklisted: (String) -> Unit,
+    onAddTopic: (String) -> String?,
+    onStartCook: () -> Unit,
+    onCancelCook: () -> Unit,
+    onReviewCook: () -> Unit,
+    onApplyCook: () -> Unit,
+    onDismissCook: () -> Unit,
     onUndoAiChange: (AiMenuChange) -> Unit,
-    onEditCategory: (StoredMenuItem) -> Unit,
-    onComfortMixChange: (Float) -> Unit,
-    onComfortMixCommit: () -> Unit,
-    onFormatMixChange: (Float) -> Unit,
-    onFormatMixCommit: () -> Unit,
-    onPopularityMixChange: (Float) -> Unit,
-    onPopularityMixCommit: () -> Unit,
-    onIncreasePortion: (StoredMenuItem) -> Unit,
+    onRestoreBlacklisted: (String) -> Unit,
+    onEditItem: (StoredMenuItem) -> Unit,
+    onSetPortion: (StoredMenuItem, Int) -> Unit,
     onWeightChange: (StoredMenuItem, Float) -> Unit,
     onWeightCommit: () -> Unit,
     onToggleLock: (StoredMenuItem) -> Unit,
     onRemove: (StoredMenuItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
+    var draftTopic by rememberSaveable { mutableStateOf("") }
+    var addError by remember { mutableStateOf<String?>(null) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var showMore by rememberSaveable { mutableStateOf(false) }
-    val filteredItems = remember(profile.menuItems, query) {
-        val needle = query.trim().lowercase()
+
+    val shares = remember(profile.menuItems) {
+        MenuPolicy.normalizedShares(profile.menuItems)
+    }
+    val filteredItems = remember(profile.menuItems, searchQuery) {
+        val needle = searchQuery.trim().lowercase()
         if (needle.isEmpty()) {
             profile.menuItems
         } else {
@@ -660,61 +768,156 @@ private fun MenuList(
     val overflow = remember(filteredItems) {
         MenuPolicy.splitOverflow(filteredItems)
     }
-    val categories = remember(overflow.visible) {
-        MenuPolicy.groupByCategory(overflow.visible)
+    val hasRealCategories = remember(overflow.visible) {
+        overflow.visible.any { it.category.isNotBlank() }
     }
-    // Collapsible groups: rare one-off themes start closed so the menu stays
-    // scannable as it grows.
+    val categories = remember(overflow.visible, hasRealCategories) {
+        if (hasRealCategories) MenuPolicy.groupByCategory(overflow.visible) else emptyList()
+    }
     val expandedCategories = remember { mutableStateMapOf<String, Boolean>() }
-    val expandedSubcategories = remember { mutableStateMapOf<String, Boolean>() }
+
+    fun submitQuickAdd() {
+        val err = onAddTopic(draftTopic)
+        if (err == null) {
+            draftTopic = ""
+            addError = null
+        } else {
+            addError = err
+        }
+    }
 
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item(key = "menu-search") {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                label = { Text("Search menu") },
-                placeholder = { Text("Topic, category, alias…") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        // 1. Instant inline Quick-Add bar — add 1 or 5+ items with zero friction.
+        item(key = "quick-add") {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = draftTopic,
+                        onValueChange = { value ->
+                            draftTopic = value
+                            if (addError != null) addError = null
+                        },
+                        placeholder = { Text("Add a topic (e.g. Minecraft, Cooking)…") },
+                        singleLine = true,
+                        isError = addError != null || draftTopic.length > MenuPolicy.MAX_TOPIC_LENGTH,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submitQuickAdd() }),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalIconButton(
+                        onClick = { submitQuickAdd() },
+                        enabled = draftTopic.trim().isNotEmpty(),
+                        modifier = Modifier.size(52.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Add topic",
+                        )
+                    }
+                }
+                val errText = addError ?: if (draftTopic.length > MenuPolicy.MAX_TOPIC_LENGTH) {
+                    "Max ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
+                } else {
+                    null
+                }
+                if (errText != null) {
+                    Text(
+                        text = errText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+            }
         }
 
-        item(key = "taste-controls") {
-            TasteControlsCard(
-                profile = profile,
-                onComfortMixChange = onComfortMixChange,
-                onComfortMixCommit = onComfortMixCommit,
-                onFormatMixChange = onFormatMixChange,
-                onFormatMixCommit = onFormatMixCommit,
-                onPopularityMixChange = onPopularityMixChange,
-                onPopularityMixCommit = onPopularityMixCommit,
-            )
-        }
-
-        if (aiChanges.isNotEmpty()) {
-            item(key = "ai-changes") {
-                RecentAiChangesCard(
-                    changes = aiChanges,
+        // 2. Integrated Cook & AI Changes card.
+        if (cookAvailable || aiChanges.isNotEmpty()) {
+            item(key = "cook-panel") {
+                CookAndAiCard(
+                    eatCount = eatCount,
+                    cookAvailable = cookAvailable,
+                    status = cookStatus,
+                    latestAiChange = aiChanges.firstOrNull(),
+                    onCook = onStartCook,
+                    onCancel = onCancelCook,
+                    onReview = onReviewCook,
+                    onApply = onApplyCook,
+                    onDismiss = onDismissCook,
                     onUndo = onUndoAiChange,
                 )
             }
         }
 
+        // 3. Filter bar (shown only when useful: 4+ items).
+        if (profile.menuItems.size >= 4) {
+            item(key = "menu-search") {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Filter ${profile.menuItems.size} menu items…") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear filter")
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        // 4. Menu items (clean flat list when uncategorized, or clean 1-level category groups
+        //    that NEVER auto-hide USER items!).
         if (profile.menuItems.isEmpty()) {
             item(key = "empty-menu") {
                 EmptyMenuState()
             }
         } else if (filteredItems.isEmpty()) {
-            item(key = "no-menu-results") {
+            item(key = "no-results") {
                 Text(
-                    text = "No menu items match \"${query.trim()}\"",
+                    text = "No items match \"${searchQuery.trim()}\"",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+        } else if (!hasRealCategories) {
+            items(
+                items = overflow.visible,
+                key = { item -> "item:${item.id}" },
+            ) { item ->
+                MenuItemCard(
+                    item = item,
+                    sharePercent = ((shares[item.id] ?: 0.0) * 100.0).roundToInt(),
+                    showShare = profile.menuItems.size > 1,
+                    onEdit = { onEditItem(item) },
+                    onSetPortion = { portion -> onSetPortion(item, portion) },
+                    onWeightChange = { value -> onWeightChange(item, value) },
+                    onWeightCommit = onWeightCommit,
+                    onToggleLock = { onToggleLock(item) },
+                    onRemove = { onRemove(item) },
                 )
             }
         } else {
@@ -729,69 +932,50 @@ private fun MenuList(
                     )
                 }
                 if (categoryOpen) {
-                    for (sub in category.subcategories) {
-                        val subKey = "$categoryKey|${sub.name.lowercase()}"
-                        val subOpen = expandedSubcategories[subKey]
-                            ?: (sub.support > sub.items.size || sub.items.size <= 4)
-                        item(key = "sub:$subKey") {
-                            SubcategoryHeader(
-                                name = sub.name,
-                                count = sub.items.size,
-                                support = sub.support,
-                                expanded = subOpen,
-                                onToggle = { expandedSubcategories[subKey] = !subOpen },
-                            )
-                        }
-                        if (subOpen) {
-                            for (tierGroup in MenuPolicy.groupByTier(sub.items)) {
-                                item(key = "tier:$subKey:${tierGroup.tier.name}") {
-                                    TierHeader(
-                                        tier = tierGroup.tier,
-                                        count = tierGroup.items.size,
-                                    )
-                                }
-                                items(
-                                    items = tierGroup.items,
-                                    key = { item -> "item:${item.id}" },
-                                ) { item ->
-                                    MenuItemCard(
-                                        item = item,
-                                        onIncreasePortion = { onIncreasePortion(item) },
-                                        onWeightChange = { value -> onWeightChange(item, value) },
-                                        onWeightCommit = onWeightCommit,
-                                        onToggleLock = { onToggleLock(item) },
-                                        onRemove = { onRemove(item) },
-                                        onEditCategory = { onEditCategory(item) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (overflow.overflow.isNotEmpty()) {
-                item(key = "more-header") {
-                    MoreHeader(
-                        count = overflow.overflow.size,
-                        expanded = showMore,
-                        onToggle = { showMore = !showMore },
-                    )
-                }
-                if (showMore) {
                     items(
-                        items = overflow.overflow,
-                        key = { item -> "more-item:${item.id}" },
+                        items = category.items,
+                        key = { item -> "item:${item.id}" },
                     ) { item ->
                         MenuItemCard(
                             item = item,
-                            onIncreasePortion = { onIncreasePortion(item) },
+                            sharePercent = ((shares[item.id] ?: 0.0) * 100.0).roundToInt(),
+                            showShare = profile.menuItems.size > 1,
+                            onEdit = { onEditItem(item) },
+                            onSetPortion = { portion -> onSetPortion(item, portion) },
                             onWeightChange = { value -> onWeightChange(item, value) },
                             onWeightCommit = onWeightCommit,
                             onToggleLock = { onToggleLock(item) },
                             onRemove = { onRemove(item) },
-                            onEditCategory = { onEditCategory(item) },
                         )
                     }
+                }
+            }
+        }
+
+        if (overflow.overflow.isNotEmpty()) {
+            item(key = "more-header") {
+                MoreHeader(
+                    count = overflow.overflow.size,
+                    expanded = showMore,
+                    onToggle = { showMore = !showMore },
+                )
+            }
+            if (showMore) {
+                items(
+                    items = overflow.overflow,
+                    key = { item -> "more-item:${item.id}" },
+                ) { item ->
+                    MenuItemCard(
+                        item = item,
+                        sharePercent = ((shares[item.id] ?: 0.0) * 100.0).roundToInt(),
+                        showShare = profile.menuItems.size > 1,
+                        onEdit = { onEditItem(item) },
+                        onSetPortion = { portion -> onSetPortion(item, portion) },
+                        onWeightChange = { value -> onWeightChange(item, value) },
+                        onWeightCommit = onWeightCommit,
+                        onToggleLock = { onToggleLock(item) },
+                        onRemove = { onRemove(item) },
+                    )
                 }
             }
         }
@@ -806,34 +990,1080 @@ private fun MenuList(
         }
 
         item(key = "bottom-spacer") {
-            Spacer(modifier = Modifier.size(4.dp))
+            Spacer(modifier = Modifier.size(8.dp))
         }
     }
 }
 
 @Composable
-private fun TierHeader(
-    tier: MenuPolicy.MenuTier,
-    count: Int,
+private fun CookAndAiCard(
+    eatCount: Int,
+    cookAvailable: Boolean,
+    status: CookService.Status,
+    latestAiChange: AiMenuChange?,
+    onCook: () -> Unit,
+    onCancel: () -> Unit,
+    onReview: () -> Unit,
+    onApply: () -> Unit,
+    onDismiss: () -> Unit,
+    onUndo: (AiMenuChange) -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "AI Cook",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = when {
+                            status.running -> status.message.ifBlank { "Cooking…" }
+                            status.proposal != null -> CookReviewPolicy.summaryText(status.proposal)
+                            eatCount == 0 -> "Double-tap videos you like to build eat signals"
+                            else -> "Suggests topics from $eatCount explicit eat${if (eatCount == 1) "" else "s"} · keeps USER & locked items"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (cookAvailable) {
+                    if (status.running) {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Cancel")
+                        }
+                    } else {
+                        Button(
+                            onClick = onCook,
+                            enabled = eatCount > 0,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Cook")
+                        }
+                    }
+                }
+            }
+
+            if (status.running) {
+                val progress = status.progress
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "${progress.stage} (${progress.step}/${progress.totalSteps})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = CookPolicy.formatEta(progress.etaMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            if (status.error.isNotBlank()) {
+                Text(
+                    text = status.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            } else if (!status.running && status.proposal == null && status.message.isNotBlank()) {
+                Text(
+                    text = status.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            status.proposal?.let { proposal ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Proposal ready (${proposal.eats} eats · ${proposal.millis / 1000}s)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val plan = proposal.menuPlan
+                        if (plan != null) {
+                            val notes = (plan.changes + plan.skipped).take(3)
+                            for (line in notes) {
+                                Text(
+                                    text = "• $line",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = onReview,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Review") }
+                            Button(
+                                onClick = onApply,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Apply") }
+                            TextButton(
+                                onClick = onDismiss,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) { Text("Dismiss") }
+                        }
+                    }
+                }
+            }
+
+            if (latestAiChange != null) {
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Last AI update · ${formatMenuTime(latestAiChange.at)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        latestAiChange.summary.firstOrNull()?.let { line ->
+                            Text(
+                                text = line,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = { onUndo(latestAiChange) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) { Text("Undo") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuItemCard(
+    item: StoredMenuItem,
+    sharePercent: Int,
+    showShare: Boolean,
+    onEdit: () -> Unit,
+    onSetPortion: (Int) -> Unit,
+    onWeightChange: (Float) -> Unit,
+    onWeightCommit: () -> Unit,
+    onToggleLock: () -> Unit,
+    onRemove: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val weight = if (item.weight.isFinite()) item.weight.toFloat().coerceIn(0f, 1f) else 0f
+    val isUserItem = item.source.equals("USER", ignoreCase = true)
+    val portion = MenuPolicy.portionInfo(item.portion)
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Header row: topic + badges + compact actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = item.topic,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusPill(
+                            text = when {
+                                isUserItem -> "USER"
+                                item.locked -> "AI · LOCKED"
+                                else -> "AI"
+                            },
+                            container = when {
+                                isUserItem -> MaterialTheme.colorScheme.tertiaryContainer
+                                item.locked -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            content = when {
+                                isUserItem -> MaterialTheme.colorScheme.onTertiaryContainer
+                                item.locked -> MaterialTheme.colorScheme.onPrimaryContainer
+                                else -> MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                        )
+                        if (showShare) {
+                            StatusPill(
+                                text = "$sharePercent% share",
+                                container = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                content = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (item.category.isNotBlank()) {
+                            Text(
+                                text = buildString {
+                                    append(item.category)
+                                    if (item.subcategory.isNotBlank()) {
+                                        append(" · ").append(item.subcategory)
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (item.aliases.isNotEmpty()) {
+                        Text(
+                            text = "Also: ${item.aliases.take(3).joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "Edit ${item.topic}",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (!isUserItem) {
+                    IconButton(
+                        onClick = onToggleLock,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = if (item.locked) {
+                                "Unlock ${item.topic}"
+                            } else {
+                                "Lock ${item.topic}"
+                            },
+                            modifier = Modifier.size(18.dp),
+                            tint = if (item.locked) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Remove ${item.topic}",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
+            // Explicit Portion selector (no accidental whole-card tap!)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Portion",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${portion.label} · ${portion.durationLabel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (level in MenuPolicy.MIN_PORTION..MenuPolicy.MAX_PORTION) {
+                        val info = MenuPolicy.portionInfo(level)
+                        val selected = portion.level == level
+                        Surface(
+                            onClick = { onSetPortion(level) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            },
+                        ) {
+                            Text(
+                                text = info.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Frequency slider
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Weight",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${(weight * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Slider(
+                    value = weight,
+                    onValueChange = onWeightChange,
+                    onValueChangeFinished = onWeightCommit,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(
+    text: String,
+    container: androidx.compose.ui.graphics.Color,
+    content: androidx.compose.ui.graphics.Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = container,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = content,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+// =========================================================================
+// Tab 1 — Global Discovery Dials
+// =========================================================================
+
+@Composable
+private fun DialsTab(
+    profile: StoredUserProfile,
+    onComfortMixChange: (Float) -> Unit,
+    onComfortMixCommit: () -> Unit,
+    onFormatMixChange: (Float) -> Unit,
+    onFormatMixCommit: () -> Unit,
+    onPopularityMixChange: (Float) -> Unit,
+    onPopularityMixCommit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "dial-comfort") {
+            DialCard(
+                title = "Comfort ↔ Exploration",
+                startLabel = "Chef's speciality (random)",
+                endLabel = "Comfort food (your menu)",
+                value = profile.comfortMix.toFloat().coerceIn(0f, 1f),
+                valueText = "${(profile.comfortMix * 100).roundToInt()}% menu",
+                description = MenuPolicy.comfortMixLabel(profile.comfortMix),
+                onChange = onComfortMixChange,
+                onCommit = onComfortMixCommit,
+            )
+        }
+        item(key = "dial-format") {
+            DialCard(
+                title = "Video length",
+                startLabel = "Short reels",
+                endLabel = "Long documentaries",
+                value = profile.formatMix.toFloat().coerceIn(0f, 1f),
+                valueText = "${(profile.formatMix * 100).roundToInt()}% long",
+                description = MenuPolicy.formatMixLabel(profile.formatMix),
+                onChange = onFormatMixChange,
+                onCommit = onFormatMixCommit,
+            )
+        }
+        item(key = "dial-popularity") {
+            DialCard(
+                title = "Popularity",
+                startLabel = "Niche / low-view",
+                endLabel = "Viral / mainstream",
+                value = profile.popularityMix.toFloat().coerceIn(0f, 1f),
+                valueText = "${(profile.popularityMix * 100).roundToInt()}% popular",
+                description = MenuPolicy.popularityMixLabel(profile.popularityMix),
+                onChange = onPopularityMixChange,
+                onCommit = onPopularityMixCommit,
+            )
+        }
+        item(key = "dial-note") {
+            Text(
+                text = "Dials steer query generation and candidate ranking using only your " +
+                    "menu and explicit double-tap eats — never watch time or skips.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DialCard(
+    title: String,
+    startLabel: String,
+    endLabel: String,
+    value: Float,
+    valueText: String,
+    description: String,
+    onChange: (Float) -> Unit,
+    onCommit: () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = valueText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = value.coerceIn(0f, 1f),
+                onValueChange = onChange,
+                onValueChangeFinished = onCommit,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = startLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = endLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End,
+                )
+            }
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (preset in listOf(0f to "0%", 0.5f to "50%", 1f to "100%")) {
+                    val active = ((value * 100).roundToInt() == (preset.first * 100).roundToInt())
+                    FilterChip(
+                        selected = active,
+                        onClick = {
+                            onChange(preset.first)
+                            onCommit()
+                        },
+                        label = { Text(preset.second, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Tab 2 — Languages (User-owned, Searchable)
+// =========================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LanguageTab(
+    allowed: List<String>,
+    onSet: (List<String>) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var search by rememberSaveable { mutableStateOf("") }
+    val filteredOptions = remember(search) {
+        val needle = search.trim().lowercase()
+        if (needle.isEmpty()) {
+            LanguageCatalog.options
+        } else {
+            LanguageCatalog.options.filter {
+                it.name.lowercase().contains(needle) ||
+                    it.native.lowercase().contains(needle) ||
+                    it.code.lowercase().contains(needle)
+            }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(key = "language-header") {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "All languages",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (allowed.isEmpty()) {
+                                    "Showing videos in every language"
+                                } else {
+                                    "Filtering search locale + audio/platform language: ${LanguagePolicy.summary(allowed)}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = allowed.isEmpty(),
+                            onCheckedChange = { all ->
+                                onSet(if (all) emptyList() else listOf("en"))
+                            },
+                        )
+                    }
+                    if (allowed.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for (code in allowed) {
+                                FilterChip(
+                                    selected = true,
+                                    onClick = { onSet(LanguagePolicy.toggle(allowed, code)) },
+                                    label = { Text("${LanguageCatalog.label(code)} ($code)") },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove $code",
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (allowed.isNotEmpty()) {
+            item(key = "lang-search") {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("Search languages (e.g. Czech, English)…") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            items(filteredOptions, key = { "lang:${it.code}" }) { option ->
+                val checked = option.code in allowed
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSet(LanguagePolicy.toggle(allowed, option.code)) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Checkbox(
+                        checked = checked,
+                        onCheckedChange = { onSet(LanguagePolicy.toggle(allowed, option.code)) },
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(option.name, style = MaterialTheme.typography.bodyMedium)
+                        if (option.native != option.name) {
+                            Text(
+                                "${option.native} · ${option.code}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Tab 3 — Sources (Weights + Honest Live Health/Deficits)
+// =========================================================================
+
+@Composable
+private fun SourcesTab(
+    weights: Map<String, Double>,
+    telemetry: com.example.feeder.discovery.DiscoveryDiagnostics,
+    deficits: Map<String, Int>,
+    onCommit: (Map<String, Double>) -> Unit,
+    onRefeed: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var local by remember(weights) { mutableStateOf(weights) }
+    val strict = SourceWeightPolicy.strictSource(local)
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "sources-header") {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Platform mix",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        StatusPill(
+                            text = if (strict == null) "Mixed" else "Only ${sourceLabel(strict)}",
+                            container = MaterialTheme.colorScheme.primaryContainer,
+                            content = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                    Text(
+                        text = "Query-only discovery across all 5 platforms. Set one platform " +
+                            "to 100% (others 0%) to show only it. Shortfalls are reported honestly.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                local = SourceWeightPolicy.BALANCED
+                                onCommit(local)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) { Text("Reset balanced") }
+                        Button(
+                            onClick = onRefeed,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) { Text("Refeed now") }
+                    }
+                }
+            }
+        }
+
+        items(SourceWeightPolicy.SOURCES, key = { "source:$it" }) { source ->
+            val value = (local[source] ?: 0.0).coerceIn(0.0, 1.0)
+            val platformDiag = telemetry.platforms[source]
+            val deficit = deficits[source] ?: 0
+            val isThrottled = platformDiag?.state == com.example.feeder.discovery.PlatformState.THROTTLED
+            val lastErr = platformDiag?.lastError
+            val healthText = when {
+                value <= 0.0 -> "Off"
+                platformDiag == null -> "Query-only"
+                isThrottled -> "Rate-limited (cooling down)"
+                !lastErr.isNullOrBlank() -> "Error: ${lastErr.take(36)}"
+                deficit > 0 -> "${platformDiag.current}/${platformDiag.quota} in pool ($deficit short)"
+                platformDiag.quota > 0 -> "${platformDiag.current}/${platformDiag.quota} ready"
+                else -> "Ready"
+            }
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = sourceLabel(source),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = healthText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isThrottled || !lastErr.isNullOrBlank()) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "${(value * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = value.toFloat(),
+                        onValueChange = { local = local + (source to it.toDouble()) },
+                        onValueChangeFinished = { onCommit(local) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Dialogs & Supporting Components
+// =========================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EditItemDialog(
+    item: StoredMenuItem,
+    existingItems: List<StoredMenuItem>,
+    categories: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (topic: String, category: String, portion: Int, locked: Boolean) -> Boolean,
+) {
+    var topic by remember(item.id) { mutableStateOf(item.topic) }
+    var category by remember(item.id) { mutableStateOf(item.category) }
+    var portion by remember(item.id) {
+        mutableIntStateOf(item.portion.coerceIn(MenuPolicy.MIN_PORTION, MenuPolicy.MAX_PORTION))
+    }
+    var locked by remember(item.id) { mutableStateOf(item.locked) }
+    var error by remember(item.id) { mutableStateOf<String?>(null) }
+    val isUserItem = item.source.equals("USER", ignoreCase = true)
+
+    val catTooLong = category.length > MenuPolicy.MAX_CATEGORY_LENGTH
+
+    fun submit() {
+        when (val v = MenuPolicy.validateNewTopic(topic, existingItems, excludeId = item.id)) {
+            MenuPolicy.TopicValidation.Blank -> error = "Enter a topic name"
+            MenuPolicy.TopicValidation.TooLong ->
+                error = "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
+            MenuPolicy.TopicValidation.Duplicate -> error = "Another menu item already has that name"
+            is MenuPolicy.TopicValidation.Valid -> {
+                if (catTooLong) return
+                if (!onSave(v.topic, category.trim(), portion, locked)) {
+                    error = "Could not save changes"
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit menu item") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = topic,
+                    onValueChange = {
+                        topic = it
+                        if (error != null) error = null
+                    },
+                    label = { Text("Topic") },
+                    singleLine = true,
+                    isError = error != null || topic.length > MenuPolicy.MAX_TOPIC_LENGTH,
+                    supportingText = {
+                        Text(error ?: "${topic.length}/${MenuPolicy.MAX_TOPIC_LENGTH}")
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("Category (optional)") },
+                    placeholder = { Text("e.g. Gaming, Food, Tech") },
+                    singleLine = true,
+                    isError = catTooLong,
+                    supportingText = {
+                        Text(
+                            if (catTooLong) "Max ${MenuPolicy.MAX_CATEGORY_LENGTH} chars"
+                            else "Blank = Uncategorized",
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (categories.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (name in categories.take(10)) {
+                            FilterChip(
+                                selected = category.trim().equals(name, ignoreCase = true),
+                                onClick = { category = name },
+                                label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val pInfo = MenuPolicy.portionInfo(portion)
+                    Text(
+                        text = "Portion: ${pInfo.label} (${pInfo.durationLabel})",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (lvl in MenuPolicy.MIN_PORTION..MenuPolicy.MAX_PORTION) {
+                            FilterChip(
+                                selected = portion == lvl,
+                                onClick = { portion = lvl },
+                                label = { Text(MenuPolicy.portionInfo(lvl).label) },
+                            )
+                        }
+                    }
+                }
+                if (!isUserItem) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Protect from AI rebuilds", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Locked AI items are never overwritten by Cook",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = locked, onCheckedChange = { locked = it })
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { submit() },
+                enabled = !catTooLong && topic.trim().isNotEmpty(),
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun CategoryHeader(
+    category: MenuPolicy.CategoryGroup,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, top = 2.dp),
+            .clickable(onClick = onToggle)
+            .padding(top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = tier.label.uppercase(Locale.getDefault()),
-            style = MaterialTheme.typography.labelSmall,
+            text = category.name,
+            style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary,
+            color = if (category.isUncategorized) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.primary
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
-        Text(
-            text = count.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+        ) {
+            Text(
+                text = category.items.size.toString(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        Icon(
+            imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+            contentDescription = if (expanded) "Collapse" else "Expand",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -847,7 +2077,7 @@ private fun MoreHeader(
 ) {
     Card(
         onClick = onToggle,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ),
@@ -862,24 +2092,14 @@ private fun MoreHeader(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (expanded) "Less" else "More",
+                    text = if (expanded) "Show fewer AI items" else "Show $count more AI item${if (count == 1) "" else "s"}",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    text = "$count more AI item${if (count == 1) "" else "s"} " +
-                        "beyond the first ${MenuPolicy.MAX_VISIBLE_AI_ITEMS}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             Icon(
-                imageVector = if (expanded) {
-                    Icons.Default.KeyboardArrowUp
-                } else {
-                    Icons.Default.KeyboardArrowDown
-                },
-                contentDescription = if (expanded) "Collapse more items" else "Show more items",
+                imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -894,14 +2114,14 @@ private fun BlacklistCard(
 ) {
     var expanded by remember { mutableStateOf(false) }
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
@@ -913,22 +2133,18 @@ private fun BlacklistCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Blacklisted topics",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = "Blacklisted (${topics.size})",
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${topics.size} hidden from cooks and discovery · stored in your settings",
+                        text = "Hidden from cooks and discovery",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Icon(
-                    imageVector = if (expanded) {
-                        Icons.Default.KeyboardArrowUp
-                    } else {
-                        Icons.Default.KeyboardArrowDown
-                    },
+                    imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                     contentDescription = if (expanded) "Collapse blacklist" else "Show blacklist",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -958,461 +2174,10 @@ private fun BlacklistCard(
 }
 
 @Composable
-private fun TasteControlsCard(
-    profile: StoredUserProfile,
-    onComfortMixChange: (Float) -> Unit,
-    onComfortMixCommit: () -> Unit,
-    onFormatMixChange: (Float) -> Unit,
-    onFormatMixCommit: () -> Unit,
-    onPopularityMixChange: (Float) -> Unit,
-    onPopularityMixCommit: () -> Unit,
-) {
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Menu controls",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Guide what discovery serves from your menu. It learns only " +
-                    "from explicit eats — never watch time.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(modifier = Modifier.size(2.dp))
-            DialSlider(
-                title = "Comfort food ↔ Chef's speciality",
-                startLabel = "Chef's speciality",
-                endLabel = "Comfort food",
-                valueText = "${(profile.comfortMix * 100).roundToInt()}% comfort",
-                description = MenuPolicy.comfortMixLabel(profile.comfortMix),
-                value = profile.comfortMix.toFloat().coerceIn(0f, 1f),
-                onValueChange = onComfortMixChange,
-                onValueChangeFinished = onComfortMixCommit,
-            )
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-            DialSlider(
-                title = "Format",
-                startLabel = "Short reels",
-                endLabel = "Long documentaries",
-                valueText = "${(profile.formatMix * 100).roundToInt()}% long-form",
-                description = MenuPolicy.formatMixLabel(profile.formatMix),
-                value = profile.formatMix.toFloat().coerceIn(0f, 1f),
-                onValueChange = onFormatMixChange,
-                onValueChangeFinished = onFormatMixCommit,
-            )
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-            DialSlider(
-                title = "Popularity",
-                startLabel = "Niche / few views",
-                endLabel = "Very popular / millions of views",
-                valueText = "${(profile.popularityMix * 100).roundToInt()}% popular",
-                description = MenuPolicy.popularityMixLabel(profile.popularityMix),
-                value = profile.popularityMix.toFloat().coerceIn(0f, 1f),
-                onValueChange = onPopularityMixChange,
-                onValueChangeFinished = onPopularityMixCommit,
-            )
-        }
-    }
-}
-
-@Composable
-private fun DialSlider(
-    title: String,
-    startLabel: String,
-    endLabel: String,
-    valueText: String,
-    description: String,
-    value: Float,
-    onValueChange: (Float) -> Unit,
-    onValueChangeFinished: () -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = valueText,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-        Slider(
-            value = value.coerceIn(0f, 1f),
-            onValueChange = onValueChange,
-            onValueChangeFinished = onValueChangeFinished,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = startLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = endLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.End,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        Text(
-            text = description,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun CategoryHeader(
-    category: MenuPolicy.CategoryGroup,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = onToggle)
-            .padding(top = 4.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = category.name,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = if (category.isUncategorized) {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            } else {
-                MaterialTheme.colorScheme.primary
-            },
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (category.support > 0) {
-            Text(
-                "from ${category.support} eats",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceVariant,
-        ) {
-            Text(
-                text = category.items.size.toString(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-        }
-        Icon(
-            imageVector = if (expanded) {
-                Icons.Default.KeyboardArrowUp
-            } else {
-                Icons.Default.KeyboardArrowDown
-            },
-            contentDescription = if (expanded) "Collapse" else "Expand",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-/** Second-level header: a theme inside a category (Gaming > Minecraft). */
-@Composable
-private fun SubcategoryHeader(
-    name: String,
-    count: Int,
-    support: Int,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = onToggle)
-            .padding(start = 8.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = name,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (support > 0) {
-            Text(
-                "from $support eats",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Text(
-            count.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Icon(
-            imageVector = if (expanded) {
-                Icons.Default.KeyboardArrowUp
-            } else {
-                Icons.Default.KeyboardArrowDown
-            },
-            contentDescription = if (expanded) "Collapse $name" else "Expand $name",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun MenuItemCard(
-    item: StoredMenuItem,
-    onIncreasePortion: () -> Unit,
-    onWeightChange: (Float) -> Unit,
-    onWeightCommit: () -> Unit,
-    onToggleLock: () -> Unit,
-    onRemove: () -> Unit,
-    onEditCategory: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val portion = MenuPolicy.portionInfo(item.portion)
-    val weight = if (item.weight.isFinite()) {
-        item.weight.toFloat().coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val isUserItem = item.source.equals("USER", ignoreCase = true)
-
-    Card(
-        onClick = onIncreasePortion,
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = item.topic,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    SourceBadge(isUser = isUserItem)
-                }
-                if (!isUserItem) {
-                    IconButton(
-                        onClick = onToggleLock,
-                        modifier = Modifier.size(40.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = if (item.locked) {
-                                "Unlock ${item.topic}"
-                            } else {
-                                "Lock ${item.topic} through AI rebuilds"
-                            },
-                            tint = if (item.locked) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onRemove,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "Remove ${item.topic}",
-                        tint = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Category",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = item.category.ifBlank { MenuPolicy.UNCATEGORIZED_LABEL },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = onEditCategory) {
-                    Icon(
-                        imageVector = Icons.Default.Edit,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Change")
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Portion",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = "${portion.label} · ${portion.durationLabel}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                PortionDots(level = portion.level)
-            }
-            Text(
-                text = "Tap item to increase portion",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Frequency",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "${(weight * 100).roundToInt()}%",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            Slider(
-                value = weight,
-                onValueChange = onWeightChange,
-                onValueChangeFinished = onWeightCommit,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-}
-
-@Composable
-private fun PortionDots(level: Int) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (step in MenuPolicy.MIN_PORTION..MenuPolicy.MAX_PORTION) {
-            val active = step <= level
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (active) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant
-                        },
-                    ),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SourceBadge(isUser: Boolean) {
-    val container = if (isUser) {
-        MaterialTheme.colorScheme.tertiaryContainer
-    } else {
-        MaterialTheme.colorScheme.secondaryContainer
-    }
-    val content = if (isUser) {
-        MaterialTheme.colorScheme.onTertiaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSecondaryContainer
-    }
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = container,
-    ) {
-        Text(
-            text = if (isUser) "USER" else "AI",
-            style = MaterialTheme.typography.labelSmall,
-            color = content,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
-    }
-}
-
-@Composable
 private fun EmptyMenuState(modifier: Modifier = Modifier) {
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
@@ -1422,21 +2187,17 @@ private fun EmptyMenuState(modifier: Modifier = Modifier) {
                 .fillMaxWidth()
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = "🍽️",
-                style = MaterialTheme.typography.displaySmall,
-            )
             Text(
                 text = "Your menu is empty",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Double-tap videos you like to eat them. Topics you eat most " +
-                    "will appear here automatically, sorted into categories by the model.",
-                style = MaterialTheme.typography.bodyMedium,
+                text = "Type a topic above to guide your feed immediately, or double-tap " +
+                    "videos you enjoy and tap Cook.",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
@@ -1444,387 +2205,10 @@ private fun EmptyMenuState(modifier: Modifier = Modifier) {
     }
 }
 
-@Composable
-private fun AddItemDialog(
-    existingItems: List<StoredMenuItem>,
-    onDismiss: () -> Unit,
-    onAdd: (String) -> Boolean,
-) {
-    var topic by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    val liveTooLong = topic.length > MenuPolicy.MAX_TOPIC_LENGTH
-    val supportingText = when {
-        error != null -> error.orEmpty()
-        liveTooLong -> "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
-        else -> "${topic.length}/${MenuPolicy.MAX_TOPIC_LENGTH}"
-    }
-
-    fun submit() {
-        when (val result = MenuPolicy.validateNewTopic(topic, existingItems)) {
-            is MenuPolicy.TopicValidation.Valid -> {
-                if (!onAdd(result.topic)) {
-                    error = "That item is already on your menu"
-                }
-            }
-            MenuPolicy.TopicValidation.Blank -> error = "Enter a topic name"
-            MenuPolicy.TopicValidation.TooLong ->
-                error = "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
-            MenuPolicy.TopicValidation.Duplicate -> error = "That item is already on your menu"
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add your own item") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = topic,
-                    onValueChange = { value ->
-                        topic = value
-                        if (error != null) error = null
-                    },
-                    label = { Text("Topic") },
-                    placeholder = { Text("e.g. Vulkan graphics, baobab gardening") },
-                    singleLine = true,
-                    isError = error != null || liveTooLong,
-                    supportingText = { Text(supportingText) },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    text = "Your item starts under Uncategorized until the model sorts " +
-                        "it into a category.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { submit() }) {
-                Text("Add")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
-}
-
-/**
- * Phase 3.1b: the recent AI menu changes with the Undo for the newest one.
- * Older entries are history only - undoing them after newer edits would
- * silently revert those edits.
- */
-@Composable
-private fun RecentAiChangesCard(
-    changes: List<AiMenuChange>,
-    onUndo: (AiMenuChange) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val visible = if (expanded) changes else changes.take(2)
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Recent AI changes",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "Show less" else "Show all")
-                }
-            }
-            for ((index, change) in visible.withIndex()) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "${formatMenuTime(change.at)} · ${change.trigger}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (index == 0 && changes.firstOrNull()?.id == change.id) {
-                            TextButton(onClick = { onUndo(change) }) {
-                                Text("Undo")
-                            }
-                        }
-                    }
-                    for (line in change.summary.take(3)) {
-                        Text(
-                            text = "• $line",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (index != visible.lastIndex) HorizontalDivider()
-            }
-            Text(
-                text = "AI edits are applied automatically. Undo restores the menu from " +
-                    "before the newest change.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-/** Manual category edit: pick an existing group or type a new one. */
-@Composable
-private fun CategoryEditDialog(
-    item: StoredMenuItem,
-    categories: List<String>,
-    onDismiss: () -> Unit,
-    onSave: (String) -> Unit,
-) {
-    var category by remember { mutableStateOf(item.category) }
-    val tooLong = category.length > MenuPolicy.MAX_CATEGORY_LENGTH
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Category for \"${item.topic}\"") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = category,
-                    onValueChange = { category = it },
-                    label = { Text("Category") },
-                    placeholder = { Text("e.g. Gaming, Music, Documentaries") },
-                    singleLine = true,
-                    isError = tooLong,
-                    supportingText = {
-                        Text(
-                            if (tooLong) {
-                                "Keep it under ${MenuPolicy.MAX_CATEGORY_LENGTH} characters"
-                            } else {
-                                "${category.length}/${MenuPolicy.MAX_CATEGORY_LENGTH} · " +
-                                    "blank means Uncategorized"
-                            },
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (categories.isNotEmpty()) {
-                    Text(
-                        "Existing categories",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    for (name in categories.take(12)) {
-                        FilterChip(
-                            selected = category.trim().equals(name, ignoreCase = true),
-                            onClick = { category = name },
-                            label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onSave(category.trim()) },
-                enabled = !tooLong,
-            ) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
-}
-
 private fun formatMenuTime(epochMs: Long): String = SimpleDateFormat(
     "MMM d, HH:mm",
     Locale.getDefault(),
 ).format(Date(epochMs))
-
-
-/**
- * The user-owned language filter. A cook never touches this list; an empty
- * selection means every language.
- */
-@Composable
-private fun LanguageList(
-    allowed: List<String>,
-    onSet: (List<String>) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        item(key = "language-header") {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        "Languages",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "Which languages you want in the feed. The AI never changes " +
-                            "this list - it is yours. Nothing selected means every language. " +
-                            "Changes refresh the feed automatically.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            "All languages",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = allowed.isEmpty(),
-                            onCheckedChange = { all ->
-                                onSet(if (all) emptyList() else listOf("en"))
-                            },
-                        )
-                    }
-                }
-            }
-        }
-        if (allowed.isNotEmpty()) {
-            items(LanguageCatalog.options, key = { "lang:${it.code}" }) { option ->
-                val checked = option.code in allowed
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSet(LanguagePolicy.toggle(allowed, option.code)) }
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Checkbox(
-                        checked = checked,
-                        onCheckedChange = {
-                            onSet(LanguagePolicy.toggle(allowed, option.code))
-                        },
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(option.name, style = MaterialTheme.typography.bodyMedium)
-                        if (option.native != option.name) {
-                            Text(
-                                option.native,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-/** Per-platform discovery weights: 100% means only that platform. */
-@Composable
-private fun SourcesList(
-    weights: Map<String, Double>,
-    onCommit: (Map<String, Double>) -> Unit,
-    onRefeed: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var local by remember(weights) { mutableStateOf(weights) }
-    LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        item(key = "sources-header") {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        "Sources",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "How much of each platform you want. Balanced default: YouTube 25%, " +
-                            "Reddit 25%, X 25%, Instagram 12.5%, TikTok 12.5%. While fetching, " +
-                            "the platform whose videos match your Menu best is preferred with " +
-                            "a bounded boost. A platform that cannot deliver is shown honestly " +
-                            "instead of being replaced by another. 100% on one platform shows only it.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(
-                            onClick = {
-                                local = SourceWeightPolicy.BALANCED
-                                onCommit(local)
-                            },
-                        ) { Text("Balanced (25 / 25 / 25 / 12.5 / 12.5)") }
-                        val strict = SourceWeightPolicy.strictSource(local)
-                        Text(
-                            if (strict == null) {
-                                "Mixed"
-                            } else {
-                                "Only ${sourceLabel(strict)}"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.align(Alignment.CenterVertically),
-                        )
-                    }
-                }
-            }
-        }
-        item(key = "refeed") {
-            Button(
-                onClick = onRefeed,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Refeed now (clear pool + new queries)") }
-        }
-        items(SourceWeightPolicy.SOURCES, key = { "source:$it" }) { source ->
-            val value = (local[source] ?: 0.0).coerceIn(0.0, 1.0)
-            Column(modifier = Modifier.padding(horizontal = 8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(sourceLabel(source), style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "${(value * 100).roundToInt()}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Slider(
-                    value = value.toFloat(),
-                    onValueChange = { local = local + (source to it.toDouble()) },
-                    onValueChangeFinished = { onCommit(local) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
-}
 
 private fun sourceLabel(source: String): String = when (source.uppercase()) {
     "YOUTUBE" -> "YouTube"

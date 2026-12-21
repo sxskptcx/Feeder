@@ -65,15 +65,19 @@ fun CookReviewSheet(
     onReject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val menuItems = remember(proposal.id) {
+        CookReviewPolicy.applicableItems(proposal)
+    }
     var accepted by remember(proposal.id) {
-        mutableStateOf(CookReviewPolicy.allTopics(proposal))
+        mutableStateOf<Set<String>>(
+            menuItems.mapTo(LinkedHashSet()) { LabelPolicy.canonicalLabel(it.topic) },
+        )
     }
     var overrides by remember(proposal.id) {
         mutableStateOf<Map<String, String>>(emptyMap())
     }
     var categoryTarget by remember { mutableStateOf<MenuRebuildItem?>(null) }
 
-    val menuItems = proposal.menuOutput?.items.orEmpty()
     val supportUpdates = remember(proposal.id, proposal.matchedSupport) {
         proposal.matchedSupport.entries.mapNotNull { (id, delta) ->
             val item = proposal.menuBefore.menuItems.firstOrNull { it.id == id }
@@ -177,9 +181,16 @@ fun CookReviewSheet(
                                 if (menuItems.isEmpty() && supportUpdates.isNotEmpty()) {
                                     "No model call needed - new eats matched your existing menu."
                                 } else {
-                                    "Kept: ${proposal.menuPlan?.keptUser ?: 0} of your items · " +
-                                        "${proposal.menuPlan?.keptLocked ?: 0} locked · " +
-                                        "AI items replaced."
+                                    val plan = proposal.menuPlan
+                                    buildString {
+                                        append("Kept: ${plan?.keptUser ?: 0} USER · ${plan?.keptLocked ?: 0} locked")
+                                        if ((plan?.keptExisting ?: 0) > 0) {
+                                            append(" · ${plan?.keptExisting} already in menu")
+                                        }
+                                        if ((plan?.updated ?: 0) > 0) {
+                                            append(" · ${plan?.updated} updated")
+                                        }
+                                    }
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -45,6 +45,13 @@ object SourceFetchPlanPolicy {
 
     private const val MAX_OVERFETCH = 180
 
+    private val SHORT_FORM_SOURCES = setOf("TIKTOK", "INSTAGRAM", "X")
+    private val LONG_ONLY_SUFFIXES = setOf("documentary", "full", "breakdown", "history", "tutorial", "guide")
+    private val CRISP_SUFFIX_WORDS = LONG_ONLY_SUFFIXES + setOf(
+        "shorts", "clips", "highlights", "moments", "edit", "compilation",
+        "gameplay", "review", "reaction", "mods", "challenge",
+    )
+
     fun capabilitiesFor(source: String): EndpointCapabilities = when (source.uppercase()) {
         "YOUTUBE" -> EndpointCapabilities(
             supportsDurationParam = true,
@@ -55,12 +62,14 @@ object SourceFetchPlanPolicy {
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("YOUTUBE"),
         )
         "REDDIT" -> EndpointCapabilities(
-            requestCap = 4,
+            supportsLanguageParam = true,
+            requestCap = 5,
             overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("REDDIT"),
         )
         "X" -> EndpointCapabilities(
-            requestCap = 8,
+            supportsLanguageParam = true,
+            requestCap = 10,
             overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("X"),
         )
@@ -71,11 +80,13 @@ object SourceFetchPlanPolicy {
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("INSTAGRAM"),
         )
         "TIKTOK" -> EndpointCapabilities(
+            supportsLanguageParam = true,
             requestCap = 6,
             overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs("TIKTOK"),
         )
         else -> EndpointCapabilities(
+            supportsLanguageParam = true,
             requestCap = 6,
             overFetchFactor = 3,
             deadlineMs = FetchBudgetPolicy.sourceDeadlineMs(source),
@@ -122,12 +133,51 @@ object SourceFetchPlanPolicy {
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
 
-        val eligible = queries.filter { query ->
+        val sourceUpper = source.uppercase()
+        val languageEligible = queries.filter { query ->
             query.text.isNotBlank() &&
                 (allowed.isEmpty() || LanguagePolicy.allowsText(query.text, allowed))
         }
-        val queryCount = minOf(
+        // On short-form/social platforms (TikTok, Instagram, X), avoid sending
+        // format-modified combos like "Minecraft documentary" or "coffee clips"
+        // so bare/crisp entity queries stay clean unless the user's own menu
+        // item contains that word or nothing else is available.
+        val eligible = if (sourceUpper in SHORT_FORM_SOURCES) {
+            val crisp = languageEligible.filter { q ->
+                if (q.text.equals(q.menuItem, ignoreCase = true) && q.menuItem.isNotBlank()) {
+                    true
+                } else {
+                    val itemLower = q.menuItem.lowercase()
+                    if (q.reason == QueryMixPolicy.REASON_MENU && q.menuItem.isNotBlank()) {
+                        val lastWord = q.text.trim().substringAfterLast(' ', "").lowercase()
+                        lastWord !in LONG_ONLY_SUFFIXES || itemLower.contains(lastWord)
+                    } else {
+                        val words = q.text.trim().split(' ').filter { it.isNotBlank() }
+                        if (words.size <= 1) {
+                            true
+                        } else {
+                            val lastWord = words.last().lowercase()
+                            lastWord !in CRISP_SUFFIX_WORDS || itemLower.contains(lastWord)
+                        }
+                    }
+                }
+            }
+            crisp.ifEmpty { languageEligible }
+        } else {
+            languageEligible
+        }
+        val distinctMenuItems = eligible
+            .asSequence()
+            .filter { it.reason == QueryMixPolicy.REASON_MENU && it.menuItem.isNotBlank() }
+            .map { it.menuItem.lowercase() }
+            .distinct()
+            .count()
+        val effectiveCap = maxOf(
             capabilities.requestCap.coerceAtLeast(0),
+            minOf(if (sourceUpper == "REDDIT") 6 else 10, distinctMenuItems),
+        )
+        val queryCount = minOf(
+            effectiveCap,
             maxOf(1, safeQuota),
         )
         val sampled = if (safeQuota <= 0 || queryCount <= 0 || eligible.isEmpty()) {
@@ -186,7 +236,12 @@ object SourceFetchPlanPolicy {
             params["sort"] = sortFor(popularity)
         }
         if (capabilities.supportsLanguageParam) {
-            languageHintFor(allowed)?.let { params["hl"] = it }
+            LanguagePolicy.localeFor(allowed)?.let { locale ->
+                params["hl"] = locale.hl
+                params["gl"] = locale.gl
+                params["mkt"] = locale.mkt
+                params["vl"] = locale.yahooVl
+            }
         }
         val overFetch = (safeQuota.toLong() * capabilities.overFetchFactor.coerceAtLeast(1))
             .coerceAtMost(MAX_OVERFETCH.toLong())

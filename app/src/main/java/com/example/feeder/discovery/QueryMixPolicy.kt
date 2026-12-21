@@ -52,7 +52,7 @@ object QueryMixPolicy {
     private val CORE_KEYWORDS = listOf(
         "gameplay", "speedrun", "shorts", "clips", "build", "tutorial",
         "tips", "guide", "highlights", "review", "moments", "compilation",
-        "documentary", "mods", "challenge", "reaction", "animation", "live",
+        "mods", "challenge", "reaction", "animation", "live",
     )
 
     data class MenuSeed(
