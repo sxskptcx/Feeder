@@ -1789,8 +1789,9 @@ private fun SourcesTab(
     onRefeed: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var local by remember(weights) { mutableStateOf(weights) }
+    var local by remember(weights) { mutableStateOf(SourceWeightPolicy.sanitize(weights)) }
     val strict = SourceWeightPolicy.strictSource(local)
+    val quotas = com.example.feeder.discovery.PoolQuotaPolicy.targets(local)
 
     LazyColumn(
         modifier = modifier,
@@ -1815,19 +1816,20 @@ private fun SourcesTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "Platform mix",
+                            text = "Sources & fixed quotas",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
                         StatusPill(
-                            text = if (strict == null) "Mixed" else "Only ${sourceLabel(strict)}",
+                            text = if (strict == null) "All on" else "Only ${sourceLabel(strict)}",
                             container = MaterialTheme.colorScheme.primaryContainer,
                             content = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                     }
                     Text(
-                        text = "Query-only discovery across all 5 platforms. Set one platform " +
-                            "to 100% (others 0%) to show only it. Shortfalls are reported honestly.",
+                        text = "Fixed 100-slot pool: YouTube 31 · Reddit 30 · X 13 · " +
+                            "Instagram 13 · TikTok 13. Mute a source to redistribute its " +
+                            "slots proportionally. Shortfalls are reported honestly.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1839,7 +1841,7 @@ private fun SourcesTab(
                             },
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) { Text("Reset balanced") }
+                        ) { Text("Enable all") }
                         Button(
                             onClick = onRefeed,
                             shape = RoundedCornerShape(10.dp),
@@ -1851,19 +1853,20 @@ private fun SourcesTab(
         }
 
         items(SourceWeightPolicy.SOURCES, key = { "source:$it" }) { source ->
-            val value = (local[source] ?: 0.0).coerceIn(0.0, 1.0)
+            val enabled = (local[source] ?: 0.0) > 0.0
+            val quota = quotas[source] ?: 0
             val platformDiag = telemetry.platforms[source]
             val deficit = deficits[source] ?: 0
             val isThrottled = platformDiag?.state == com.example.feeder.discovery.PlatformState.THROTTLED
             val lastErr = platformDiag?.lastError
             val healthText = when {
-                value <= 0.0 -> "Off"
-                platformDiag == null -> "Query-only"
+                !enabled -> "Muted"
+                platformDiag == null -> "Query-only · quota $quota"
                 isThrottled -> "Rate-limited (cooling down)"
                 !lastErr.isNullOrBlank() -> "Error: ${lastErr.take(36)}"
                 deficit > 0 -> "${platformDiag.current}/${platformDiag.quota} in pool ($deficit short)"
                 platformDiag.quota > 0 -> "${platformDiag.current}/${platformDiag.quota} ready"
-                else -> "Ready"
+                else -> "Ready · quota $quota"
             }
             Card(
                 shape = RoundedCornerShape(14.dp),
@@ -1897,19 +1900,25 @@ private fun SourcesTab(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(
-                            text = "${(value * 100).roundToInt()}%",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = if (enabled) "$quota slots" else "Off",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Switch(
+                                checked = enabled,
+                                onCheckedChange = { checked ->
+                                    val updated = SourceWeightPolicy.sanitize(
+                                        local + (source to if (checked) 1.0 else 0.0),
+                                    )
+                                    local = updated
+                                    onCommit(updated)
+                                },
+                            )
+                        }
                     }
-                    Slider(
-                        value = value.toFloat(),
-                        onValueChange = { local = local + (source to it.toDouble()) },
-                        onValueChangeFinished = { onCommit(local) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
         }

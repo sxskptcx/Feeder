@@ -1698,6 +1698,8 @@ private class XDiscoveryRun(
     val negativeCacheSkips: Int get() = negativeCacheSkipsCount.get()
     val resolverThrottled: Boolean get() = resolverThrottledFlag.get()
     val surfaceItems: Map<String, Int> get() = surfaceCounts.mapValues { it.value.get() }
+    private val surfaceResolveSpend =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
 
     val done: Boolean get() = items.size >= limit
     val deadlineReached: Boolean
@@ -1756,8 +1758,20 @@ private class XDiscoveryRun(
         if (fresh.isEmpty()) return 0
         val allocated = synchronized(this) {
             val budget = (maxResolves - resolverRequestsCount.get()).coerceAtLeast(0)
-            val take = minOf(fresh.size, budget)
-            if (take > 0) resolverRequestsCount.addAndGet(take)
+            // Reserve half the resolver budget for each search surface so one
+            // surface (e.g. Bing News) can never starve the higher-yield Yahoo
+            // Video surface of FxTwitter lookups.
+            val surfaces = EndpointBudgetPolicy.X_SEARCH_ENDPOINTS.size.coerceAtLeast(1)
+            val perSurfaceCap = (maxResolves / surfaces).coerceAtLeast(1)
+            val spend = surfaceResolveSpend.getOrPut(surface) {
+                java.util.concurrent.atomic.AtomicInteger(0)
+            }
+            val surfaceBudget = (perSurfaceCap - spend.get()).coerceAtLeast(0)
+            val take = minOf(fresh.size, budget, surfaceBudget)
+            if (take > 0) {
+                resolverRequestsCount.addAndGet(take)
+                spend.addAndGet(take)
+            }
             fresh.take(take)
         }
         if (allocated.isEmpty()) return 0
@@ -1839,7 +1853,11 @@ private class XDiscoveryRun(
                     return FxResult(throttled = true, retryAfterSec = e.retryAfterSec)
                 }
                 return when (e.status) {
-                    401, 403, 404, 410 -> FxResult(ok = true)
+                    // Deleted/tombstoned statuses are safe to negative-cache.
+                    404, 410 -> FxResult(ok = true)
+                    // 401/403 can be transient (rate wall / protected tweet):
+                    // never poison the negative cache for them.
+                    401, 403 -> FxResult(error = true)
                     else -> tryVxFallback(tweetUrl)
                 }
             } catch (cancelled: CancellationException) {
@@ -1882,7 +1900,7 @@ private class XDiscoveryRun(
                     async {
                         for (page in 0 until XDiscoveryPolicy.BING_MAX_PAGES) {
                             if (done || resolveImpossible || deadlineReached || throttled.get()) break
-                            val first = 1 + page * 10
+                            val first = XDiscoveryPolicy.BING_PAGE_FIRSTS[page]
                             try {
                                 val html = httpGetString(
                                     url = XDiscoveryPolicy.bingNewsUrl(query, first, mkt = mkt, cc = cc),
@@ -1934,6 +1952,8 @@ private class XDiscoveryRun(
         val seenUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val throttled = java.util.concurrent.atomic.AtomicBoolean(false)
         val errors = java.util.concurrent.atomic.AtomicInteger(0)
+        val pagesOk = java.util.concurrent.atomic.AtomicInteger(0)
+        val urlsFound = java.util.concurrent.atomic.AtomicInteger(0)
         val resolveJobs = java.util.Collections.synchronizedList(ArrayList<Deferred<Int>>())
 
         coroutineScope {
@@ -1941,7 +1961,7 @@ private class XDiscoveryRun(
                 if (done || resolveImpossible || deadlineReached || throttled.get()) return@coroutineScope
                 chunk.map { query ->
                     async {
-                        for (offset in listOf(1, 31)) {
+                        for (offset in XDiscoveryPolicy.YAHOO_PAGE_OFFSETS) {
                             if (done || resolveImpossible || deadlineReached || throttled.get()) break
                             try {
                                 val html = httpGetString(
@@ -1951,8 +1971,12 @@ private class XDiscoveryRun(
                                     readTimeoutMs = 4_500,
                                     userAgent = DESKTOP_SEARCH_UA,
                                 )
+                                pagesOk.incrementAndGet()
                                 val fresh = extractTweetUrls(html).filter { seenUrls.add(it) }
-                                if (fresh.isEmpty()) break
+                                // Do not break on an empty page: Yahoo sometimes
+                                // returns 0 at b=1 then 30-60 at b=31/61.
+                                if (fresh.isEmpty()) continue
+                                urlsFound.addAndGet(fresh.size)
                                 resolveJobs += async {
                                     resolve(fresh, query, EndpointBudgetPolicy.X_YAHOO_VIDEO)
                                 }
@@ -1972,6 +1996,11 @@ private class XDiscoveryRun(
             }
             resolveJobs.toList().awaitAll()
         }
+        Log.d(
+            X_TAG,
+            "X yahoo video: queries=${yahooQueries.size} pagesOk=${pagesOk.get()} " +
+                "urls=${urlsFound.get()} errors=${errors.get()} videos=${items.size}",
+        )
         return finishSurface(
             EndpointBudgetPolicy.X_YAHOO_VIDEO,
             throttled = throttled.get(),

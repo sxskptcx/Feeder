@@ -97,18 +97,32 @@ object EndpointBudgetPolicy {
         outcome: Outcome,
         nowMs: Long,
     ): Endpoint = when (outcome) {
-        Outcome.SUCCESS -> record(endpoint, success = true, nowMs = nowMs)
+        // A successful request — even a partial/low-yield one — must NOT put a
+        // search cooldown on the surface. Partial-deficit top-ups (e.g. X
+        // reaching 8/13 and needing another round for 5 more) are gated by
+        // fetch budgets/request caps, not by a 30s search cooldown.
+        Outcome.SUCCESS -> endpoint.copy(
+            lastUsedAt = nowMs.coerceAtLeast(0),
+            cooldownMs = 0L,
+            consecutiveFailures = 0,
+            consecutiveLowYield = 0,
+            disabled = false,
+        )
+        // Search returned fewer hits than target / nothing in this pass:
+        // track low yield for reporting, but keep the endpoint immediately
+        // eligible for a top-up with a fresh query slice.
         Outcome.EMPTY -> {
             val lowYield = endpoint.consecutiveLowYield + 1
-            val base = endpoint.baseCooldownMs.coerceAtLeast(1_000L)
-            val grown = (base shl (lowYield - 1).coerceIn(0, 10))
-                .coerceAtMost(LOW_YIELD_COOLDOWN_CAP_MS)
             endpoint.copy(
                 lastUsedAt = nowMs.coerceAtLeast(0),
-                cooldownMs = maxOf(base, grown),
+                cooldownMs = 0L,
+                consecutiveFailures = 0,
                 consecutiveLowYield = lowYield,
+                disabled = false,
             )
         }
+        // Only real transport failures (HTTP 429 throttle or server/network
+        // outage) start a cooldown/backoff.
         Outcome.THROTTLE -> record(endpoint, success = false, nowMs = nowMs, transient = true)
         Outcome.NETWORK_ERROR -> record(endpoint, success = false, nowMs = nowMs, transient = false)
         Outcome.PARSE_ERROR -> record(endpoint, success = false, nowMs = nowMs, transient = false)

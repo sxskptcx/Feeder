@@ -1,28 +1,49 @@
 #!/usr/bin/env python3
-"""Reproducible generator for app/src/main/assets/subreddits.tsv.
+"""Reproducible generator for app/src/main/assets/subreddits_index.bin (gzip TSV).
 
-Sources the public Arctic Shift API (`/api/subreddits/search`) — no login,
-no scraping www.reddit.com. Run from the repo root or anywhere:
+Dev-time build artifact only. At runtime Feeder reads ONLY the bundled asset;
+there is no runtime scraping of www.reddit.com and no login.
 
-    python3 scripts/generate_subreddit_index.py
+Sources (all zero-login / zero-backend):
+  1. Default: public Arctic Shift `/api/subreddits/search` with 2-character
+     prefixes (aa..zz, 00..99, `_` pairs) and subscriber-band pagination so
+     buckets that hit the 1000-row response cap are split instead of truncated.
+     NSFW is INCLUDED (no `over18=false` filter) and stored in column 5.
+  2. `--from-parquet <file.parquet>`: offline dump import (e.g. the public
+     SemVec `semvec/subreddits-directory` Parquet — 395k rows, or a user-supplied
+     `Binxk/reddit-subreddits` Parquet after accepting the HF gate).
+  3. `--from-jsonl <file.jsonl>`: offline JSONL dump import (e.g. Arctic Shift
+     `.zst` dump decompressed to JSONL with `zstd -dc`).
 
-The resulting TSV has three columns per line:
-    name<TAB>category<TAB>tags or short description
+Output format (5 tab-separated columns, UTF-8, gzip-compressed):
+    name<TAB>category<TAB>tags+short-description<TAB>subscribers<TAB>over18(0|1)
 
-It is designed as a dev-time build artifact: refresh it occasionally and
-commit the generated asset. At runtime Feeder only reads the bundled asset.
+The file is gzip-compressed but deliberately uses a non-.gz suffix so Android
+asset merging does not transparently decompress it at build time.
+
+Example:
+    python3 scripts/generate_subreddit_index.py --from-parquet /tmp/sub.parquet
+    python3 scripts/generate_subreddit_index.py                 # Arctic Shift
 """
+import argparse
+import gzip
 import json
+import os
 import re
 import sys
 import time
-import urllib.request
+import urllib.error
 import urllib.parse
+import urllib.request
 
 BASE = "https://arctic-shift.photon-reddit.com/api/subreddits/search"
-OUT = "app/src/main/assets/subreddits.tsv"
-MAX_SUBSCRIBERS_ENTRIES = 4500
-MIN_SUBSCRIBERS = 8000
+OUT = "app/src/main/assets/subreddits_index.bin"
+JSON_OUT = "app/src/main/assets/subreddits.jsonl.gz"
+DEFAULT_MIN_SUBSCRIBERS = 1000
+DEFAULT_MAX_ROWS = 150000
+HARD_MIN_ROWS = 50000
+ARCTIC_LIMIT = 1000
+PREFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
 
 CATEGORY_RULES = [
     ("Gaming", r"game|gaming|minecraft|fortnite|xbox|playstation|nintendo|steam|esports|speedrun|roblox|zelda|pokemon|valorant|league of legends|dota|skyrim|elden|gta|fifa|racing|forza|simulation|board game|rpg|mmo|indie game|retro game|emulator|modding|gamedev"),
@@ -55,18 +76,11 @@ TAG_STOP = {
     "anything", "discussion", "news", "pics", "pictures", "videos", "video",
     "fans", "official", "welcome", "place", "best", "good", "great", "new",
     "world", "s", "t", "i", "my", "our", "their", "more", "most", "some",
+    "submissions", "content", "posts", "post", "here", "people", "want", "make",
 }
 
 DIGITS = re.compile(r"^\d+$")
-# NOTE: Reddit SFW photography communities use the "Porn" suffix
-# (r/EarthPorn, r/CityPorn, r/AbandonedPorn); only explicit NSFW names are
-# dropped here, and the API's over18=false filter already excludes NSFW subs.
-NSFW_NAME_TOKENS = {
-    "nsfw", "sex", "sexual", "xxx", "gonewild", "nsfl", "hentai", "erotic",
-    "boobs", "milf", "rule34", "bdsm", "fetish", "nude", "nudes", "naked",
-    "onlyfans", "jerkoff", "cumslut", "incest", "rape",
-}
-
+NAME_RE = re.compile(r"^[A-Za-z0-9_]{2,21}$")
 
 _COMPILED_CATEGORY_RULES = []
 for _category, _pattern in CATEGORY_RULES:
@@ -74,12 +88,11 @@ for _category, _pattern in CATEGORY_RULES:
     _compiled = re.compile(r"(?<![a-z0-9])(?:" + "|".join(_alts) + r")(?![a-z0-9])")
     _COMPILED_CATEGORY_RULES.append((_category, _compiled))
 
-
+# Keep the broad topic categories ahead of generic catch-alls.
 CLASSIFY_PRIORITY = [
     "Formula 1", "Chess", "Fitness", "Food", "Travel", "Movies & TV",
-    "Documentaries", "Science", "History", "Programming", "Gaming", "Tech",
-    "Sports", "Cars", "Music", "Art", "DIY", "Nature", "Comedy", "News",
-    "Oddities", "Lifestyle",
+    "Science", "History", "Programming", "Gaming", "Tech", "Sports", "Cars",
+    "Music", "Art", "DIY", "Nature", "Comedy", "News", "Oddities", "Lifestyle",
 ]
 _ORDERED_RULES = sorted(
     _COMPILED_CATEGORY_RULES,
@@ -87,8 +100,20 @@ _ORDERED_RULES = sorted(
     if pair[0] in CLASSIFY_PRIORITY else 99,
 )
 
+# Canonical subreddit names that should never drift into a generic category.
+CANONICAL_CATEGORY = {
+    "cars": "Cars",
+    "games": "Gaming",
+    "gaming": "Gaming",
+    "slovakia": "General",
+    "czech": "General",
+}
+
 
 def classify(name, desc):
+    lower = name.lower()
+    if lower in CANONICAL_CATEGORY:
+        return CANONICAL_CATEGORY[lower]
     text = (name + " " + desc).lower()
     for category, compiled in _ORDERED_RULES:
         if compiled.search(text):
@@ -96,15 +121,15 @@ def classify(name, desc):
     return "General"
 
 
-def clean_desc(raw):
+def clean_desc(raw, limit=120):
     text = re.sub(r"https?://\S+", " ", raw or "")
     text = re.sub(r"[/\\]", " ", text)
     text = re.sub(r"[\t\r\n]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text[:140]
+    return text[:limit]
 
 
-def keywords(name, desc, category):
+def keywords(name, desc, category, max_desc_chars=64):
     tokens = re.findall(r"[a-z0-9]+", (name + " " + desc).lower())
     out = []
     seen = set()
@@ -114,93 +139,282 @@ def keywords(name, desc, category):
         if token not in seen:
             seen.add(token)
             out.append(token)
-    # Include category as a searchable token prefix.
     prefix = category.lower().replace("&", "and").replace(" ", "")
-    base = [prefix] + out[:9]
-    desc_part = clean_desc(desc)
+    base = [prefix] + out[:6]
+    desc_part = clean_desc(desc, max_desc_chars)
     joined = ",".join(base)
     if desc_part:
         return (joined + " " + desc_part)[:180]
     return joined[:180]
 
 
-def fetch(prefix, min_subscribers, retries=3):
-    params = urllib.parse.urlencode({
+def valid_row(name, subs, raw, min_subscribers, max_rows_name="", extra=None):
+    if not name or not NAME_RE.match(name):
+        return False
+    if name.lower() in ("[deleted]", "deleted", "automoderator"):
+        return False
+    if isinstance(subs, (int, float)) and subs < min_subscribers:
+        return False
+    row = extra or {}
+    # Optional dump metadata: skip quarantined/banned/deleted/private rows.
+    for flag in ("banned", "is_banned", "is_private", "private", "deleted", "quarantined"):
+        if row.get(flag) is True:
+            return False
+    if str(row.get("subreddit_type") or row.get("type") or "").lower() in (
+        "private", "restricted", "archived_private", "banned", "gold_only",
+    ) and str(row.get("subreddit_type") or row.get("type")).lower() != "public":
+        # Public directory rows may omit type; only drop explicit non-public.
+        if str(row.get("subreddit_type") or row.get("type") or "").lower() != "restricted" or row.get("source_type") != "public":
+            return False
+    if str(row.get("source_type") or "").lower() in ("private", "restricted"):
+        return False
+    if str(row.get("removed_by_category") or "") and row.get("over_18") is None:
+        pass
+    return True
+
+
+def fetch_arctic(prefix, min_subscribers, max_subscribers, retries=4):
+    """Fetch one Arctic Shift bucket politely, honoring 429 reset headers."""
+    params = {
         "subreddit_prefix": prefix,
         "min_subscribers": min_subscribers,
-        "over18": "false",
-        "limit": "1000",
+        "limit": ARCTIC_LIMIT,
         "sort": "desc",
         "sort_type": "subscribers",
         "fields": "display_name,subscribers,over18,public_description",
-    })
-    url = f"{BASE}?{params}"
+    }
+    if max_subscribers is not None:
+        params["max_subscribers"] = max_subscribers
+    # Deliberately NO `over18` filter: SFW + NSFW are both included.
+    url = f"{BASE}?{urllib.parse.urlencode(params)}"
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "FeederIndexBuilder/1.0"})
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            req = urllib.request.Request(url, headers={"User-Agent": "FeederIndexBuilder/2.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.load(resp)
-            rows = data.get("data") or []
-            if rows:
-                return rows
+            return data.get("data") or []
+        except urllib.error.HTTPError as error:
+            reset_s = 0.0
+            headers = error.headers or {}
+            raw_reset = headers.get("x-ratelimit-reset") or headers.get("X-RateLimit-Reset")
+            if raw_reset:
+                try:
+                    reset_s = max(0.0, float(raw_reset) - time.time())
+                except ValueError:
+                    reset_s = 0.0
+            retry_after = headers.get("Retry-After")
+            if retry_after:
+                try:
+                    reset_s = max(reset_s, float(retry_after))
+                except ValueError:
+                    pass
+            wait = min(max(reset_s, 1.0), 30.0) if error.code == 429 else 2.0 * (attempt + 1)
+            print(f"  retry {prefix} min={min_subscribers} max={max_subscribers}: HTTP {error.code}, wait {wait:.1f}s", file=sys.stderr)
+            time.sleep(wait)
         except Exception as error:  # noqa: BLE001
-            print(f"  retry {prefix}: {error}", file=sys.stderr)
-        time.sleep(2.0 * (attempt + 1))
+            print(f"  retry {prefix} min={min_subscribers} max={max_subscribers}: {error}", file=sys.stderr)
+            time.sleep(2.0 * (attempt + 1))
     return []
 
 
-def main():
-    found = {}
-    chars = "abcdefghijklmnopqrstuvwxyz"
-    for index, prefix in enumerate(chars):
-        rows = fetch(prefix, MIN_SUBSCRIBERS)
-        print(f"{prefix}: {len(rows)} rows", file=sys.stderr)
-        for row in rows:
-            name = (row.get("display_name") or "").strip()
-            if not name or len(name) > 40:
-                continue
-            if row.get("over18"):
-                continue
-            lower_name = name.lower()
-            if any(token in lower_name for token in NSFW_NAME_TOKENS):
-                continue
+def harvest_arctic_prefix(prefix, min_subscribers, max_subscribers, depth, found, sleep_s):
+    """Fetch one prefix bucket; recursively split if it hits the response cap."""
+    rows = fetch_arctic(prefix, min_subscribers, max_subscribers)
+    print(
+        f"{prefix} [{min_subscribers}..{max_subscribers or 'inf'}]: {len(rows)} rows",
+        file=sys.stderr,
+    )
+    for row in rows:
+        name = (row.get("display_name") or "").strip()
+        subs = int(row.get("subscribers") or 0)
+        if not valid_row(name, subs, row.get("public_description") or "", min_subscribers):
+            continue
+        key = name.lower()
+        desc = row.get("public_description") or ""
+        over18 = 1 if row.get("over18") else 0
+        if key not in found or subs > found[key][0]:
+            found[key] = (subs, name, desc, over18)
+    if len(rows) < ARCTIC_LIMIT:
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        return
+    # Response was capped at 1000: subdivide instead of silently dropping rows.
+    if depth < 3:
+        for ch in PREFIX_CHARS:
+            harvest_arctic_prefix(prefix + ch, min_subscribers, max_subscribers, depth + 1, found, sleep_s)
+        return
+    # Prefix subdivision exhausted: split by subscriber bands.
+    if min_subscribers >= 200000:
+        print(f"  WARNING: bucket {prefix} still capped at min={min_subscribers}", file=sys.stderr)
+        return
+    # Find a split point from the returned rows (subscriber counts are sorted).
+    subs_values = sorted(int(r.get("subscribers") or 0) for r in rows if r.get("subscribers"))
+    if not subs_values:
+        return
+    mid = subs_values[len(subs_values) // 2]
+    if mid <= min_subscribers or (max_subscribers is not None and mid >= max_subscribers):
+        mid = min_subscribers + max(1, (subs_values[-1] - min_subscribers) // 2)
+    harvest_arctic_prefix(prefix, min_subscribers, mid - 1, depth + 1, found, sleep_s)
+    harvest_arctic_prefix(prefix, mid, max_subscribers, depth + 1, found, sleep_s)
+
+
+def load_arctic(found, min_subscribers, sleep_s=0.25):
+    # Single-character prefixes for short names, then every 2-char prefix
+    # aa..zz, 00..99 and `_` combinations.
+    prefixes = list(PREFIX_CHARS)
+    for a in PREFIX_CHARS:
+        for b in PREFIX_CHARS:
+            prefixes.append(a + b)
+    print(f"Arctic Shift harvest: {len(prefixes)} prefixes, min_subscribers={min_subscribers}", file=sys.stderr)
+    for i, prefix in enumerate(prefixes):
+        harvest_arctic_prefix(prefix, min_subscribers, None, 0, found, sleep_s)
+        if i % 50 == 0:
+            print(f"  progress {i}/{len(prefixes)} unique={len(found)}", file=sys.stderr)
+
+
+def load_parquet(path, found, min_subscribers):
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        print("pyarrow is required for --from-parquet (pip install pyarrow)", file=sys.stderr)
+        raise
+    file = pq.ParquetFile(path)
+    columns = set(file.schema_arrow.names)
+    wanted = [c for c in (
+        "display_name", "subscribers", "over18", "public_description",
+        "description", "title", "subreddit", "source_type", "banned",
+        "is_private", "private", "subreddit_type",
+    ) if c in columns]
+    read_cols = [c for c in wanted if c not in (
+        "description", "title", "public_description", "display_name",
+    )]
+    if "display_name" in columns:
+        read_cols.append("display_name")
+    elif "subreddit" in columns:
+        read_cols.append("subreddit")
+    if "public_description" in columns:
+        read_cols.append("public_description")
+    elif "description" in columns:
+        read_cols.append("description")
+    print(f"Reading {path} rows={file.metadata.num_rows} cols={read_cols}", file=sys.stderr)
+    processed = 0
+    for batch in file.iter_batches(batch_size=32768, columns=read_cols):
+        cols = {name: batch.column(i).to_pylist() for i, name in enumerate(read_cols)}
+        n = batch.num_rows
+        for i in range(n):
+            row = {k: cols[k][i] for k in read_cols}
+            name = str(row.get("display_name") or row.get("subreddit") or "").strip()
             subs = int(row.get("subscribers") or 0)
-            if subs < MIN_SUBSCRIBERS:
+            desc = str(row.get("public_description") or row.get("description") or "")
+            over18 = 1 if row.get("over18") else 0
+            if not valid_row(name, subs, desc, min_subscribers, extra=row):
                 continue
             key = name.lower()
             if key not in found or subs > found[key][0]:
-                found[key] = (subs, name, row.get("public_description") or "")
-        time.sleep(0.6)
+                found[key] = (subs, name, desc, over18)
+        processed += n
+        if processed % 100000 < 32768:
+            print(f"  processed {processed} unique={len(found)}", file=sys.stderr)
+
+
+def load_jsonl(path, found, min_subscribers):
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as handle:
+        for line_no, raw in enumerate(handle):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            name = str(row.get("display_name") or row.get("subreddit") or row.get("name") or "").strip()
+            try:
+                subs = int(row.get("subscribers") or 0)
+            except (TypeError, ValueError):
+                subs = 0
+            desc = str(row.get("public_description") or row.get("description") or row.get("title") or "")
+            over18 = 1 if row.get("over18") or row.get("over_18") else 0
+            if not valid_row(name, subs, desc, min_subscribers, extra=row):
+                continue
+            key = name.lower()
+            if key not in found or subs > found[key][0]:
+                found[key] = (subs, name, desc, over18)
+            if line_no and line_no % 500000 == 0:
+                print(f"  processed {line_no} unique={len(found)}", file=sys.stderr)
+
+
+def write_outputs(found, out_path, min_subscribers, max_rows):
     ranked = sorted(found.values(), key=lambda row: (-row[0], row[1].lower()))
-    selected = ranked[:MAX_SUBSCRIBERS_ENTRIES]
-    # Always keep a few high-signal topic communities even if ranking shifts.
+    if max_rows and len(ranked) > max_rows:
+        ranked = ranked[:max_rows]
+    # Must-have canonical verification anchors, retained even if ranking shifts.
     must = {
-        "minecraft", "formula1", "chess", "linux", "cooking", "food", "gaming",
-        "programming", "science", "space", "history", "soccer", "nba", "fitness",
-        "travel", "movies", "anime", "music", "art", "diy", "nature", "aww",
-        "cats", "dogs", "oddlysatisfying", "documentaries", "interestingasfuck",
-        "dataisbeautiful", "technology", "android", "kotlin", "rust", "python",
+        "cars", "slovakia", "games", "gaming", "minecraft", "formula1", "chess",
+        "czech", "linux", "cooking", "food", "programming", "science", "space",
+        "history", "soccer", "nba", "fitness", "travel", "movies", "anime",
+        "music", "art", "diy", "nature", "aww", "cats", "dogs", "oddlysatisfying",
+        "documentaries", "interestingasfuck", "dataisbeautiful", "technology",
+        "android", "kotlin", "rust", "python", "nsfw", "gonewild",
     }
-    names = {row[1].lower() for row in selected}
+    chosen = {row[1].lower(): row for row in ranked}
     for key, row in found.items():
-        if key in must and key not in names:
-            selected.append(row)
-            names.add(key)
-    selected.sort(key=lambda row: row[1].lower())
+        if key in must and key not in chosen:
+            chosen[key] = row
+    selected = sorted(chosen.values(), key=lambda row: row[1].lower())
 
-    lines = []
-    for subs, name, desc in selected:
-        category = classify(name, desc)
+    tsv_lines = []
+    nsfw_count = 0
+    sfw_count = 0
+    for subs, name, desc, over18 in selected:
+        category = "NSFW" if over18 and not classify(name, desc) else classify(name, desc)
         tags = keywords(name, desc, category)
-        lines.append(f"{name}\t{category}\t{tags}")
+        if over18:
+            nsfw_count += 1
+        else:
+            sfw_count += 1
+        tsv_lines.append(f"{name}\t{category}\t{tags}\t{subs}\t{over18}")
 
-    path = OUT
-    import os
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
-    size = os.path.getsize(path)
-    print(f"wrote {len(lines)} subreddits to {path} ({size} bytes)", file=sys.stderr)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "wb") as raw_handle:
+        with gzip.GzipFile(fileobj=raw_handle, mode="wb", compresslevel=9, mtime=0) as gz:
+            gz.write(("\n".join(tsv_lines) + "\n").encode("utf-8"))
+    size = os.path.getsize(out_path)
+    uncompressed = sum(len(line.encode("utf-8")) + 1 for line in tsv_lines)
+    print(
+        f"wrote {len(selected)} subreddits (sfw={sfw_count} nsfw={nsfw_count}, "
+        f"min_subscribers={min_subscribers}) to {out_path} "
+        f"({size} bytes gz, {uncompressed} bytes raw)",
+        file=sys.stderr,
+    )
+    for key in ("cars", "slovakia", "games"):
+        row = chosen.get(key)
+        print(f"  verify r/{row[1] if row else '<MISSING>'}: subs={row[0] if row else 0} over18={row[3] if row else '-'}", file=sys.stderr)
+    if len(selected) < HARD_MIN_ROWS:
+        print(f"WARNING: only {len(selected)} rows (< {HARD_MIN_ROWS} target floor)", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--from-parquet", help="Import a subreddit metadata Parquet dump")
+    parser.add_argument("--from-jsonl", help="Import a subreddit metadata JSONL(.gz) dump")
+    parser.add_argument("--out", default=OUT)
+    parser.add_argument("--min-subscribers", type=int, default=DEFAULT_MIN_SUBSCRIBERS)
+    parser.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS)
+    parser.add_argument("--sleep", type=float, default=0.25, help="Delay between Arctic Shift buckets")
+    args = parser.parse_args()
+
+    found = {}
+    if args.from_parquet:
+        load_parquet(args.from_parquet, found, args.min_subscribers)
+    elif args.from_jsonl:
+        load_jsonl(args.from_jsonl, found, args.min_subscribers)
+    else:
+        load_arctic(found, args.min_subscribers, sleep_s=args.sleep)
+    if not found:
+        print("No subreddit rows collected; refusing to overwrite the bundled asset", file=sys.stderr)
+        sys.exit(2)
+    write_outputs(found, args.out, args.min_subscribers, args.max_rows)
 
 
 if __name__ == "__main__":

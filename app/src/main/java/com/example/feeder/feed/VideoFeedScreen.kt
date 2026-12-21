@@ -206,6 +206,9 @@ private const val IG_MAX_CONSECUTIVE_FAILURES = 3
 /** Minimum delay between WorkManager refill requests from the UI. */
 private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
 
+/** Deferred-retry backoff after a resolve hard timeout (never quarantined). */
+private const val DEFER_TIMEOUT_MS = 20_000L
+
 private const val FEED_TAG = "FeederFeed"
 
 /** Best-effort connectivity check so a transient outage never quarantines the whole pool. */
@@ -377,6 +380,11 @@ fun VideoFeedScreen(
     // the explainability panel (session-only, like resolvedStreams).
     val curationBreakdowns = remember { mutableStateMapOf<String, CurationBreakdown>() }
     val attemptedUrls = remember { mutableSetOf<String>() }
+    // Async per-item resolve bookkeeping (head-of-line-free prefetch).
+    val inFlightJobs = remember { java.util.concurrent.ConcurrentHashMap<String, Job>() }
+    val inFlightEstimatedIndex = remember { java.util.concurrent.ConcurrentHashMap<String, Int>() }
+    val inFlightStartedAt = remember { java.util.concurrent.ConcurrentHashMap<String, Long>() }
+    val deferredTimeoutUntil = remember { java.util.concurrent.ConcurrentHashMap<String, Long>() }
     val igConsecutiveFailures = remember { AtomicInteger(0) }
     val rejectedUrls = remember { mutableSetOf<String>() }
     val eatenUrls = remember { mutableSetOf<String>() }
@@ -471,6 +479,11 @@ fun VideoFeedScreen(
     fun dropPagesAheadOfPager() {
         placeholderCount = 0
         val keep = (pagerState.currentPage + 1).coerceAtLeast(1)
+        val keptUrls = if (feedItems.size > keep) {
+            feedItems.take(keep).mapTo(HashSet()) { it.pageUrl }
+        } else {
+            feedItems.mapTo(HashSet()) { it.pageUrl }
+        }
         if (feedItems.size > keep) {
             val dropped = feedItems.drop(keep)
             feedItems = feedItems.take(keep)
@@ -481,6 +494,18 @@ fun VideoFeedScreen(
                 attemptedUrls.remove(it.pageUrl)
             }
         }
+        // Cancel any in-flight resolutions that are no longer part of the
+        // visible feed (Refeed/page drop): yt-dlp subprocesses get destroyed.
+        for ((url, job) in inFlightJobs.toMap()) {
+            if (url !in keptUrls) {
+                job.cancel()
+                inFlightJobs.remove(url)
+                inFlightEstimatedIndex.remove(url)
+                inFlightStartedAt.remove(url)
+                StreamResolver.cancel(url)
+            }
+        }
+        deferredTimeoutUntil.clear()
         sourceScheduleCounts.clear()
     }
 
@@ -664,11 +689,32 @@ fun VideoFeedScreen(
         allowedLanguages = repository.languageFilter()
         sourceWeights = repository.sourceWeights()
         activeSources = SourceWeightPolicy.activeSources(sourceWeights)
+        coroutineScope {
         while (isActive) {
             val targetSize = PrefetchPolicy.targetSize(pagerState.currentPage)
+            // Strict priority window: cancel stale jobs outside
+            // [current - 1, current + 4] and kill their yt-dlp subprocess.
+            for ((url, estPage) in inFlightEstimatedIndex.toMap()) {
+                if (ResolverLanePolicy.shouldCancelStale(pagerState.currentPage, estPage)) {
+                    inFlightJobs.remove(url)?.cancel()
+                    inFlightEstimatedIndex.remove(url)
+                    inFlightStartedAt.remove(url)
+                    attemptedUrls.remove(url)
+                    StreamResolver.cancel(url)
+                    Log.i(
+                        FEED_TAG,
+                        "RESOLVE_STALE_CANCEL swipe=${pagerState.currentPage} estPage=$estPage url=$url",
+                    )
+                }
+            }
+            val effectiveWindow = feedItems.size + inFlightJobs.size
             if (feedItems.size >= targetSize) {
                 placeholderCount = 0
                 delay(250)
+                continue
+            }
+            if (effectiveWindow >= targetSize) {
+                delay(100)
                 continue
             }
             if (!isNetworkAvailable(context)) {
@@ -690,8 +736,12 @@ fun VideoFeedScreen(
             //      format pacing (no more than 3 short clips in a row).
             // The breakdown travels with the page so the InfoPanel can explain
             // exactly why it was served.
+            val nowMs = System.currentTimeMillis()
             val remaining = unplayed.filter {
-                it.pageUrl !in attemptedUrls &&
+                val deferUntil = deferredTimeoutUntil[it.pageUrl]
+                (deferUntil == null || nowMs >= deferUntil) &&
+                    it.pageUrl !in attemptedUrls &&
+                    !inFlightJobs.containsKey(it.pageUrl) &&
                     it.pageUrl !in rejectedUrls &&
                     it.pageUrl !in eatenUrls &&
                     it.source.uppercase() in activeSources &&
@@ -770,7 +820,7 @@ fun VideoFeedScreen(
             // 3.0c: embed only the window that could be served next. The
             // matcher dedupes, caches per session and runs off this thread.
             preferred.take(PrefetchPolicy.SEMANTIC_WINDOW).forEach { semanticMatcher.enqueue(it.item) }
-            val need = targetSize - feedItems.size
+            val need = targetSize - feedItems.size - inFlightJobs.size
             // Carry the weighted source schedule across batches so every
             // platform (including Instagram and TikTok) gets its fair turn
             // instead of repeating the same 3-source prefix forever.
@@ -824,30 +874,91 @@ fun VideoFeedScreen(
                         (scored.breakdown.semanticTopics.firstOrNull() ?: scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
                 )
             }
-            val sizeBeforeBatch = feedItems.size
+            val baseIndex = feedItems.size + inFlightJobs.size
             Log.d(
                 FEED_TAG,
-                "resolving ${batch.size} candidate(s) (window ${feedItems.size}/$targetSize, pool ${remaining.size})",
+                "resolving ${batch.size} candidate(s) (window ${feedItems.size}/$targetSize, " +
+                    "inFlight=${inFlightJobs.size}, pool ${remaining.size})",
             )
-            coroutineScope {
-                batch.forEach { scored ->
-                    val candidate = scored.item
-                    launch(Dispatchers.IO) {
+            batch.forEachIndexed { batchIndex, scored ->
+                val candidate = scored.item
+                val url = candidate.pageUrl
+                attemptedUrls.add(url)
+                curationBreakdowns[url] = scored.breakdown
+                Log.d(
+                    FEED_TAG,
+                    "pick ${candidate.source}: topic=${scored.breakdown.matchPercent()} " +
+                        "(lexical=${CurationPolicy.percent(scored.breakdown.lexicalMatch)} " +
+                        "semantic=${CurationPolicy.percent(scored.breakdown.semanticMatch)}) " +
+                        (scored.breakdown.semanticTopics.firstOrNull() ?: scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
+                )
+                // Do NOT wait for the whole batch: each candidate resolves
+                // independently and appends as soon as READY. A 25s YouTube
+                // prefetch can never block TikTok/Reddit/X from appearing.
+                val estimatedPage = baseIndex + batchIndex
+                val priority = ResolverLanePolicy.priorityFor(
+                    pagerState.currentPage,
+                    estimatedPage,
+                )
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                inFlightEstimatedIndex[url] = estimatedPage
+                inFlightStartedAt[url] = startedAt
+                Log.i(
+                    FEED_TAG,
+                    "RESOLVE_START swipeIndex=${pagerState.currentPage} estPage=$estimatedPage " +
+                        "source=${candidate.source} priority=$priority " +
+                        "lane=${ResolverLanePolicy.laneFor(url)} url=$url",
+                )
+                val job = launch(
+                    Dispatchers.IO,
+                    start = kotlinx.coroutines.CoroutineStart.LAZY,
+                ) {
+                    var timedOut = false
+                    try {
                         var resolveError: String? = null
                         val stream: ResolvedStream? = try {
-                            repository.resolveStreamFor(candidate)
+                            repository.resolveStreamFor(candidate, priority)
                         } catch (cancelled: CancellationException) {
+                            val elapsedMs =
+                                (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                            Log.i(
+                                FEED_TAG,
+                                "RESOLVE_CANCELLED swipeIndex=${pagerState.currentPage} " +
+                                    "estPage=$estimatedPage source=${candidate.source} " +
+                                    "elapsedMs=$elapsedMs url=$url",
+                            )
                             throw cancelled
                         } catch (error: Exception) {
                             resolveError = error.message ?: "stream resolution failed"
-                            Log.w(
-                                FEED_TAG,
-                                "QUARANTINE source=${candidate.source} url=${candidate.pageUrl} " +
-                                    "reason=preflight:${error.message}",
-                            )
+                            timedOut = error is ResolveTimeoutException ||
+                                resolveError.contains("Resolve timeout", ignoreCase = true)
+                            val elapsedMs =
+                                (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                            if (timedOut) {
+                                // Never permanently quarantine on first timeout:
+                                // defer this item behind ready ones and retry later.
+                                withContext(Dispatchers.Main.immediate) {
+                                    attemptedUrls.remove(url)
+                                    deferredTimeoutUntil[url] =
+                                        System.currentTimeMillis() + DEFER_TIMEOUT_MS
+                                }
+                                Log.w(
+                                    FEED_TAG,
+                                    "RESOLVE_DEFER_TIMEOUT swipeIndex=${pagerState.currentPage} " +
+                                        "estPage=$estimatedPage source=${candidate.source} " +
+                                        "priority=$priority elapsedMs=$elapsedMs error=$resolveError url=$url",
+                                )
+                            } else {
+                                Log.w(
+                                    FEED_TAG,
+                                    "QUARANTINE source=${candidate.source} url=$url " +
+                                        "reason=preflight:${error.message}",
+                                )
+                            }
                             null
                         }
                         if (stream == null) {
+                            if (timedOut) return@launch
                             if (candidate.source.equals("INSTAGRAM", ignoreCase = true)) {
                                 val reason = resolveError.orEmpty().lowercase()
                                 if (reason.contains("instagram-photo-or-carousel") ||
@@ -861,14 +972,14 @@ fun VideoFeedScreen(
                             // official embed player. Playback only - never a
                             // preference signal.
                             val embedPostId = if (isNetworkAvailable(context)) {
-                                TikTokEmbedPolicy.postId(candidate.pageUrl)
+                                TikTokEmbedPolicy.postId(url)
                             } else {
                                 null
                             }
                             if (embedPostId != null && embedAllowed()) {
                                 withContext(Dispatchers.Main.immediate) {
-                                    embedPages[candidate.pageUrl] = embedPostId
-                                    if (feedItems.none { it.pageUrl == candidate.pageUrl }) {
+                                    embedPages[url] = embedPostId
+                                    if (feedItems.none { it.pageUrl == url }) {
                                         feedItems = feedItems + candidate
                                     }
                                 }
@@ -876,7 +987,7 @@ fun VideoFeedScreen(
                             }
                             if (isNetworkAvailable(context)) {
                                 withContext(Dispatchers.Main.immediate) {
-                                    rejectedUrls.add(candidate.pageUrl)
+                                    rejectedUrls.add(url)
                                 }
                                 try {
                                     repository.rejectCandidate(
@@ -886,12 +997,12 @@ fun VideoFeedScreen(
                                     )
                                     repository.refreshDiscoveryQuarantine()
                                 } catch (error: Exception) {
-                                    Log.w(FEED_TAG, "Could not quarantine ${candidate.pageUrl}", error)
+                                    Log.w(FEED_TAG, "Could not quarantine $url", error)
                                 }
                             } else {
                                 // Transient outage: retry later instead of poisoning the pool.
                                 withContext(Dispatchers.Main.immediate) {
-                                    attemptedUrls.remove(candidate.pageUrl)
+                                    attemptedUrls.remove(url)
                                 }
                             }
                             return@launch
@@ -911,7 +1022,7 @@ fun VideoFeedScreen(
                             if (!langDecision.allowed) {
                                 Log.i(
                                     FEED_TAG,
-                                    "LANGUAGE_SKIP source=${candidate.source} url=${candidate.pageUrl} " +
+                                    "LANGUAGE_SKIP source=${candidate.source} url=$url " +
                                         "layer=${langDecision.layer} detected=${langDecision.effectiveLanguage} " +
                                         "allowed=$allowedLanguages region=${stream.region.ifBlank { "-" }}",
                                 )
@@ -922,8 +1033,9 @@ fun VideoFeedScreen(
                             igConsecutiveFailures.set(0)
                         }
                         withContext(Dispatchers.Main.immediate) {
-                            resolvedStreams[candidate.pageUrl] = stream
-                            if (feedItems.none { it.pageUrl == candidate.pageUrl }) {
+                            deferredTimeoutUntil.remove(url)
+                            resolvedStreams[url] = stream
+                            if (feedItems.none { it.pageUrl == url }) {
                                 val merged = VideoMetadata.merge(candidate, stream)
                                 val tagged = if (merged.videoLanguage.isBlank() && stream.language.isNotBlank()) {
                                     merged.copy(videoLanguage = stream.language)
@@ -932,9 +1044,27 @@ fun VideoFeedScreen(
                                 }
                                 feedItems = feedItems + tagged
                             }
+                            val totalMs =
+                                (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                            Log.i(
+                                FEED_TAG,
+                                "RESOLVE_READY swipeIndex=${pagerState.currentPage} " +
+                                    "estPage=$estimatedPage source=${candidate.source} " +
+                                    "priority=$priority queueWaitMs=${stream.resolveQueueWaitMs} " +
+                                    "execMs=${stream.resolveExecMs} pid=${stream.subprocessId.ifBlank { "-" }} " +
+                                    "totalMs=$totalMs url=$url",
+                            )
+                        }
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.Main.immediate) {
+                            inFlightJobs.remove(url)
+                            inFlightEstimatedIndex.remove(url)
+                            inFlightStartedAt.remove(url)
                         }
                     }
                 }
+                inFlightJobs[url] = job
+                job.start()
             }
             // Recompute trailing skeleton slots from what is still unattempted.
             val stillAvailable = remaining.count { it.pageUrl !in attemptedUrls }
@@ -946,14 +1076,13 @@ fun VideoFeedScreen(
                 PrefetchPolicy.placeholderSlots(
                     feedSize = feedItems.size,
                     currentPage = pagerState.currentPage,
-                    availableCandidates = stillAvailable,
+                    availableCandidates = stillAvailable + batch.size,
                 )
             } else {
                 0
             }
-            // Every candidate in the batch failed: pause briefly so an outage
-            // cannot spin this loop (and the resolvers) at full speed.
-            if (feedItems.size == sizeBeforeBatch) delay(800)
+            delay(20)
+        }
         }
         }
     }
@@ -1656,6 +1785,8 @@ internal class FeedController(context: Context) {
     private var expectedStreamUrl: String? = null
     private var currentPageUrl: String? = null
     private var currentPage: Int = -1
+    private var playRequestedAtMs: Long = 0L
+    private var readyLoggedAtMs: Long = 0L
     private var activePlayerView: PlayerView? = null
 
     val player: ExoPlayer = createPlayer(context)
@@ -1712,9 +1843,12 @@ internal class FeedController(context: Context) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    readyLoggedAtMs = now
                     Log.i(
                         PLAYBACK_ERROR_TAG,
-                        "READY pageUrl=$currentPageUrl durationMs=${player.duration}",
+                        "READY pageUrl=$currentPageUrl durationMs=${player.duration} " +
+                            "exoLoadToReadyMs=${if (playRequestedAtMs > 0) now - playRequestedAtMs else 0}",
                     )
                 }
             }
@@ -1754,10 +1888,12 @@ internal class FeedController(context: Context) {
                         "state=${player.playbackState} playWhenReady=${player.playWhenReady}",
                 )
                 if (playing) {
+                    val now = android.os.SystemClock.elapsedRealtime()
                     Log.i(
                         PLAYBACK_ERROR_TAG,
                         "PLAYING pageUrl=$currentPageUrl streamUrl=$expectedStreamUrl " +
-                            "positionMs=${player.currentPosition} durationMs=${player.duration}",
+                            "positionMs=${player.currentPosition} durationMs=${player.duration} " +
+                            "exoLoadToPlayingMs=${if (playRequestedAtMs > 0) now - playRequestedAtMs else 0}",
                     )
                 }
                 isPlaying = playing
@@ -1909,6 +2045,14 @@ internal class FeedController(context: Context) {
         expectedStreamUrl = streamUrl
         currentHeaders = headers
         playbackError = null
+        playRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        readyLoggedAtMs = 0L
+        Log.i(
+            PLAYBACK_ERROR_TAG,
+            "PLAY_REQUEST page=$page url=${stream.pageUrl} " +
+                "resolveQueueWaitMs=${stream.resolveQueueWaitMs} resolveExecMs=${stream.resolveExecMs} " +
+                "pid=${stream.subprocessId.ifBlank { "-" }}",
+        )
 
         try {
             // Build the HTTP factory for this item so User-Agent, Cookie,

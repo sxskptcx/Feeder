@@ -10,8 +10,12 @@ package com.example.feeder.feed
  */
 object PrefetchPolicy {
 
-    /** Validated pages kept ahead of the current page. */
-    const val AHEAD = 8
+    /**
+     * Validated pages kept ahead of the current page. Matches the resolver
+     * priority window [current - 1, current + 4] so prefetch jobs are never
+     * immediately cancelled as stale.
+     */
+    const val AHEAD = 4
 
     /** Best curated candidates considered for semantic embedding ahead of the pager. */
     const val SEMANTIC_WINDOW = 24

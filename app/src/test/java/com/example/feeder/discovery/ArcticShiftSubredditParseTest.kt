@@ -8,7 +8,7 @@ import org.junit.Test
 class ArcticShiftSubredditParseTest {
 
     @Test
-    fun `arctic shift subreddit parser accepts is_video and v redd it posts and skips nsfw`() {
+    fun `arctic shift subreddit parser accepts is_video and v redd it posts including nsfw`() {
         val body = """
             {"data":[
               {"id":"a1","subreddit":"Minecraft","permalink":"/r/Minecraft/comments/a1/parkour/",
@@ -28,11 +28,12 @@ class ArcticShiftSubredditParseTest {
             ]}
         """.trimIndent()
         val items = parseArcticShiftPosts(body)
-        assertEquals(2, items.size)
+        assertEquals(3, items.size)
         assertEquals(
             listOf(
                 "https://www.reddit.com/r/Minecraft/comments/a1/parkour/",
                 "https://www.reddit.com/r/Minecraft/comments/a2/crosspost/",
+                "https://www.reddit.com/r/Minecraft/comments/a3/nsfw/",
             ),
             items.map { it.pageUrl },
         )

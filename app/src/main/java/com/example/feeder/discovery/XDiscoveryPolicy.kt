@@ -10,6 +10,8 @@ object XDiscoveryPolicy {
     const val BING_MAX_QUERIES: Int = 12
     const val BING_MAX_PAGES: Int = 3
     const val YAHOO_MAX_QUERIES: Int = 6
+    val BING_PAGE_FIRSTS: List<Int> = listOf(1, 11, 21)
+    val YAHOO_PAGE_OFFSETS: List<Int> = listOf(1, 31, 61)
 
     const val FX_MIN_RESOLVES: Int = 32
     const val FX_MAX_RESOLVES: Int = 120
@@ -73,7 +75,9 @@ object XDiscoveryPolicy {
         vl: String = "",
     ): String = buildString {
         append("https://video.search.yahoo.com/search/video?p=")
-        append(("x.com $query").encodeQuery())
+        // Live Fold 6 probe: "x.com <q>" yielded 0-3 tweet URLs per query while
+        // "site:x.com <q> video" yielded ~60/page. Keep video intent sharp.
+        append(("site:x.com ${videoIntentQuery(query)}").encodeQuery())
         if (offset > 1) append("&b=").append(offset)
         if (vl.isNotBlank()) append("&vl=").append(vl)
     }

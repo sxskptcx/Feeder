@@ -21,6 +21,14 @@ class SubredditMatcherTest {
         SubredditEntry("cooking", "Food", "food recipes kitchen"),
         SubredditEntry("gaming", "Gaming", "games discussion"),
         SubredditEntry("motorsport", "Cars", "racing formula f1 grand prix"),
+        SubredditEntry("cars", "Cars", "cars automotive enthusiasts", subscribers = 7_313_726),
+        SubredditEntry("carseveryday", "Cars", "cars everyday", subscribers = 5_000_000),
+        SubredditEntry("carsdaily", "Cars", "cars daily", subscribers = 2_000),
+        SubredditEntry("Slovakia", "General", "slovakia slovaks", subscribers = 269_625),
+        SubredditEntry("SlovakiaClones", "General", "slovakia clones", subscribers = 2_000),
+        SubredditEntry("Games", "Gaming", "games gaming", subscribers = 3_370_010),
+        SubredditEntry("gonewild", "NSFW", "gonewild adult", subscribers = 4_964_405, over18 = true),
+        SubredditEntry("gonewildclones", "NSFW", "gonewild adult", subscribers = 2_000, over18 = true),
     )
 
     @Test
@@ -139,16 +147,71 @@ class SubredditMatcherTest {
     fun `asset parser skips malformed rows and dedupes names`() {
         val parsed = SubredditIndex.parse(
             """
-            Minecraft	Gaming	gaming minecraft
-            minecraft	Duplicate	dup
+            Minecraft	Gaming	gaming minecraft	9000000	0
+            minecraft	Duplicate	dup	1	0
             # comment
 
             badrow
-            Chess	Gaming	chess tactics
+            Chess	Gaming	chess tactics	2500000	0
+            gonewild	NSFW	gonewild adult	4960000	1
             """.trimIndent(),
         )
-        assertEquals(listOf("Minecraft", "Chess"), parsed.map { it.name })
+        assertEquals(listOf("Minecraft", "Chess", "gonewild"), parsed.map { it.name })
         assertEquals("Gaming", parsed.first().category)
         assertEquals("gaming minecraft", parsed.first().keywords)
+        assertEquals(9_000_000L, parsed.first().subscribers)
+        assertFalse(parsed.first().over18)
+        assertTrue(parsed.last().over18)
+    }
+
+    @Test
+    fun `fast inverted index resolves cars slovakia games nsfw and subscriber tie-breaks`() = runBlocking {
+        val index = FastSubredditIndex(entries)
+        assertEquals("cars", entries[index.indexOfExact("cars")!!].name)
+        assertEquals("Slovakia", entries[index.indexOfExact("slovakia")!!].name)
+        assertEquals("Games", entries[index.indexOfExact("games")!!].name)
+
+        val cars = SubredditMatcher.match(entries, SubredditMenuTarget("cars"), limit = 1)
+        assertEquals("cars", cars.first().entry.name)
+        // Larger canonical sub beats a same-lexical small clone via log10(subs).
+        assertTrue(cars.first().score > 1.0)
+
+        val slovakia = SubredditMatcher.match(entries, SubredditMenuTarget("slovakia"), limit = 1)
+        assertEquals("Slovakia", slovakia.first().entry.name)
+        val games = SubredditMatcher.match(entries, SubredditMenuTarget("games"), limit = 1)
+        assertEquals("Games", games.first().entry.name)
+        val nsfw = SubredditMatcher.match(entries, SubredditMenuTarget("gonewild"), limit = 1)
+        assertEquals("gonewild", nsfw.first().entry.name)
+        assertTrue(nsfw.first().entry.over18)
+
+        val cloneFight = SubredditMatcher.match(entries, SubredditMenuTarget("carseveryday"), limit = 1)
+        assertEquals("carseveryday", cloneFight.first().entry.name)
+    }
+
+    @Test
+    fun `benchmark lookup on large synthetic index stays under 10ms after load`() = runBlocking {
+        val synthetic = ArrayList<SubredditEntry>(20000)
+        for (i in 0 until 20000) {
+            synthetic += SubredditEntry(
+                name = "topic${i}community",
+                category = "General",
+                keywords = "topic${i} community discussion",
+                subscribers = (i + 1).toLong() * 100L,
+            )
+        }
+        synthetic += SubredditEntry("cars", "Cars", "cars automotive", subscribers = 7_000_000)
+        synthetic += SubredditEntry("Slovakia", "General", "slovakia", subscribers = 260_000)
+        synthetic += SubredditEntry("Games", "Gaming", "games gaming", subscribers = 3_300_000)
+        SubredditIndex.replaceForTest(synthetic)
+        // Warm up once, then measure exact/fast lookup (index already built).
+        assertEquals("cars", SubredditMatcher.match(synthetic, SubredditMenuTarget("cars"), limit = 1).first().entry.name)
+        val started = System.nanoTime()
+        repeat(20) {
+            assertEquals("cars", SubredditMatcher.match(synthetic, SubredditMenuTarget("cars"), limit = 1).first().entry.name)
+            assertEquals("Slovakia", SubredditMatcher.match(synthetic, SubredditMenuTarget("slovakia"), limit = 1).first().entry.name)
+            assertEquals("Games", SubredditMatcher.match(synthetic, SubredditMenuTarget("games"), limit = 1).first().entry.name)
+        }
+        val avgMs = (System.nanoTime() - started) / 1_000_000.0 / 60.0
+        assertTrue("avg lookup ${avgMs}ms must stay <10ms", avgMs < 10.0)
     }
 }

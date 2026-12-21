@@ -8,6 +8,7 @@ import com.example.feeder.ai.SemanticInterest
 import com.example.feeder.ai.SemanticProfilePolicy
 import com.example.feeder.ai.StableHash
 import com.example.feeder.discovery.DiscoveryTelemetry
+import com.example.feeder.feed.ResolvePriority
 import com.example.feeder.feed.ResolvedStream
 import com.example.feeder.feed.StreamResolver
 import com.example.feeder.menu.BlacklistPolicy
@@ -134,8 +135,10 @@ class FeedRepository(
      * with [rejectCandidate] so it is never shown. Marking played happens only
      * when the validated video is actually shown ([markPlayed]).
      */
-    suspend fun resolveStreamFor(feedItem: FeedItem): ResolvedStream =
-        StreamResolver.resolve(feedItem.pageUrl)
+    suspend fun resolveStreamFor(
+        feedItem: FeedItem,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream = StreamResolver.resolve(feedItem.pageUrl, priority)
 
     /** Permanently quarantine a candidate that failed resolution or playback. */
     suspend fun rejectCandidate(

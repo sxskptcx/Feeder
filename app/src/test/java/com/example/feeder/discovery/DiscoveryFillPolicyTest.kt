@@ -46,17 +46,16 @@ class DiscoveryFillPolicyTest {
         assertEquals(100, result.items.size)
         assertEquals(100, result.targets.values.sum())
         for (source in SourceWeightPolicy.SOURCES) {
-            assertEquals(20, result.targets[source])
-            assertEquals("$source accepted", 20, result.itemsBySource[source]?.size ?: 0)
-            // Never over quota.
-            assertTrue(result.itemsBySource[source]!!.size <= 20)
-            // Dedupe counted for the duplicated rows / existing URL.
+            val target = SourceFetchPlanPolicy.FIXED_QUOTAS.getValue(source)
+            assertEquals(target, result.targets[source])
+            assertEquals("$source accepted", target, result.itemsBySource[source]?.size ?: 0)
+            assertTrue(result.itemsBySource[source]!!.size <= target)
             val deduped = result.sourceResults.getValue(source).sumOf { it.deduped }
             assertTrue("$source deduped=$deduped", deduped >= 1)
         }
         assertEquals(emptyMap<String, Int>(), result.deficits.filterValues { it > 0 })
         assertEquals(1, result.rounds)
-        assertEquals(1, seenCalls.count { it.startsWith("YOUTUBE:20") }) // round 1 overfill trimmed
+        assertEquals(1, seenCalls.count { it.startsWith("YOUTUBE:31") })
     }
 
     @Test
@@ -101,25 +100,22 @@ class DiscoveryFillPolicyTest {
                 }
             },
         )
-        // All 5 launched concurrently in round 1 with their exact deficits.
         for (source in SourceWeightPolicy.SOURCES) {
-            assertEquals(20, calls.getValue(source).first())
+            assertEquals(SourceFetchPlanPolicy.FIXED_QUOTAS.getValue(source), calls.getValue(source).first())
         }
-        // Only the two short sources retried.
         assertEquals(2, calls.getValue("INSTAGRAM").size)
         assertEquals(2, calls.getValue("TIKTOK").size)
-        assertEquals(listOf(20, 20), calls.getValue("TIKTOK"))
-        assertEquals(listOf(20, 20), calls.getValue("INSTAGRAM"))
-        assertEquals(listOf(20), calls.getValue("YOUTUBE"))
-        assertEquals(80, result.items.size)
+        assertEquals(listOf(13, 13), calls.getValue("TIKTOK"))
+        assertEquals(listOf(13, 13), calls.getValue("INSTAGRAM"))
+        assertEquals(listOf(31), calls.getValue("YOUTUBE"))
+        assertEquals(100 - 13, result.items.size)
         assertEquals(0, result.deficits.getValue("YOUTUBE"))
-        assertEquals(20, result.deficits.getValue("INSTAGRAM"))
+        assertEquals(13, result.deficits.getValue("INSTAGRAM"))
         assertEquals(0, result.deficits.getValue("TIKTOK"))
-        // 80 staged across 4 responding sources at 20 each is a balanced partial.
         assertFalse(result.complete)
         assertTrue(result.balancedPartial)
         assertTrue(result.committed)
-        assertEquals(20, result.itemsBySource.getValue("YOUTUBE").size)
+        assertEquals(31, result.itemsBySource.getValue("YOUTUBE").size)
     }
 
     @Test
@@ -148,9 +144,9 @@ class DiscoveryFillPolicyTest {
         val elapsed = System.currentTimeMillis() - start
         assertTrue("elapsed=$elapsed", elapsed < 1_500L)
         // Instagram timed out; the other four still delivered.
-        assertEquals(80, result.items.size)
-        assertEquals(20, result.deficits.getValue("INSTAGRAM"))
-        assertEquals(20, result.itemsBySource.getValue("REDDIT").size)
+        assertEquals(100 - 13, result.items.size)
+        assertEquals(13, result.deficits.getValue("INSTAGRAM"))
+        assertEquals(30, result.itemsBySource.getValue("REDDIT").size)
         val instagramResult = result.sourceResults.getValue("INSTAGRAM").single()
         assertEquals("source deadline exceeded", instagramResult.error)
         assertTrue(result.balancedPartial)
@@ -187,7 +183,7 @@ class DiscoveryFillPolicyTest {
         val calls = AtomicInteger(0)
         val result = DiscoveryFillPolicy.fill(
             weights = equal,
-            currentCounts = SourceWeightPolicy.SOURCES.associateWith { 20 },
+            currentCounts = SourceFetchPlanPolicy.FIXED_QUOTAS,
             nowMs = { 0L },
             fetch = { source, quota, _ ->
                 calls.incrementAndGet()

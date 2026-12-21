@@ -2,73 +2,383 @@ package com.example.feeder.discovery
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.example.feeder.storage.EmbeddingTable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.InputStream
+import java.util.zip.GZIPInputStream
+import kotlin.math.log10
 
 /**
  * One bundled popular-subreddit row. The asset is generated at dev time from
- * the public Arctic Shift `/api/subreddits/search` index — never scraped from
- * www.reddit.com on the phone.
+ * public subreddit metadata (Arctic Shift API or an offline dump) — never
+ * scraped from www.reddit.com on the phone.
  */
 data class SubredditEntry(
     val name: String,
     val category: String = "",
     val keywords: String = "",
+    val subscribers: Long = 0L,
+    val over18: Boolean = false,
 ) {
     val label: String get() = "$name $category $keywords".trim()
 }
 
-/** Bundled subreddit index loaded from `assets/subreddits.tsv`. */
+/**
+ * Compact, in-memory search index over the bundled subreddit asset (NO Room):
+ *  - O(1) exact normalized-name lookup (`cars`, `slovakia`, `games`)
+ *  - token inverted index with prefix expansion (`minecraft` -> MinecraftBuilds)
+ *  - posting lists capped/sorted by subscribers so huge canonical subs never
+ *    fall out of the candidate pool.
+ */
+class FastSubredditIndex(
+    val entries: List<SubredditEntry>,
+) {
+    private val exactByLower: HashMap<String, Int>
+    private val exactByCompact: HashMap<String, Int>
+    private val postings: HashMap<String, IntArray>
+    private val sortedKeys: Array<String>
+    private val lowerNames: Array<String>
+    private val compactNames: Array<String>
+
+    init {
+        val size = entries.size
+        val lowerMap = HashMap<String, Int>(size * 2)
+        val compactMap = HashMap<String, Int>(size * 2)
+        val tokenMap = HashMap<String, IntBuf>(size * 4)
+
+        fun putExact(map: HashMap<String, Int>, key: String, index: Int) {
+            if (key.isEmpty()) return
+            val existing = map[key]
+            if (existing == null ||
+                entries[index].subscribers > entries[existing].subscribers
+            ) {
+                map[key] = index
+            }
+        }
+
+        val lowerNamesArr = arrayOfNulls<String>(size)
+        val compactNamesArr = arrayOfNulls<String>(size)
+        val tokenScratch = HashSet<String>(16)
+        for (index in entries.indices) {
+            val entry = entries[index]
+            val lower = entry.name.lowercase()
+            val comp = indexCompact(entry.name)
+            lowerNamesArr[index] = lower
+            compactNamesArr[index] = comp
+            putExact(lowerMap, lower, index)
+            putExact(compactMap, comp, index)
+            tokenScratch.clear()
+            // Index the subreddit name + compact comma-tag tokens (the asset
+            // stores `category,tags... description`; indexing the long
+            // description blew cold build time to 11 s on device).
+            collectIndexTokens(entry.name, tokenScratch)
+            collectIndexTokens(entry.category, tokenScratch)
+            val tagSection = entry.keywords.substringBefore(' ', entry.keywords)
+            collectIndexTokens(tagSection, tokenScratch)
+            for (token in tokenScratch) {
+                tokenMap.getOrPut(token) { IntBuf() }.add(index)
+            }
+        }
+        exactByLower = lowerMap
+        exactByCompact = compactMap
+        val built = HashMap<String, IntArray>(tokenMap.size * 2)
+        for ((token, buf) in tokenMap) {
+            val raw = buf.toArray()
+            if (raw.size > MAX_POSTING) {
+                // Postings are capped to the highest-subscriber entries so a
+                // broad token like "video" can never force a 100k-row scan.
+                val top = raw.sortedByDescending { entries[it].subscribers }.take(MAX_POSTING)
+                built[token] = IntArray(top.size) { top[it] }
+            } else {
+                built[token] = raw
+            }
+        }
+        postings = built
+        sortedKeys = built.keys.toTypedArray().apply { sort() }
+        @Suppress("UNCHECKED_CAST")
+        lowerNames = lowerNamesArr as Array<String>
+        @Suppress("UNCHECKED_CAST")
+        compactNames = compactNamesArr as Array<String>
+    }
+
+    fun lowerNameAt(index: Int): String = lowerNames[index]
+    fun compactNameAt(index: Int): String = compactNames[index]
+
+    fun indexOfExact(raw: String): Int? {
+        val lower = raw.trim().lowercase()
+        if (lower.isEmpty()) return null
+        exactByLower[lower]?.let { return it }
+        exactByCompact[indexCompact(raw)]?.let { return it }
+        return null
+    }
+
+    /** Token posting list (exact token or tokens starting with [token]). */
+    fun postingsForToken(token: String, maxTokens: Int = MAX_PREFIX_TOKENS): List<IntArray> {
+        if (token.length < 2) return emptyList()
+        val out = ArrayList<IntArray>(4)
+        postings[token]?.let { out += it }
+        if (token.length >= 3) {
+            var lo = 0
+            var hi = sortedKeys.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sortedKeys[mid] < token) lo = mid + 1 else hi = mid
+            }
+            val matches = ArrayList<String>(16)
+            var i = lo
+            while (i < sortedKeys.size) {
+                val key = sortedKeys[i]
+                if (!key.startsWith(token)) break
+                if (key != token) matches += key
+                i++
+            }
+            // Prefer the shortest prefix extensions ("cat" -> "cats" before
+            // "catalogue") so canonical short names stay in the candidate pool.
+            matches.sortWith(compareBy<String> { it.length }.thenBy { it })
+            var count = 0
+            for (key in matches) {
+                if (count >= maxTokens) break
+                out += postings.getValue(key)
+                count++
+            }
+        }
+        return out
+    }
+
+    /** Candidate row indices for a set of query forms/tokens, bounded. */
+    fun candidates(
+        forms: List<String>,
+        queryTokens: List<String>,
+        maxCandidates: Int = MAX_CANDIDATES,
+    ): IntArray {
+        val seen = BooleanArray(entries.size)
+        val out = IntArray(minOf(maxCandidates, entries.size * 4 + 64))
+        var count = 0
+
+        fun add(index: Int) {
+            if (index < 0 || index >= entries.size || seen[index]) return
+            if (count < out.size) {
+                seen[index] = true
+                out[count++] = index
+            }
+        }
+
+        for (form in forms) {
+            indexOfExact(form)?.let(::add)
+            val comp = indexCompact(form)
+            if (comp.isNotEmpty()) {
+                postings[comp]?.let { block ->
+                    for (idx in block) add(idx)
+                }
+            }
+        }
+        val lookupTokens = LinkedHashSet<String>()
+        for (token in queryTokens) if (token.length >= 2) lookupTokens += token
+        val formTokens = HashSet<String>(4)
+        for (form in forms) {
+            formTokens.clear()
+            collectIndexTokens(form, formTokens)
+            if (formTokens.size == 1) lookupTokens += formTokens.first()
+        }
+        for (token in lookupTokens) {
+            for (block in postingsForToken(token)) {
+                for (idx in block) {
+                    add(idx)
+                }
+            }
+        }
+        if (count == 0) return IntArray(0)
+        return out.copyOf(count)
+    }
+
+    private class IntBuf {
+        private var data = IntArray(8)
+        private var size = 0
+        fun add(value: Int) {
+            if (size == data.size) data = data.copyOf(data.size * 2)
+            data[size++] = value
+        }
+        fun toArray(): IntArray = data.copyOf(size)
+    }
+
+    companion object {
+        const val MAX_POSTING = 80
+        const val MAX_PREFIX_TOKENS = 16
+        const val MAX_CANDIDATES = 112
+    }
+}
+
+private fun indexCompact(raw: String): String {
+    val out = StringBuilder(raw.length)
+    for (ch in raw) {
+        if (ch.isLetterOrDigit()) out.append(ch.lowercaseChar())
+    }
+    return out.toString()
+}
+
+/**
+ * Manual CamelCase-aware tokenizer (no regex allocations): "MinecraftBuilds"
+ * yields minecraft/builds, "formula1" stays formula1, stop punctuation splits.
+ */
+private fun collectIndexTokens(raw: String, out: MutableSet<String>) {
+    val n = raw.length
+    var i = 0
+    while (i < n) {
+        while (i < n && !raw[i].isLetterOrDigit()) i++
+        if (i >= n) break
+        val start = i
+        var prevLower = false
+        while (i < n) {
+            val ch = raw[i]
+            if (!ch.isLetterOrDigit()) break
+            if (ch.isUpperCase() && prevLower) break
+            prevLower = ch.isLowerCase()
+            i++
+        }
+        if (i - start >= 2) {
+            out.add(raw.substring(start, i).lowercase())
+        }
+    }
+}
+
+/** Bundled subreddit index loaded from `assets/subreddits_index.bin` (gzip TSV). */
 object SubredditIndex {
-    private const val ASSET = "subreddits.tsv"
+    private const val ASSET = "subreddits_index.bin"
     private const val TAG = "SubredditIndex"
-    const val VERSION = "2026-12-21-v2"
+    const val VERSION = "2026-12-21-v3"
 
     @Volatile
     private var cached: List<SubredditEntry> = emptyList()
 
     @Volatile
+    private var fastIndex: FastSubredditIndex? = null
+
+    @Volatile
     private var loaded: Boolean = false
 
-    fun parse(tsv: String): List<SubredditEntry> {
-        val out = ArrayList<SubredditEntry>()
-        val seen = HashSet<String>()
-        for (rawLine in tsv.lineSequence()) {
-            val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            val parts = line.split('\t')
-            if (parts.size < 2) continue
-            val name = parts.getOrNull(0)?.trim().orEmpty()
-            if (name.isEmpty() || !seen.add(name.lowercase())) continue
+    @Volatile
+    private var loadStarted: Boolean = false
+
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun parse(tsv: String): List<SubredditEntry> = parseLines(tsv.lineSequence())
+
+    fun parseLines(lines: Sequence<String>): List<SubredditEntry> {
+        val out = ArrayList<SubredditEntry>(140_000)
+        val seen = HashSet<String>(200_000)
+        for (rawLine in lines) {
+            var line = rawLine
+            if (line.endsWith("\r")) line = line.substring(0, line.length - 1)
+            if (line.isEmpty() || line[0] == '#') continue
+            val t1 = line.indexOf('\t')
+            if (t1 <= 0) continue
+            val t2 = line.indexOf('\t', t1 + 1)
+            if (t2 < 0) continue
+            val t3 = line.indexOf('\t', t2 + 1)
+            val t4 = if (t3 >= 0) line.indexOf('\t', t3 + 1) else -1
+            val name = line.substring(0, t1)
+            val lower = name.lowercase()
+            if (!seen.add(lower)) continue
+            val category = line.substring(t1 + 1, t2)
+            val keywords = if (t3 >= 0) line.substring(t2 + 1, t3) else line.substring(t2 + 1)
+            val subscribers = if (t3 >= 0) {
+                val end = if (t4 >= 0) t4 else line.length
+                line.substring(t3 + 1, end).toLongOrNull() ?: 0L
+            } else 0L
+            val over18 = if (t4 >= 0) {
+                val flag = line.substring(t4 + 1)
+                flag == "1" || flag.equals("true", ignoreCase = true)
+            } else false
             out += SubredditEntry(
                 name = name,
-                category = parts.getOrNull(1)?.trim().orEmpty(),
-                keywords = parts.getOrNull(2)?.trim().orEmpty(),
+                category = category,
+                keywords = keywords,
+                subscribers = subscribers.coerceAtLeast(0L),
+                over18 = over18,
             )
         }
         return out
     }
 
+    /**
+     * Loads + indexes the bundled asset. Safe to call from any thread: on the
+     * main thread it defers the work to IO and returns immediately; background
+     * callers (DiscoveryWorker) get a synchronous load.
+     */
     fun init(context: Context) {
         if (loaded) return
+        if (Looper.myLooper() == Looper.getMainLooper() && Looper.getMainLooper() != null) {
+            initAsync(context)
+            return
+        }
         synchronized(this) {
             if (loaded) return
-            cached = try {
-                val text = context.applicationContext.assets.open(ASSET)
-                    .bufferedReader(Charsets.UTF_8)
-                    .use { it.readText() }
-                parse(text)
+            val startedAt = SystemClock.elapsedRealtime()
+            val runtime = Runtime.getRuntime()
+            val heapBeforeKb = ((runtime.totalMemory() - runtime.freeMemory()) / 1024L)
+            val parsed = try {
+                val raw = context.applicationContext.assets.open(ASSET)
+                // Gzip payload stored under a non-.gz suffix (Android asset
+                // merger would transparently decompress a *.gz asset and
+                // bloat the APK with the 18 MB raw TSV).
+                val buffered = java.io.BufferedInputStream(raw, 1 shl 15)
+                buffered.mark(2)
+                val b0 = buffered.read()
+                val b1 = buffered.read()
+                buffered.reset()
+                val stream: InputStream = if (b0 == 0x1f && b1 == 0x8b) {
+                    GZIPInputStream(buffered, 1 shl 15)
+                } else {
+                    buffered
+                }
+                stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    parseLines(reader.lineSequence())
+                }
             } catch (error: Exception) {
                 Log.w(TAG, "Bundled subreddit index unavailable", error)
                 emptyList()
             }
+            cached = parsed
+            val parseMs = SystemClock.elapsedRealtime() - startedAt
+            val indexAt = SystemClock.elapsedRealtime()
+            fastIndex = FastSubredditIndex(parsed)
+            val indexMs = SystemClock.elapsedRealtime() - indexAt
             loaded = true
-            Log.i(TAG, "Loaded ${cached.size} bundled subreddits (version=$VERSION)")
+            val heapAfterKb = ((runtime.totalMemory() - runtime.freeMemory()) / 1024L)
+            Log.i(
+                TAG,
+                "Loaded ${parsed.size} bundled subreddits (version=$VERSION, " +
+                    "sfw=${parsed.count { !it.over18 }}, nsfw=${parsed.count { it.over18 }}, " +
+                    "parseMs=$parseMs indexMs=$indexMs totalMs=${parseMs + indexMs} " +
+                    "heapDeltaKb=${heapAfterKb - heapBeforeKb})",
+            )
+        }
+    }
+
+    /** Non-blocking preload for UI/app-start callers. */
+    fun initAsync(context: Context) {
+        if (loaded || loadStarted) return
+        loadStarted = true
+        val app = context.applicationContext
+        ioScope.launch {
+            try {
+                init(app)
+            } finally {
+                loadStarted = false
+            }
         }
     }
 
     fun entries(): List<SubredditEntry> = cached
+
+    fun fastIndex(): FastSubredditIndex? = fastIndex?.takeIf { loaded }
 
     fun isLoaded(): Boolean = loaded
 
@@ -78,6 +388,7 @@ object SubredditIndex {
     fun replaceForTest(entries: List<SubredditEntry>) {
         synchronized(this) {
             cached = entries
+            fastIndex = FastSubredditIndex(entries)
             loaded = true
         }
     }
@@ -108,10 +419,13 @@ data class SubredditMatchGroup(
  * Menu -> bundled subreddit matcher.
  *
  * Primary path is deterministic and works with AI/embeddings off: exact or
- * normalized subreddit-name matches, alias overlap and token overlap against
- * the bundled name/category/keywords. When the MiniLM embedder is ready, the
- * top lexical shortlist is re-ranked by cosine similarity (strict threshold).
- * Anything below threshold is skipped instead of pulling off-topic spam.
+ * normalized subreddit-name matches via an O(1) hash lookup, alias overlap and
+ * token-overlap against an inverted index. Only a bounded candidate pool
+ * (a few hundred hits, capped top ~25) is scored, so 100k+ rows stay instant.
+ * Subscriber-count ranking (`0.03 * log10(1 + subscribers)`) is folded into
+ * the score and tie-breaking so canonical communities (r/cars, r/Games,
+ * r/Slovakia) outrank tiny clones. MiniLM rerank runs only for ambiguous weak
+ * lexical matches (strict threshold).
  */
 object SubredditMatcher {
     private const val TAG = "SubredditMatcher"
@@ -119,9 +433,10 @@ object SubredditMatcher {
     const val DEFAULT_PER_ITEM: Int = 3
     const val MIN_LEXICAL_SCORE: Double = 0.45
     const val EMBEDDING_THRESHOLD: Double = 0.52
+    const val SUBSCRIBER_BOOST_SCALE: Double = 0.03
+    const val SHORTLIST_SIZE: Int = 25
 
     private val NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
-    private val WHITESPACE = Regex("\\s+")
 
     private val STOP_WORDS = setOf(
         "the", "a", "an", "of", "for", "and", "or", "in", "on", "to", "at",
@@ -129,7 +444,7 @@ object SubredditMatcher {
         "clip", "clips", "short", "shorts", "compilation", "compilations",
         "highlight", "highlights", "moment", "moments", "guide", "tutorial",
         "review", "history", "gameplay", "documentary", "documentaries",
-        "full", "live", "new", "top", "vs",
+        "full", "live", "new", "top", "vs", "edit", "edits", "4k", "hd",
     )
 
     private val ALIASES: Map<String, List<String>> = mapOf(
@@ -182,17 +497,42 @@ object SubredditMatcher {
         "chess" to listOf("chess", "chessbeginners", "chesspuzzles", "lichess"),
     )
 
+    /** Stable fast index for the current bundled list (test lists build on demand). */
+    @Volatile
+    private var cachedIndexEntries: List<SubredditEntry>? = null
+
+    @Volatile
+    private var cachedIndex: FastSubredditIndex? = null
+
+    private fun indexFor(entries: List<SubredditEntry>): FastSubredditIndex {
+        if (entries === SubredditIndex.entries()) {
+            SubredditIndex.fastIndex()?.let { return it }
+        }
+        val existing = cachedIndex
+        if (existing != null && cachedIndexEntries === entries) return existing
+        val built = FastSubredditIndex(entries)
+        cachedIndexEntries = entries
+        cachedIndex = built
+        return built
+    }
+
     private fun tokens(raw: String): List<String> = raw.lowercase()
         .replace("&", " and ")
         .split(NON_ALNUM)
         .map { it.trim() }
         .filter { it.length >= 2 && it !in STOP_WORDS }
 
-    private fun compact(raw: String): String = raw.lowercase()
-        .replace("&", " and ")
-        .split(NON_ALNUM)
-        .filter { it.isNotEmpty() }
-        .joinToString("")
+    private fun compact(raw: String): String {
+        val out = StringBuilder(raw.length)
+        for (ch in raw) {
+            if (ch == '&') {
+                out.append("and")
+            } else if (ch.isLetterOrDigit()) {
+                out.append(ch.lowercaseChar())
+            }
+        }
+        return out.toString()
+    }
 
     private fun meaningful(raw: String): List<String> = tokens(raw)
         .flatMap { token -> listOf(token) }
@@ -235,12 +575,21 @@ object SubredditMatcher {
         return out.toList()
     }
 
+    private data class FormInfo(
+        val raw: String,
+        val compact: String,
+        val canonical: String,
+        val direct: Boolean,
+    )
+
     private data class QueryProfile(
         val directForms: List<String>,
         val aliasForms: List<String>,
         val forms: List<String>,
+        val formInfos: List<FormInfo>,
         val directSet: Set<String>,
         val tokens: List<String>,
+        val longTokens: List<String>,
         val compactSet: Set<String>,
         val category: String,
     )
@@ -249,6 +598,16 @@ object SubredditMatcher {
         val direct = directForms(target)
         val aliases = aliasForms(target, direct)
         val forms = (direct + aliases).distinct()
+        val directSet = direct.toSet()
+        val infos = forms.map { form ->
+            val comp = compact(form)
+            FormInfo(
+                raw = form,
+                compact = comp,
+                canonical = canonicalCompact(form),
+                direct = form in directSet,
+            )
+        }
         val toks = (listOf(target.itemText, target.subcategory))
             .flatMap { tokens(it) }
             .distinct()
@@ -256,9 +615,11 @@ object SubredditMatcher {
             directForms = direct,
             aliasForms = aliases,
             forms = forms,
-            directSet = direct.toSet(),
+            formInfos = infos,
+            directSet = directSet,
             tokens = toks,
-            compactSet = forms.map { compact(it) }.filter { it.isNotEmpty() }.toSet(),
+            longTokens = toks.filter { it.length >= 3 },
+            compactSet = infos.map { it.compact }.filter { it.isNotEmpty() }.toSet(),
             category = target.category.trim(),
         )
     }
@@ -267,7 +628,7 @@ object SubredditMatcher {
         val base = compact(raw)
         if (base.isEmpty()) return ""
         val aliases = ALIASES[base] ?: ALIASES[raw.lowercase().trim()]
-        return aliases?.map { compact(it) }?.firstOrNull { it.isNotEmpty() } ?: base
+        return aliases?.firstOrNull()?.let { compact(it) }.orEmpty().ifEmpty { base }
     }
 
     /** Pure lexical score for one entry (0 = no signal). */
@@ -276,46 +637,59 @@ object SubredditMatcher {
         return lexicalScore(profile, entry)
     }
 
-    private fun lexicalScore(profile: QueryProfile, entry: SubredditEntry): Double {
-        val entryNameLower = entry.name.lowercase()
-        val entryCompact = compact(entry.name)
-        val entryCanonical = canonicalCompact(entry.name)
-        val nameTokens = meaningful(entry.name)
-        val keywordsLower = entry.keywords.lowercase()
-        val keywordTokens = tokens(entry.keywords)
-        val categoryLower = entry.category.lowercase()
-        val categoryTokens = tokens(entry.category)
+    /** Subscriber-count ranking signal: 0 for test/legacy rows, ~0.2 for r/cars. */
+    fun subscriberBoost(entry: SubredditEntry): Double {
+        val subs = entry.subscribers.coerceAtLeast(0L)
+        if (subs <= 0L) return 0.0
+        return SUBSCRIBER_BOOST_SCALE * log10(1.0 + subs.toDouble())
+    }
+
+    private fun lexicalScore(
+        profile: QueryProfile,
+        entry: SubredditEntry,
+    ): Double = lexicalScore(
+        profile = profile,
+        entry = entry,
+        entryLower = entry.name.lowercase(),
+        entryCompact = compact(entry.name),
+    )
+
+    private fun lexicalScore(
+        profile: QueryProfile,
+        entry: SubredditEntry,
+        entryLower: String,
+        entryCompact: String,
+    ): Double {
+        val nameAliases = ALIASES[entryCompact]
+        val entryCanonical = if (nameAliases.isNullOrEmpty()) {
+            entryCompact
+        } else {
+            compact(nameAliases.first())
+        }
 
         var best = 0.0
-        for (form in profile.forms) {
-            val formCompact = compact(form)
-            val formCanonical = canonicalCompact(form)
+        for (info in profile.formInfos) {
+            val formCompact = info.compact
             if (formCompact.isEmpty()) continue
-            val direct = form in profile.directSet
-            if (formCompact == entryCompact || formCompact == entryNameLower ||
-                (!direct && formCanonical.isNotEmpty() &&
-                    formCanonical == entryCanonical)
+            if (formCompact == entryCompact ||
+                info.compact == entryLower ||
+                (!info.direct && info.canonical.isNotEmpty() &&
+                    info.canonical == entryCanonical)
             ) {
-                // Alias exact matches still clear the threshold but never beat
-                // a direct normalized match (e.g. Formula 1 -> r/formula1 > r/F1).
-                best = maxOf(best, if (direct) 1.0 else 0.95)
+                best = maxOf(best, if (info.direct) 1.0 else 0.95)
                 continue
             }
-            // Prefix/contains on compact name handles r/MinecraftBuilds for
-            // "Minecraft" and r/formula1point5 for "Formula 1".
             if (entryCompact.length >= 4 && formCompact.length >= 4) {
-                val ceiling = if (direct) 1.0 else 0.88
+                val ceiling = if (info.direct) 1.0 else 0.88
                 if (entryCompact.startsWith(formCompact)) best = maxOf(best, minOf(0.86, ceiling))
                 else if (formCompact.startsWith(entryCompact)) best = maxOf(best, minOf(0.82, ceiling))
                 else if (entryCompact.contains(formCompact)) best = maxOf(best, minOf(0.78, ceiling))
             }
         }
-        // Token containment in the subreddit name (covers "chess tactics" ->
-        // r/chesspuzzles, "street food" -> r/streetfood, etc.).
-        val queryTokens = profile.tokens.filter { it.length >= 3 }
+        val queryTokens = profile.longTokens
         if (queryTokens.isNotEmpty()) {
             val nameHits = queryTokens.count { token ->
-                nameTokens.any { it == token } || entryNameLower.contains(token)
+                entryLower.contains(token)
             }
             if (nameHits > 0) {
                 val coverage = nameHits.toDouble() / queryTokens.size.toDouble()
@@ -326,33 +700,23 @@ object SubredditMatcher {
                 }
                 best = maxOf(best, score)
             }
-        }
-        // Keyword/description and category signals help broad-topic matches
-        // when the subreddit name differs from the menu label. Kept below the
-        // strict acceptance threshold unless combined with a name signal.
-        if (queryTokens.isNotEmpty()) {
             val keywordHits = queryTokens.count { token ->
-                keywordTokens.any { it == token } || keywordsLower.contains(token)
+                entry.keywords.contains(token, ignoreCase = true)
             }
             val categoryHits = queryTokens.count { token ->
-                categoryTokens.any { it == token } ||
-                    categoryLower.contains(token)
+                entry.category.contains(token, ignoreCase = true)
             }
             val tagSignal = (keywordHits.toDouble() / queryTokens.size) * 0.22 +
                 (categoryHits.toDouble() / queryTokens.size) * 0.12
             best = maxOf(best, minOf(0.44, tagSignal))
-            // Category-only exact matches (e.g. menu item "Formula 1" and
-            // category "Formula 1") are a strong signal.
             if (entry.category.isNotBlank() && profile.category.isNotEmpty() &&
                 entry.category.equals(profile.category, ignoreCase = true)
             ) {
-                // Only lift category matches when the menu item itself names
-                // the category (avoids matching r/gaming for every Gaming item).
                 val categoryWords = tokens(profile.category)
                 if (categoryWords.isNotEmpty() &&
                     categoryWords.all { word ->
                         profile.tokens.any { it == word } ||
-                            profile.forms.any { it.contains(word) }
+                            profile.forms.any { it.contains(word, ignoreCase = true) }
                     }
                 ) {
                     best = maxOf(best, 0.72)
@@ -362,10 +726,12 @@ object SubredditMatcher {
         return best.coerceIn(0.0, 1.0)
     }
 
-    /**
-     * Re-ranks the lexical shortlist with MiniLM cosine similarity when an
-     * embedder is available. [embedder] returns null when the model is absent.
-     */
+    private data class ScoredEntry(
+        val entry: SubredditEntry,
+        val base: Double,
+        val combined: Double,
+    )
+
     suspend fun match(
         entries: List<SubredditEntry>,
         target: SubredditMenuTarget,
@@ -374,23 +740,46 @@ object SubredditMatcher {
     ): List<SubredditMatch> {
         val cap = limit.coerceIn(1, MAX_PER_ITEM)
         if (entries.isEmpty() || target.itemText.isBlank()) return emptyList()
+        val matchStartedAtNs = System.nanoTime()
         val profile = profileOf(target)
-        val scored = entries.map { entry -> entry to lexicalScore(profile, entry) }
-            .filter { (_, score) -> score > 0.05 }
-            .sortedWith(compareByDescending<Pair<SubredditEntry, Double>> { it.second }
-                .thenBy { it.first.name.lowercase() })
-        val shortlist = scored.take(32)
+        val index = indexFor(entries)
+        val candidateIds = index.candidates(profile.forms, profile.tokens)
+        val scored = ArrayList<ScoredEntry>(candidateIds.size)
+        for (id in candidateIds) {
+            val entry = entries[id]
+            val lexical = lexicalScore(
+                profile = profile,
+                entry = entry,
+                entryLower = index.lowerNameAt(id),
+                entryCompact = index.compactNameAt(id),
+            )
+            if (lexical <= 0.05) continue
+            scored += ScoredEntry(
+                entry = entry,
+                base = lexical,
+                combined = (lexical + subscriberBoost(entry)).coerceAtLeast(0.0),
+            )
+        }
+        scored.sortWith(
+            compareByDescending<ScoredEntry> { it.combined }
+                .thenByDescending { it.entry.subscribers }
+                .thenBy { it.entry.name.lowercase() },
+        )
+        val shortlist = scored.take(SHORTLIST_SIZE)
+        val baseByLower = shortlist.associate { it.entry.name.lowercase() to it.base }
         val byName = LinkedHashMap<String, SubredditMatch>()
-        for ((entry, score) in shortlist) {
-            if (score >= MIN_LEXICAL_SCORE) {
-                byName[entry.name.lowercase()] = SubredditMatch(entry, score, semantic = false)
+        for (item in shortlist) {
+            if (item.base >= MIN_LEXICAL_SCORE) {
+                byName[item.entry.name.lowercase()] = SubredditMatch(
+                    entry = item.entry,
+                    score = item.combined,
+                    semantic = false,
+                )
             }
         }
-        // Exact/normalized/alias matches are already strong: stay on the fast
-        // deterministic lexical path and avoid loading/blocking on MiniLM.
-        val hasStrongLexical = shortlist.any { it.second >= 0.85 }
+        val hasStrongLexical = shortlist.any { it.base >= 0.85 }
         if (embedder != null && shortlist.isNotEmpty() && !hasStrongLexical) {
-            val texts = listOf(target.itemText.trim()) + shortlist.map { it.first.label.take(220) }
+            val texts = listOf(target.itemText.trim()) + shortlist.map { it.entry.label.take(160) }
             val vectors = try {
                 embedder(texts)
             } catch (cancelled: CancellationException) {
@@ -402,20 +791,21 @@ object SubredditMatcher {
             if (vectors != null && vectors.size == texts.size) {
                 val queryVector = vectors.firstOrNull()
                 if (queryVector != null && queryVector.isNotEmpty()) {
-                    for ((index, pair) in shortlist.withIndex()) {
-                        val vector = vectors.getOrNull(index + 1) ?: continue
+                    for ((indexInList, item) in shortlist.withIndex()) {
+                        val vector = vectors.getOrNull(indexInList + 1) ?: continue
                         if (vector.isEmpty()) continue
                         val cosine = EmbeddingTable.cosine(queryVector, vector)
-                        if (cosine >= EMBEDDING_THRESHOLD) {
-                            val (entry, lexical) = pair
+                        val entry = item.entry
+                        val baseLexical = baseByLower[entry.name.lowercase()] ?: item.base
+                        if (cosine >= EMBEDDING_THRESHOLD || baseLexical >= MIN_LEXICAL_SCORE) {
                             val key = entry.name.lowercase()
-                            val combined = maxOf(lexical, cosine)
+                            val combined = maxOf(baseLexical, cosine) + subscriberBoost(entry)
                             val existing = byName[key]
                             if (existing == null || combined > existing.score) {
                                 byName[key] = SubredditMatch(
                                     entry = entry,
                                     score = combined,
-                                    semantic = existing?.semantic ?: (lexical < MIN_LEXICAL_SCORE),
+                                    semantic = existing?.semantic ?: (baseLexical < MIN_LEXICAL_SCORE),
                                 )
                             }
                         }
@@ -423,13 +813,24 @@ object SubredditMatcher {
                 }
             }
         }
-        return byName.values
-            .filter { it.score >= MIN_LEXICAL_SCORE }
+        val result = byName.values
             .sortedWith(
                 compareByDescending<SubredditMatch> { it.score }
+                    .thenByDescending { it.entry.subscribers }
                     .thenBy { it.entry.name.lowercase() },
             )
             .take(cap)
+        if (entries.size >= 10_000) {
+            runCatching {
+                Log.i(
+                    TAG,
+                    "match target=\"${target.itemText}\" candidates=${candidateIds.size} " +
+                        "results=${result.size} ms=${(System.nanoTime() - matchStartedAtNs) / 1_000_000L} " +
+                        "top=${result.joinToString(",") { "r/${it.entry.name}" }.take(120)}",
+                )
+            }
+        }
+        return result
     }
 
     /**

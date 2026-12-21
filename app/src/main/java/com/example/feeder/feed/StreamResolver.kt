@@ -8,6 +8,7 @@ import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.YoutubeDLResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -76,7 +78,19 @@ data class ResolvedStream(
      * playback session.
      */
     val audioStreamUrl: String? = null,
+    /** Lifecycle diagnostics: time waiting for a resolver lane permit. */
+    val resolveQueueWaitMs: Long = 0L,
+    /** Lifecycle diagnostics: extractor + preflight execution time. */
+    val resolveExecMs: Long = 0L,
+    /** yt-dlp subprocess correlation id (empty for fast HTTP lane). */
+    val subprocessId: String = "",
 )
+
+/** Thrown when one resolve exceeds its visible/prefetch hard timeout. */
+class ResolveTimeoutException(
+    val pageUrl: String,
+    val timeoutMs: Long,
+) : IOException("Resolve timeout after ${timeoutMs}ms for $pageUrl")
 
 /**
  * Application-scoped stream resolver and extraction cache.
@@ -96,17 +110,25 @@ object StreamResolver {
                 Log.e(RESOLVER_TAG, "Unhandled stream resolver exception", throwable)
             },
     )
-    private val cache = ConcurrentHashMap<String, Deferred<ResolvedStream>>()
+    private data class ResolveJob(
+        val deferred: Deferred<ResolvedStream>,
+        val waiters: AtomicInteger = AtomicInteger(0),
+    )
+
+    private val jobs = ConcurrentHashMap<String, ResolveJob>()
     private val initMutex = Mutex()
     private val startupLock = Any()
 
     /**
-     * yt-dlp is a full Python process: running YouTube, Instagram and X
-     * extractions at the same time on a phone thrashes the CPU and makes every
-     * one of them slower. Extractions are serialized so the first visible video
-     * (and every subsequent swipe) resolves as fast as possible.
+     * Physically isolated resolver lanes (no cross-blocking):
+     *  - Fast HTTP lane: TikTok/TikWM, X/FxTwitter, Reddit v.redd.it HLS
+     *    (concurrency 4) — NEVER waits on a Python process.
+     *  - yt-dlp lane: YouTube, Instagram, rare fallbacks (concurrency 2),
+     *    each process tracked by id and killed on cancel/timeout.
      */
-    private val extractionMutex = Mutex()
+    private val fastLane = PriorityPermitLane(ResolverLanePolicy.FAST_CONCURRENCY, "fast")
+    private val ytdlpLane = PriorityPermitLane(ResolverLanePolicy.YTDLP_CONCURRENCY, "ytdlp")
+    private val submitCounter = AtomicInteger(0)
     private val activeExtractions = AtomicInteger(0)
     private val updateStarted = AtomicBoolean(false)
 
@@ -156,38 +178,112 @@ object StreamResolver {
 
     /**
      * Resolve a video/post page URL to a direct playable stream + metadata.
-     * Repeated calls share the same app-scoped extraction.
+     * Repeated calls share the same app-scoped extraction. [priority] selects
+     * the hard timeout and lane-queue priority; cancelling/timing out the last
+     * waiter cancels the underlying extraction (killing yt-dlp's subprocess).
      */
-    suspend fun resolve(pageUrl: String): ResolvedStream {
-        var key = ""
-        var deferred: Deferred<ResolvedStream>? = null
-
-        return try {
-            key = pageUrl.trim()
-            require(key.isNotEmpty()) { "Page URL must not be blank" }
-
-            deferred = cache.computeIfAbsent(key) { url ->
-                scope.async {
-                    resolveUncached(url)
-                }
+    suspend fun resolve(
+        pageUrl: String,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream {
+        val key = pageUrl.trim()
+        require(key.isNotEmpty()) { "Page URL must not be blank" }
+        val lane = ResolverLanePolicy.laneFor(key)
+        val job = jobs.computeIfAbsent(key) { url ->
+            ResolveJob(scope.async { resolveOnLane(url, lane, priority) })
+        }
+        job.waiters.incrementAndGet()
+        val timeoutMs = ResolverLanePolicy.timeoutFor(priority)
+        val startedAt = SystemClock.elapsedRealtime()
+        try {
+            val result = withTimeoutOrNull(timeoutMs) { job.deferred.await() }
+            if (result == null) {
+                Log.w(
+                    RESOLVER_TAG,
+                    "RESOLVE_TIMEOUT lane=$lane priority=$priority url=$key timeoutMs=$timeoutMs " +
+                        "elapsedMs=${SystemClock.elapsedRealtime() - startedAt}",
+                )
+                throw ResolveTimeoutException(key, timeoutMs)
             }
-            deferred.await()
+            return result
         } catch (cancelled: CancellationException) {
-            // Cancelling this waiter must not cancel an active shared extraction.
-            // A Deferred that was itself cancelled is safe to evict.
-            deferred?.takeIf { it.isCancelled }?.let { cache.remove(key, it) }
+            Log.w(RESOLVER_TAG, "RESOLVE_CANCELLED lane=$lane url=$key")
             throw cancelled
+        } catch (timeout: ResolveTimeoutException) {
+            if (job.deferred.isCompleted) jobs.remove(key, job)
+            throw timeout
         } catch (error: Throwable) {
-            // This is the top-level safety boundary for every extractor and
-            // fallback. Convert even Error subclasses into a normal exception
-            // so a failed extractor cannot crash the app.
-            deferred?.let { cache.remove(key, it) }
+            jobs.remove(key, job)
             throw IOException(
                 "Unable to resolve media URL: ${error.message ?: error::class.java.simpleName}",
                 error,
             )
+        } finally {
+            val left = job.waiters.decrementAndGet()
+            if (left <= 0) {
+                if (!job.deferred.isCompleted) {
+                    // Timeout/cancel with no remaining waiters: cancel the
+                    // extractor; yt-dlp cancellation destroys its subprocess.
+                    job.deferred.cancel(CancellationException("No waiters remain for $key"))
+                    jobs.remove(key, job)
+                } else if (job.deferred.isCancelled) {
+                    jobs.remove(key, job)
+                }
+            }
         }
     }
+
+    /** Cancel an in-flight extraction (swipe-away / outside priority window). */
+    fun cancel(pageUrl: String) {
+        val key = pageUrl.trim()
+        val job = jobs.remove(key) ?: return
+        if (!job.deferred.isCompleted) {
+            Log.i(RESOLVER_TAG, "RESOLVE_CANCEL_REQUEST url=$key")
+            job.deferred.cancel(CancellationException("Cancelled by feed window"))
+        }
+    }
+
+    /** Cancel every extraction that is not in [keepUrls] (Refeed/window trim). */
+    fun retainOnly(keepUrls: Set<String>) {
+        for (key in jobs.keys.toList()) {
+            if (key !in keepUrls) cancel(key)
+        }
+    }
+
+    private suspend fun resolveOnLane(
+        pageUrl: String,
+        lane: ResolverLane,
+        priority: ResolvePriority,
+    ): ResolvedStream = resolveUncached(pageUrl, priority)
+
+    private suspend fun withLane(
+        gate: PriorityPermitLane,
+        lane: ResolverLane,
+        priority: ResolvePriority,
+        block: suspend () -> ResolvedStream,
+    ): ResolvedStream {
+        val waitStart = SystemClock.elapsedRealtime()
+        return gate.withPermit(priority.rank) {
+            val waitMs = (SystemClock.elapsedRealtime() - waitStart).coerceAtLeast(0L)
+            val execStart = SystemClock.elapsedRealtime()
+            val stream = block()
+            val execMs = (SystemClock.elapsedRealtime() - execStart).coerceAtLeast(0L)
+            val measured = stream.copy(
+                resolveQueueWaitMs = waitMs,
+                resolveExecMs = if (stream.resolveExecMs > 0) stream.resolveExecMs else execMs,
+            )
+            Log.d(
+                RESOLVER_TAG,
+                "LANE lane=$lane priority=$priority queueWaitMs=$waitMs execMs=$execMs url=${measured.pageUrl}",
+            )
+            measured
+        }
+    }
+
+    private suspend fun withYtdlpLane(
+        priority: ResolvePriority,
+        block: suspend () -> ResolvedStream,
+    ): ResolvedStream = withLane(ytdlpLane, ResolverLane.YTDLP, priority, block)
 
     private suspend fun initializeInternal(context: Context): Result<Unit> =
         initMutex.withLock {
@@ -274,49 +370,59 @@ object StreamResolver {
         }
     }
 
-    private suspend fun resolveUncached(pageUrl: String): ResolvedStream =
-        withContext(Dispatchers.IO) {
-            when (val reddit = RedditUrl.parse(pageUrl)) {
-                is RedditUrl.Post -> resolveRedditPost(reddit.postId)
-                is RedditUrl.Video -> resolveRedditVideo(reddit.videoId)
-                null -> {
-                    val xStatus = XUrl.parse(pageUrl)
-                    val youtube = YoutubeUrl.parse(pageUrl)
-                    when {
-                        // TikTok: TikWM first, then the video page itself.
-                        isTikTokUrl(pageUrl) -> resolveTikTok(pageUrl)
-                        // YouTube uses a fast public metadata API first, with
-                        // yt-dlp as the offline/fallback extractor.
-                        youtube is YoutubeUrl.Video -> resolveYouTube(pageUrl, youtube.videoId)
-                        // X is resolved through the public FxTwitter metadata API
-                        // for a fast progressive MP4 (yt-dlp is the fallback).
-                        xStatus is XUrl.Status -> resolveXPost(pageUrl, xStatus.statusId)
-                        // Instagram: yt-dlp with explicit failure classification
-                        // (login-wall vs photo/carousel vs HTTP 403).
-                        isInstagramUrl(pageUrl) -> resolveInstagram(pageUrl)
-                        else -> {
-                            awaitInitialization().getOrThrow()
-                            resolveViaYoutubeDL(pageUrl)
-                        }
+    private suspend fun resolveUncached(
+        pageUrl: String,
+        priority: ResolvePriority,
+    ): ResolvedStream = withContext(Dispatchers.IO) {
+        when (val reddit = RedditUrl.parse(pageUrl)) {
+            is RedditUrl.Post -> withLane(fastLane, ResolverLane.FAST, priority) {
+                resolveRedditPost(reddit.postId)
+            }
+            is RedditUrl.Video -> withLane(fastLane, ResolverLane.FAST, priority) {
+                resolveRedditVideo(reddit.videoId)
+            }
+            null -> {
+                val xStatus = XUrl.parse(pageUrl)
+                val youtube = YoutubeUrl.parse(pageUrl)
+                when {
+                    // TikTok: TikWM first, then the video page itself (fast lane).
+                    isTikTokUrl(pageUrl) -> withLane(fastLane, ResolverLane.FAST, priority) {
+                        resolveTikTok(pageUrl)
+                    }
+                    // YouTube: yt-dlp lane (cancellable subprocess).
+                    youtube is YoutubeUrl.Video -> resolveYouTube(pageUrl, youtube.videoId, priority)
+                    // X: FxTwitter fast lane, yt-dlp fallback on separate lane.
+                    xStatus is XUrl.Status -> resolveXPost(pageUrl, xStatus.statusId, priority)
+                    // Instagram: yt-dlp lane with explicit failure classification.
+                    isInstagramUrl(pageUrl) -> resolveInstagram(pageUrl, priority)
+                    else -> {
+                        awaitInitialization().getOrThrow()
+                        resolveViaYoutubeDL(pageUrl, priority)
                     }
                 }
             }
         }
+    }
 
     // ------------------------------------------------------------------
     // YoutubeDL (yt-dlp) path — YouTube, X, Instagram, ...
     // ------------------------------------------------------------------
 
-    private suspend fun resolveViaYoutubeDL(pageUrl: String): ResolvedStream {
+    private suspend fun resolveViaYoutubeDL(
+        pageUrl: String,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream {
         // Request a single progressive stream that already contains both video
         // and audio. This avoids FFmpeg merging of separate DASH tracks (which
         // returns no single playable URL on YouTube) and avoids the DASH
         // demuxer entirely. best[ext=mp4] is widely supported by YouTube, X,
         // and Instagram; /best is the fallback for anything else.
-        return extractWithYoutubeDL(
-            pageUrl = pageUrl,
-            formatSelector = "best[ext=mp4][height<=1920]/best[ext=mp4]/best",
-        )
+        return withYtdlpLane(priority) {
+            extractWithYoutubeDL(
+                pageUrl = pageUrl,
+                formatSelector = "best[ext=mp4][height<=1920]/best[ext=mp4]/best",
+            )
+        }
     }
 
     /**
@@ -324,10 +430,13 @@ object StreamResolver {
      * classification so login-walled posts, photo carousels, and 403s are
      * logged accurately before silent quarantine.
      */
-    private suspend fun resolveInstagram(pageUrl: String): ResolvedStream {
+    private suspend fun resolveInstagram(
+        pageUrl: String,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream {
         awaitInitialization().getOrThrow()
         try {
-            return resolveViaYoutubeDL(pageUrl)
+            return resolveViaYoutubeDL(pageUrl, priority)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -548,15 +657,21 @@ object StreamResolver {
      * 5+ s dead Invidious HTTP 403 / timeout stall observed live on device.
      * Invidious stays as a tight-timeout backup if yt-dlp ever fails.
      */
-    private suspend fun resolveYouTube(pageUrl: String, videoId: String): ResolvedStream {
+    private suspend fun resolveYouTube(
+        pageUrl: String,
+        videoId: String,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream {
         val startedAt = SystemClock.elapsedRealtime()
         try {
             awaitInitialization().getOrThrow()
-            val resolved = resolveViaYoutubeDL(pageUrl)
+            val resolved = resolveViaYoutubeDL(pageUrl, priority)
             Log.i(
                 RESOLVER_TAG,
                 "YouTube yt-dlp resolved $videoId in ${SystemClock.elapsedRealtime() - startedAt} ms " +
-                    "(lang=${resolved.language.ifBlank { "und" }})",
+                    "(lang=${resolved.language.ifBlank { "und" }}, " +
+                    "queueWaitMs=${resolved.resolveQueueWaitMs}, execMs=${resolved.resolveExecMs}, " +
+                    "pid=${resolved.subprocessId.ifBlank { "-" }})",
             )
             return resolved
         } catch (cancelled: CancellationException) {
@@ -578,9 +693,15 @@ object StreamResolver {
     // ------------------------------------------------------------------
 
     /** Resolves an X/Twitter status via FxTwitter, falling back to yt-dlp. */
-    private suspend fun resolveXPost(pageUrl: String, statusId: String): ResolvedStream {
+    private suspend fun resolveXPost(
+        pageUrl: String,
+        statusId: String,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream {
         try {
-            return resolveXStatus(statusId, pageUrl)
+            return withLane(fastLane, ResolverLane.FAST, priority) {
+                resolveXStatus(statusId, pageUrl)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (xError: Exception) {
@@ -590,7 +711,8 @@ object StreamResolver {
                 xError,
             )
             awaitInitialization().getOrThrow()
-            return resolveViaYoutubeDL(pageUrl)
+            // Separate lane: the fast HTTP permit is already released here.
+            return resolveViaYoutubeDL(pageUrl, priority)
         }
     }
 
@@ -728,13 +850,18 @@ object StreamResolver {
                 bestBitrate = bitrate
             }
         }
-        return bestUrl.ifBlank { smallestUrl }
+        return bestUrl.ifBlank { smallestUrl }.ifBlank {
+            // tweet_video GIFs may omit width/height; any MP4 candidate is better
+            // than rejecting a valid video tweet.
+            candidates.firstOrNull()?.first.orEmpty()
+        }
     }
 
     private suspend fun extractWithYoutubeDL(
         pageUrl: String,
         formatSelector: String,
-    ): ResolvedStream = extractionMutex.withLock {
+    ): ResolvedStream {
+        awaitInitialization().getOrThrow()
         val cacheDir = ytdlpCacheDir
         val request = YoutubeDLRequest(pageUrl).apply {
             // Never resolve whole playlists/profiles, only the single item.
@@ -744,23 +871,32 @@ object StreamResolver {
             addOption("--dump-json")
             // Bound network stalls so a flaky CDN cannot hold a swipe hostage.
             addOption("--socket-timeout", "10")
-            addOption("--retries", "3")
-            addOption("--extractor-retries", "2")
+            addOption("--retries", "1")
+            addOption("--extractor-retries", "1")
             // Passing an explicit cache dir prevents youtubedl-android from
             // forcing --no-cache-dir, so YouTube player JS and signatures are
             // cached and subsequent extractions skip the expensive work.
             if (!cacheDir.isNullOrBlank()) {
                 addOption("--cache-dir", cacheDir)
             }
+            // Fold 6 benchmark (yt-dlp 2026.12.12, bundled Python + QuickJS):
+            // default player clients spend ~14.5 s CPU solving the YouTube JS
+            // challenge (cold resolve ~17-23 s). android_vr/ios skip that
+            // challenge and return a progressive MP4 in ~3.0-3.6 s warm.
+            if (isYouTubePageUrl(pageUrl)) {
+                addOption("--extractor-args", "youtube:player_client=android_vr,ios")
+            }
             addOption("-f", formatSelector)
         }
 
         activeExtractions.incrementAndGet()
         val startedAt = SystemClock.elapsedRealtime()
+        val requestId = "feeder-${submitCounter.incrementAndGet()}-$startedAt"
         try {
-            // Blocking call — safe here because we are already on
-            // Dispatchers.IO and the extraction mutex serializes processes.
-            val response = YoutubeDL.getInstance().execute(request, null, null)
+            // Cancellable blocking call: we are on Dispatchers.IO, the yt-dlp
+            // lane caps concurrency at 2, and cancellation kills the child
+            // process tree via destroyProcessById(requestId).
+            val response = executeYoutubeDlCancellable(request, requestId, pageUrl)
             val rawOut = response.out?.trim().orEmpty()
             val jsonLine = rawOut.lineSequence()
                 .map { it.trim() }
@@ -787,9 +923,9 @@ object StreamResolver {
             Log.i(
                 RESOLVER_TAG,
                 "yt-dlp resolved $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms " +
-                    "(lang=${detectedAudioLang.ifBlank { "und" }})",
+                    "(lang=${detectedAudioLang.ifBlank { "und" }}, pid=$requestId)",
             )
-            createResolvedStream(
+            return createResolvedStream(
                 pageUrl = json.optNonEmptyString("webpage_url").ifBlank { pageUrl },
                 streamUrl = streamUrl,
                 title = json.optNonEmptyString("title")
@@ -808,10 +944,71 @@ object StreamResolver {
                 tags = json.optJSONArray("tags").optStringList(),
                 categories = json.optJSONArray("categories").optStringList(),
                 language = detectedAudioLang,
-            )
+            ).copy(subprocessId = requestId)
         } finally {
             activeExtractions.decrementAndGet()
         }
+    }
+
+    /**
+     * Runs the blocking YoutubeDL.execute on a dedicated daemon thread while
+     * wiring coroutine cancellation to destroyProcessById(requestId). The
+     * killer also retries briefly for the race where cancellation happens
+     * before youtubedl-android inserts the process into its id->Process map.
+     */
+    private suspend fun executeYoutubeDlCancellable(
+        request: YoutubeDLRequest,
+        requestId: String,
+        pageUrl: String,
+    ): YoutubeDLResponse = suspendCancellableCoroutine { continuation ->
+        val worker = Thread({
+            try {
+                val response = YoutubeDL.getInstance().execute(request, requestId, null)
+                if (continuation.isActive) continuation.resume(response)
+            } catch (error: Throwable) {
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+        }, "feeder-ytdlp-$requestId").apply { isDaemon = true }
+        continuation.invokeOnCancellation {
+            Log.w(
+                RESOLVER_TAG,
+                "yt-dlp CANCELLED pid=$requestId url=$pageUrl; destroying subprocess",
+            )
+            // Do NOT interrupt the worker first: that races youtubedl-android's
+            // InterruptedException handler (plain process.destroy). Calling
+            // destroyProcessById kills the process tree and removes its id
+            // entry, so execute() cleanly throws CanceledException.
+            val killer = Thread({
+                val deadline = System.currentTimeMillis() + 4_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val destroyed = runCatching {
+                        YoutubeDL.getInstance().destroyProcessById(requestId)
+                    }.getOrDefault(false)
+                    if (destroyed) {
+                        Log.i(
+                            RESOLVER_TAG,
+                            "yt-dlp destroyProcessById($requestId)=true url=$pageUrl",
+                        )
+                        return@Thread
+                    }
+                    if (!worker.isAlive) {
+                        Log.i(
+                            RESOLVER_TAG,
+                            "yt-dlp worker already exited pid=$requestId url=$pageUrl",
+                        )
+                        return@Thread
+                    }
+                    try {
+                        Thread.sleep(100L)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+                Log.w(RESOLVER_TAG, "yt-dlp destroyProcessById($requestId) gave up url=$pageUrl")
+            }, "feeder-ytdlp-kill-$requestId").apply { isDaemon = true }
+            killer.start()
+        }
+        worker.start()
     }
 
     /**
@@ -1416,6 +1613,10 @@ object StreamResolver {
 
     private fun isTikTokUrl(url: String): Boolean =
         url.contains("tiktok.com", ignoreCase = true)
+
+    private fun isYouTubePageUrl(url: String): Boolean =
+        url.contains("youtube.com/", ignoreCase = true) ||
+            url.contains("youtu.be/", ignoreCase = true)
 
     private fun isInstagramUrl(url: String): Boolean =
         url.contains("instagram.com", ignoreCase = true)

@@ -31,6 +31,8 @@ class XDiscoveryPolicyTest {
         assertTrue(url.startsWith("https://www.bing.com/news/search?q="))
         assertTrue(url.contains("site%3Ax.com+cute+cat+video"))
         assertTrue(url.contains("first=21"))
+        assertEquals(listOf(1, 31, 61), XDiscoveryPolicy.YAHOO_PAGE_OFFSETS)
+        assertEquals(listOf(1, 11, 21), XDiscoveryPolicy.BING_PAGE_FIRSTS)
         assertTrue(url.contains("setlang=en-US"))
     }
 
@@ -38,7 +40,9 @@ class XDiscoveryPolicyTest {
     fun `yahoo video url encodes x query`() {
         val url = XDiscoveryPolicy.yahooVideoUrl("minecraft")
         assertTrue(url.startsWith("https://video.search.yahoo.com/search/video?p="))
-        assertTrue(url.contains("x.com+minecraft"))
+        assertTrue(url.contains("site%3Ax.com+minecraft+video"))
+        val url3 = XDiscoveryPolicy.yahooVideoUrl("minecraft", offset = 61)
+        assertTrue(url3.contains("&b=61"))
     }
 
     @Test
@@ -118,6 +122,19 @@ class XDiscoveryPolicyTest {
             "mediaURLs":["https://video.twimg.com/x.mp4"],
             "media_extended":[{"url":"https://video.twimg.com/x.mp4","thumbnail_url":"https://pbs.twimg.com/x.jpg","duration_millis":21400,"type":"video"}]}
         """.trimIndent()
+        val v2FormatsOnly = """
+            {"status":{"url":"https://x.com/nasa/status/987654321","text":"Formats clip",
+            "lang":"en","author":{"screen_name":"nasa"},
+            "media":{"videos":[{"duration":12.5,"thumbnail_url":"https://pbs.twimg.com/f.jpg",
+            "formats":[{"url":"https://video.twimg.com/f/pl/x.m3u8","container":"m3u8"},
+                       {"url":"https://video.twimg.com/f/vid/avc1/1280x720/a.mp4","container":"mp4","codec":"h264"}]}]}}}
+        """.trimIndent()
+        val v2Item = parseFxTwitterPost(v2FormatsOnly)
+        assertNotNull(v2Item)
+        assertEquals("https://x.com/nasa/status/987654321", v2Item!!.pageUrl)
+        assertEquals("en", v2Item.videoLanguage)
+        assertEquals(12, v2Item.durationSec)
+
         val vxItem = parseVxTwitterPost(vx)
         assertNotNull(vxItem)
         assertEquals("https://x.com/nasa/status/123456789", vxItem!!.pageUrl)

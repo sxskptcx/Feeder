@@ -37,17 +37,15 @@ class SourceMixPolicyTest {
     }
 
     @Test
-    fun `empty weights default to balanced 25 25 25 12_5 12_5 mixing`() {
-        val input = pool(perSource = 20)
+    fun `empty weights default to fixed 31 30 13 13 13 mix`() {
+        val input = pool(perSource = 60)
         val mixed = SourceMixPolicy.mix(input, emptyMap()) { it.source }
-        val counts = sourcesOf(mixed.take(20)).groupingBy { it }.eachCount()
-        assertEquals(5, counts["YOUTUBE"])
-        assertEquals(5, counts["REDDIT"])
-        assertEquals(5, counts["X"])
-        val tail = (counts["INSTAGRAM"] ?: 0) + (counts["TIKTOK"] ?: 0)
-        assertEquals(5, tail)
-        assertTrue((counts["INSTAGRAM"] ?: 0) >= 2)
-        assertTrue((counts["TIKTOK"] ?: 0) >= 2)
+        val counts = sourcesOf(mixed.take(100)).groupingBy { it }.eachCount()
+        assertEquals(31, counts["YOUTUBE"])
+        assertEquals(30, counts["REDDIT"])
+        assertEquals(13, counts["X"])
+        assertEquals(13, counts["INSTAGRAM"])
+        assertEquals(13, counts["TIKTOK"])
     }
 
     @Test

@@ -710,9 +710,8 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
     val vReddItRegex = Regex("""^https?://v\.redd\.it/[A-Za-z0-9]+""", RegexOption.IGNORE_CASE)
     return data.mapNotNull { el ->
         val p = el.obj() ?: return@mapNotNull null
-        // NSFW posts are never eligible for the SFW feed, even when the API
-        // returns them despite the upstream over18 filter.
-        if (p.bool("over_18")) return@mapNotNull null
+        // NSFW subreddits and posts are included by default (no NSFW toggle
+        // required); Arctic Shift exposes reddit_video HLS identically.
         // Reject posts that were removed/deleted after archiving: they resolve
         // to missing media and were the main source of Reddit playback errors.
         if (p.str("removed_by_category").isNotBlank()) return@mapNotNull null
@@ -976,11 +975,26 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             ?: return null
         val media = tweet["media"] as? kotlinx.serialization.json.JsonObject ?: return null
         val videos = media["videos"] as? kotlinx.serialization.json.JsonArray ?: return null
-        val video = videos.firstOrNull() as? kotlinx.serialization.json.JsonObject ?: return null
         fun str(obj: kotlinx.serialization.json.JsonObject, key: String): String =
             (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
-        val mediaUrl = str(video, "url")
-        if (mediaUrl.isBlank()) return null
+        // Accept v1 (`variants[]`) and v2 (`formats[]`): a video tweet can
+        // expose its MP4/HLS only inside `formats` (or top-level `url`).
+        val video = videos.mapNotNull { it as? kotlinx.serialization.json.JsonObject }
+            .firstOrNull { video ->
+                val direct = str(video, "url")
+                if (direct.startsWith("http")) return@firstOrNull true
+                val formats = video["formats"] as? kotlinx.serialization.json.JsonArray
+                formats?.any { fmt ->
+                    val obj = fmt as? kotlinx.serialization.json.JsonObject ?: return@any false
+                    val url = str(obj, "url")
+                    val container = str(obj, "container").lowercase()
+                    url.startsWith("http") && (
+                        container == "mp4" || container == "m3u8" ||
+                            url.contains(".mp4", ignoreCase = true) ||
+                            url.contains(".m3u8", ignoreCase = true)
+                        )
+                } == true
+            } ?: return null
         val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
         val text = str(tweet, "text")
         val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(str(tweet, "lang"))

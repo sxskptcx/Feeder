@@ -92,7 +92,20 @@ object DiscoveryRelevancePolicy {
             .joinToString(" ")
             .lowercase()
         if (haystack.isBlank()) return false
-        return tokens.any { token -> haystack.contains(token) }
+        return tokens.any { token ->
+            if (haystack.contains(token)) return@any true
+            // Allow simple singular/plural variants ("Cars" topic matches a
+            // tweet that only says "car"; "Games" matches "game").
+            if (token.length >= 4) {
+                if (token.endsWith("s") && haystack.contains(token.dropLast(1))) {
+                    return@any true
+                }
+                if (!token.endsWith("s") && haystack.contains(token + "s")) {
+                    return@any true
+                }
+            }
+            false
+        }
     }
 
     /**

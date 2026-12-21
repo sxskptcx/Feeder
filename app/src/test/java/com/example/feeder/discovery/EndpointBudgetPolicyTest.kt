@@ -171,7 +171,7 @@ class EndpointBudgetPolicyTest {
     }
 
     @Test
-    fun recordOutcomeSeparatesEmptyYieldFromThrottleAndNetworkErrors() {
+    fun recordOutcomeSeparatesLowYieldFromThrottleAndNetworkCooldowns() {
         val base = endpoint("a", base = 30_000)
         val empty = EndpointBudgetPolicy.recordOutcome(
             base,
@@ -180,7 +180,15 @@ class EndpointBudgetPolicyTest {
         )
         assertEquals(100, empty.lastUsedAt)
         assertEquals(0, empty.consecutiveFailures)
-        assertEquals(30_000L, empty.cooldownMs)
+        assertEquals(0L, empty.cooldownMs)
+        assertEquals("a", EndpointBudgetPolicy.choose("YOUTUBE", listOf(empty), nowMs = 101).endpoint?.id)
+        val success = EndpointBudgetPolicy.recordOutcome(
+            base,
+            EndpointBudgetPolicy.Outcome.SUCCESS,
+            nowMs = 100,
+        )
+        assertEquals(0L, success.cooldownMs)
+        assertEquals("a", EndpointBudgetPolicy.choose("YOUTUBE", listOf(success), nowMs = 101).endpoint?.id)
         val throttled = EndpointBudgetPolicy.recordOutcome(
             base,
             EndpointBudgetPolicy.Outcome.THROTTLE,
@@ -188,6 +196,7 @@ class EndpointBudgetPolicyTest {
         )
         assertEquals(1, throttled.consecutiveFailures)
         assertTrue(throttled.cooldownMs <= EndpointBudgetPolicy.TRANSIENT_MAX_BACKOFF_MS)
+        assertNull(EndpointBudgetPolicy.choose("YOUTUBE", listOf(throttled), nowMs = 101).endpoint)
         val network = EndpointBudgetPolicy.recordOutcome(
             base,
             EndpointBudgetPolicy.Outcome.NETWORK_ERROR,
@@ -201,44 +210,29 @@ class EndpointBudgetPolicyTest {
             nowMs = 200,
         )
         assertEquals(0, ok.consecutiveFailures)
+        assertEquals(0L, ok.cooldownMs)
     }
 
     @Test
-    fun repeatedLowYieldCoolsDownBrieflyAndRecoversOnSuccess() {
+    fun repeatedLowYieldTracksCountButNeverCoolsDownTopUps() {
         val now = 1_000_000L
         var e = endpoint("a", base = 30_000)
-        e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now)
-        assertEquals(1, e.consecutiveLowYield)
-        assertEquals(30_000L, e.cooldownMs)
-        e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + 1)
-        assertEquals(2, e.consecutiveLowYield)
-        assertEquals(60_000L, e.cooldownMs)
-        e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + 2)
-        assertEquals(3, e.consecutiveLowYield)
-        assertEquals(120_000L, e.cooldownMs)
-        // Cooling surface is skipped until its short cooldown elapses.
-        assertNull(EndpointBudgetPolicy.choose("YOUTUBE", listOf(e), nowMs = now + 100).endpoint)
-        assertEquals(
-            "a",
-            EndpointBudgetPolicy.choose(
-                "YOUTUBE",
-                listOf(e),
-                nowMs = now + 2 + e.cooldownMs + 1,
-            ).endpoint?.id,
-        )
-        repeat(12) {
-            e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + 200 + it)
+        repeat(4) { i ->
+            e = EndpointBudgetPolicy.recordOutcome(e, EndpointBudgetPolicy.Outcome.EMPTY, nowMs = now + i)
+            assertEquals(i + 1, e.consecutiveLowYield)
+            assertEquals(0L, e.cooldownMs)
+            assertEquals(
+                "a",
+                EndpointBudgetPolicy.choose("YOUTUBE", listOf(e), nowMs = now + i + 1).endpoint?.id,
+            )
         }
-        assertTrue(e.cooldownMs <= EndpointBudgetPolicy.LOW_YIELD_COOLDOWN_CAP_MS)
-        assertEquals(EndpointBudgetPolicy.LOW_YIELD_COOLDOWN_CAP_MS, e.cooldownMs)
-        assertTrue(!e.disabled)
         val recovered = EndpointBudgetPolicy.recordOutcome(
             e,
             EndpointBudgetPolicy.Outcome.SUCCESS,
             nowMs = now + 500,
         )
         assertEquals(0, recovered.consecutiveLowYield)
-        assertTrue(recovered.cooldownMs < e.cooldownMs)
+        assertEquals(0L, recovered.cooldownMs)
     }
 
     @Test

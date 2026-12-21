@@ -15,6 +15,19 @@ import kotlin.random.Random
  */
 object SourceFetchPlanPolicy {
 
+    /**
+     * Single source of truth for the fixed 100-slot discovery pool.
+     * YouTube and Reddit lead (31/30); TikTok/Instagram/X get 13 each
+     * (matching X's realistic query-only video yield).
+     */
+    val FIXED_QUOTAS: Map<String, Int> = linkedMapOf(
+        "YOUTUBE" to 31,
+        "REDDIT" to 30,
+        "X" to 13,
+        "INSTAGRAM" to 13,
+        "TIKTOK" to 13,
+    )
+
     data class EndpointCapabilities(
         val supportsDurationParam: Boolean = false,
         val supportsSortParam: Boolean = false,

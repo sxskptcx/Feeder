@@ -5,12 +5,17 @@ import kotlin.math.floor
 /**
  * Pure-JVM quota contract for the discovery pool.
  *
- * The pool target is [TOTAL] unplayed candidates distributed across active
- * sources by normalized source weights using largest-remainder allocation.
- * Equal weights produce exactly 20/20/20/20/20; the app's current default
- * [SourceWeightPolicy.BALANCED] produces 25/25/25/13/12, strict 100% on one
- * platform produces 100 for that platform and 0 for every other, and a
- * 0%-weight source always gets 0.
+ * The pool target is [TOTAL] unplayed candidates distributed across the
+ * ENABLED sources using the fixed single-source-of-truth quota table
+ * [SourceFetchPlanPolicy.FIXED_QUOTAS]:
+ *
+ *     YouTube 31 (lead), Reddit 30 (lead), X 13, Instagram 13, TikTok 13 = 100
+ *
+ * When a user mutes a source (weight 0), its slots are redistributed across
+ * the remaining enabled sources proportionally to their fixed base quotas via
+ * largest-remainder allocation. A single enabled source owns all 100 slots.
+ * Arbitrary non-platform weight maps (tests/tools) still use weighted
+ * largest-remainder allocation.
  */
 object PoolQuotaPolicy {
 
@@ -19,13 +24,14 @@ object PoolQuotaPolicy {
     /** Refill should start below this total, even before every source is short. */
     const val LOW_WATER_MARK: Int = 90
 
+    val FIXED_TARGETS: Map<String, Int> get() = SourceFetchPlanPolicy.FIXED_QUOTAS
+
     /**
      * Largest-remainder targets for [total] slots across [weights].
      *
-     * Weights are clamped to finite non-negative values. A source with 0 (or a
-     * non-finite/negative) weight gets 0. When every weight is zero or the map
-     * is empty, every source gets 0 - callers restore equal weights upstream
-     * via [SourceWeightPolicy.sanitize] before asking for targets.
+     * For the five platform sources, the magnitude of a positive weight is
+     * ignored (it is an on/off toggle); allocation follows FIXED_QUOTAS among
+     * enabled sources. Sources with 0 / non-finite / negative weights get 0.
      */
     fun targets(
         weights: Map<String, Double>,
@@ -37,23 +43,25 @@ object PoolQuotaPolicy {
         val clean = weights.mapValues { (_, w) ->
             if (w.isFinite() && w > 0.0) w else 0.0
         }
-        val totalWeight = clean.values.sum()
-        if (totalWeight <= 0.0) return result
-
-        // Strict mode: a single source pinned to >= 99.9% owns every slot.
         val active = clean.filterValues { it > 0.0 }
-        if (active.size == 1) {
-            val only = active.keys.first()
-            val share = active.values.first() / totalWeight
-            if (share >= 0.999) {
-                result[only] = total
-                return result
-            }
+        if (active.isEmpty()) return result
+
+        val knownPlatforms = weights.keys.all { it in FIXED_TARGETS }
+        val base: Map<String, Double> = if (knownPlatforms) {
+            active.mapValues { (source, _) -> FIXED_TARGETS[source]!!.toDouble() }
+        } else {
+            active
         }
+        if (active.size == 1) {
+            result[active.keys.first()] = total
+            return result
+        }
+        val totalWeight = base.values.sum()
+        if (totalWeight <= 0.0) return result
 
         val fractions = LinkedHashMap<String, Double>()
         var allocated = 0
-        for ((source, weight) in clean) {
+        for ((source, weight) in base) {
             val exact = total.toDouble() * weight / totalWeight
             val floorValue = floor(exact).toInt().coerceAtLeast(0)
             result[source] = floorValue
@@ -62,7 +70,7 @@ object PoolQuotaPolicy {
         }
         var remainder = total - allocated
         if (remainder > 0) {
-            val order = clean.keys.sortedWith(
+            val order = base.keys.sortedWith(
                 compareByDescending<String> { fractions[it] ?: 0.0 }.thenBy { it },
             )
             var index = 0

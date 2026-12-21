@@ -1,5 +1,7 @@
 package com.example.feeder.preference
 
+import com.example.feeder.discovery.PoolQuotaPolicy
+import com.example.feeder.discovery.SourceFetchPlanPolicy
 import com.example.feeder.discovery.SourceWeightPolicy
 
 /**
@@ -26,7 +28,7 @@ object SourceMixPolicy {
     ): List<T> {
         if (items.size <= 1) return items
         val sanitized = SourceWeightPolicy.sanitize(weights)
-        val active = sanitized.filterValues { it > 0.0 }
+        val active = blendWeights(weights)
         if (active.isEmpty()) return items
 
         val strict = SourceWeightPolicy.strictSource(sanitized)
@@ -103,7 +105,7 @@ object SourceMixPolicy {
     ): List<T> {
         if (items.isEmpty() || count <= 0) return emptyList()
         val sanitized = SourceWeightPolicy.sanitize(weights)
-        val active = sanitized.filterValues { it > 0.0 }
+        val active = blendWeights(weights)
         if (active.isEmpty()) return emptyList()
         val queues = LinkedHashMap<String, ArrayDeque<T>>()
         for (item in items) {
@@ -147,6 +149,30 @@ object SourceMixPolicy {
             if (queue.isEmpty()) available.remove(pick)
         }
         return result
+    }
+
+    /**
+     * Served-order mix weights:
+     *  - binary on/off toggles (the default) follow the fixed 100-slot quota
+     *    table (YouTube 31 / Reddit 30 / X 13 / Instagram 13 / TikTok 13);
+     *  - explicit fractional weights (legacy tools or menu-match preference)
+     *    are preserved proportionally.
+     */
+    private fun blendWeights(raw: Map<String, Double>): Map<String, Double> {
+        val sanitized = SourceWeightPolicy.sanitize(raw)
+        val knownPlatforms = raw.keys.all { it in SourceFetchPlanPolicy.FIXED_QUOTAS }
+        val hasFraction = raw.values.any { it.isFinite() && it > 0.0 && it < 1.0 } &&
+            raw.values.all { it.isFinite() && it >= 0.0 }
+        if (knownPlatforms && hasFraction) {
+            val clean = raw.mapValues { (_, value) ->
+                if (value.isFinite() && value > 0.0) value else 0.0
+            }.filterValues { it > 0.0 }
+            if (clean.isNotEmpty()) return clean
+        }
+        val targets = PoolQuotaPolicy.targets(sanitized)
+        val positive = targets.filterValues { it > 0 }
+        if (positive.isNotEmpty()) return positive.mapValues { it.value.toDouble() }
+        return sanitized.filterValues { it > 0.0 }
     }
 
     private const val TIE_EPSILON = 1e-12
