@@ -1,6 +1,7 @@
 package com.example.feeder.discovery
 
 import com.example.feeder.language.LanguagePolicy
+import com.example.feeder.storage.TimeRange
 import kotlin.random.Random
 
 /**
@@ -41,6 +42,9 @@ object SourceFetchPlanPolicy {
         val formatMix: Double = 0.5,
         val popularityMix: Double = 0.5,
         val allowedLanguages: List<String> = emptyList(),
+        val timeRange: TimeRange = TimeRange.YEAR,
+        /** Epoch ms cutoff computed by the worker; 0 = not supplied. */
+        val timeRangeCutoffMs: Long = 0L,
     )
 
     data class SourceFetchPlan(
@@ -54,7 +58,22 @@ object SourceFetchPlanPolicy {
         val params: Map<String, String>,
         val queryModifiersApplied: Boolean = false,
         val reasonCounts: Map<String, Int>,
+        /** Epoch ms cutoff; items older than this are excluded client-side. */
+        val cutoffEpochMs: Long = 0L,
     )
+
+    /**
+     * Live-probed InnerTube WEB Search upload-date filter tokens (Fold 6,
+     * 2026-12-21). Do NOT use the removed Last-hour token here; the Time
+     * Dial starts at Day.
+     */
+    fun youtubeUploadDateToken(range: TimeRange): String? = when (range) {
+        TimeRange.DAY -> "EgIIAg=="   // Today
+        TimeRange.WEEK -> "EgIIAw=="  // This week
+        TimeRange.MONTH -> "EgIIBA==" // This month
+        TimeRange.YEAR -> "EgIIBQ=="  // This year
+        TimeRange.ALL -> null         // no upload-date restriction
+    }
 
     private const val MAX_OVERFETCH = 180
 
@@ -294,6 +313,7 @@ object SourceFetchPlanPolicy {
         val params = LinkedHashMap<String, String>()
         if (capabilities.supportsDurationParam) {
             params["duration"] = durationFor(format)
+            youtubeUploadDateToken(dials.timeRange)?.let { params["uploadDate"] = it }
         }
         if (capabilities.supportsSortParam) {
             params["sort"] = sortFor(popularity)
@@ -319,6 +339,7 @@ object SourceFetchPlanPolicy {
             params = params,
             queryModifiersApplied = false,
             reasonCounts = QuerySamplingPolicy.reasonCounts(plannedQueries),
+            cutoffEpochMs = dials.timeRangeCutoffMs.coerceAtLeast(0L),
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.example.feeder.feed
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,6 +17,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -32,36 +34,53 @@ import com.example.feeder.discovery.EndpointRegistry
 import kotlinx.coroutines.launch
 
 /**
- * Always-on debug-build bottom strip: how many fetched videos are in the pool
+ * Always-on debug-build top strip: how many fetched videos are in the pool
  * and how many each platform fetched on the last run. Instagram and TikTok are
  * always listed even at 0 so missing platforms are obvious immediately.
+ * Tap the header to collapse/expand. Kept at the top (safe-inset aware) so
+ * the bottom timebar/scrubber always remains unobstructed.
  */
 @Composable
 fun DebugFetchBottomBar(
     lines: List<String>,
     modifier: Modifier = Modifier,
 ) {
+    var collapsed by remember { mutableStateOf(false) }
     Surface(
         color = Color.Black.copy(alpha = 0.82f),
-        shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
-        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(bottomStart = 10.dp, bottomEnd = 10.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable { collapsed = !collapsed },
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                "DEBUG · FETCHED VIDEOS",
-                color = Color.White.copy(alpha = 0.75f),
-                fontSize = 9.sp,
-            )
-            Text(
-                text = lines.joinToString("\n"),
-                color = Color.White,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-                lineHeight = 12.sp,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "DEBUG · FETCHED VIDEOS",
+                    color = Color.White.copy(alpha = 0.75f),
+                    fontSize = 9.sp,
+                )
+                Text(
+                    if (collapsed) "TAP TO EXPAND" else "TAP TO COLLAPSE",
+                    color = Color.White.copy(alpha = 0.75f),
+                    fontSize = 9.sp,
+                )
+            }
+            if (!collapsed) {
+                Text(
+                    text = lines.joinToString("\n"),
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp,
+                    lineHeight = 12.sp,
+                )
+            }
         }
     }
 }

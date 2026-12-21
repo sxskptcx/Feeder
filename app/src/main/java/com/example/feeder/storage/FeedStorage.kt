@@ -73,6 +73,66 @@ data class StoredSavedLink(
     val savedAt: Long = 0,
 )
 
+/** What a menu item represents: a search topic, a direct creator, or a subreddit. */
+@Serializable
+enum class MenuItemKind {
+    TOPIC,
+    CREATOR,
+    SUBREDDIT,
+}
+
+/** Platform for a direct creator / subreddit menu item. */
+@Serializable
+enum class SourcePlatform {
+    YOUTUBE,
+    TIKTOK,
+    INSTAGRAM,
+    X,
+    REDDIT,
+    ;
+
+    val displayName: String
+        get() = when (this) {
+            YOUTUBE -> "YouTube"
+            TIKTOK -> "TikTok"
+            INSTAGRAM -> "Instagram"
+            X -> "X"
+            REDDIT -> "Reddit"
+        }
+}
+
+/** One scoped theme query attached to a creator / subreddit item. */
+@Serializable
+data class ScopedTheme(
+    val query: String,
+    /** true = strict "Only" hard gate; false = soft "Mostly" ~75/25 mix. */
+    val onlyThisTheme: Boolean = false,
+)
+
+/** Discovery time window dial (persisted in the user profile; legacy default YEAR). */
+@Serializable
+enum class TimeRange(
+    val windowSeconds: Long,
+    val label: String,
+    val subtitle: String,
+) {
+    DAY(24L * 60 * 60, "Day", "Past 24 hours"),
+    WEEK(7L * 24 * 60 * 60, "Week", "Past 7 days"),
+    MONTH(30L * 24 * 60 * 60, "Month", "Past 30 days"),
+    YEAR(365L * 24 * 60 * 60, "Year", "Past 12 months"),
+    ALL(0L, "All", "All time"),
+    ;
+
+    /** Epoch millis cutoff; 0 = no cutoff (All time). */
+    fun cutoffEpochMs(nowMs: Long): Long =
+        if (this == ALL) 0L else nowMs - windowSeconds * 1000L
+
+    companion object {
+        fun fromStorage(raw: String?): TimeRange =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: YEAR
+    }
+}
+
 /** One topic in the user's editable menu. */
 @Serializable
 data class StoredMenuItem(
@@ -110,6 +170,17 @@ data class StoredMenuItem(
      * USER items are always kept, locked or not.
      */
     val locked: Boolean = false,
+    /** TOPIC (default) or a direct CREATOR / SUBREDDIT item. */
+    val kind: MenuItemKind = MenuItemKind.TOPIC,
+    /** Required for CREATOR / SUBREDDIT items. */
+    val platform: SourcePlatform? = null,
+    /**
+     * Exact normalized tag/handle/subreddit slug: "@handle" for creators and
+     * "r/name" for subreddits (never a display nickname).
+     */
+    val targetHandle: String = "",
+    /** Scoped theme filters attached to a creator / subreddit item. */
+    val scopedThemes: List<ScopedTheme> = emptyList(),
 )
 
 /** The user's complete editable menu. */
@@ -135,6 +206,8 @@ data class StoredUserProfile(
      * 0.5 is neutral (unknown view counts are never punished).
      */
     val popularityMix: Double = 0.5,
+    /** Time window dial for discovery (legacy profiles default to YEAR). */
+    val timeRange: TimeRange = TimeRange.YEAR,
 )
 
 /**
@@ -1482,6 +1555,13 @@ data class FeedItem(
      * detector is the fallback at pick time. Never a preference signal.
      */
     val videoLanguage: String = "",
+    /** Public upload/publish timestamp (epoch ms; 0 = unknown). Used for Time Dial filtering. */
+    val publishedAt: Long = 0L,
+    /**
+     * Exact why/who label for direct Creator / Subreddit slots (e.g.
+     * "@FiFqoYT · Clash Royale" or "r/videos · nature (only)").
+     */
+    val sourceLabel: String = "",
     /**
      * Session-only tombstone: large strings were dropped to bound memory
      * behind the pager ([com.example.feeder.feed.FeedMemoryPolicy]). Never

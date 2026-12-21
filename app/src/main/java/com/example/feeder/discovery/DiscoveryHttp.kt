@@ -140,6 +140,7 @@ internal suspend fun httpGetString(
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", userAgent)
             conn.setRequestProperty("Accept", accept)
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
         },
         block = { conn ->
             val code = conn.responseCode
@@ -431,6 +432,8 @@ internal fun feedItem(
     viewCount: Long = 0,
     likeCount: Long = 0,
     description: String = "",
+    publishedAt: Long = 0L,
+    sourceLabel: String = "",
 ): FeedItem? {
     val safeUrl = safeHttp(pageUrl)
     if (safeUrl.isBlank()) return null
@@ -445,6 +448,8 @@ internal fun feedItem(
         viewCount = viewCount.coerceAtLeast(0),
         likeCount = likeCount.coerceAtLeast(0),
         description = VideoMetadata.cleanDescription(description),
+        publishedAt = publishedAt.coerceAtLeast(0L),
+        sourceLabel = sourceLabel.take(120),
         played = false,
     )
 }
@@ -647,6 +652,12 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
                             ?.mapNotNull { it.obj()?.str("url") }
                             ?.lastOrNull { it.startsWith("http") }
                             .orEmpty()
+                        val publishedText = textOf(vr, "publishedTimeText")
+                        val publishedAt = TimeWindowPolicy.parseRelativeAgeMs(
+                            publishedText,
+                            System.currentTimeMillis(),
+                        ) ?: 0L
+                        val description = textOf(vr, "descriptionSnippet")
                         feedItem(
                             pageUrl = "https://www.youtube.com/watch?v=$id",
                             source = "YOUTUBE",
@@ -655,6 +666,8 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
                             durationSec = durationSec,
                             thumbnailUrl = thumb,
                             viewCount = views,
+                            description = description,
+                            publishedAt = publishedAt,
                         )?.let { found[id] = it }
                     }
                     return
@@ -674,6 +687,10 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
                             ?.mapNotNull { it.obj()?.str("url") }
                             ?.lastOrNull { it.startsWith("http") }
                             .orEmpty()
+                        val publishedAt = TimeWindowPolicy.parseRelativeAgeMs(
+                            textOf(overlay, "secondaryText"),
+                            System.currentTimeMillis(),
+                        ) ?: 0L
                         feedItem(
                             pageUrl = "https://www.youtube.com/watch?v=$id",
                             source = "YOUTUBE",
@@ -682,6 +699,7 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
                             durationSec = 30,
                             thumbnailUrl = thumb,
                             viewCount = views,
+                            publishedAt = publishedAt,
                         )?.let { found[id] = it }
                     }
                     return
@@ -827,6 +845,9 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
         val poster = Regex("""\bposter="([^"]+)"""").find(block)
             ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
         val nsfw = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true
+        val createdMs = obj["created_timestamp"]?.jsonPrimitive?.longOrNull
+            ?: obj["created_utc"]?.jsonPrimitive?.longOrNull?.let { it * 1000L }
+            ?: 0L
         out += FeedItem(
             id = 0L,
             pageUrl = pageUrl,
@@ -836,6 +857,7 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             durationSec = durationSec.coerceAtLeast(0),
             thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
             description = if (nsfw) "nsfw" else "",
+            publishedAt = createdMs.coerceAtLeast(0L),
         )
         if (out.size >= 50) break
     }
@@ -947,7 +969,12 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             thumbnailUrl = p.str("thumbnail").takeIf { it.startsWith("http") }.orEmpty(),
             viewCount = p.long("view_count"),
             likeCount = p.long("score").takeIf { it > 0 } ?: p.long("ups"),
-            description = VideoMetadata.cleanDescription(p.str("selftext")),
+            description = VideoMetadata.cleanDescription(
+                listOf(p.str("selftext"), p.str("link_flair_text"))
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n"),
+            ),
+            publishedAt = TimeWindowPolicy.epochSecondsToMs(p["created_utc"]),
         )?.takeIf { playableUrl.isNotBlank() }?.let { item ->
             val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(p.str("language"))
             if (lang.isNotEmpty()) item.copy(videoLanguage = lang) else item
@@ -1014,6 +1041,10 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
         val thumb = thumbs?.mapNotNull { t -> t.obj()?.str("url") }
             ?.lastOrNull { it.startsWith("http") }
             ?: e.str("thumbnail").takeIf { it.startsWith("http") }.orEmpty()
+        val publishedAt = TimeWindowPolicy.epochSecondsToMs(e["timestamp"])
+            .takeIf { it > 0L }
+            ?: TimeWindowPolicy.parseIso8601Ms(e.str("upload_date"))
+            ?: 0L
         feedItem(
             pageUrl = url,
             source = source,
@@ -1024,6 +1055,7 @@ internal fun parseFlatPlaylist(body: String): List<FeedItem> {
             viewCount = e.long("view_count"),
             likeCount = e.long("like_count"),
             description = VideoMetadata.cleanDescription(e.str("description")),
+            publishedAt = publishedAt,
         )
     }
 }
@@ -1208,6 +1240,8 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
         val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
         val text = str(tweet, "text")
         val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(str(tweet, "lang"))
+        val created = (tweet["created_timestamp"] as? kotlinx.serialization.json.JsonPrimitive)
+            ?.content?.toLongOrNull()?.let { if (it > 10_000_000_000L) it else it * 1000L } ?: 0L
         FeedItem(
             id = 0L,
             pageUrl = str(tweet, "url").ifBlank { fallbackUrl },
@@ -1220,6 +1254,7 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             thumbnailUrl = str(video, "thumbnail_url"),
             description = text,
             videoLanguage = lang,
+            publishedAt = created,
         )
     } catch (_: Exception) {
         null

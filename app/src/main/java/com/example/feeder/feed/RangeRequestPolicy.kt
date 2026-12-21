@@ -11,8 +11,13 @@ package com.example.feeder.feed
  * normal progressive requests.
  */
 object RangeRequestPolicy {
-    /** Largest bounded Range request issued in one HTTP call. */
-    const val CHUNK_BYTES = 8L * 1024L * 1024L
+    /**
+     * Largest bounded Range request issued in one HTTP call.
+     * Live Fold 6 probe (2026-12-21): current ANDROID_VR/googlevideo URLs
+     * return 206 for 1–3 MiB ranges but HTTP 403 for 4 MiB+ or open-ended
+     * ranges. 2 MiB keeps every chunk safely below that ceiling.
+     */
+    const val CHUNK_BYTES = 2L * 1024L * 1024L
 
     /**
      * Whether [host]/[query] belongs to the YouTube CDN family that requires

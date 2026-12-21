@@ -37,6 +37,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.PagerState
@@ -1498,15 +1500,18 @@ fun VideoFeedScreen(
         }
 
         if (!fullscreenActive && FeedDebug.isDebuggable(context)) {
+            // Debug menu lives at the TOP (safe-inset aware) so the bottom
+            // timebar/scrubber/caption/actions are never blocked.
             DebugFetchBottomBar(
                 lines = DiscoveryDiagnosticsPolicy.bottomFetchSummary(
                     discoveryDiagnostics,
                     poolCountsBySource,
                 ),
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(start = 8.dp, end = 8.dp, top = 4.dp),
             )
         }
 
@@ -1519,6 +1524,8 @@ fun VideoFeedScreen(
                 },
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(top = 84.dp, end = 8.dp),
             )
         }
@@ -2113,6 +2120,7 @@ internal class FeedController(context: Context) {
     /** Seek the current playback to [positionMs]. No-op if nothing is loaded. */
     fun seekTo(positionMs: Long) {
         if (player.playbackState == Player.STATE_IDLE) return
+        Log.i(PLAYBACK_ERROR_TAG, "SEEK positionMs=$positionMs page=${currentPageUrl.orEmpty()}")
         player.seekTo(positionMs)
     }
 
@@ -2781,7 +2789,14 @@ private fun VideoPage(
         }
 
         if (showOverlay) {
-            SourceBadge(source, Modifier.align(Alignment.TopStart).padding(12.dp))
+            SourceBadge(
+                source,
+                Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(start = 12.dp, top = 92.dp),
+            )
 
             // "Eaten" badge: shows once the user has double-tapped this video.
             if (isEaten) {
@@ -2791,7 +2806,9 @@ private fun VideoPage(
                     color = Color.White,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(12.dp)
+                        .statusBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(end = 12.dp, top = 92.dp)
                         .background(Color.Black.copy(alpha = 0.6f), CircleShape),
                 )
             }
@@ -2805,6 +2822,31 @@ private fun VideoPage(
                     .padding(16.dp),
             ) {
                 if (stream != null || embedPostId != null) {
+                    // Protected profile/query header line: rendered FIRST in
+                    // its own pill with maxLines=1 so long description wrapping
+                    // can never compress it, clip it, or push it off-screen.
+                    val protectedLabel = item.sourceLabel.ifBlank { item.discoveryQuery }
+                    if (protectedLabel.isNotBlank() || displayCreator.isNotBlank()) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                        ) {
+                            Text(
+                                text = buildList {
+                                    if (displayCreator.isNotBlank()) add(displayCreator)
+                                    if (protectedLabel.isNotBlank()) add("🔍 $protectedLabel")
+                                }.joinToString("  ·  "),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = displayTitle,
@@ -2848,11 +2890,15 @@ private fun VideoPage(
                         text = "$displayCreator • ${formatDuration(displayDuration)}",
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     // The query that surfaced this video: the user asked to
                     // see WHY every video is in the feed. Always shown when
                     // known; never a preference signal.
-                    if (item.discoveryQuery.isNotBlank()) {
+                    if (item.discoveryQuery.isNotBlank() &&
+                        item.discoveryQuery != protectedLabel
+                    ) {
                         Text(
                             text = "🔍 \"${item.discoveryQuery}\"",
                             color = Color.White.copy(alpha = 0.7f),
@@ -2870,6 +2916,8 @@ private fun VideoPage(
                             text = breakdown.compactLine(),
                             color = Color.White.copy(alpha = 0.7f),
                             style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     ExpandableDescription(
@@ -3035,12 +3083,16 @@ private fun InfoPanel(
             Text(
                 text = "by $displayCreator • ${formatDuration(displayDuration)}",
                 style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            if (item.discoveryQuery.isNotBlank()) {
+            if (item.sourceLabel.isNotBlank() || item.discoveryQuery.isNotBlank()) {
                 Text(
-                    text = "Discovery query: \"${item.discoveryQuery}\"",
+                    text = "Discovery query: \"${item.sourceLabel.ifBlank { item.discoveryQuery }}\"",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             ExpandableDescription(
@@ -3183,18 +3235,36 @@ private fun ExpandableDescription(
     if (cleaned.isBlank()) return
     var expanded by rememberSaveable(cleaned) { mutableStateOf(false) }
     var hasOverflow by remember(cleaned) { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
 
     Column(modifier = modifier) {
-        Text(
-            text = cleaned,
-            color = textColor,
-            style = style,
-            maxLines = if (expanded) Int.MAX_VALUE else collapsedMaxLines,
-            overflow = TextOverflow.Ellipsis,
-            onTextLayout = { layout ->
-                if (!expanded) hasOverflow = layout.hasVisualOverflow
-            },
-        )
+        if (expanded) {
+            // Expanded descriptions scroll inside a bounded container so they
+            // can never push the protected profile/query header or controls
+            // out of bounds.
+            Box(
+                modifier = Modifier
+                    .heightIn(max = 140.dp)
+                    .verticalScroll(scrollState),
+            ) {
+                Text(
+                    text = cleaned,
+                    color = textColor,
+                    style = style,
+                )
+            }
+        } else {
+            Text(
+                text = cleaned,
+                color = textColor,
+                style = style,
+                maxLines = collapsedMaxLines,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout ->
+                    hasOverflow = layout.hasVisualOverflow
+                },
+            )
+        }
         if (hasOverflow || expanded) {
             TextButton(
                 onClick = { expanded = !expanded },

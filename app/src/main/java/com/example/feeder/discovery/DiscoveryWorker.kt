@@ -242,14 +242,18 @@ class DiscoveryWorker(
         val weights = SourceWeightPolicy.sanitize(settings.sourceWeights)
         val active = SourceWeightPolicy.activeSources(weights)
         val mix = QueryMixPolicy.mix(
-            menu = profile.menuItems.map {
-                QueryMixPolicy.MenuSeed(
-                    topic = com.example.feeder.menu.MenuPolicy.searchTopic(it),
-                    weight = it.weight,
-                    category = it.category,
-                    subcategory = it.subcategory,
-                )
-            },
+            // Direct Creator / Subreddit items are fetched from their exact
+            // target below; they are never turned into general topic queries.
+            menu = profile.menuItems
+                .filter { it.kind == com.example.feeder.storage.MenuItemKind.TOPIC }
+                .map {
+                    QueryMixPolicy.MenuSeed(
+                        topic = com.example.feeder.menu.MenuPolicy.searchTopic(it),
+                        weight = it.weight,
+                        category = it.category,
+                        subcategory = it.subcategory,
+                    )
+                },
             comfort = profile.comfortMix,
             formatMix = profile.formatMix,
             blacklist = settings.blacklistedTopics,
@@ -286,6 +290,8 @@ class DiscoveryWorker(
                 formatMix = profile.formatMix,
                 popularityMix = profile.popularityMix,
                 allowedLanguages = allowed,
+                timeRange = profile.timeRange,
+                timeRangeCutoffMs = profile.timeRange.cutoffEpochMs(now),
             ),
             routes = routes,
             queryByText = mix.queries.associateBy { it.text.trim().lowercase() },
@@ -568,7 +574,36 @@ class DiscoveryWorker(
                 val nonDelivering = SourceWeightPolicy.SOURCES.filter {
                     (targets[it] ?: 0) > 0 && it !in stagedBySource.keys
                 }
+                // When the menu is creator/subreddit-only for a platform, a
+                // 0-result run is an honest empty/deficit (e.g. strict "Only"
+                // theme had 0 matches). Never retain old unrelated topic rows
+                // in that creator's slot.
+                val topicMenuCount = snapshot.profile.menuItems.count {
+                    it.kind == com.example.feeder.storage.MenuItemKind.TOPIC
+                }
+                val creatorOnlySources = if (topicMenuCount == 0) {
+                    snapshot.profile.menuItems
+                        .filter { it.kind != com.example.feeder.storage.MenuItemKind.TOPIC }
+                        .mapNotNull { it.platform?.name }
+                        .toSet()
+                } else {
+                    emptySet()
+                }
+                val retainedSources = ArrayList<String>()
                 for (source in nonDelivering) {
+                    if (source in creatorOnlySources) {
+                        val cleared = try {
+                            storage.replaceUnplayedForSources(listOf(source), emptyList())
+                        } catch (_: Exception) {
+                            0
+                        }
+                        android.util.Log.i(
+                            WORKER_TAG,
+                            "Creator-only source=$source produced 0; cleared old unplayed rows=$cleared " +
+                                "(honest empty/deficit; no off-theme leak)",
+                        )
+                        continue
+                    }
                     val retained = DiscoveryRefeedPolicy.retainedForNonDelivering(
                         existingRows = existingRows,
                         source = source,
@@ -576,17 +611,18 @@ class DiscoveryWorker(
                     )
                     if (retained.isNotEmpty()) {
                         stagedBySource[source] = retained.toMutableList()
+                        retainedSources += source
                     }
                 }
-                if (nonDelivering.isNotEmpty()) {
+                if (retainedSources.isNotEmpty()) {
                     DiscoveryLedger.recordSourceMenuMatches(
                         applicationContext,
-                        nonDelivering.associateWith { 0.0 },
+                        retainedSources.associateWith { 0.0 },
                     )
                     android.util.Log.i(
                         WORKER_TAG,
                         "Refeed retained existing unplayed rows for non-delivering sources=" +
-                            "$nonDelivering (${nonDelivering.map { it to (stagedBySource[it]?.size ?: 0) }})",
+                            "$retainedSources (${retainedSources.map { it to (stagedBySource[it]?.size ?: 0) }})",
                     )
                 }
                 val stagedCounts = stagedBySource.mapValues { it.value.size }
@@ -817,63 +853,126 @@ class DiscoveryWorker(
         for (query in plan.queries) {
             localQueriesByText.putIfAbsent(query.text.lowercase(), query)
         }
+        val creatorPlatform = com.example.feeder.storage.SourcePlatform.entries
+            .firstOrNull { it.name == source.uppercase() }
+        val creatorItems = snapshot.profile.menuItems.filter { item ->
+            item.kind != com.example.feeder.storage.MenuItemKind.TOPIC &&
+                item.platform == creatorPlatform
+        }
+        val topicMenuItems = snapshot.profile.menuItems.filter {
+            it.kind == com.example.feeder.storage.MenuItemKind.TOPIC
+        }
+        val hasTopics = topicMenuItems.isNotEmpty() &&
+            (snapshot.routes[source].orEmpty().isNotEmpty() || topicMenuItems.isNotEmpty())
+        val creatorQuota = if (creatorItems.isEmpty()) 0 else when {
+            !hasTopics -> quota
+            else -> (quota.toDouble() * creatorItems.size /
+                (creatorItems.size + topicMenuItems.size).coerceAtLeast(1))
+                .toInt().coerceAtLeast(1).coerceAtMost(quota)
+        }
+        val topicQuota = (quota - creatorQuota).coerceAtLeast(0)
         var raw: List<FeedItem> = emptyList()
+        var creatorSummary: CreatorFetcher.FetchSummary? = null
         var fetchError: String? = null
         var throttled = false
         val surfaceOutcomes = LinkedHashMap<String, Boolean>()
         try {
-            when (source) {
-                "YOUTUBE" -> raw = PlatformFetchers.fetchYouTube(
-                    limit = plan.overFetchTarget,
-                    queries = plan.queries,
-                    telemetry = sink,
-                    popularityMix = snapshot.dials.popularityMix,
-                    plan = plan,
-                    endpointIds = endpointIds,
-                    deadlineAtMs = deadlineAt,
-                )
-                "REDDIT" -> raw = PlatformFetchers.fetchReddit(
-                    limit = plan.overFetchTarget,
-                    queries = plan.queries,
-                    telemetry = sink,
-                    plan = plan,
-                    endpointIds = endpointIds,
-                    deadlineAtMs = deadlineAt,
-                )
-                "X" -> {
-                    // Resolution is expensive; request only a small margin over
-                    // the quota rather than the full generic over-fetch target.
-                    val xLimit = minOf(plan.overFetchTarget, plan.quota + 12)
-                    val outcome = fetchXWithBudget(
+            val topicRaw = if (topicQuota > 0 || creatorItems.isEmpty()) {
+                when (source) {
+                    "YOUTUBE" -> PlatformFetchers.fetchYouTube(
+                        limit = plan.overFetchTarget,
+                        queries = plan.queries,
+                        telemetry = sink,
+                        popularityMix = snapshot.dials.popularityMix,
                         plan = plan,
-                        snapshot = snapshot,
-                        primaryEndpoint = endpoint.id,
-                        sink = sink,
-                        deadlineAt = deadlineAt,
-                        limit = xLimit,
-                        excludedUrls = existingUrls,
+                        endpointIds = endpointIds,
+                        deadlineAtMs = deadlineAt,
                     )
-                    raw = outcome.items
-                    for ((id, ok) in outcome.endpointOutcomes) surfaceOutcomes[id] = ok
-                    if (outcome.resolverThrottled) throttled = true
+                    "REDDIT" -> PlatformFetchers.fetchReddit(
+                        limit = plan.overFetchTarget,
+                        queries = plan.queries,
+                        telemetry = sink,
+                        plan = plan,
+                        endpointIds = endpointIds,
+                        deadlineAtMs = deadlineAt,
+                    )
+                    "X" -> {
+                        // Resolution is expensive; request only a small margin over
+                        // the quota rather than the full generic over-fetch target.
+                        val xLimit = minOf(plan.overFetchTarget, plan.quota + 12)
+                        val outcome = fetchXWithBudget(
+                            plan = plan,
+                            snapshot = snapshot,
+                            primaryEndpoint = endpoint.id,
+                            sink = sink,
+                            deadlineAt = deadlineAt,
+                            limit = xLimit,
+                            excludedUrls = existingUrls,
+                        )
+                        for ((id, ok) in outcome.endpointOutcomes) surfaceOutcomes[id] = ok
+                        if (outcome.resolverThrottled) throttled = true
+                        outcome.items
+                    }
+                    "INSTAGRAM" -> PlatformFetchers.fetchInstagram(
+                        limit = plan.overFetchTarget,
+                        queries = plan.queries,
+                        telemetry = sink,
+                        plan = plan,
+                        endpointIds = endpointIds,
+                        deadlineAtMs = deadlineAt,
+                    )
+                    "TIKTOK" -> PlatformFetchers.fetchTikTok(
+                        limit = plan.overFetchTarget,
+                        queries = plan.queries,
+                        telemetry = sink,
+                        plan = plan,
+                        endpointIds = endpointIds,
+                        deadlineAtMs = deadlineAt,
+                    )
+                    else -> emptyList()
                 }
-                "INSTAGRAM" -> raw = PlatformFetchers.fetchInstagram(
-                    limit = plan.overFetchTarget,
-                    queries = plan.queries,
-                    telemetry = sink,
-                    plan = plan,
-                    endpointIds = endpointIds,
+            } else {
+                emptyList()
+            }
+            if (creatorItems.isNotEmpty() && creatorPlatform != null && creatorQuota > 0) {
+                val summary = CreatorFetcher.fetchForPlatform(
+                    platform = creatorPlatform,
+                    items = creatorItems,
+                    quota = creatorQuota,
+                    cutoffEpochMs = plan.cutoffEpochMs,
                     deadlineAtMs = deadlineAt,
-                )
-                "TIKTOK" -> raw = PlatformFetchers.fetchTikTok(
-                    limit = plan.overFetchTarget,
-                    queries = plan.queries,
                     telemetry = sink,
-                    plan = plan,
-                    endpointIds = endpointIds,
-                    deadlineAtMs = deadlineAt,
                 )
-                else -> raw = emptyList()
+                creatorSummary = summary
+                val creatorRaw = summary.items
+                val topicCapped = topicRaw.take(topicQuota.coerceAtLeast(if (creatorItems.isEmpty()) quota else 0))
+                val creatorCapped = creatorRaw.take(creatorQuota)
+                val merged = ArrayList<FeedItem>(quota)
+                merged += topicCapped
+                merged += creatorCapped
+                if (merged.size < quota) {
+                    val used = merged.mapTo(HashSet()) { it.pageUrl }
+                    for (item in creatorRaw.drop(creatorCapped.size)) {
+                        if (merged.size >= quota) break
+                        if (used.add(item.pageUrl)) merged += item
+                    }
+                }
+                if (merged.size < quota) {
+                    val used = merged.mapTo(HashSet()) { it.pageUrl }
+                    for (item in topicRaw.drop(topicCapped.size)) {
+                        if (merged.size >= quota) break
+                        if (used.add(item.pageUrl)) merged += item
+                    }
+                }
+                raw = merged
+                android.util.Log.i(
+                    WORKER_TAG,
+                    "$source creator fetch items=${creatorItems.size} creatorQuota=$creatorQuota " +
+                        "topicQuota=$topicQuota topicRaw=${topicRaw.size} creatorRaw=${creatorRaw.size} " +
+                        "merged=${merged.size} status=${summary.status}",
+                )
+            } else {
+                raw = topicRaw
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -883,6 +982,19 @@ class DiscoveryWorker(
         }
         throttled = throttled || sink.throttled
         fetchError = fetchError ?: sink.error
+        // Enforce the Time Dial client-side for every platform and log the
+        // exact timestamp availability/coverage honestly.
+        if (plan.cutoffEpochMs > 0L) {
+            val sourceKnown = raw.count { it.publishedAt > 0L }
+            val windowed = TimeWindowPolicy.filterByCutoff(raw, plan.cutoffEpochMs)
+            android.util.Log.i(
+                WORKER_TAG,
+                "$source time window range=${snapshot.profile.timeRange} cutoff=${plan.cutoffEpochMs} " +
+                    "raw=${raw.size} kept=${windowed.kept.size} droppedOlder=${windowed.droppedOlder} " +
+                    "unknownAge=${windowed.unknownAge} timestampKnown=$sourceKnown",
+            )
+            raw = windowed.kept
+        }
 
         val kept = ArrayList<FeedItem>()
         val histogram = LinkedHashMap<String, Int>()

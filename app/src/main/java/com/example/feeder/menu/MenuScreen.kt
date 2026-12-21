@@ -105,8 +105,13 @@ import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageCatalog
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
+import com.example.feeder.discovery.SubredditIndex
+import com.example.feeder.storage.MenuItemKind
+import com.example.feeder.storage.ScopedTheme
+import com.example.feeder.storage.SourcePlatform
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
+import com.example.feeder.storage.TimeRange
 import com.example.feeder.ui.components.FredLoadingMascot
 import com.example.feeder.ui.components.FredLoadingOverlay
 import kotlinx.coroutines.Dispatchers
@@ -326,6 +331,22 @@ fun MenuScreen(
                 null
             }
         }
+    }
+
+    fun addCreator(platform: SourcePlatform, rawTag: String): String? {
+        val base = latestProfile.get() ?: profile ?: return "Menu still loading"
+        val result = MenuPolicy.addCreatorMenuItem(base, platform, rawTag)
+        if (result.error != null) return result.error
+        val safe = MenuPolicy.sanitizeProfile(result.profile ?: return "Could not add creator")
+        profile = safe
+        latestProfile.set(safe)
+        dirty = true
+        scheduleSave()
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar("Added \"${result.item?.topic.orEmpty()}\"")
+        }
+        return null
     }
 
     fun startCookFromMenu() {
@@ -598,6 +619,7 @@ fun MenuScreen(
                                 aiChanges = aiChanges,
                                 blacklistedTopics = blacklistedTopics,
                                 onAddTopic = ::addTopic,
+                                onAddCreator = ::addCreator,
                                 onStartCook = ::startCookFromMenu,
                                 onCancelCook = { cookService?.cancel() },
                                 onReviewCook = onOpenCookReview,
@@ -618,6 +640,15 @@ fun MenuScreen(
                                     applyAndSave { MenuPolicy.setLocked(it, item.id, !item.locked) }
                                 },
                                 onRemove = { removeTarget = it },
+                                onAddScopedTheme = { item, query, only ->
+                                    applyAndSave { MenuPolicy.addScopedTheme(it, item.id, query, only) }
+                                },
+                                onRemoveScopedTheme = { item, query ->
+                                    applyAndSave { MenuPolicy.removeScopedTheme(it, item.id, query) }
+                                },
+                                onToggleScopedThemeOnly = { item, query, only ->
+                                    applyAndSave { MenuPolicy.setScopedThemeOnly(it, item.id, query, only) }
+                                },
                                 modifier = contentModifier,
                             )
                             1 -> DialsTab(
@@ -634,6 +665,9 @@ fun MenuScreen(
                                     updateLocal { MenuPolicy.setPopularityMix(it, v.toDouble()) }
                                 },
                                 onPopularityMixCommit = { scheduleSave() },
+                                onTimeRangeChange = { range ->
+                                    applyAndSave { MenuPolicy.setTimeRange(it, range) }
+                                },
                                 modifier = contentModifier,
                             )
                             2 -> LanguageTab(
@@ -684,7 +718,7 @@ fun MenuScreen(
             existingItems = existingItems,
             categories = MenuPolicy.categoryNames(existingItems),
             onDismiss = { editTarget = null },
-            onSave = { topic, category, portion, locked ->
+            onSave = { topic, category, portion, locked, scopedThemes ->
                 val base = latestProfile.get() ?: profile ?: return@EditItemDialog false
                 val updated = MenuPolicy.editMenuItem(
                     profile = base,
@@ -693,6 +727,7 @@ fun MenuScreen(
                     rawCategory = category,
                     portion = portion,
                     locked = locked,
+                    scopedThemes = scopedThemes,
                 ) ?: return@EditItemDialog false
                 val safe = MenuPolicy.sanitizeProfile(updated)
                 profile = safe
@@ -754,6 +789,7 @@ private fun MenuItemsTab(
     aiChanges: List<AiMenuChange>,
     blacklistedTopics: List<String>,
     onAddTopic: (String) -> String?,
+    onAddCreator: (SourcePlatform, String) -> String?,
     onStartCook: () -> Unit,
     onCancelCook: () -> Unit,
     onReviewCook: () -> Unit,
@@ -768,10 +804,15 @@ private fun MenuItemsTab(
     onWeightCommit: () -> Unit,
     onToggleLock: (StoredMenuItem) -> Unit,
     onRemove: (StoredMenuItem) -> Unit,
+    onAddScopedTheme: (StoredMenuItem, String, Boolean) -> Unit,
+    onRemoveScopedTheme: (StoredMenuItem, String) -> Unit,
+    onToggleScopedThemeOnly: (StoredMenuItem, String, Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var draftTopic by rememberSaveable { mutableStateOf("") }
     var addError by remember { mutableStateOf<String?>(null) }
+    var addMode by rememberSaveable { mutableStateOf("topic") }
+    var addPlatform by rememberSaveable { mutableStateOf(SourcePlatform.YOUTUBE) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showMore by rememberSaveable { mutableStateOf(false) }
 
@@ -803,12 +844,36 @@ private fun MenuItemsTab(
     val expandedCategories = remember { mutableStateMapOf<String, Boolean>() }
 
     fun submitQuickAdd() {
-        val err = onAddTopic(draftTopic)
+        val err = if (addMode == "topic") {
+            onAddTopic(draftTopic)
+        } else {
+            onAddCreator(addPlatform, draftTopic)
+        }
         if (err == null) {
             draftTopic = ""
             addError = null
         } else {
             addError = err
+        }
+    }
+
+    val redditSuggestions = remember(draftTopic, addMode, addPlatform) {
+        if (addMode != "creator" || addPlatform != SourcePlatform.REDDIT) {
+            emptyList()
+        } else {
+            val needle = draftTopic.trim().removePrefix("/r/").removePrefix("r/")
+                .removePrefix("/r/").removePrefix("r/").trim().lowercase()
+            if (needle.isEmpty() || !SubredditIndex.isLoaded()) {
+                emptyList()
+            } else {
+                SubredditIndex.entries()
+                    .asSequence()
+                    .filter { !it.over18 && it.name.lowercase().startsWith(needle) }
+                    .sortedByDescending { it.subscribers }
+                    .take(6)
+                    .map { it.name }
+                    .toList()
+            }
         }
     }
 
@@ -819,7 +884,65 @@ private fun MenuItemsTab(
     ) {
         // 1. Instant inline Quick-Add bar — add 1 or 5+ items with zero friction.
         item(key = "quick-add") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = addMode == "topic",
+                        onClick = {
+                            addMode = "topic"
+                            addError = null
+                        },
+                        label = { Text("Topic") },
+                    )
+                    FilterChip(
+                        selected = addMode == "creator",
+                        onClick = {
+                            addMode = "creator"
+                            addError = null
+                        },
+                        label = { Text("Creator / Subreddit") },
+                    )
+                }
+                if (addMode == "creator") {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        for (platform in MenuPolicy.creatorPlatformOrder()) {
+                            FilterChip(
+                                selected = addPlatform == platform,
+                                onClick = {
+                                    addPlatform = platform
+                                    addError = null
+                                },
+                                label = { Text(platform.displayName) },
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (addPlatform == SourcePlatform.REDDIT) {
+                            "Subreddit tag (r/…)"
+                        } else {
+                            "Creator tag (@handle)"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (addPlatform == SourcePlatform.REDDIT) {
+                            "Subreddits only, not users (u/…). Type to autocomplete from the bundled index, or enter any subreddit."
+                        } else {
+                            "Exact handle/tag, not nickname (no spaces)."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -831,9 +954,17 @@ private fun MenuItemsTab(
                             draftTopic = value
                             if (addError != null) addError = null
                         },
-                        placeholder = { Text("Add a topic (e.g. Minecraft, Cooking)…") },
+                        placeholder = {
+                            Text(
+                                when {
+                                    addMode == "topic" -> "Add a topic (e.g. Minecraft, Cooking)…"
+                                    addPlatform == SourcePlatform.REDDIT -> "Subreddit tag (r/…)"
+                                    else -> "Creator tag (@handle)"
+                                },
+                            )
+                        },
                         singleLine = true,
-                        isError = addError != null || draftTopic.length > MenuPolicy.MAX_TOPIC_LENGTH,
+                        isError = addError != null || (addMode == "topic" && draftTopic.length > MenuPolicy.MAX_TOPIC_LENGTH),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { submitQuickAdd() }),
                         shape = RoundedCornerShape(14.dp),
@@ -846,11 +977,28 @@ private fun MenuItemsTab(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Add,
-                            contentDescription = "Add topic",
+                            contentDescription = if (addMode == "topic") "Add topic" else "Add creator or subreddit",
                         )
                     }
                 }
-                val errText = addError ?: if (draftTopic.length > MenuPolicy.MAX_TOPIC_LENGTH) {
+                if (redditSuggestions.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (name in redditSuggestions) {
+                            FilterChip(
+                                selected = draftTopic.trim().equals("r/$name", ignoreCase = true),
+                                onClick = {
+                                    draftTopic = "r/$name"
+                                    addError = null
+                                },
+                                label = { Text("r/$name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+                }
+                val errText = addError ?: if (addMode == "topic" && draftTopic.length > MenuPolicy.MAX_TOPIC_LENGTH) {
                     "Max ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
                 } else {
                     null
@@ -946,6 +1094,9 @@ private fun MenuItemsTab(
                     onWeightCommit = onWeightCommit,
                     onToggleLock = { onToggleLock(item) },
                     onRemove = { onRemove(item) },
+                    onAddScopedTheme = onAddScopedTheme,
+                    onRemoveScopedTheme = onRemoveScopedTheme,
+                    onToggleScopedThemeOnly = onToggleScopedThemeOnly,
                 )
             }
         } else {
@@ -974,6 +1125,9 @@ private fun MenuItemsTab(
                             onWeightCommit = onWeightCommit,
                             onToggleLock = { onToggleLock(item) },
                             onRemove = { onRemove(item) },
+                    onAddScopedTheme = onAddScopedTheme,
+                    onRemoveScopedTheme = onRemoveScopedTheme,
+                    onToggleScopedThemeOnly = onToggleScopedThemeOnly,
                         )
                     }
                 }
@@ -1003,6 +1157,9 @@ private fun MenuItemsTab(
                         onWeightCommit = onWeightCommit,
                         onToggleLock = { onToggleLock(item) },
                         onRemove = { onRemove(item) },
+                    onAddScopedTheme = onAddScopedTheme,
+                    onRemoveScopedTheme = onRemoveScopedTheme,
+                    onToggleScopedThemeOnly = onToggleScopedThemeOnly,
                     )
                 }
             }
@@ -1247,11 +1404,17 @@ private fun MenuItemCard(
     onWeightCommit: () -> Unit,
     onToggleLock: () -> Unit,
     onRemove: () -> Unit,
+    onAddScopedTheme: (StoredMenuItem, String, Boolean) -> Unit,
+    onRemoveScopedTheme: (StoredMenuItem, String) -> Unit,
+    onToggleScopedThemeOnly: (StoredMenuItem, String, Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val weight = if (item.weight.isFinite()) item.weight.toFloat().coerceIn(0f, 1f) else 0f
     val isUserItem = item.source.equals("USER", ignoreCase = true)
     val portion = MenuPolicy.portionInfo(item.portion)
+    val isCreatorItem = item.kind != MenuItemKind.TOPIC && item.platform != null
+    var newThemeQuery by remember(item.id) { mutableStateOf("") }
+    var newThemeOnly by remember(item.id) { mutableStateOf(false) }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -1290,6 +1453,9 @@ private fun MenuItemCard(
                     ) {
                         StatusPill(
                             text = when {
+                                isCreatorItem && item.platform != null ->
+                                    if (item.kind == MenuItemKind.SUBREDDIT) "SUBREDDIT · Reddit"
+                                    else "CREATOR · ${item.platform.displayName}"
                                 isUserItem -> "USER"
                                 item.locked -> "AI · LOCKED"
                                 else -> "AI"
@@ -1326,6 +1492,13 @@ private fun MenuItemCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                    }
+                    if (isCreatorItem && item.platform == SourcePlatform.INSTAGRAM) {
+                        StatusPill(
+                            text = "Limited without login",
+                            container = MaterialTheme.colorScheme.errorContainer,
+                            content = MaterialTheme.colorScheme.onErrorContainer,
+                        )
                     }
                     if (item.aliases.isNotEmpty()) {
                         Text(
@@ -1379,6 +1552,88 @@ private fun MenuItemCard(
                         modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.error,
                     )
+                }
+            }
+
+            if (isCreatorItem) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Scoped themes",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Only checked: hides everything else. Unchecked = Mostly (soft mix).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    for (theme in item.scopedThemes) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = theme.query,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Checkbox(
+                                checked = theme.onlyThisTheme,
+                                onCheckedChange = { checked ->
+                                    onToggleScopedThemeOnly(item, theme.query, checked)
+                                },
+                            )
+                            Text(
+                                text = "Only",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            IconButton(
+                                onClick = { onRemoveScopedTheme(item, theme.query) },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove theme ${theme.query}",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = newThemeQuery,
+                            onValueChange = { newThemeQuery = it },
+                            placeholder = { Text("Add theme (e.g. Clash Royale)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Checkbox(
+                            checked = newThemeOnly,
+                            onCheckedChange = { newThemeOnly = it },
+                        )
+                        Text("Only", style = MaterialTheme.typography.labelSmall)
+                        FilledTonalIconButton(
+                            onClick = {
+                                if (newThemeQuery.trim().isNotEmpty()) {
+                                    onAddScopedTheme(item, newThemeQuery, newThemeOnly)
+                                    newThemeQuery = ""
+                                    newThemeOnly = false
+                                }
+                            },
+                            enabled = newThemeQuery.trim().isNotEmpty(),
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Add theme")
+                        }
+                    }
                 }
             }
 
@@ -1499,6 +1754,7 @@ private fun DialsTab(
     onFormatMixCommit: () -> Unit,
     onPopularityMixChange: (Float) -> Unit,
     onPopularityMixCommit: () -> Unit,
+    onTimeRangeChange: (TimeRange) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -1506,6 +1762,59 @@ private fun DialsTab(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item(key = "dial-time") {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Time",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = profile.timeRange.subtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (range in TimeRange.entries) {
+                            FilterChip(
+                                selected = profile.timeRange == range,
+                                onClick = { onTimeRangeChange(range) },
+                                label = { Text(range.label) },
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Only videos published within this window are served. " +
+                            "Changing it marks the Menu dirty for Refeed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
         item(key = "dial-comfort") {
             DialCard(
                 title = "Comfort ↔ Exploration",
@@ -1941,8 +2250,9 @@ private fun EditItemDialog(
     existingItems: List<StoredMenuItem>,
     categories: List<String>,
     onDismiss: () -> Unit,
-    onSave: (topic: String, category: String, portion: Int, locked: Boolean) -> Boolean,
+    onSave: (topic: String, category: String, portion: Int, locked: Boolean, scopedThemes: List<ScopedTheme>) -> Boolean,
 ) {
+    val isCreatorItem = item.kind != MenuItemKind.TOPIC && item.platform != null
     var topic by remember(item.id) { mutableStateOf(item.topic) }
     var category by remember(item.id) { mutableStateOf(item.category) }
     var portion by remember(item.id) {
@@ -1950,11 +2260,26 @@ private fun EditItemDialog(
     }
     var locked by remember(item.id) { mutableStateOf(item.locked) }
     var error by remember(item.id) { mutableStateOf<String?>(null) }
+    var scopedThemes by remember(item.id) { mutableStateOf(item.scopedThemes) }
+    var newThemeQuery by remember(item.id) { mutableStateOf("") }
+    var newThemeOnly by remember(item.id) { mutableStateOf(false) }
     val isUserItem = item.source.equals("USER", ignoreCase = true)
 
     val catTooLong = category.length > MenuPolicy.MAX_CATEGORY_LENGTH
 
     fun submit() {
+        if (isCreatorItem) {
+            val platform = item.platform ?: return
+            when (val v = MenuPolicy.validateCreator(platform, topic, existingItems, excludeId = item.id)) {
+                is MenuPolicy.CreatorValidation.Invalid -> error = v.message
+                is MenuPolicy.CreatorValidation.Valid -> {
+                    if (!onSave(v.handle, category.trim(), portion, locked, scopedThemes)) {
+                        error = "Could not save changes"
+                    }
+                }
+            }
+            return
+        }
         when (val v = MenuPolicy.validateNewTopic(topic, existingItems, excludeId = item.id)) {
             MenuPolicy.TopicValidation.Blank -> error = "Enter a topic name"
             MenuPolicy.TopicValidation.TooShort -> error = "Use at least two letters"
@@ -1963,7 +2288,7 @@ private fun EditItemDialog(
             MenuPolicy.TopicValidation.Duplicate -> error = "Another menu item already has that name"
             is MenuPolicy.TopicValidation.Valid -> {
                 if (catTooLong) return
-                if (!onSave(v.topic, category.trim(), portion, locked)) {
+                if (!onSave(v.topic, category.trim(), portion, locked, scopedThemes)) {
                     error = "Could not save changes"
                 }
             }
@@ -1987,42 +2312,144 @@ private fun EditItemDialog(
                         topic = it
                         if (error != null) error = null
                     },
-                    label = { Text("Topic") },
+                    label = {
+                        Text(
+                            when {
+                                isCreatorItem && item.kind == MenuItemKind.SUBREDDIT -> "Subreddit tag (r/…)"
+                                isCreatorItem -> "Creator tag (@handle)"
+                                else -> "Topic"
+                            },
+                        )
+                    },
                     singleLine = true,
-                    isError = error != null || topic.length > MenuPolicy.MAX_TOPIC_LENGTH,
+                    isError = error != null || (!isCreatorItem && topic.length > MenuPolicy.MAX_TOPIC_LENGTH),
                     supportingText = {
-                        Text(error ?: "${topic.length}/${MenuPolicy.MAX_TOPIC_LENGTH}")
+                        Text(
+                            error ?: if (isCreatorItem) {
+                                if (item.kind == MenuItemKind.SUBREDDIT) "Subreddits only, not users"
+                                else "Exact handle/tag, not nickname"
+                            } else {
+                                "${topic.length}/${MenuPolicy.MAX_TOPIC_LENGTH}"
+                            },
+                        )
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = category,
-                    onValueChange = { category = it },
-                    label = { Text("Category (optional)") },
-                    placeholder = { Text("e.g. Gaming, Food, Tech") },
-                    singleLine = true,
-                    isError = catTooLong,
-                    supportingText = {
+                if (isCreatorItem) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            if (catTooLong) "Max ${MenuPolicy.MAX_CATEGORY_LENGTH} chars"
-                            else "Blank = Uncategorized",
+                            text = "Scoped themes",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (categories.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        for (name in categories.take(10)) {
-                            FilterChip(
-                                selected = category.trim().equals(name, ignoreCase = true),
-                                onClick = { category = name },
-                                label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        Text(
+                            text = "Only checked: hides everything else. Unchecked = Mostly (soft mix).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        for (theme in scopedThemes) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = theme.query,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Checkbox(
+                                    checked = theme.onlyThisTheme,
+                                    onCheckedChange = { checked ->
+                                        scopedThemes = scopedThemes.map {
+                                            if (it.query.equals(theme.query, ignoreCase = true))
+                                                it.copy(onlyThisTheme = checked) else it
+                                        }
+                                    },
+                                )
+                                Text("Only", style = MaterialTheme.typography.labelSmall)
+                                IconButton(
+                                    onClick = {
+                                        scopedThemes = scopedThemes.filterNot {
+                                            it.query.equals(theme.query, ignoreCase = true)
+                                        }
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Remove theme",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = newThemeQuery,
+                                onValueChange = { newThemeQuery = it },
+                                placeholder = { Text("Add theme (e.g. Clash Royale)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
                             )
+                            Checkbox(
+                                checked = newThemeOnly,
+                                onCheckedChange = { newThemeOnly = it },
+                            )
+                            Text("Only", style = MaterialTheme.typography.labelSmall)
+                            FilledTonalIconButton(
+                                onClick = {
+                                    if (newThemeQuery.trim().isNotEmpty()) {
+                                        scopedThemes = MenuPolicy.sanitizeScopedThemes(
+                                            scopedThemes + ScopedTheme(newThemeQuery, newThemeOnly),
+                                        )
+                                        newThemeQuery = ""
+                                        newThemeOnly = false
+                                    }
+                                },
+                                enabled = newThemeQuery.trim().isNotEmpty(),
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Add theme")
+                            }
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = category,
+                        onValueChange = { category = it },
+                        label = { Text("Category (optional)") },
+                        placeholder = { Text("e.g. Gaming, Food, Tech") },
+                        singleLine = true,
+                        isError = catTooLong,
+                        supportingText = {
+                            Text(
+                                if (catTooLong) "Max ${MenuPolicy.MAX_CATEGORY_LENGTH} chars"
+                                else "Blank = Uncategorized",
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (categories.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            for (name in categories.take(10)) {
+                                FilterChip(
+                                    selected = category.trim().equals(name, ignoreCase = true),
+                                    onClick = { category = name },
+                                    label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                )
+                            }
                         }
                     }
                 }

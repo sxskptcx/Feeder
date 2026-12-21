@@ -28,8 +28,8 @@ class RangeRequestPolicyTest {
 
     @Test
     fun `chunk length respects unknown remaining and caps at chunk size`() {
-        assertEquals(8L * 1024 * 1024, RangeRequestPolicy.chunkLength(-1L))
-        assertEquals(8L * 1024 * 1024, RangeRequestPolicy.chunkLength(Long.MAX_VALUE))
+        assertEquals(2L * 1024 * 1024, RangeRequestPolicy.chunkLength(-1L))
+        assertEquals(2L * 1024 * 1024, RangeRequestPolicy.chunkLength(Long.MAX_VALUE))
         assertEquals(1234L, RangeRequestPolicy.chunkLength(1234L))
         assertEquals(0L, RangeRequestPolicy.chunkLength(0L))
         assertEquals(512L, RangeRequestPolicy.chunkLength(12345L, chunkBytes = 512L))

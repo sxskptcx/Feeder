@@ -110,6 +110,7 @@ object PlatformFetchers {
         appContext = app
         SubredditIndex.init(app)
         if (subredditCache == null) subredditCache = SubredditMatchCache(app)
+        CreatorFetcher.init(app)
     }
 
     /** Reuses the installed MiniLM embedder when present; null = lexical only. */
@@ -151,6 +152,8 @@ object PlatformFetchers {
             }
             telemetry.queriesSent(searchTerms)
             val duration = plan?.params?.get("duration") ?: "any"
+            val uploadDate = plan?.params?.get("uploadDate")
+            val cutoffEpochMs = plan?.cutoffEpochMs ?: 0L
             val sort = plan?.params?.get("sort") ?: SourceFetchPlanPolicy.sortFor(popularity)
             val hl = plan?.params?.get("hl") ?: "en"
             val gl = plan?.params?.get("gl") ?: "US"
@@ -175,6 +178,7 @@ object PlatformFetchers {
                                     query = query,
                                     continuation = null,
                                     duration = duration,
+                                    uploadDate = uploadDate,
                                     hl = hl,
                                     gl = gl,
                                     deadlineAtMs = deadlineAtMs,
@@ -227,6 +231,7 @@ object PlatformFetchers {
                                             query = query,
                                             continuation = token,
                                             duration = duration,
+                                            uploadDate = uploadDate,
                                             hl = hl,
                                             gl = gl,
                                             deadlineAtMs = deadlineAtMs,
@@ -268,11 +273,20 @@ object PlatformFetchers {
                 }
             }
             val interleaved = interleaveBuckets(perQuerySorted, limit)
-            interleaved.also {
+            val windowed = TimeWindowPolicy.filterByCutoff(interleaved, cutoffEpochMs)
+            if (cutoffEpochMs > 0L) {
+                Log.i(
+                    TAG,
+                    "YouTube time window cutoff=$cutoffEpochMs kept=${windowed.kept.size} " +
+                        "droppedOlder=${windowed.droppedOlder} unknownAge=${windowed.unknownAge}",
+                )
+            }
+            windowed.kept.also {
                 Log.i(
                     TAG,
                     "YouTube discovered ${it.size} candidates (asked $limit, " +
                         "innertube=${if (innerTubeOk) "ok" else "fallback"}, " +
+                        "uploadDate=${uploadDate ?: "-"}, " +
                         "hl=$hl gl=$gl, queries=${searchTerms.joinToString(" | ")})",
                 )
             }
@@ -297,6 +311,7 @@ object PlatformFetchers {
         query: String,
         continuation: String?,
         duration: String,
+        uploadDate: String?,
         hl: String,
         gl: String,
         deadlineAtMs: Long?,
@@ -323,7 +338,11 @@ object PlatformFetchers {
                 put("continuation", continuation)
             } else {
                 put("query", query)
-                when (duration) {
+                if (!uploadDate.isNullOrBlank()) {
+                    // Live-probed InnerTube upload-date filter (Today/Week/
+                    // Month/Year). Client-side timestamp filtering still runs.
+                    put("params", uploadDate)
+                } else when (duration) {
                     "short" -> put("params", "EgQQARgB") // videos < 4 min
                     "long" -> put("params", "EgIQAQ==")  // videos only
                     // "any": omit params so both videoRenderer and shortsLockupViewModel return
@@ -672,6 +691,7 @@ object PlatformFetchers {
         limit: Int,
         deadlineAtMs: Long?,
         telemetry: DiscoveryTelemetrySink,
+        cutoffEpochMs: Long = 0L,
     ): RedditArcticResult {
         if (groups.isEmpty() || limit <= 0) {
             return RedditArcticResult(emptyList(), 0, EndpointBudgetPolicy.Outcome.EMPTY)
@@ -700,6 +720,7 @@ object PlatformFetchers {
                                     append("https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=")
                                     append(sub.name.encodeQuery())
                                     append("&limit=25&sort=desc")
+                                    if (cutoffEpochMs > 0L) append("&after=").append(cutoffEpochMs / 1000L)
                                     if (before != null) append("&before=$before")
                                 }
                                 val started = System.currentTimeMillis()
@@ -945,6 +966,7 @@ object PlatformFetchers {
                 return emptyList()
             }
             val vl = plan?.params?.get("vl").orEmpty()
+            val cutoffEpochMs = plan?.cutoffEpochMs ?: 0L
 
             // Primary: bundled subreddit index -> Arctic Shift subreddit feed.
             // Match active Menu items (not random fallback queries) so every
@@ -965,7 +987,13 @@ object PlatformFetchers {
                 val item = query.menuItem.trim().ifEmpty { query.text.trim() }
                 "${item.lowercase()}|${query.menuSubcategory.trim().lowercase()}"
             }.distinct()
-            val primary = fetchRedditViaArcticShift(groups, limit, deadlineAtMs, telemetry)
+            val primary = fetchRedditViaArcticShift(
+                groups,
+                limit,
+                deadlineAtMs,
+                telemetry,
+                cutoffEpochMs,
+            )
             telemetry.endpointOutcome(EndpointBudgetPolicy.REDDIT_ARCTIC_SHIFT, primary.outcome)
             Log.i(
                 TAG,
@@ -1025,7 +1053,18 @@ object PlatformFetchers {
                 telemetry.endpointOutcome(EndpointBudgetPolicy.REDDIT_PULLPUSH, pullpushOutcome)
             }
             val allBuckets = primary.buckets + embed.first + backup.first
-            interleaveBuckets(allBuckets, limit).also {
+            val windowed = TimeWindowPolicy.filterByCutoff(
+                interleaveBuckets(allBuckets, limit),
+                cutoffEpochMs,
+            )
+            if (cutoffEpochMs > 0L) {
+                Log.i(
+                    TAG,
+                    "Reddit time window cutoff=$cutoffEpochMs kept=${windowed.kept.size} " +
+                        "droppedOlder=${windowed.droppedOlder} unknownAge=${windowed.unknownAge}",
+                )
+            }
+            windowed.kept.also {
                 Log.i(
                     TAG,
                     "Reddit discovered ${it.size} candidates (asked $limit, " +
@@ -1218,6 +1257,7 @@ object PlatformFetchers {
         val mkt = plan?.params?.get("mkt") ?: "en-US"
         val cc = plan?.params?.get("gl") ?: "US"
         val vl = plan?.params?.get("vl").orEmpty()
+        val cutoffEpochMs = plan?.cutoffEpochMs ?: 0L
         val run = XDiscoveryRun(
             limit = limit,
             queries = searchable,
@@ -1269,7 +1309,18 @@ object PlatformFetchers {
             outcomes[engineId] = state == EndpointBudgetPolicy.Outcome.SUCCESS
         }
         val byQuery = run.items.values.groupBy { it.discoveryQuery.lowercase() }.values.map { it.shuffled(Random) }
-        val items = interleaveBuckets(byQuery, limit)
+        val windowed = TimeWindowPolicy.filterByCutoff(
+            interleaveBuckets(byQuery, limit),
+            cutoffEpochMs,
+        )
+        val items = windowed.kept
+        if (cutoffEpochMs > 0L) {
+            Log.i(
+                TAG,
+                "X time window cutoff=$cutoffEpochMs kept=${items.size} " +
+                    "droppedOlder=${windowed.droppedOlder} unknownAge=${windowed.unknownAge}",
+            )
+        }
         if (run.resolverThrottled) telemetry.throttled("FxTwitter HTTP 429")
         Log.i(
             TAG,

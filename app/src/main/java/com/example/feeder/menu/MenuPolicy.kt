@@ -1,7 +1,11 @@
 package com.example.feeder.menu
 
+import com.example.feeder.storage.MenuItemKind
+import com.example.feeder.storage.ScopedTheme
+import com.example.feeder.storage.SourcePlatform
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
+import com.example.feeder.storage.TimeRange
 import java.util.UUID
 
 /**
@@ -86,6 +90,277 @@ object MenuPolicy {
         data object Duplicate : TopicValidation
     }
 
+    /** Result of validating a Creator / Subreddit tag. */
+    sealed interface CreatorValidation {
+        data class Valid(
+            val kind: MenuItemKind,
+            val platform: SourcePlatform,
+            /** Exact normalized tag: "@handle" or "r/subreddit". */
+            val handle: String,
+        ) : CreatorValidation
+        data class Invalid(val message: String) : CreatorValidation
+    }
+
+    data class CreatorAddResult(
+        val profile: StoredUserProfile? = null,
+        val item: StoredMenuItem? = null,
+        val error: String? = null,
+    )
+
+    private val YT_HANDLE_REGEX = Regex("^[A-Za-z0-9._-]{3,30}$")
+    private val YT_CHANNEL_ID_REGEX = Regex("^UC[A-Za-z0-9_-]{22}$")
+    private val X_HANDLE_REGEX = Regex("^[A-Za-z0-9_]{1,15}$")
+    private val TIKTOK_HANDLE_REGEX = Regex("^[A-Za-z0-9._]{2,24}$")
+    private val INSTAGRAM_HANDLE_REGEX = Regex("^[A-Za-z0-9._]{1,30}$")
+    private val REDDIT_SUB_REGEX = Regex("^[A-Za-z0-9_]{2,21}$")
+
+    fun creatorCategoryFor(platform: SourcePlatform): String = when (platform) {
+        SourcePlatform.YOUTUBE -> "YouTube Creators"
+        SourcePlatform.TIKTOK -> "TikTok Creators"
+        SourcePlatform.INSTAGRAM -> "Instagram Creators"
+        SourcePlatform.X -> "X Creators"
+        SourcePlatform.REDDIT -> "Reddit Subreddits"
+    }
+
+    /** Sorted platform order for the Creator/Subreddit category groups. */
+    fun creatorPlatformOrder(): List<SourcePlatform> = listOf(
+        SourcePlatform.YOUTUBE,
+        SourcePlatform.TIKTOK,
+        SourcePlatform.INSTAGRAM,
+        SourcePlatform.X,
+        SourcePlatform.REDDIT,
+    )
+
+    private fun stripUrlToPath(raw: String): String {
+        var s = raw.trim()
+        val schemeIdx = s.indexOf("://")
+        if (schemeIdx >= 0) {
+            s = s.substring(schemeIdx + 3)
+            s = s.substringAfter('/', "")
+        } else {
+            val lower = s.lowercase()
+            val hosts = listOf(
+                "www.youtube.com/", "m.youtube.com/", "youtube.com/",
+                "www.tiktok.com/", "tiktok.com/",
+                "www.instagram.com/", "instagram.com/",
+                "www.x.com/", "mobile.x.com/", "x.com/",
+                "twitter.com/", "www.twitter.com/", "mobile.twitter.com/",
+                "www.reddit.com/", "old.reddit.com/", "reddit.com/",
+            )
+            for (host in hosts) {
+                if (lower.startsWith(host)) {
+                    s = s.substring(host.length)
+                    break
+                }
+            }
+        }
+        s = s.substringBefore('?').substringBefore('#').trim('/')
+        return s
+    }
+
+    private fun normalizeCreatorHandle(
+        platform: SourcePlatform,
+        raw: String,
+    ): Pair<String?, String?> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null to "Enter a tag"
+        if (trimmed.any { it.isWhitespace() }) {
+            return null to "Tags cannot contain spaces — use the exact handle, not a nickname"
+        }
+        when (platform) {
+            SourcePlatform.YOUTUBE -> {
+                if (YT_CHANNEL_ID_REGEX.matches(trimmed)) return trimmed to null
+                val path = stripUrlToPath(trimmed)
+                val channelId = Regex("""(?:channel/|/channel/)(UC[A-Za-z0-9_-]{22})""").find(trimmed)
+                    ?.groupValues?.get(1)
+                if (channelId != null) return channelId to null
+                var handle = path.substringBefore('/').ifBlank { path }
+                if (handle.startsWith("channel/")) {
+                    val id = handle.removePrefix("channel/")
+                    if (YT_CHANNEL_ID_REGEX.matches(id)) return id to null
+                }
+                if (handle.startsWith("@")) handle = handle.drop(1)
+                if (handle.startsWith("c/")) handle = handle.drop(2)
+                if (handle.startsWith("user/")) handle = handle.drop(5)
+                if (!YT_HANDLE_REGEX.matches(handle)) {
+                    return null to "Invalid YouTube tag: use @handle (letters, numbers, . _ -) or a 24-character UC… channel ID"
+                }
+                return "@$handle" to null
+            }
+            SourcePlatform.X -> {
+                val path = stripUrlToPath(trimmed)
+                val handle = path.substringBefore('/').removePrefix("@")
+                if (!X_HANDLE_REGEX.matches(handle)) {
+                    return null to "Invalid X tag: use @handle (letters, numbers, underscore; max 15)"
+                }
+                return "@$handle" to null
+            }
+            SourcePlatform.TIKTOK -> {
+                val path = stripUrlToPath(trimmed)
+                val handle = path.substringBefore('/').removePrefix("@")
+                if (!TIKTOK_HANDLE_REGEX.matches(handle) || handle.all { it == '.' }) {
+                    return null to "Invalid TikTok tag: use @username (letters, numbers, . or _; no spaces)"
+                }
+                return "@$handle" to null
+            }
+            SourcePlatform.INSTAGRAM -> {
+                val path = stripUrlToPath(trimmed)
+                val handle = path.substringBefore('/').removePrefix("@")
+                if (!INSTAGRAM_HANDLE_REGEX.matches(handle) || handle.all { it == '.' }) {
+                    return null to "Invalid Instagram tag: use @username (letters, numbers, . or _; no spaces)"
+                }
+                return "@$handle" to null
+            }
+            SourcePlatform.REDDIT -> {
+                val lowerRaw = trimmed.lowercase()
+                if (lowerRaw.startsWith("u/") || lowerRaw.startsWith("/u/") ||
+                    lowerRaw.contains("/user/") || lowerRaw.startsWith("user/") ||
+                    lowerRaw.startsWith("@")
+                ) {
+                    return null to "Reddit items are subreddits only (r/name), not users (u/…)"
+                }
+                val path = stripUrlToPath(trimmed)
+                val first = path.substringBefore('/')
+                if (first.equals("u", ignoreCase = true) || first.equals("user", ignoreCase = true)) {
+                    return null to "Reddit items are subreddits only (r/name), not users (u/…)"
+                }
+                val name = when {
+                    path.startsWith("r/", ignoreCase = true) -> path.substring(2).substringBefore('/')
+                    path.startsWith("/r/", ignoreCase = true) -> path.substring(3).substringBefore('/')
+                    else -> path.substringBefore('/')
+                }
+                if (!REDDIT_SUB_REGEX.matches(name)) {
+                    return null to "Invalid subreddit: use r/name (letters, numbers, underscore; 2–21 chars)"
+                }
+                return "r/$name" to null
+            }
+        }
+    }
+
+    fun validateCreator(
+        platform: SourcePlatform,
+        raw: String,
+        existing: List<StoredMenuItem>,
+        excludeId: String? = null,
+    ): CreatorValidation {
+        if (raw.trim().isEmpty()) {
+            return CreatorValidation.Invalid(
+                if (platform == SourcePlatform.REDDIT) "Enter a subreddit (r/name)" else "Enter a creator tag (@handle)",
+            )
+        }
+        val (handle, error) = normalizeCreatorHandle(platform, raw)
+        if (handle == null) return CreatorValidation.Invalid(error ?: "Invalid tag")
+        val normalizedKey = handle.lowercase().removePrefix("@").removePrefix("r/")
+        val duplicate = existing.any { item ->
+            if (excludeId != null && item.id == excludeId) return@any false
+            if (item.kind == MenuItemKind.TOPIC || item.platform != platform) return@any false
+            val other = item.targetHandle.ifBlank { item.topic }
+                .lowercase().removePrefix("@").removePrefix("r/")
+            other == normalizedKey
+        }
+        if (duplicate) return CreatorValidation.Invalid("That creator/subreddit is already on your menu")
+        val kind = if (platform == SourcePlatform.REDDIT) MenuItemKind.SUBREDDIT else MenuItemKind.CREATOR
+        return CreatorValidation.Valid(kind, platform, handle)
+    }
+
+    fun sanitizeScopedThemes(raw: List<ScopedTheme>): List<ScopedTheme> {
+        val out = LinkedHashMap<String, ScopedTheme>()
+        for (theme in raw) {
+            val query = normalizeTopic(theme.query).take(MAX_TOPIC_LENGTH)
+            if (query.isEmpty()) continue
+            out.putIfAbsent(query.lowercase(), ScopedTheme(query, theme.onlyThisTheme))
+        }
+        return out.values.toList()
+    }
+
+    /** Adds a USER Creator/Subreddit menu item with clear validation errors. */
+    fun addCreatorMenuItem(
+        profile: StoredUserProfile,
+        platform: SourcePlatform,
+        rawTag: String,
+    ): CreatorAddResult {
+        val validation = validateCreator(platform, rawTag, profile.menuItems)
+        if (validation is CreatorValidation.Invalid) {
+            return CreatorAddResult(error = validation.message)
+        }
+        val valid = validation as CreatorValidation.Valid
+        val item = StoredMenuItem(
+            id = UUID.randomUUID().toString(),
+            topic = valid.handle,
+            weight = DEFAULT_USER_WEIGHT,
+            source = "USER",
+            eatCount = 0,
+            lastEaten = 0,
+            category = creatorCategoryFor(valid.platform),
+            categorySource = CATEGORY_SOURCE_USER,
+            portion = DEFAULT_PORTION,
+            kind = valid.kind,
+            platform = valid.platform,
+            targetHandle = valid.handle,
+        )
+        return CreatorAddResult(
+            profile = profile.copy(
+                menuItems = profile.menuItems + item,
+                lastUpdated = System.currentTimeMillis(),
+            ),
+            item = item,
+        )
+    }
+
+    fun addScopedTheme(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawQuery: String,
+        onlyThisTheme: Boolean = false,
+    ): StoredUserProfile {
+        val query = normalizeTopic(rawQuery).take(MAX_TOPIC_LENGTH)
+        if (query.isEmpty()) return profile
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val item = profile.menuItems[index]
+        if (item.scopedThemes.any { it.query.equals(query, ignoreCase = true) }) return profile
+        val updated = item.copy(scopedThemes = sanitizeScopedThemes(item.scopedThemes + ScopedTheme(query, onlyThisTheme)))
+        val list = profile.menuItems.toMutableList().also { it[index] = updated }
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
+    }
+
+    fun removeScopedTheme(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawQuery: String,
+    ): StoredUserProfile {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val item = profile.menuItems[index]
+        val filtered = item.scopedThemes.filterNot { it.query.equals(rawQuery.trim(), ignoreCase = true) }
+        if (filtered.size == item.scopedThemes.size) return profile
+        val list = profile.menuItems.toMutableList().also {
+            it[index] = item.copy(scopedThemes = filtered)
+        }
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
+    }
+
+    fun setScopedThemeOnly(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawQuery: String,
+        onlyThisTheme: Boolean,
+    ): StoredUserProfile {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val item = profile.menuItems[index]
+        if (item.scopedThemes.none { it.query.equals(rawQuery.trim(), ignoreCase = true) }) return profile
+        val updated = item.scopedThemes.map {
+            if (it.query.equals(rawQuery.trim(), ignoreCase = true)) it.copy(onlyThisTheme = onlyThisTheme) else it
+        }
+        val list = profile.menuItems.toMutableList().also { it[index] = item.copy(scopedThemes = updated) }
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
+    }
+
+    fun setTimeRange(profile: StoredUserProfile, range: TimeRange): StoredUserProfile =
+        if (profile.timeRange == range) profile
+        else profile.copy(timeRange = range, lastUpdated = System.currentTimeMillis())
+
     fun tierForSupport(support: Int): MenuTier = when {
         support >= MenuTier.CORE.minSupport -> MenuTier.CORE
         support >= MenuTier.REGULAR.minSupport -> MenuTier.REGULAR
@@ -127,7 +402,9 @@ object MenuPolicy {
     }
 
     fun isProtected(item: StoredMenuItem): Boolean =
-        item.source.equals("USER", ignoreCase = true) || item.locked
+        item.source.equals("USER", ignoreCase = true) ||
+            item.locked ||
+            item.kind != MenuItemKind.TOPIC
 
     /** Trims, dedupes and bounds alternate names, never repeating the topic itself. */
     fun sanitizeAliases(raw: List<String>, topic: String): List<String> {
@@ -236,18 +513,31 @@ object MenuPolicy {
         if (items.isEmpty()) return emptyList()
         val groups = LinkedHashMap<String, GroupBuilder>()
         for (item in items) {
-            val raw = item.category.trim()
-            val uncategorized = raw.isEmpty()
+            val creator = item.kind != MenuItemKind.TOPIC
+            val raw = if (creator) {
+                creatorCategoryFor(item.platform ?: SourcePlatform.REDDIT)
+            } else {
+                item.category.trim()
+            }
+            val uncategorized = !creator && raw.isEmpty()
             val display = if (uncategorized) UNCATEGORIZED_LABEL else raw
-            val key = if (uncategorized) "\u0000uncategorized" else display.lowercase()
-            val builder = groups.getOrPut(key) { GroupBuilder(display, uncategorized) }
+            val key = when {
+                creator -> "\u0000creator:${(item.platform ?: SourcePlatform.REDDIT).name}"
+                uncategorized -> "\u0000uncategorized"
+                else -> display.lowercase()
+            }
+            val builder = groups.getOrPut(key) {
+                GroupBuilder(display, uncategorized, creator)
+            }
             builder.items += item
         }
+        val platformOrder = creatorPlatformOrder()
         return groups.values
             .map { group ->
                 val subs = LinkedHashMap<String, MutableList<StoredMenuItem>>()
                 for (item in group.items) {
-                    val sub = item.subcategory.trim()
+                    val sub = if (group.creator) "" else item.subcategory.trim()
+                    if (group.creator) continue
                     subs.getOrPut(sub) { ArrayList() } += item
                 }
                 CategoryGroup(
@@ -267,22 +557,31 @@ object MenuPolicy {
                                 .thenBy { it.name.lowercase() },
                         ),
                     support = group.items.sumOf { it.support.coerceAtLeast(0) },
-                )
+                ) to group.creator
             }
             .sortedWith(
-                // USER groups first, then locked-AI/protected groups, then
-                // categorized AI groups by support, then Uncategorized last.
-                compareBy<CategoryGroup> { group ->
+                // Creator/Subreddit categories first (platform order), then
+                // USER topic groups, locked/protected groups, categorized AI,
+                // and Uncategorized last.
+                compareBy<Pair<CategoryGroup, Boolean>> { (group, creator) ->
                     when {
-                        group.items.any { it.source.equals("USER", ignoreCase = true) } -> 0
-                        group.items.any { isProtected(it) } -> 1
-                        !group.isUncategorized -> 2
-                        else -> 3
+                        creator -> 0
+                        group.items.any { it.source.equals("USER", ignoreCase = true) } -> 1
+                        group.items.any { isProtected(it) } -> 2
+                        !group.isUncategorized -> 3
+                        else -> 4
                     }
                 }
-                    .thenByDescending { it.support }
-                    .thenBy { it.name.lowercase() },
+                    .thenBy { (group, creator) ->
+                        if (!creator) 0 else {
+                            val platform = group.items.firstOrNull()?.platform ?: SourcePlatform.REDDIT
+                            platformOrder.indexOf(platform).coerceAtLeast(0)
+                        }
+                    }
+                    .thenByDescending { (group, _) -> group.support }
+                    .thenBy { (group, _) -> group.name.lowercase() },
             )
+            .map { it.first }
     }
 
     /**
@@ -312,22 +611,57 @@ object MenuPolicy {
                     CATEGORY_SOURCE_AI
                 else -> CATEGORY_SOURCE_USER
             }
+            val source = if (raw.source.equals("USER", ignoreCase = true)) "USER" else "AI"
+            var kind = raw.kind
+            var platform = raw.platform
+            var targetHandle = raw.targetHandle.trim()
+            var finalTopic = topic
+            var finalCategory = category
+            var finalCategorySource = categorySource
+            var themes = emptyList<ScopedTheme>()
+            if (kind != MenuItemKind.TOPIC) {
+                val effectivePlatform = platform
+                val rawHandle = targetHandle.ifBlank { finalTopic }
+                val (normalized, _) = if (effectivePlatform != null) {
+                    normalizeCreatorHandle(effectivePlatform, rawHandle)
+                } else {
+                    null to "missing platform"
+                }
+                if (effectivePlatform == null || normalized == null) {
+                    // Corrupt partial creator row: safely fall back to a plain topic
+                    // instead of crashing or silently dropping the row.
+                    kind = MenuItemKind.TOPIC
+                    platform = null
+                    targetHandle = ""
+                    themes = sanitizeScopedThemes(raw.scopedThemes)
+                } else {
+                    targetHandle = normalized
+                    if (finalTopic.isBlank() || finalTopic == "Untitled") finalTopic = normalized
+                    finalCategory = creatorCategoryFor(effectivePlatform)
+                    finalCategorySource = CATEGORY_SOURCE_USER
+                    themes = sanitizeScopedThemes(raw.scopedThemes)
+                }
+            }
             items += raw.copy(
                 id = id,
-                topic = topic,
-                aliases = sanitizeAliases(raw.aliases, topic),
+                topic = finalTopic,
+                aliases = sanitizeAliases(raw.aliases, finalTopic),
                 weight = sanitizeUnit(raw.weight, 0.0),
                 // The menu is written either by a cook (AI) or by the user.
                 // Legacy AUTO rows are AI rows.
-                source = if (raw.source.equals("USER", ignoreCase = true)) "USER" else "AI",
+                source = source,
                 eatCount = raw.eatCount.coerceAtLeast(0),
                 lastEaten = raw.lastEaten.coerceAtLeast(0),
-                category = category,
-                categorySource = categorySource,
+                category = finalCategory,
+                categorySource = finalCategorySource,
                 subcategory = raw.subcategory.trim().take(MAX_CATEGORY_LENGTH),
                 support = raw.support.coerceAtLeast(0),
                 portion = raw.portion.coerceIn(MIN_PORTION, MAX_PORTION),
                 locked = raw.locked,
+                kind = kind,
+                platform = platform.takeIf { kind != MenuItemKind.TOPIC },
+                targetHandle = targetHandle.takeIf { kind != MenuItemKind.TOPIC }.orEmpty(),
+                scopedThemes = themes,
             )
         }
         val sanitized = profile.copy(
@@ -412,14 +746,40 @@ object MenuPolicy {
         rawCategory: String,
         portion: Int,
         locked: Boolean,
+        scopedThemes: List<ScopedTheme>? = null,
     ): StoredUserProfile? {
         val index = profile.menuItems.indexOfFirst { it.id == itemId }
         if (index < 0) return null
+        val existing = profile.menuItems[index]
+        if (existing.kind != MenuItemKind.TOPIC && existing.platform != null) {
+            val validation = validateCreator(
+                existing.platform,
+                rawTopic,
+                profile.menuItems,
+                excludeId = itemId,
+            )
+            val valid = validation as? CreatorValidation.Valid ?: return null
+            val updatedItem = existing.copy(
+                topic = valid.handle,
+                targetHandle = valid.handle,
+                kind = valid.kind,
+                platform = valid.platform,
+                category = creatorCategoryFor(valid.platform),
+                categorySource = CATEGORY_SOURCE_USER,
+                portion = portion.coerceIn(MIN_PORTION, MAX_PORTION),
+                scopedThemes = sanitizeScopedThemes(scopedThemes ?: existing.scopedThemes),
+            )
+            val updatedList = profile.menuItems.toMutableList()
+            updatedList[index] = updatedItem
+            return profile.copy(
+                menuItems = updatedList,
+                lastUpdated = System.currentTimeMillis(),
+            )
+        }
         val validTopic = when (val v = validateNewTopic(rawTopic, profile.menuItems, excludeId = itemId)) {
             is TopicValidation.Valid -> v.topic
             else -> return null
         }
-        val existing = profile.menuItems[index]
         val category = rawCategory.trim().replace(WHITESPACE, " ").take(MAX_CATEGORY_LENGTH)
         val categorySource = when {
             category.isEmpty() -> ""
@@ -432,6 +792,7 @@ object MenuPolicy {
             categorySource = categorySource,
             portion = portion.coerceIn(MIN_PORTION, MAX_PORTION),
             locked = if (existing.source.equals("USER", ignoreCase = true)) existing.locked else locked,
+            scopedThemes = if (scopedThemes != null) sanitizeScopedThemes(scopedThemes) else existing.scopedThemes,
         )
         val updatedList = profile.menuItems.toMutableList()
         updatedList[index] = updatedItem
@@ -573,6 +934,7 @@ object MenuPolicy {
     private class GroupBuilder(
         val name: String,
         val uncategorized: Boolean,
+        val creator: Boolean = false,
     ) {
         val items = ArrayList<StoredMenuItem>()
     }
