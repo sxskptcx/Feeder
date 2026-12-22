@@ -152,7 +152,7 @@ object SourceFetchPlanPolicy {
         queries: List<QueryMixPolicy.Query>,
         dials: FetchDials = FetchDials(),
         capabilities: EndpointCapabilities = capabilitiesFor(source),
-        random: Random = Random(0),
+        random: Random = Random.Default,
     ): SourceFetchPlan {
         val safeQuota = quota.coerceAtLeast(0)
         val format = if (dials.formatMix.isFinite()) dials.formatMix.coerceIn(0.0, 1.0) else 0.5

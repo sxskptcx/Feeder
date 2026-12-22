@@ -38,6 +38,7 @@ object SourceQueryRouter {
         available: Set<String> = SourceWeightPolicy.SOURCES.toSet(),
         maxPerSource: Int = MAX_PER_SOURCE,
         allowedLanguages: Collection<String> = emptyList(),
+        random: Random = Random.Default,
     ): Plan {
         val cap = maxPerSource.coerceAtLeast(0)
         val allowed = SourceWeightPolicy.SOURCES.filter { it in available }
@@ -89,11 +90,10 @@ object SourceQueryRouter {
         for (source in sources) {
             val count = remaining[source] ?: 0
             if (count <= 0) continue
-            val seed = source.hashCode() * 31 + 0x5EED
             val sampled = QuerySamplingPolicy.sampleStratified(
                 ordered,
                 count,
-                Random(seed),
+                random,
             ).toMutableList()
             // Guarantee bare menu terms are present in every active source slice
             // so even 12.5% sources (TikTok/Instagram) search the bare term.

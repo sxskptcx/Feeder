@@ -1,0 +1,343 @@
+12-22 20:00:21.737  9743  9743 I FeederFeed: Refeed requested at generation 24
+12-22 20:00:21.754  9743  9743 I FeederFeed: Menu closed after Refeed request; keeping progressive update
+12-22 20:00:21.888  9743  9852 D DiscoveryWorker: routed queries: mix=100 {YOUTUBE=20, REDDIT=20, X=20, INSTAGRAM=20, TIKTOK=20} menuMatch={} routingWeights={YOUTUBE=1.0, REDDIT=1.0, X=1.0, INSTAGRAM=1.0, TIKTOK=1.0}
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=0 sub=r/triathlon over18=false query="beatbox highlights"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=1 sub=r/woahdude over18=false query="glass blowing"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=2 sub=r/computerhistory over18=false query="sitcom clips edit"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=3 sub=r/screenwriting over18=false query="blind taste test"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=4 sub=r/synthesizers over18=false query="esp32 highlights"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=5 sub=r/breadit over18=false query="escape room documentary"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=6 sub=r/mildlysatisfying over18=false query="badminton gameplay"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=7 sub=r/newskaters over18=false query="photo restoration"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=8 sub=r/medievalhistory over18=false query="neural network gameplay"
+12-22 20:00:22.240  9743  9854 I PlatformFetchers: Reddit deck slot=9 sub=r/mapporn over18=false query="wine making gameplay"
+12-22 20:00:22.356  9743  9853 I PlatformFetchers: Reddit fresh-sub failover -> r/learnuselesstalents for slot=2
+12-22 20:00:22.368  9743  9853 I PlatformFetchers: Reddit fresh-sub failover -> r/streetphotography for slot=1
+12-22 20:00:22.407  9743  9853 I PlatformFetchers: Reddit fresh-sub failover -> r/filmphotography for slot=0
+12-22 20:00:22.445  9743 10426 I PlatformFetchers: Reddit fresh-sub failover -> r/leopardgeckos for slot=2
+12-22 20:00:22.470  9743  9853 I PlatformFetchers: Reddit fresh-sub failover -> r/knitting for slot=1
+12-22 20:00:22.537  9743  9852 I PlatformFetchers: Reddit fresh-sub failover -> r/physics for slot=1
+12-22 20:00:22.543  9743  9852 I PlatformFetchers: Reddit fresh-sub failover -> r/arthistory for slot=0
+12-22 20:00:22.586  9743  9853 I PlatformFetchers: Reddit fresh-sub failover -> r/espresso for slot=2
+12-22 20:00:22.669  9743  9885 I PlatformFetchers: Reddit fresh-sub failover -> r/darkroom for slot=1
+12-22 20:00:22.686  9743  9854 I PlatformFetchers: Reddit fresh-sub failover -> r/unresolvedmysteries for slot=2
+12-22 20:00:22.740  9743 10443 I PlatformFetchers: Reddit fresh-sub failover -> r/dogs for slot=0
+12-22 20:00:22.801  9743 10427 I PlatformFetchers: Reddit fresh-sub failover -> r/nature for slot=3
+12-22 20:00:22.825  9743  9850 I PlatformFetchers: Reddit fresh-sub failover -> r/skateboarding for slot=7
+12-22 20:00:22.842  9743  9850 I PlatformFetchers: Reddit fresh-sub failover -> r/backpacking for slot=0
+12-22 20:00:22.896  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/crochet for slot=3
+12-22 20:00:22.944  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/bonsai for slot=5
+12-22 20:00:22.964  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/filmmaking for slot=7
+12-22 20:00:22.968  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/pcmasterrace for slot=3
+12-22 20:00:23.037  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/leathercraft for slot=5
+12-22 20:00:23.097  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/news for slot=3
+12-22 20:00:23.115  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/weaving for slot=7
+12-22 20:00:23.120  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/awwgifs for slot=5
+12-22 20:00:23.195  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/woodcarving for slot=5
+12-22 20:00:23.197  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/warhammer for slot=6
+12-22 20:00:23.259  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/photography for slot=7
+12-22 20:00:23.333  9743  9850 I PlatformFetchers: Reddit fresh-sub failover -> r/pinball for slot=8
+12-22 20:00:23.342  9743  9850 I PlatformFetchers: Reddit fresh-sub failover -> r/mildlyinteresting for slot=4
+12-22 20:00:23.373  9743  9854 I PlatformFetchers: Reddit fresh-sub failover -> r/yoga for slot=6
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=0 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=1 platform=INSTAGRAM subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=2 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=3 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=4 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=5 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=6 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=7 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=8 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=9 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=10 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=11 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=12 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=13 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=14 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=15 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=16 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=17 platform=INSTAGRAM subreddit=- query="octopus" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=18 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=19 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=20 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=21 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=22 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=23 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=24 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=25 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=26 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=27 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=28 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=29 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.412  9743 10534 D FeederDiscovery: round=1 slot=30 platform=INSTAGRAM subreddit=- query="carpet cleaning" over18=false aiFiltered=false
+12-22 20:00:23.427  9743  9850 I PlatformFetchers: Reddit fresh-sub failover -> r/minecraftbuilds for slot=8
+12-22 20:00:23.444  9743  9850 I PlatformFetchers: Reddit fresh-sub failover -> r/mushroomgrowers for slot=4
+12-22 20:00:23.469  9743 10534 I FeederStorage: Refeed updated [INSTAGRAM]: added 13, kept 117 rows
+12-22 20:00:23.472  9743 10534 I DiscoveryWorker: Refeed progressive commit source=INSTAGRAM accepted=13 staged=13/13 inserted=13 menuMatch=0.00 remaining={YOUTUBE=31, REDDIT=30, X=13, TIKTOK=13}
+12-22 20:00:23.481  9743  9743 I FeederFeed: Refeed generation 25 committed progressively; kept 1 visible page(s), current=0
+12-22 20:00:23.520  9743  9854 I PlatformFetchers: Reddit fresh-sub failover -> r/mars for slot=8
+12-22 20:00:23.532  9743  9854 I PlatformFetchers: Reddit fresh-sub failover -> r/bikeworld for slot=4
+12-22 20:00:23.546  9743  9854 I PlatformFetchers: Reddit fresh-sub failover -> r/ocean for slot=6
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=0 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=1 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=2 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=3 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=4 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=5 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=6 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=7 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=8 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=9 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=10 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=11 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=12 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=13 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=14 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=15 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=16 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=17 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=18 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=19 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=20 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=21 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=22 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=23 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=24 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=25 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=26 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=27 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=28 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=29 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=30 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=31 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=32 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=33 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=34 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=35 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=36 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=37 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=38 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=39 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=40 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=41 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=42 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=43 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=44 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=45 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=46 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=47 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=48 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=49 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=50 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=51 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=52 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=53 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=54 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=55 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=56 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=57 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=58 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=59 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=60 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=61 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=62 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=63 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=64 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=65 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=66 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=67 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=68 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=69 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=70 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=71 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=72 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=73 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=74 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=75 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=76 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=77 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=78 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=79 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=80 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=81 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=82 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=83 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=84 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=85 platform=YOUTUBE subreddit=- query="parade clips" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=86 platform=YOUTUBE subreddit=- query="stained glass guide" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=87 platform=YOUTUBE subreddit=- query="trams tutorial" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=88 platform=YOUTUBE subreddit=- query="anatomy lesson" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=89 platform=YOUTUBE subreddit=- query="robot arm edit" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=90 platform=YOUTUBE subreddit=- query="double bass documentary" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=91 platform=YOUTUBE subreddit=- query="windsurfing" over18=false aiFiltered=false
+12-22 20:00:23.547  9743 10534 D FeederDiscovery: round=1 slot=92 platform=YOUTUBE subreddit=- query="self hosting highlights" over18=false aiFiltered=false
+12-22 20:00:23.617  9743  9854 I PlatformFetchers: Reddit fresh-sub failover -> r/editing for slot=8
+12-22 20:00:23.622  9743 10534 I FeederStorage: Refeed updated [YOUTUBE]: added 31, kept 99 rows
+12-22 20:00:23.628  9743 10534 I DiscoveryWorker: Refeed progressive commit source=YOUTUBE accepted=31 staged=31/31 inserted=31 menuMatch=0.00 remaining={REDDIT=30, X=13, TIKTOK=13}
+12-22 20:00:23.630  9743  9743 I FeederFeed: Refeed generation 26 committed progressively; kept 1 visible page(s), current=0
+12-22 20:00:23.632  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/turning for slot=4
+12-22 20:00:23.638  9743 10534 I PlatformFetchers: Reddit fresh-sub failover -> r/chess for slot=6
+12-22 20:00:23.718  9743 10428 I PlatformFetchers: Reddit fresh-sub failover -> r/therewasanattempt for slot=9
+12-22 20:00:23.865  9743 10427 I PlatformFetchers: Reddit fresh-sub failover -> r/weightroom for slot=9
+12-22 20:00:23.941  9743 10443 I PlatformFetchers: Reddit fresh-sub failover -> r/lookatmydog for slot=9
+12-22 20:00:24.082  9743 10443 I PlatformFetchers: Reddit fresh-sub failover -> r/aquaponics for slot=9
+12-22 20:00:24.528  9743 10443 I PlatformFetchers: Reddit embed fresh-sub failover -> r/howto slot=2
+12-22 20:00:24.675  9743 10443 I PlatformFetchers: Reddit embed fresh-sub failover -> r/abandonedporn slot=3
+12-22 20:00:24.678  9743  9825 I PlatformFetchers: Reddit embed fresh-sub failover -> r/gifrecipes slot=0
+12-22 20:00:25.011  9743 10443 I PlatformFetchers: Reddit embed fresh-sub failover -> r/filmmakers slot=2
+12-22 20:00:25.091  9743  9825 I PlatformFetchers: Reddit embed fresh-sub failover -> r/chemicalreactiongifs slot=3
+12-22 20:00:26.396  9743  9852 I PlatformFetchers: Reddit embed fresh-sub failover -> r/parkour slot=8
+12-22 20:00:27.270  9743 10534 I PlatformFetchers: Reddit discovered 77 candidates (asked 90, arctic=0, embed=96 (SUCCESS), slots=10, backup=0, hideNsfw=true, queries=beatbox highlights | sitcom clips edit | glass blowing | esp32 highlights | blind taste test, pullpush=null)
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=0 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=1 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=2 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=3 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=4 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=5 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=6 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=7 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=8 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=9 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=10 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=11 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=12 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=13 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=14 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=15 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=16 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=17 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=18 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=19 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=20 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=21 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=22 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=23 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=24 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=25 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=26 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=27 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=28 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=29 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=30 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=31 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=32 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=33 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=34 platform=REDDIT subreddit=synthesizers query="esp32 highlights" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=35 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=36 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=37 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=38 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.295  9743 10534 D FeederDiscovery: round=1 slot=39 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=40 platform=REDDIT subreddit=synthesizers query="esp32 highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=41 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=42 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=43 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=44 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=45 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=46 platform=REDDIT subreddit=synthesizers query="esp32 highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=47 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=48 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=49 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=50 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=51 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=52 platform=REDDIT subreddit=synthesizers query="esp32 highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=53 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=54 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=55 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=56 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=57 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=58 platform=REDDIT subreddit=filmmakers query="sitcom clips edit" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=59 platform=REDDIT subreddit=breadit query="escape room documentary" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=60 platform=REDDIT subreddit=mapporn query="wine making gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=61 platform=REDDIT subreddit=synthesizers query="esp32 highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=62 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=63 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=64 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=65 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=66 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=67 platform=REDDIT subreddit=filmmakers query="sitcom clips edit" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=68 platform=REDDIT subreddit=breadit query="escape room documentary" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=69 platform=REDDIT subreddit=mapporn query="wine making gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=70 platform=REDDIT subreddit=synthesizers query="esp32 highlights" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=71 platform=REDDIT subreddit=chemicalreactiongifs query="blind taste test" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=72 platform=REDDIT subreddit=mildlysatisfying query="badminton gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=73 platform=REDDIT subreddit=newskaters query="photo restoration" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=74 platform=REDDIT subreddit=woahdude query="glass blowing" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=75 platform=REDDIT subreddit=parkour query="neural network gameplay" over18=false aiFiltered=false
+12-22 20:00:27.296  9743 10534 D FeederDiscovery: round=1 slot=76 platform=REDDIT subreddit=gifrecipes query="beatbox highlights" over18=false aiFiltered=false
+12-22 20:00:27.310  9743 10534 I FeederStorage: Refeed updated [REDDIT]: added 30, kept 100 rows
+12-22 20:00:27.318  9743 10534 I DiscoveryWorker: Refeed progressive commit source=REDDIT accepted=30 staged=30/30 inserted=30 menuMatch=0.00 remaining={X=13, TIKTOK=13}
+12-22 20:00:27.325  9743  9743 I FeederFeed: Refeed generation 27 committed progressively; kept 1 visible page(s), current=0
+12-22 20:00:30.470  9743  9852 D FeederDiscovery: round=1 slot=0 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=1 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=2 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=3 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=4 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=5 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=6 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=7 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=8 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=9 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=10 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=11 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=12 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=13 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=14 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=15 platform=TIKTOK subreddit=- query="piano" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=16 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=17 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=18 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=19 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=20 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=21 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=22 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=23 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=24 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=25 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=26 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=27 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=28 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=29 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=30 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=31 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=32 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=33 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=34 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=35 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=36 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=37 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.471  9743  9852 D FeederDiscovery: round=1 slot=38 platform=TIKTOK subreddit=- query="physiotherapy" over18=false aiFiltered=false
+12-22 20:00:30.496  9743  9852 I FeederStorage: Refeed updated [TIKTOK]: added 13, kept 117 rows
+12-22 20:00:30.505  9743  9852 I DiscoveryWorker: Refeed progressive commit source=TIKTOK accepted=13 staged=13/13 inserted=13 menuMatch=0.00 remaining={X=13}
+12-22 20:00:30.505  9743  9743 I FeederFeed: Refeed generation 28 committed progressively; kept 1 visible page(s), current=0
+12-22 20:00:38.953  9743 10429 D FeederDiscovery: round=1 slot=0 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.953  9743 10429 D FeederDiscovery: round=1 slot=1 platform=X subreddit=- query="vineyard" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=2 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=3 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=4 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=5 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=6 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=7 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=8 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=9 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=10 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=11 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=12 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=13 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=14 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=15 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=16 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=17 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=18 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=19 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=20 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=21 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=22 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=23 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.954  9743 10429 D FeederDiscovery: round=1 slot=24 platform=X subreddit=- query="joinery" over18=false aiFiltered=false
+12-22 20:00:38.992  9743 10429 I FeederStorage: Refeed updated [X]: added 13, kept 117 rows
+12-22 20:00:38.998  9743  9743 I FeederFeed: Refeed generation 29 committed progressively; kept 1 visible page(s), current=0
+12-22 20:00:39.003  9743 10429 I DiscoveryWorker: Refeed progressive commit source=X accepted=13 staged=13/13 inserted=13 menuMatch=0.00 remaining={}
+12-22 20:00:39.009  9743 10429 I DiscoveryWorker: Refeed finished progressively: staged={INSTAGRAM=13, YOUTUBE=31, REDDIT=30, TIKTOK=13, X=13} deficits={} inserted=100 elapsed=17113ms
+12-22 20:00:39.034  9743  9743 I FeederFeed: Refeed generation 30 committed progressively; kept 1 visible page(s), current=0
+12-22 20:00:39.035  9743  9743 I FeederFeed: Refeed update finished at generation 30

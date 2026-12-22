@@ -99,12 +99,22 @@ class OnnxEmbedder(
                 return EmbeddingMath.sentenceVector(hidden, tokens.attentionMask)
             }
         } finally {
-            inputs.values.forEach { runCatching { it.close() } }
+            inputs.values.forEach {
+                try {
+                    it.close()
+                } catch (_: Exception) {
+                    // Best-effort tensor cleanup.
+                }
+            }
         }
     }
 
     override fun close() {
-        runCatching { session.close() }
+        try {
+            session.close()
+        } catch (_: Exception) {
+            // Best-effort session cleanup.
+        }
     }
 
     companion object {

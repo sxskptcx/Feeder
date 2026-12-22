@@ -93,7 +93,13 @@ class LlamatikEngine : LlamaEngine {
     }
 
     override fun unload() {
-        if (loaded) runCatching { LlamaBridge.shutdown() }
+        if (loaded) {
+            try {
+                LlamaBridge.shutdown()
+            } catch (_: Exception) {
+                // Best-effort native unload.
+            }
+        }
         loaded = false
     }
 

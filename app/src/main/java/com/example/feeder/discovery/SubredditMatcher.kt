@@ -737,6 +737,7 @@ object SubredditMatcher {
         target: SubredditMenuTarget,
         limit: Int = DEFAULT_PER_ITEM,
         embedder: (suspend (List<String>) -> List<FloatArray>?)? = null,
+        allowNsfw: Boolean = true,
     ): List<SubredditMatch> {
         val cap = limit.coerceIn(1, MAX_PER_ITEM)
         if (entries.isEmpty() || target.itemText.isBlank()) return emptyList()
@@ -747,6 +748,12 @@ object SubredditMatcher {
         val scored = ArrayList<ScoredEntry>(candidateIds.size)
         for (id in candidateIds) {
             val entry = entries[id]
+            if (!allowNsfw && (
+                    entry.over18 || RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name)
+                    )
+            ) {
+                continue
+            }
             val lexical = lexicalScore(
                 profile = profile,
                 entry = entry,
@@ -821,13 +828,15 @@ object SubredditMatcher {
             )
             .take(cap)
         if (entries.size >= 10_000) {
-            runCatching {
+            try {
                 Log.i(
                     TAG,
                     "match target=\"${target.itemText}\" candidates=${candidateIds.size} " +
                         "results=${result.size} ms=${(System.nanoTime() - matchStartedAtNs) / 1_000_000L} " +
                         "top=${result.joinToString(",") { "r/${it.entry.name}" }.take(120)}",
                 )
+            } catch (_: Throwable) {
+                // android.util.Log is a no-op stub in plain JVM unit tests.
             }
         }
         return result
@@ -843,12 +852,19 @@ object SubredditMatcher {
         targets: List<SubredditMenuTarget>,
         perItem: Int = DEFAULT_PER_ITEM,
         embedder: (suspend (List<String>) -> List<FloatArray>?)? = null,
+        allowNsfw: Boolean = true,
     ): List<SubredditMatchGroup> {
         if (targets.isEmpty() || entries.isEmpty()) return emptyList()
         val used = HashSet<String>()
         val groups = ArrayList<SubredditMatchGroup>()
         for (target in targets) {
-            val candidates = match(entries, target, limit = MAX_PER_ITEM, embedder = embedder)
+            val candidates = match(
+                entries = entries,
+                target = target,
+                limit = MAX_PER_ITEM,
+                embedder = embedder,
+                allowNsfw = allowNsfw,
+            )
             val unique = candidates.filter { used.add(it.entry.name.lowercase()) }.take(perItem)
             if (unique.isNotEmpty()) {
                 groups += SubredditMatchGroup(target, unique)

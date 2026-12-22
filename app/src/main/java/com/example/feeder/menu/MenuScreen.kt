@@ -70,7 +70,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -569,7 +569,7 @@ fun MenuScreen(
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                TabRow(selectedTabIndex = tab) {
+                PrimaryTabRow(selectedTabIndex = tab) {
                     Tab(
                         selected = tab == 0,
                         onClick = { tab = 0 },
@@ -1453,7 +1453,7 @@ private fun MenuItemCard(
                     ) {
                         StatusPill(
                             text = when {
-                                isCreatorItem && item.platform != null ->
+                                isCreatorItem ->
                                     if (item.kind == MenuItemKind.SUBREDDIT) "SUBREDDIT · Reddit"
                                     else "CREATOR · ${item.platform.displayName}"
                                 isUserItem -> "USER"
@@ -2269,7 +2269,7 @@ private fun EditItemDialog(
 
     fun submit() {
         if (isCreatorItem) {
-            val platform = item.platform ?: return
+            val platform = item.platform
             when (val v = MenuPolicy.validateCreator(platform, topic, existingItems, excludeId = item.id)) {
                 is MenuPolicy.CreatorValidation.Invalid -> error = v.message
                 is MenuPolicy.CreatorValidation.Valid -> {

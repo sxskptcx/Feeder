@@ -65,6 +65,7 @@ object TimeWindowPolicy {
         val value = when (raw) {
             is Number -> raw.toDouble()
             is String -> raw.toDoubleOrNull()
+            is kotlinx.serialization.json.JsonPrimitive -> raw.content.toDoubleOrNull()
             else -> null
         } ?: return 0L
         if (!value.isFinite() || value <= 0.0) return 0L

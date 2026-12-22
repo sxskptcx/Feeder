@@ -7,6 +7,8 @@ import com.example.feeder.ai.MenuRebuildPolicy
 import com.example.feeder.ai.SemanticInterest
 import com.example.feeder.ai.SemanticProfilePolicy
 import com.example.feeder.ai.StableHash
+import com.example.feeder.discovery.DiscoveryFilterPolicy
+import com.example.feeder.discovery.DiscoveryFilterSettings
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.feed.ResolvePriority
 import com.example.feeder.feed.ResolvedStream
@@ -199,6 +201,43 @@ class FeedRepository(
     /** Persists a settings change and applies its retention immediately. */
     suspend fun saveAppSettings(settings: StoredAppSettings) {
         StorageBoundary.run(Unit, ::logStorageError) { storage.saveAppSettings(settings) }
+    }
+
+    /** Current NSFW/AI discovery filter toggles. */
+    suspend fun getDiscoveryFilterSettings(): DiscoveryFilterSettings =
+        StorageBoundary.run(DiscoveryFilterSettings(), ::logStorageError) {
+            DiscoveryFilterSettings.from(storage.loadAppSettings())
+        }
+
+    /**
+     * Applies the active NSFW (Reddit only) / AI-generated filters to the
+     * unplayed candidate pool in place: drops only unplayed rows that fail the
+     * filters (plus excess/adjacent NSFW rows when Reddit NSFW is allowed).
+     * Played history, rejected quarantine and Saved Videos are never touched.
+     * Returns how many unplayed rows were removed.
+     */
+    suspend fun purgeFilteredUnplayed(): Int =
+        purgeFilteredUnplayed(getDiscoveryFilterSettings())
+
+    suspend fun purgeFilteredUnplayed(
+        settings: DiscoveryFilterSettings,
+    ): Int = StorageBoundary.run(0, ::logStorageError) {
+        val unplayed = storage.loadUnplayedCandidates()
+        val kept = DiscoveryFilterPolicy.filterQueue(unplayed, settings)
+        val keptIds = kept.mapTo(HashSet()) { it.id }
+        val droppedIds = unplayed.asSequence()
+            .map { it.id }
+            .filter { it !in keptIds }
+            .toSet()
+        val removed = if (droppedIds.isEmpty()) 0 else {
+            storage.removeUnplayedCandidates(droppedIds)
+        }
+        android.util.Log.d(
+            "FeederFilter",
+            "queue refresh unplayed=${unplayed.size} removed=$removed " +
+                "hideNsfw=${settings.hideRedditNsfw} hideAi=${settings.hideAiGenerated}",
+        )
+        removed
     }
 
     /** The local playback record, already filtered by the user's retention. */

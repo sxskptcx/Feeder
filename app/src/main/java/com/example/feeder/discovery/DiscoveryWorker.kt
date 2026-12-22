@@ -196,7 +196,6 @@ class DiscoveryWorker(
         val dials: SourceFetchPlanPolicy.FetchDials,
         val routes: Map<String, List<QueryMixPolicy.Query>>,
         val queryByText: Map<String, QueryMixPolicy.Query>,
-        val seed: Long,
     )
 
     override suspend fun doWork(): Result {
@@ -220,7 +219,11 @@ class DiscoveryWorker(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } finally {
-            runCatching { RUN_MUTEX.unlock() }
+            try {
+                RUN_MUTEX.unlock()
+            } catch (_: Exception) {
+                // Mutex already unlocked.
+            }
             DiscoveryTelemetry.stopIfRunning()
         }
     }
@@ -241,6 +244,8 @@ class DiscoveryWorker(
         val allowed = settings.allowedLanguages
         val weights = SourceWeightPolicy.sanitize(settings.sourceWeights)
         val active = SourceWeightPolicy.activeSources(weights)
+        val queryHistory = QueryHistoryStore(applicationContext)
+        val recentQueries = queryHistory.recent()
         val mix = QueryMixPolicy.mix(
             // Direct Creator / Subreddit items are fetched from their exact
             // target below; they are never turned into general topic queries.
@@ -260,7 +265,15 @@ class DiscoveryWorker(
             aiSeeds = emptyList(),
             allowedLanguages = allowed,
             popularityMix = profile.popularityMix,
-            random = Random(now),
+            random = Random.Default,
+            recentQueries = recentQueries,
+        )
+        // Persist the free/exploration queries just used so the next fetch
+        // draws fresh terms outside the rolling 150-query cooldown.
+        queryHistory.record(
+            mix.queries
+                .filter { it.reason != QueryMixPolicy.REASON_MENU }
+                .map { it.text },
         )
         // Query budget preference: the platform whose fetched videos matched
         // the menu best on recent runs gets a bounded share of search queries
@@ -272,6 +285,7 @@ class DiscoveryWorker(
             routingWeights,
             available = active,
             allowedLanguages = allowed,
+            random = Random.Default,
         ).routes.also { routed ->
             android.util.Log.d(
                 WORKER_TAG,
@@ -295,7 +309,6 @@ class DiscoveryWorker(
             ),
             routes = routes,
             queryByText = mix.queries.associateBy { it.text.trim().lowercase() },
-            seed = now,
         )
     }
 
@@ -704,11 +717,13 @@ class DiscoveryWorker(
             throw cancelled
         } catch (e: Exception) {
             if (refeedOpen) {
-                runCatching {
+                try {
                     DiscoveryLedger.recordRefeedFinished(
                         applicationContext,
                         DiscoveryLedger.current().pendingDeficits,
                     )
+                } catch (_: Exception) {
+                    // Best-effort refeed cleanup.
                 }
                 refeedOpen = false
             }
@@ -832,7 +847,7 @@ class DiscoveryWorker(
             quota = quota,
             queries = snapshot.routes[source].orEmpty(),
             dials = snapshot.dials,
-            random = Random(snapshot.seed + source.hashCode() * 31L + round * 17L),
+            random = Random.Default,
         )
         // Leave a small margin before the fill's hard per-source timeout so
         // fetchers return partial results cleanly instead of being cancelled
@@ -895,6 +910,7 @@ class DiscoveryWorker(
                         plan = plan,
                         endpointIds = endpointIds,
                         deadlineAtMs = deadlineAt,
+                        hideRedditNsfw = snapshot.settings.hideRedditNsfw,
                     )
                     "X" -> {
                         // Resolution is expensive; request only a small margin over
@@ -1027,6 +1043,55 @@ class DiscoveryWorker(
                 videoLanguage = if (item.videoLanguage.isBlank()) effectiveLang else item.videoLanguage,
             )
         }
+        // Phase 2: transparent user-controlled AI-generated + Reddit NSFW
+        // filters at ingestion. AI applies to all 5 platforms; NSFW is strictly
+        // Reddit-only. Filtered counts are logged (FeederFilter) for on-device
+        // verification; per-item diversity logs use FeederDiscovery.
+        val aiDropped: Int
+        val afterAi: List<FeedItem>
+        if (snapshot.settings.hideAiGenerated) {
+            val flagged = kept.filter { AiContentFilterPolicy.isAiGenerated(it) }
+            aiDropped = flagged.size
+            afterAi = kept.filterNot { AiContentFilterPolicy.isAiGenerated(it) }
+        } else {
+            aiDropped = 0
+            afterAi = kept
+        }
+        val keptFinal: List<FeedItem>
+        val nsfwDropped: Int
+        if (source.equals("REDDIT", ignoreCase = true)) {
+            val filteredReddit = RedditNsfwPolicy.filterRedditBatch(
+                afterAi,
+                snapshot.settings.hideRedditNsfw,
+            )
+            keptFinal = filteredReddit
+            nsfwDropped = afterAi.size - filteredReddit.size
+        } else {
+            keptFinal = afterAi
+            nsfwDropped = 0
+        }
+        if (aiDropped > 0 || nsfwDropped > 0) {
+            android.util.Log.d(
+                "FeederFilter",
+                "round=$round source=$source aiDropped=$aiDropped nsfwDropped=$nsfwDropped " +
+                    "kept=${keptFinal.size}/${raw.size} hideNsfw=${snapshot.settings.hideRedditNsfw} " +
+                    "hideAi=${snapshot.settings.hideAiGenerated}",
+            )
+        }
+        for ((slot, item) in keptFinal.withIndex()) {
+            val subreddit = if (source.equals("REDDIT", ignoreCase = true)) {
+                RedditNsfwPolicy.subredditOf(item.pageUrl)
+            } else {
+                ""
+            }
+            android.util.Log.d(
+                "FeederDiscovery",
+                "round=$round slot=$slot platform=$source " +
+                    "subreddit=${subreddit.ifEmpty { "-" }} " +
+                    "query=\"${item.discoveryQuery.replace('"', ' ')}\" " +
+                    "over18=${RedditNsfwPolicy.isNsfw(item)} aiFiltered=false",
+            )
+        }
         val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(0L)
         val combinedOutcomes = LinkedHashMap<String, EndpointBudgetPolicy.Outcome>()
         for ((id, outcome) in sink.endpointOutcomes) combinedOutcomes[id] = outcome
@@ -1044,7 +1109,7 @@ class DiscoveryWorker(
         }
         val result = FetchResult(
             source = source,
-            items = kept,
+            items = keptFinal,
             requested = quota,
             attempted = raw.size,
             languageFiltered = languageFiltered,

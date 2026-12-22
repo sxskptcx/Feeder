@@ -112,7 +112,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
@@ -143,6 +143,8 @@ import com.example.feeder.ai.CookService
 import com.example.feeder.ai.EmbeddingService
 import com.example.feeder.ai.SemanticMatcher
 import com.example.feeder.discovery.DiscoveryDiagnosticsPolicy
+import com.example.feeder.discovery.DiscoveryFilterPolicy
+import com.example.feeder.discovery.DiscoveryFilterSettings
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker
@@ -397,6 +399,9 @@ fun VideoFeedScreen(
     val eatenUrls = remember { mutableSetOf<String>() }
     // 3.2: user language filter (empty = all) + per-URL detection cache.
     var allowedLanguages by remember { mutableStateOf<List<String>>(emptyList()) }
+    // User-controlled discovery filters (NSFW Reddit-only + AI all-platforms).
+    var discoveryFilterSettings by remember { mutableStateOf(DiscoveryFilterSettings()) }
+    var settingsTouchedFilters by remember { mutableStateOf(false) }
     // 3.5f: platforms the user kept above 0% (all by default, one in strict mode).
     var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     // Slice 8: full weights for weighted cross-source served-order mixing.
@@ -558,6 +563,60 @@ fun VideoFeedScreen(
         }
     }
 
+    fun applyDiscoveryFiltersToUpcoming(settings: DiscoveryFilterSettings) {
+        if (feedItems.isEmpty()) return
+        val current = pagerState.currentPage.coerceIn(0, feedItems.lastIndex)
+        val headSize = (current + 1).coerceAtMost(feedItems.size)
+        val head = feedItems.take(headSize)
+        val tail = feedItems.drop(headSize)
+        if (tail.isEmpty()) return
+        val keptTail = DiscoveryFilterPolicy.filterUpcoming(head, tail, settings)
+        if (keptTail.size == tail.size) return
+        val keptUrls = keptTail.mapTo(HashSet()) { it.pageUrl }
+        val dropped = tail.filter { it.pageUrl !in keptUrls }
+        for (item in dropped) {
+            inFlightJobs.remove(item.pageUrl)?.cancel()
+            StreamResolver.cancel(item.pageUrl)
+            inFlightEstimatedIndex.remove(item.pageUrl)
+            inFlightStartedAt.remove(item.pageUrl)
+            deferredTimeoutUntil.remove(item.pageUrl)
+            resolvedStreams.remove(item.pageUrl)
+            curationBreakdowns.remove(item.pageUrl)
+            embedPages.remove(item.pageUrl)
+            attemptedUrls.remove(item.pageUrl)
+        }
+        feedItems = head + keptTail
+        Log.d(
+            "FeederFilter",
+            "in-place queue refresh removed=${dropped.size} upcoming row(s); " +
+                "keptHead=$headSize currentPage=$current " +
+                "hideNsfw=${settings.hideRedditNsfw} hideAi=${settings.hideAiGenerated}",
+        )
+    }
+
+    fun onDiscoveryFiltersChanged() {
+        settingsTouchedFilters = true
+        scope.launch {
+            val settings = withContext(Dispatchers.IO) {
+                repository.getDiscoveryFilterSettings()
+            }
+            discoveryFilterSettings = settings
+            withContext(Dispatchers.IO) {
+                repository.purgeFilteredUnplayed(settings)
+            }
+            applyDiscoveryFiltersToUpcoming(settings)
+            unplayedCount = withContext(Dispatchers.IO) {
+                repository.loadUnplayedCandidates().size
+            }
+            Log.d(
+                "FeederFilter",
+                "toggle applied in place hideNsfw=${settings.hideRedditNsfw} " +
+                    "hideAi=${settings.hideAiGenerated} feedItems=${feedItems.size} " +
+                    "unplayed=$unplayedCount",
+            )
+        }
+    }
+
     suspend fun refreshFeedFilters(
         requireReadySource: Boolean = true,
         enqueueDiscovery: Boolean = true,
@@ -569,9 +628,12 @@ fun VideoFeedScreen(
         val languages = repository.languageFilter()
         val weights = repository.sourceWeights()
         val sources = SourceWeightPolicy.activeSources(weights)
+        val filters = repository.getDiscoveryFilterSettings()
         allowedLanguages = languages
         activeSources = sources
         sourceWeights = weights
+        discoveryFilterSettings = filters
+        applyDiscoveryFiltersToUpcoming(filters)
         if (enqueueDiscovery && !refeedRequested &&
             (!requireReadySource || DiscoveryWorker.hasReadySource(context, sources))
         ) {
@@ -603,6 +665,9 @@ fun VideoFeedScreen(
 
     // First-run seeding + initial discovery, then continuous background refill.
     LaunchedEffect(Unit) {
+        discoveryFilterSettings = withContext(Dispatchers.IO) {
+            repository.getDiscoveryFilterSettings()
+        }
         savedUrls = withContext(Dispatchers.IO) {
             // Phase 2.8: apply retention, fold journals and archive eats once
             // per start before the pool is read.
@@ -668,7 +733,10 @@ fun VideoFeedScreen(
     LaunchedEffect(menuOpen, settingsOpen) {
         val open = menuOpen || settingsOpen
         if (open) {
-            if (settingsOpen) settingsWasOpen = true
+            if (settingsOpen) {
+                settingsWasOpen = true
+                settingsTouchedFilters = false
+            }
         }
         if (!open && sheetsWereOpen) {
             devOverlay = FeedDebug.devOverlay(context)
@@ -683,7 +751,21 @@ fun VideoFeedScreen(
                     menuConfigDirty = false
                     startProgressiveRegeneration()
                 }
-                settingsWasOpen -> applyFeedConfigChange()
+                settingsWasOpen -> {
+                    if (settingsTouchedFilters) {
+                        // Filters were already applied in place: keep the
+                        // current player/position and upcoming pages intact.
+                        settingsTouchedFilters = false
+                        scope.launch {
+                            refreshFeedFilters(
+                                requireReadySource = false,
+                                enqueueDiscovery = false,
+                            )
+                        }
+                    } else {
+                        applyFeedConfigChange()
+                    }
+                }
             }
             settingsWasOpen = false
         }
@@ -734,9 +816,13 @@ fun VideoFeedScreen(
                 delay(1_500)
                 continue
             }
-            val unplayed = withContext(Dispatchers.IO) {
+            val unplayedRaw = withContext(Dispatchers.IO) {
                 repository.loadUnplayedCandidates()
             }
+            val unplayed = DiscoveryFilterPolicy.filterQueue(
+                unplayedRaw,
+                discoveryFilterSettings,
+            )
             unplayedCount = unplayed.size
 
             // Phase 2.9e: composite, explainable curation.
@@ -990,9 +1076,11 @@ fun VideoFeedScreen(
                             }
                             if (embedPostId != null && embedAllowed()) {
                                 withContext(Dispatchers.Main.immediate) {
-                                    embedPages[url] = embedPostId
-                                    if (feedItems.none { it.pageUrl == url }) {
-                                        feedItems = feedItems + candidate
+                                    if (DiscoveryFilterPolicy.allows(candidate, discoveryFilterSettings)) {
+                                        embedPages[url] = embedPostId
+                                        if (feedItems.none { it.pageUrl == url }) {
+                                            feedItems = feedItems + candidate
+                                        }
                                     }
                                 }
                                 return@launch
@@ -1046,15 +1134,17 @@ fun VideoFeedScreen(
                         }
                         withContext(Dispatchers.Main.immediate) {
                             deferredTimeoutUntil.remove(url)
-                            resolvedStreams[url] = stream
-                            if (feedItems.none { it.pageUrl == url }) {
-                                val merged = VideoMetadata.merge(candidate, stream)
-                                val tagged = if (merged.videoLanguage.isBlank() && stream.language.isNotBlank()) {
-                                    merged.copy(videoLanguage = stream.language)
-                                } else {
-                                    merged
+                            val merged = VideoMetadata.merge(candidate, stream)
+                            val tagged = if (merged.videoLanguage.isBlank() && stream.language.isNotBlank()) {
+                                merged.copy(videoLanguage = stream.language)
+                            } else {
+                                merged
+                            }
+                            if (DiscoveryFilterPolicy.allows(tagged, discoveryFilterSettings)) {
+                                resolvedStreams[url] = stream
+                                if (feedItems.none { it.pageUrl == url }) {
+                                    feedItems = feedItems + tagged
                                 }
-                                feedItems = feedItems + tagged
                             }
                             val totalMs =
                                 (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
@@ -1105,10 +1195,14 @@ fun VideoFeedScreen(
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             var knownEatCount = -1
             while (isActive) {
-                val unplayed = withContext(Dispatchers.IO) {
+                val unplayedRaw = withContext(Dispatchers.IO) {
                     repository.refreshDiscoveryQuarantine()
                     repository.loadUnplayedCandidates()
                 }
+                val unplayed = DiscoveryFilterPolicy.filterQueue(
+                    unplayedRaw,
+                    discoveryFilterSettings,
+                )
                 unplayedCount = unplayed.size
                 val eligibleUnplayed = unplayed.filter {
                     it.source.uppercase() in activeSources &&
@@ -1418,21 +1512,19 @@ fun VideoFeedScreen(
         if (fullscreenActive) {
             val fsItem = fullscreenItem
             val fsStream = fullscreenStream
-            if (fsItem != null && fsStream != null) {
-                val fsTitle = fsStream.title
-                    .takeIf { it.isNotBlank() && it != "(untitled)" }
-                    ?: fsItem.title
-                val fsCreator = fsStream.creator
-                    .takeIf { it.isNotBlank() && it != "Unknown" && it != "Unknown creator" }
-                    ?: fsItem.creator
-                FullscreenVideoOverlay(
-                    feed = feed,
-                    title = fsTitle,
-                    creator = fsCreator,
-                    onExit = { fullscreenUrl = null },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+            val fsTitle = fsStream.title
+                .takeIf { it.isNotBlank() && it != "(untitled)" }
+                ?: fsItem.title
+            val fsCreator = fsStream.creator
+                .takeIf { it.isNotBlank() && it != "Unknown" && it != "Unknown creator" }
+                ?: fsItem.creator
+            FullscreenVideoOverlay(
+                feed = feed,
+                title = fsTitle,
+                creator = fsCreator,
+                onExit = { fullscreenUrl = null },
+                modifier = Modifier.fillMaxSize(),
+            )
         } else {
         if (RefeedUiPolicy.shouldShowInitialLoading(
                 feedItems.size,
@@ -1718,6 +1810,7 @@ fun VideoFeedScreen(
                 storage = storage,
                 repository = repository,
                 onClose = { settingsOpen = false },
+                onDiscoveryFiltersChanged = { onDiscoveryFiltersChanged() },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -2435,7 +2528,13 @@ private fun VideoPage(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
-    val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+    val vibrator: android.os.Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager)
+            ?.defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        (context.getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator)
+    }
     val haptics = LocalHapticFeedback.current
     // pointerInput(Unit) intentionally keeps one gesture session per page, so
     // read the latest active state through rememberUpdatedState instead of a
@@ -2576,7 +2675,12 @@ private fun VideoPage(
             emojiParticles.removeIf { it.id == particle.id }
         }
         try {
-            vibrator?.vibrate(40L)
+            vibrator?.vibrate(
+                android.os.VibrationEffect.createOneShot(
+                    40L,
+                    android.os.VibrationEffect.DEFAULT_AMPLITUDE,
+                ),
+            )
         } catch (e: Exception) {
             // Vibration permission not granted; silently skip.
         }
@@ -2938,6 +3042,7 @@ private fun VideoPage(
                     StatsLine(
                         viewCount = displayViewCount,
                         likeCount = displayLikeCount,
+                        publishedAt = item.publishedAt,
                         color = Color.White.copy(alpha = 0.85f),
                         style = MaterialTheme.typography.labelMedium,
                     )
@@ -3132,6 +3237,7 @@ private fun InfoPanel(
             StatsLine(
                 viewCount = displayViewCount,
                 likeCount = displayLikeCount,
+                publishedAt = item.publishedAt,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.labelMedium,
             )
@@ -3256,11 +3362,12 @@ private fun CurationBreakdownCard(breakdown: CurationBreakdown?) {
 private fun StatsLine(
     viewCount: Long,
     likeCount: Long,
+    publishedAt: Long = 0L,
     color: Color,
     style: TextStyle,
     modifier: Modifier = Modifier,
 ) {
-    val text = VideoMetadata.statsText(viewCount, likeCount)
+    val text = VideoMetadata.statsText(viewCount, likeCount, publishedAt)
     if (text.isNotBlank()) {
         Text(
             text = text,
@@ -3385,6 +3492,7 @@ private fun VideoActionSheet(
                 StatsLine(
                     viewCount = item.viewCount,
                     likeCount = item.likeCount,
+                    publishedAt = item.publishedAt,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium,
                 )

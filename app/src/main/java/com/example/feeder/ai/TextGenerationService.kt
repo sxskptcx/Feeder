@@ -329,7 +329,13 @@ class TextGenerationService private constructor(
      */
     fun cancel() {
         cancelRequested = true
-        activeHttp?.let { runCatching { it.disconnect() } }
+        activeHttp?.let {
+            try {
+                it.disconnect()
+            } catch (_: Exception) {
+                // Best-effort cancel of the active HTTP call.
+            }
+        }
         engine.cancel()
     }
 
@@ -425,7 +431,11 @@ class TextGenerationService private constructor(
                 .orEmpty()
         } finally {
             activeHttp = null
-            runCatching { connection.disconnect() }
+            try {
+                connection.disconnect()
+            } catch (_: Exception) {
+                // Best-effort disconnect.
+            }
         }
     }
 

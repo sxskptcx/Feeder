@@ -269,6 +269,20 @@ data class StoredAppSettings(
      * suppression entries (see [APP_SETTINGS_SCHEMA]).
      */
     val blacklistedTopics: List<String> = emptyList(),
+    /**
+     * Hide NSFW (Reddit only). Default ON: Reddit over_18/flair/known-NSFW
+     * candidates are dropped at ingestion and hidden from the unplayed queue.
+     * OFF keeps them fetchable but bounded by RedditNsfwPolicy's ratio cap
+     * (~1 in 7 Reddit videos) and never back-to-back. Other platforms are
+     * never affected.
+     */
+    val hideRedditNsfw: Boolean = true,
+    /**
+     * Hide AI-generated videos across all 5 platforms using deterministic
+     * zero-login metadata/hashtag/word-boundary signals. Default OFF (preserves
+     * existing feed behavior until the user opts in).
+     */
+    val hideAiGenerated: Boolean = false,
     val updatedAt: Long = 0,
 )
 
@@ -648,6 +662,25 @@ class FeedStorage private constructor(
         if (removed > 0) {
             saveCandidatesUnlocked(kept)
             Log.i(STORAGE_TAG, "Refeed freed $removed unplayed candidates")
+        }
+        removed
+    }
+
+    /**
+     * Drops specific unplayed candidate ids (e.g. rows hidden by the NSFW/AI
+     * discovery filter toggles) while preserving every played row, rejected
+     * quarantine row, Saved Videos document and row order. Returns how many
+     * unplayed rows were actually removed.
+     */
+    suspend fun removeUnplayedCandidates(ids: Set<Long>): Int = io {
+        if (ids.isEmpty()) return@io 0
+        flushPendingFlagsUnlocked()
+        val all = loadCandidatesUnlocked(applyPending = false)
+        val kept = all.filter { it.played || it.rejected || it.id !in ids }
+        val removed = all.size - kept.size
+        if (removed > 0) {
+            saveCandidatesUnlocked(kept)
+            Log.i(STORAGE_TAG, "Filtered out $removed unplayed candidate row(s)")
         }
         removed
     }
@@ -1620,6 +1653,17 @@ data class FeedItem(
     val videoLanguage: String = "",
     /** Public upload/publish timestamp (epoch ms; 0 = unknown). Used for Time Dial filtering. */
     val publishedAt: Long = 0L,
+    /**
+     * Deterministic Reddit NSFW flag (over_18 / subreddit_over_18 / NSFW flair
+     * / known NSFW subreddit / parser marker). Default false for legacy rows.
+     */
+    val isNsfw: Boolean = false,
+    /**
+     * Deterministic platform metadata AI-generated flag (e.g. TikTok aigc,
+     * Reddit AI marker). Text/hashtag heuristics are applied separately by
+     * AiContentFilterPolicy. Default false for legacy rows.
+     */
+    val isAiGenerated: Boolean = false,
     /**
      * Exact why/who label for direct Creator / Subreddit slots (e.g.
      * "@FiFqoYT · Clash Royale" or "r/videos · nature (only)").

@@ -57,6 +57,12 @@ data class ResolvedStream(
     val viewCount: Long = 0,
     /** Public like/upvote count when the source exposes one (0 = unknown). */
     val likeCount: Long = 0,
+    /** Public release/publish timestamp (epoch ms; 0 = unknown). */
+    val publishedAt: Long = 0L,
+    /** Deterministic platform metadata flag for AI-generated media. */
+    val isAiGenerated: Boolean = false,
+    /** Deterministic platform metadata flag for Reddit NSFW media. */
+    val isNsfw: Boolean = false,
     /** Caption/description text from the extractor (cleaned and bounded). */
     val description: String = "",
     /**
@@ -494,6 +500,13 @@ object StreamResolver {
         val author = data.optJSONObject("author")
             ?.optNonEmptyString("nickname")
             .orEmpty()
+        val publishedAt = com.example.feeder.discovery.TimeWindowPolicy.epochSecondsToMs(
+            data.opt("create_time"),
+        ).takeIf { it > 0L } ?: 0L
+        val isAiGenerated = data.optBoolean("is_aigc", false) ||
+            data.optBoolean("aigc", false) ||
+            data.optBoolean("isAiGenerated", false) ||
+            data.optBoolean("ai_generated", false)
 
         return createResolvedStream(
             pageUrl = pageUrl,
@@ -514,6 +527,8 @@ object StreamResolver {
             region = data.optNonEmptyString("region"),
             creatorSubscribers = data.optJSONObject("author")
                 ?.optLong("follower_count", 0L) ?: 0L,
+            publishedAt = publishedAt,
+            isAiGenerated = isAiGenerated,
         )
     }
 
@@ -566,6 +581,8 @@ object StreamResolver {
                     description = parsed.description,
                     language = parsed.language,
                     region = parsed.region,
+                    publishedAt = parsed.publishedAt,
+                    isAiGenerated = parsed.isAiGenerated,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -758,6 +775,14 @@ object StreamResolver {
         val viewCount = tweet.optLong("views", 0L)
             .takeIf { it > 0 }
             ?: tweet.optLong("view_count", 0L)
+        val publishedAt = listOf(
+            com.example.feeder.discovery.TimeWindowPolicy.epochSecondsToMs(
+                tweet.opt("created_timestamp"),
+            ),
+            com.example.feeder.discovery.TimeWindowPolicy.parseIso8601Ms(
+                tweet.optNonEmptyString("created_at"),
+            ) ?: 0L,
+        ).firstOrNull { it > 0L } ?: 0L
 
         return createResolvedStream(
             pageUrl = pageUrl,
@@ -772,6 +797,7 @@ object StreamResolver {
             description = "",
             language = tweet.optNonEmptyString("lang"),
             creatorSubscribers = author?.optLong("followers", 0L) ?: 0L,
+            publishedAt = publishedAt,
         )
     }
 
@@ -921,6 +947,17 @@ object StreamResolver {
                 }
             }
             val detectedAudioLang = extractYoutubeDlLanguage(json)
+            val publishedAt = listOf(
+                com.example.feeder.discovery.TimeWindowPolicy.epochSecondsToMs(
+                    json.opt("timestamp"),
+                ),
+                com.example.feeder.discovery.TimeWindowPolicy.parseIso8601Ms(
+                    json.optNonEmptyString("upload_date"),
+                ) ?: 0L,
+                com.example.feeder.discovery.TimeWindowPolicy.parseIso8601Ms(
+                    json.optNonEmptyString("release_date"),
+                ) ?: 0L,
+            ).firstOrNull { it > 0L } ?: 0L
             Log.i(
                 RESOLVER_TAG,
                 "yt-dlp resolved $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms " +
@@ -945,6 +982,7 @@ object StreamResolver {
                 tags = json.optJSONArray("tags").optStringList(),
                 categories = json.optJSONArray("categories").optStringList(),
                 language = detectedAudioLang,
+                publishedAt = publishedAt,
             ).copy(subprocessId = requestId)
         } finally {
             activeExtractions.decrementAndGet()
@@ -1132,6 +1170,7 @@ object StreamResolver {
             durationSec = post.durationSec,
             httpHeaders = REDDIT_MEDIA_HEADERS,
             description = if (post.nsfw) "nsfw" else "",
+            isNsfw = post.nsfw,
         )
     }
 
@@ -1219,6 +1258,10 @@ object StreamResolver {
         }
 
         val duration = video?.optDouble("duration", 0.0)?.toInt() ?: 0
+        val publishedAt = com.example.feeder.discovery.TimeWindowPolicy
+            .epochSecondsToMs(post.opt("created_utc"))
+        val isNsfw = post.optBoolean("over_18", false) ||
+            post.optBoolean("subreddit_over_18", false)
 
         var lastError: Exception? = null
         for (streamUrl in urls) {
@@ -1235,6 +1278,8 @@ object StreamResolver {
                     description = description,
                     categories = categories,
                     language = language,
+                    publishedAt = publishedAt,
+                    isNsfw = isNsfw,
                 )
             } catch (error: Exception) {
                 lastError = error
@@ -1324,6 +1369,9 @@ object StreamResolver {
         language: String = "",
         region: String = "",
         creatorSubscribers: Long = 0,
+        publishedAt: Long = 0L,
+        isAiGenerated: Boolean = false,
+        isNsfw: Boolean = false,
     ): ResolvedStream {
         val safeStreamUrl = streamUrl.trim()
         if (!isSafeHttpUrl(safeStreamUrl)) {
@@ -1359,6 +1407,9 @@ object StreamResolver {
             durationSec = durationSec.coerceAtLeast(0),
             viewCount = viewCount.coerceAtLeast(0),
             likeCount = likeCount.coerceAtLeast(0),
+            publishedAt = publishedAt.coerceAtLeast(0L),
+            isAiGenerated = isAiGenerated,
+            isNsfw = isNsfw,
             description = VideoMetadata.cleanDescription(description),
             tags = tags.filter { it.isNotBlank() }.distinct().take(MAX_METADATA_LIST_ITEMS),
             categories = categories.filter { it.isNotBlank() }.distinct()
@@ -1403,8 +1454,12 @@ object StreamResolver {
                     start()
                 }
                 cont.invokeOnCancellation {
-                    runCatching { conn.disconnect() }
-                    runCatching { worker.interrupt() }
+                    try {
+                        conn.disconnect()
+                    } catch (_: Exception) {
+                        // Best-effort probe cancellation.
+                    }
+                    worker.interrupt()
                 }
             }
             if (!StreamValidation.isPlayableProbeResponse(code, contentType, url)) {
@@ -1414,7 +1469,11 @@ object StreamResolver {
                 )
             }
         } finally {
-            runCatching { conn.disconnect() }
+            try {
+                conn.disconnect()
+            } catch (_: Exception) {
+                // Best-effort probe cleanup.
+            }
         }
     }
 

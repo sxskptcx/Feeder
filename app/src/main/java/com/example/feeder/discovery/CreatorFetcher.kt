@@ -1033,7 +1033,7 @@ object CreatorFetcher {
             }
             worker.start()
         }
-        return response.out?.trim().orEmpty().takeIf { it.isNotBlank() }
+        return response.out.trim().orEmpty().takeIf { it.isNotBlank() }
     }
 
     private fun budgetMs(deadlineAtMs: Long?, capMs: Long): Long {

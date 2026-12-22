@@ -75,8 +75,8 @@ class SourceQueryRouterTest {
 
     @Test
     fun isDeterministicAndBounded() {
-        val first = SourceQueryRouter.route(queries(), SourceWeightPolicy.EQUAL)
-        val second = SourceQueryRouter.route(queries(), SourceWeightPolicy.EQUAL)
+        val first = SourceQueryRouter.route(queries(), SourceWeightPolicy.EQUAL, random = Random(42))
+        val second = SourceQueryRouter.route(queries(), SourceWeightPolicy.EQUAL, random = Random(42))
         assertEquals(first, second)
         assertTrue(first.routes.values.all { it.size <= SourceQueryRouter.MAX_PER_SOURCE })
         // Each platform's slice is deduped internally; the same query may

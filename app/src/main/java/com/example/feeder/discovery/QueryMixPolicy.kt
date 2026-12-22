@@ -49,10 +49,26 @@ object QueryMixPolicy {
     private val LONG_KEYWORDS = listOf(
         "documentary", "gameplay", "tutorial", "guide", "review", "history", "breakdown", "full",
     )
-    private val CORE_KEYWORDS = listOf(
+    /**
+     * Large, domain-spanning keyword bank for menu combos. Each topic draws a
+     * fresh shuffled subset instead of recycling the same tiny list forever.
+     * "animation" / "pottery" are deliberately absent: they used to dominate
+     * open discovery and are no longer staples.
+     */
+    private val KEYWORD_BANK = listOf(
         "gameplay", "speedrun", "shorts", "clips", "build", "tutorial",
         "tips", "guide", "highlights", "review", "moments", "compilation",
-        "mods", "challenge", "reaction", "animation", "live",
+        "mods", "challenge", "reaction", "live", "breakdown", "restoration",
+        "experiment", "time lapse", "comparison", "demo",
+        "build log", "explained", "analysis", "walkthrough", "showcase",
+        "collection", "tour", "process", "setup", "first look", "ranking",
+        "history", "secrets", "mistakes", "essentials", "beginner", "advanced",
+        "diy", "satisfying", "close up", "slow motion", "timelapse",
+        "documentary", "full", "night", "outdoor", "indoor", "asmr", "recipe",
+        "technique", "tool", "repair", "unboxing", "tested", "field test",
+    )
+    private val CORE_KEYWORDS = listOf(
+        "shorts", "clips", "highlights", "speedrun", "tutorial", "review",
     )
 
     data class MenuSeed(
@@ -142,9 +158,15 @@ object QueryMixPolicy {
                 formatMix >= 0.6 -> LONG_KEYWORDS.shuffled(random)
                 else -> emptyList()
             }
-            val keywords = (formatPreferred + CORE_KEYWORDS.shuffled(random)).distinct()
+            val rotating = KEYWORD_BANK
+                .filter { it !in CORE_KEYWORDS }
+                .shuffled(random)
+                .take(8)
+            val keywords = (formatPreferred + CORE_KEYWORDS.shuffled(random) + rotating).distinct()
             for (kw in keywords) {
                 if (topic.lowercase().contains(kw)) continue
+                val kwWords = kw.split(' ').count { it.isNotBlank() }
+                if (topicWords + kwWords > 3) continue
                 add("$topic $kw")
             }
             val cleanCategory = cleanQuery(category).lowercase()
@@ -330,6 +352,7 @@ object QueryMixPolicy {
         random: Random = Random(0),
         allowedLanguages: Collection<String> = emptyList(),
         popularityMix: Double = 0.5,
+        recentQueries: Collection<String> = emptyList(),
     ): Mix {
         val total = count.coerceIn(1, MAX_QUERIES)
         val c = if (comfort.isFinite()) comfort.coerceIn(0.0, 1.0) else 0.5
@@ -434,13 +457,20 @@ object QueryMixPolicy {
             if (addDraft(text, REASON_AI)) freeDrawn++
         }
         if (freeDrawn < freeAllowance && picked.size < total) {
+            val recent = recentQueries
+                .map { cleanQuery(it).lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
             val fallbackAll = FallbackQueryPolicy.pool(format, random, popularityMix)
                 .filter { allowed(it) }
             val filtered = fallbackAll.filter { allowedLanguage(it) }
-            val fallbackPool = (filtered.ifEmpty { fallbackAll })
-                .distinctBy { it.lowercase() }
-                .shuffled(random)
-            for (text in fallbackPool) {
+            val base = filtered.ifEmpty { fallbackAll }.distinctBy { it.lowercase() }
+            val fresh = if (recent.isEmpty()) {
+                base
+            } else {
+                base.filter { it.lowercase() !in recent }.ifEmpty { base }
+            }
+            for (text in fresh) {
                 if (freeDrawn >= freeAllowance || picked.size >= total) break
                 if (addDraft(text, REASON_FALLBACK)) freeDrawn++
             }

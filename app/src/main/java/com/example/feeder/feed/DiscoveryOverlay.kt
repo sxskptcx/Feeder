@@ -124,7 +124,11 @@ fun DiscoveryDebugOverlay(
                 )
                 Row {
                     TextButton(onClick = {
-                        runCatching { EndpointRegistry.resetAll(context) }
+                        try {
+                            EndpointRegistry.resetAll(context)
+                        } catch (_: Exception) {
+                            // Best-effort reset.
+                        }
                         refreshTick++
                     }) {
                         Text("Reset cooldowns", color = Color.White, fontSize = 11.sp)

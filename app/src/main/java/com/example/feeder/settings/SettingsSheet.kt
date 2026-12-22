@@ -47,6 +47,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -111,6 +112,7 @@ fun SettingsSheet(
     storage: FeedStorage,
     repository: FeedRepository,
     onClose: () -> Unit,
+    onDiscoveryFiltersChanged: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -207,6 +209,31 @@ fun SettingsSheet(
         }
         locationLabel = vault.currentLabel()
         locationAvailable = vault.isConfigured() && vault.isAvailable()
+    }
+
+    fun saveDiscoveryFilters(hideRedditNsfw: Boolean, hideAiGenerated: Boolean) {
+        scope.launch {
+            busy = "Saving…"
+            try {
+                val updated = (appSettings ?: StoredAppSettings()).copy(
+                    hideRedditNsfw = hideRedditNsfw,
+                    hideAiGenerated = hideAiGenerated,
+                )
+                withContext(Dispatchers.IO) { storage.saveAppSettings(updated) }
+                appSettings = updated
+                notify(
+                    when {
+                        !hideRedditNsfw -> "Reddit NSFW allowed (balanced cap)"
+                        hideAiGenerated -> "NSFW + AI-generated filters updated"
+                        else -> "Reddit NSFW hidden"
+                    },
+                )
+                onDiscoveryFiltersChanged()
+            } finally {
+                busy = null
+                refresh()
+            }
+        }
     }
 
     LaunchedEffect(Unit) { refresh() }
@@ -700,6 +727,32 @@ fun SettingsSheet(
                                     refresh()
                                 }
                             }
+                        },
+                    )
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Discovery filters",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    DiscoveryFilterCard(
+                        settings = appSettings,
+                        busy = busy,
+                        onHideRedditNsfwChange = { enabled ->
+                            saveDiscoveryFilters(
+                                hideRedditNsfw = enabled,
+                                hideAiGenerated = appSettings?.hideAiGenerated ?: false,
+                            )
+                        },
+                        onHideAiGeneratedChange = { enabled ->
+                            saveDiscoveryFilters(
+                                hideRedditNsfw = appSettings?.hideRedditNsfw ?: true,
+                                hideAiGenerated = enabled,
+                            )
                         },
                     )
                 }
@@ -1227,6 +1280,95 @@ private fun StorageActions(
             enabled = busy == null,
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Import backup (.zip)") }
+    }
+}
+
+@Composable
+private fun DiscoveryFilterCard(
+    settings: StoredAppSettings?,
+    busy: String?,
+    onHideRedditNsfwChange: (Boolean) -> Unit,
+    onHideAiGeneratedChange: (Boolean) -> Unit,
+) {
+    val hideRedditNsfw = settings?.hideRedditNsfw ?: true
+    val hideAiGenerated = settings?.hideAiGenerated ?: false
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = busy == null) {
+                        onHideRedditNsfwChange(!hideRedditNsfw)
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Hide NSFW (Reddit only)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (hideRedditNsfw) {
+                            "Reddit NSFW hidden"
+                        } else {
+                            "Allowed, balanced (~1 in 7 Reddit videos, never back-to-back)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Only Reddit is filtered; YouTube, X, TikTok and Instagram are never altered.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = hideRedditNsfw,
+                    onCheckedChange = onHideRedditNsfwChange,
+                    enabled = busy == null,
+                )
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = busy == null) {
+                        onHideAiGeneratedChange(!hideAiGenerated)
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Hide AI-generated",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (hideAiGenerated) {
+                            "AI-generated videos hidden (all 5 platforms)"
+                        } else {
+                            "AI-generated videos allowed"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "On-device metadata, hashtag and word-boundary detection; no login or model call.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = hideAiGenerated,
+                    onCheckedChange = onHideAiGeneratedChange,
+                    enabled = busy == null,
+                )
+            }
+        }
     }
 }
 

@@ -93,7 +93,11 @@ private suspend fun <T> cancellableHttp(
             }
             liveConnection.set(conn)
             if (!cont.isActive) {
-                runCatching { conn.disconnect() }
+                try {
+                    conn.disconnect()
+                } catch (_: Exception) {
+                    // Cancellation cleanup.
+                }
                 return@submit
             }
             val result = block(conn)
@@ -106,12 +110,24 @@ private suspend fun <T> cancellableHttp(
             // Healthy GET/HEAD/POST bodies are fully consumed and closed in
             // block(); leave the socket in the JDK keep-alive pool for reuse.
             // Cancellation, errors and non-2xx responses disconnect instead.
-            if (!healthy) runCatching { conn?.disconnect() }
+            if (!healthy) {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                    // Best-effort cleanup.
+                }
+            }
         }
     }
     cont.invokeOnCancellation {
         future.cancel(true)
-        liveConnection.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+        liveConnection.getAndSet(null)?.let { conn ->
+            try {
+                conn.disconnect()
+            } catch (_: Exception) {
+                // Best-effort cancellation cleanup.
+            }
+        }
     }
 }
 
@@ -399,6 +415,25 @@ internal fun fxTwitterApiUrl(tweetUrl: String): String =
 internal fun isSearchableQuery(query: String): Boolean =
     Regex("[\\p{L}]{3,}").containsMatchIn(query)
 
+/**
+ * Parses numeric epoch seconds/milliseconds or an ISO/RFC date string into
+ * epoch milliseconds. Returns 0 when the upstream response exposes no usable
+ * timestamp (never fabricates a date).
+ */
+internal fun parseTimestampMs(raw: String?): Long {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return 0L
+    val numeric = text.toDoubleOrNull()
+    if (numeric != null && numeric.isFinite() && numeric > 0.0) {
+        return if (numeric > 10_000_000_000.0) numeric.toLong() else (numeric * 1000.0).toLong()
+    }
+    return TimeWindowPolicy.parseIso8601Ms(text) ?: 0L
+}
+
+/** First positive timestamp among [raws] (0 when none is usable). */
+internal fun firstTimestampMs(vararg raws: String?): Long =
+    raws.asSequence().map { parseTimestampMs(it) }.firstOrNull { it > 0L } ?: 0L
+
 private fun JsonElement.obj(): JsonObject? = runCatching { jsonObject }.getOrNull()
 private fun JsonElement.arr(): JsonArray? = runCatching { jsonArray }.getOrNull()
 private fun JsonObject.str(key: String): String {
@@ -434,6 +469,8 @@ internal fun feedItem(
     description: String = "",
     publishedAt: Long = 0L,
     sourceLabel: String = "",
+    isNsfw: Boolean = false,
+    isAiGenerated: Boolean = false,
 ): FeedItem? {
     val safeUrl = safeHttp(pageUrl)
     if (safeUrl.isBlank()) return null
@@ -449,6 +486,8 @@ internal fun feedItem(
         likeCount = likeCount.coerceAtLeast(0),
         description = VideoMetadata.cleanDescription(description),
         publishedAt = publishedAt.coerceAtLeast(0L),
+        isNsfw = isNsfw,
+        isAiGenerated = isAiGenerated,
         sourceLabel = sourceLabel.take(120),
         played = false,
     )
@@ -844,10 +883,18 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             ?: 0
         val poster = Regex("""\bposter="([^"]+)"""").find(block)
             ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
-        val nsfw = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true
+        val nsfwFlag = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true
+        val subredditOver18 = obj["subreddit_over_18"]?.jsonPrimitive?.booleanOrNull == true ||
+            RedditNsfwPolicy.isKnownNsfwSubreddit(effectiveSub)
+        val nsfw = nsfwFlag || subredditOver18 ||
+            RedditNsfwPolicy.isNsfwFlair(obj["link_flair_text"]?.jsonPrimitive?.content.orEmpty())
         val createdMs = obj["created_timestamp"]?.jsonPrimitive?.longOrNull
             ?: obj["created_utc"]?.jsonPrimitive?.longOrNull?.let { it * 1000L }
             ?: 0L
+        val aiFlag = obj["is_ai_generated"]?.jsonPrimitive?.booleanOrNull == true ||
+            obj["ai_generated"]?.jsonPrimitive?.booleanOrNull == true ||
+            obj["is_aigc"]?.jsonPrimitive?.booleanOrNull == true ||
+            obj["aigc"]?.jsonPrimitive?.booleanOrNull == true
         out += FeedItem(
             id = 0L,
             pageUrl = pageUrl,
@@ -858,6 +905,8 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
             description = if (nsfw) "nsfw" else "",
             publishedAt = createdMs.coerceAtLeast(0L),
+            isNsfw = nsfw,
+            isAiGenerated = aiFlag,
         )
         if (out.size >= 50) break
     }
@@ -899,7 +948,9 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
     val durationSec = Regex(""""duration"\s*:\s*(\d+)""").find(packagedRaw)
         ?.groupValues?.get(1)?.toIntOrNull() ?: 0
     val decoded = decodeHtmlEntities(html)
-    val nsfw = Regex(""""nsfw"\s*:\s*true""").containsMatchIn(decoded)
+    val nsfw = Regex(""""nsfw"\s*:\s*true""").containsMatchIn(decoded) ||
+        Regex(""""subreddit_over_18"\s*:\s*true""").containsMatchIn(decoded) ||
+        RedditNsfwPolicy.isKnownNsfwSubreddit(subreddit)
     val poster = Regex("""\bposter="([^"]+)"""").find(html)
         ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
     return RedditEmbedPost(
@@ -942,8 +993,6 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
     val vReddItRegex = Regex("""^https?://v\.redd\.it/[A-Za-z0-9]+""", RegexOption.IGNORE_CASE)
     return data.mapNotNull { el ->
         val p = el.obj() ?: return@mapNotNull null
-        // NSFW subreddits and posts are included by default (no NSFW toggle
-        // required); Arctic Shift exposes reddit_video HLS identically.
         // Reject posts that were removed/deleted after archiving: they resolve
         // to missing media and were the main source of Reddit playback errors.
         if (p.str("removed_by_category").isNotBlank()) return@mapNotNull null
@@ -960,6 +1009,18 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
         val permalink = p.str("permalink")
         if (permalink.isBlank() || !permalink.startsWith("/r/")) return@mapNotNull null
         val duration = redditVideo?.int("duration") ?: 0
+        val over18 = p.bool("over_18") ||
+            p.bool("subreddit_over_18") ||
+            RedditNsfwPolicy.isKnownNsfwSubreddit(p.str("subreddit")) ||
+            RedditNsfwPolicy.isNsfwFlair(p.str("link_flair_text")) ||
+            RedditNsfwPolicy.isNsfwFlair(title)
+        val aiFlag = p.bool("is_ai_generated") ||
+            p.bool("ai_generated") ||
+            p.bool("is_aigc") ||
+            p.bool("aigc")
+        val flairAndSelftext = listOf(p.str("selftext"), p.str("link_flair_text"))
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
         feedItem(
             pageUrl = "https://www.reddit.com$permalink",
             source = "REDDIT",
@@ -969,12 +1030,10 @@ internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
             thumbnailUrl = p.str("thumbnail").takeIf { it.startsWith("http") }.orEmpty(),
             viewCount = p.long("view_count"),
             likeCount = p.long("score").takeIf { it > 0 } ?: p.long("ups"),
-            description = VideoMetadata.cleanDescription(
-                listOf(p.str("selftext"), p.str("link_flair_text"))
-                    .filter { it.isNotBlank() }
-                    .joinToString("\n"),
-            ),
+            description = if (over18) "nsfw\n$flairAndSelftext" else flairAndSelftext,
             publishedAt = TimeWindowPolicy.epochSecondsToMs(p["created_utc"]),
+            isNsfw = over18,
+            isAiGenerated = aiFlag,
         )?.takeIf { playableUrl.isNotBlank() }?.let { item ->
             val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(p.str("language"))
             if (lang.isNotEmpty()) item.copy(videoLanguage = lang) else item
@@ -1185,6 +1244,11 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             ?: return null
         val text = str("text")
         val author = str("author_screen_name").ifBlank { str("user_screen_name") }
+        val publishedAt = firstTimestampMs(
+            str("created_timestamp"),
+            str("created_at"),
+            str("date"),
+        )
         FeedItem(
             id = 0L,
             pageUrl = str("tweetURL").ifBlank { fallbackUrl },
@@ -1196,6 +1260,7 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             thumbnailUrl = strOf(videoExtended, "thumbnail_url")
                 .ifBlank { mediaUrl },
             description = text,
+            publishedAt = publishedAt,
         )
     } catch (_: Exception) {
         null
@@ -1240,8 +1305,10 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
         val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
         val text = str(tweet, "text")
         val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(str(tweet, "lang"))
-        val created = (tweet["created_timestamp"] as? kotlinx.serialization.json.JsonPrimitive)
-            ?.content?.toLongOrNull()?.let { if (it > 10_000_000_000L) it else it * 1000L } ?: 0L
+        val created = firstTimestampMs(
+            (tweet["created_timestamp"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
+            (tweet["created_at"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
+        )
         FeedItem(
             id = 0L,
             pageUrl = str(tweet, "url").ifBlank { fallbackUrl },
@@ -1326,6 +1393,11 @@ internal fun parseOEmbedMetadata(
             thumbnail.isNotBlank() || embedId.isNotBlank() || html.isNotBlank()
         if (!hasDisplay) return null
         val providerUrl = str("provider_url")
+        val publishedAt = firstTimestampMs(
+            str("create_time"),
+            str("taken_at"),
+            str("taken_at_timestamp"),
+        )
         val page = fallbackUrl.ifBlank {
             iframeSrc.takeIf { it.startsWith("http") }
                 ?: providerUrl.takeIf { it.startsWith("http") }
@@ -1341,6 +1413,7 @@ internal fun parseOEmbedMetadata(
             durationSec = 0,
             thumbnailUrl = thumbnail,
             description = html,
+            publishedAt = publishedAt,
         )
     } catch (_: Exception) {
         null
@@ -1368,6 +1441,10 @@ internal fun parseXSyndication(body: String, fallbackUrl: String = ""): FeedItem
         if (mediaUrl.isBlank()) return null
         val user = root["user"]?.obj()
         val handle = user?.let { str(it, "screen_name") }.orEmpty()
+        val publishedAt = firstTimestampMs(
+            str(root, "created_timestamp"),
+            str(root, "created_at"),
+        )
         FeedItem(
             id = 0L,
             pageUrl = fallbackUrl.ifBlank { "https://x.com/$handle/status/${str(root, "id_str")}" },
@@ -1377,6 +1454,7 @@ internal fun parseXSyndication(body: String, fallbackUrl: String = ""): FeedItem
             durationSec = 0,
             thumbnailUrl = str(media, "media_url_https"),
             description = text,
+            publishedAt = publishedAt,
         )
     } catch (_: Exception) {
         null

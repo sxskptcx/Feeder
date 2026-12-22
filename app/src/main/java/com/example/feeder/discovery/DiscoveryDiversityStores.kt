@@ -1,0 +1,155 @@
+package com.example.feeder.discovery
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * Tiny SharedPreferences persistence for the Reddit subreddit deck:
+ *  - remaining deck order (so a process restart continues the same shuffled
+ *    Fisher-Yates cycle),
+ *  - rolling cooldown of the last [SubredditDeckPolicy.COOLDOWN_SIZE] names,
+ *  - short-lived failed/empty subreddit cooldown.
+ *
+ * This is discovery bookkeeping only (never preference/engagement data) and
+ * lives outside the StorageIntegrity envelopes / files/models directory.
+ */
+class SubredditDeckStore(context: Context) {
+    private val prefs: SharedPreferences = context.applicationContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    data class State(
+        val cooldown: List<String> = emptyList(),
+        val remainingSfw: List<String> = emptyList(),
+        val remainingNsfw: List<String> = emptyList(),
+        val failedSubreddits: Set<String> = emptySet(),
+    )
+
+    fun load(nowMs: Long = System.currentTimeMillis()): State {
+        val failed = readFailed(nowMs)
+        val cooldown = readList(KEY_COOLDOWN).toMutableList()
+        for (name in failed) if (name !in cooldown) cooldown += name
+        return State(
+            cooldown = cooldown.takeLast(SubredditDeckPolicy.COOLDOWN_SIZE + failed.size)
+                .distinct(),
+            remainingSfw = readList(KEY_REMAINING_SFW),
+            remainingNsfw = readList(KEY_REMAINING_NSFW),
+            failedSubreddits = failed,
+        )
+    }
+
+    fun recordFetch(
+        drawn: Collection<String>,
+        remainingSfw: Collection<String>,
+        remainingNsfw: Collection<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val current = readList(KEY_COOLDOWN).toMutableList()
+        for (name in drawn) {
+            val clean = name.trim().lowercase()
+            if (clean.isEmpty()) continue
+            current.remove(clean)
+            current += clean
+        }
+        val prunedCooldown = current.takeLast(SubredditDeckPolicy.COOLDOWN_SIZE)
+        val failed = readFailed(nowMs)
+        prefs.edit()
+            .putString(KEY_COOLDOWN, prunedCooldown.joinToString("\n"))
+            .putString(KEY_REMAINING_SFW, remainingSfw.joinToString("\n"))
+            .putString(KEY_REMAINING_NSFW, remainingNsfw.joinToString("\n"))
+            .apply()
+    }
+
+    /** Puts a failed/empty subreddit on temporary cooldown (not permanent). */
+    fun recordFailed(name: String, nowMs: Long = System.currentTimeMillis()) {
+        val clean = name.trim().lowercase()
+        if (clean.isEmpty()) return
+        val failed = readFailed(nowMs).toMutableSet()
+        failed += clean
+        val encoded = failed.joinToString("\n") { "$it:${nowMs + FAILED_TTL_MS}" }
+        prefs.edit().putString(KEY_FAILED, encoded).apply()
+    }
+
+    fun clearFailed() {
+        prefs.edit().remove(KEY_FAILED).apply()
+    }
+
+    private fun readFailed(nowMs: Long): Set<String> {
+        val raw = prefs.getString(KEY_FAILED, "").orEmpty()
+        if (raw.isBlank()) return emptySet()
+        val active = LinkedHashSet<String>()
+        val survivors = ArrayList<String>()
+        for (token in raw.split('\n')) {
+            val sep = token.lastIndexOf(':')
+            if (sep <= 0) continue
+            val name = token.substring(0, sep).trim().lowercase()
+            val expiry = token.substring(sep + 1).toLongOrNull() ?: 0L
+            if (name.isEmpty()) continue
+            if (expiry > nowMs) {
+                active += name
+                survivors += "$name:$expiry"
+            }
+        }
+        if (survivors.size * 2 < raw.count { it == '\n' } + 1 || survivors.isEmpty()) {
+            prefs.edit().putString(KEY_FAILED, survivors.joinToString("\n")).apply()
+        }
+        return active
+    }
+
+    private fun readList(key: String): List<String> {
+        val raw = prefs.getString(key, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    companion object {
+        private const val PREFS = "discovery_subreddit_deck"
+        private const val KEY_COOLDOWN = "cooldown"
+        private const val KEY_REMAINING_SFW = "remaining_sfw"
+        private const val KEY_REMAINING_NSFW = "remaining_nsfw"
+        private const val KEY_FAILED = "failed"
+        private const val FAILED_TTL_MS = 30L * 60L * 1000L
+    }
+}
+
+/**
+ * Rolling cooldown history for open-discovery free queries (last 150 terms).
+ * Passed to [QueryMixPolicy.mix] so repeated fetches/refills never recycle the
+ * same random queries until the rolling window has moved past them.
+ */
+class QueryHistoryStore(context: Context) {
+    private val prefs: SharedPreferences = context.applicationContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun recent(): List<String> = read()
+
+    fun record(queries: Collection<String>) {
+        val merged = ArrayList<String>(read())
+        for (raw in queries) {
+            val clean = raw.trim().replace(Regex("\\s+"), " ")
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase()
+            merged.removeAll { it.equals(key, ignoreCase = true) }
+            merged += clean
+        }
+        val kept = merged.takeLast(COOLDOWN)
+        prefs.edit().putString(KEY, kept.joinToString("\n")).apply()
+    }
+
+    fun clear() {
+        prefs.edit().remove(KEY).apply()
+    }
+
+    private fun read(): List<String> {
+        val raw = prefs.getString(KEY, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.takeLast(COOLDOWN)
+    }
+
+    companion object {
+        private const val PREFS = "discovery_query_history"
+        private const val KEY = "recent"
+        const val COOLDOWN = FallbackQueryPolicy.COOLDOWN_SIZE
+    }
+}

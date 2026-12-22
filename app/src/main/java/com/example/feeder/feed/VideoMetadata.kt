@@ -1,7 +1,10 @@
 package com.example.feeder.feed
 
 import com.example.feeder.storage.FeedItem
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToLong
 
 /**
@@ -70,11 +73,44 @@ object VideoMetadata {
         return number + units[unit]
     }
 
+    private const val STATS_SEPARATOR = "  ·  "
+    private const val MAX_PLAUSIBLE_EPOCH_MS = 253_402_300_799_000L // 9999-12-31T23:59:59Z
+
     /**
-     * One seamless stats line for every platform: "1.2M views · 34K likes".
-     * Missing counts are simply omitted; returns "" when nothing is known.
+     * Compact release date from an epoch timestamp: accepts Unix seconds
+     * (< 1e12, normalized to milliseconds) or epoch milliseconds; returns null
+     * for <= 0 or invalid/out-of-range timestamps so callers omit the segment
+     * cleanly (never fabricates 1970 / "Unknown" / today's date).
      */
-    fun statsText(viewCount: Long, likeCount: Long): String {
+    fun formatReleaseDate(publishedAtMs: Long): String? {
+        if (publishedAtMs <= 0L) return null
+        val millis = if (publishedAtMs < 1_000_000_000_000L) {
+            if (publishedAtMs > Long.MAX_VALUE / 1000L) return null
+            publishedAtMs * 1000L
+        } else {
+            publishedAtMs
+        }
+        if (millis <= 0L || millis > MAX_PLAUSIBLE_EPOCH_MS) return null
+        return try {
+            val format = SimpleDateFormat("MMM d, yyyy", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            format.format(Date(millis))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * One seamless stats line for every platform:
+     * "1.2M views  ·  34K likes  ·  Dec 18, 2026". Missing counts/date are
+     * omitted with zero stray separators; returns "" when nothing is known.
+     */
+    fun statsText(
+        viewCount: Long,
+        likeCount: Long,
+        publishedAtMs: Long = 0L,
+    ): String {
         val parts = buildList {
             if (viewCount > 0) {
                 add("${compactCount(viewCount)} ${if (viewCount == 1L) "view" else "views"}")
@@ -82,8 +118,9 @@ object VideoMetadata {
             if (likeCount > 0) {
                 add("${compactCount(likeCount)} ${if (likeCount == 1L) "like" else "likes"}")
             }
+            formatReleaseDate(publishedAtMs)?.let { add(it) }
         }
-        return parts.joinToString("  ·  ")
+        return parts.joinToString(STATS_SEPARATOR)
     }
 
     /**
@@ -114,6 +151,9 @@ object VideoMetadata {
             // The resolver declares the video's own language (audio/spoken),
             // which beats title guessing at pick time. Bounded, never a signal.
             videoLanguage = stream.language.take(16),
+            publishedAt = stream.publishedAt.takeIf { it > 0L } ?: candidate.publishedAt,
+            isNsfw = candidate.isNsfw || stream.isNsfw,
+            isAiGenerated = candidate.isAiGenerated || stream.isAiGenerated,
         )
     }
 }

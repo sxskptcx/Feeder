@@ -30,6 +30,8 @@ object TikTokPagePolicy {
         val description: String = "",
         val language: String = "",
         val region: String = "",
+        val publishedAt: Long = 0L,
+        val isAiGenerated: Boolean = false,
     )
 
     /** Input/scan bounds: a page is ~300 KB and itemStruct a few KB. */
@@ -50,6 +52,19 @@ object TikTokPagePolicy {
         val author = obj["author"] as? JsonObject
         val stats = obj["stats"] as? JsonObject
         val desc = string(obj, "desc")
+        val rawCreate = number(obj, "createTime").takeIf { it > 0.0 }
+            ?: number(obj, "create_time").takeIf { it > 0.0 }
+            ?: 0.0
+        val publishedAt = when {
+            rawCreate <= 0.0 -> 0L
+            rawCreate > 10_000_000_000.0 -> rawCreate.toLong()
+            else -> (rawCreate * 1000.0).toLong()
+        }
+        val aiGenerated = (obj["aigcInfo"] is JsonObject) ||
+            string(obj, "isAigc").equals("true", ignoreCase = true) ||
+            string(obj, "aigc").equals("true", ignoreCase = true) ||
+            string(obj, "isAiGenerated").equals("true", ignoreCase = true) ||
+            string(obj, "aiGenerated").equals("true", ignoreCase = true)
         return PageVideo(
             playUrl = play,
             title = desc.lineSequence().firstOrNull().orEmpty().trim(),
@@ -60,6 +75,8 @@ object TikTokPagePolicy {
             description = desc,
             language = string(obj, "textLanguage"),
             region = string(obj, "locationCreated"),
+            publishedAt = publishedAt,
+            isAiGenerated = aiGenerated,
         )
     }
 
