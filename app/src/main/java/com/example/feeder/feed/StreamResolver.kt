@@ -898,7 +898,7 @@ object StreamResolver {
             // lane caps concurrency at 2, and cancellation kills the child
             // process tree via destroyProcessById(requestId).
             val response = executeYoutubeDlCancellable(request, requestId, pageUrl)
-            val rawOut = response.out?.trim().orEmpty()
+            val rawOut = response.out.trim()
             val jsonLine = rawOut.lineSequence()
                 .map { it.trim() }
                 .firstOrNull { it.startsWith("{") }

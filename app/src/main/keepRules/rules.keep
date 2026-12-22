@@ -61,3 +61,13 @@
 # WorkManager instantiates workers reflectively
 -keep class com.example.feeder.discovery.DiscoveryWorker { *; }
 -keep class com.example.feeder.ai.EvidenceEnrichmentWorker { *; }
+
+# Coil 3 (Saved Videos miniatures): keep the OkHttp network fetcher bridge and
+# the SingletonImageLoader factory hook used by FeederApplication.
+-keep class coil3.** { *; }
+-keep class okhttp3.** { *; }
+-keep class okhttp3.internal.** { *; }
+-keep interface okhttp3.** { *; }
+-dontwarn okhttp3.**
+-dontwarn org.codehaus.mojo.animal_sniffer.*
+-dontwarn coil3.**

@@ -7,7 +7,8 @@ plugins {
 android {
     namespace = "com.example.feeder"
     compileSdk {
-        version = release(37)
+        // Coil 3.7.0 requires compiling against android-37.1+ APIs.
+        version = release(37) { minorApiLevel = 1 }
     }
 
     defaultConfig {
@@ -94,6 +95,9 @@ dependencies {
     implementation(libs.onnxruntime.android)
     // Phase 3.1a: llama.cpp runtime (Llamatik, MIT) for Qwen3 0.6B text generation
     implementation(libs.llamatik.core)
+    // Saved Videos: Coil 3 image loading (shared OkHttp network stack)
+    implementation(libs.coil.compose)
+    implementation(libs.coil.network.okhttp)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

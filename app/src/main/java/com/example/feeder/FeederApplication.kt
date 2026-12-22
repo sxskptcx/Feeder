@@ -8,6 +8,7 @@ import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PlatformFetchers
 import com.example.feeder.feed.StreamResolver
+import com.example.feeder.saved.installFeederImageLoader
 
 /**
  * Starts the app-scoped resolver before any feed URL can be resolved, and
@@ -23,6 +24,9 @@ class FeederApplication : Application() {
             android.webkit.WebView.setWebContentsDebuggingEnabled(true)
         }
         StreamResolver.initialize(this)
+        // Shared Coil ImageLoader (Saved Videos miniatures): one OkHttp-backed
+        // loader with bounded memory/disk caches and request deduplication.
+        installFeederImageLoader()
         DiscoveryTelemetry.init(this)
         DiscoveryLedger.init(this)
         PlatformFetchers.initSubredditMatcher(this)
