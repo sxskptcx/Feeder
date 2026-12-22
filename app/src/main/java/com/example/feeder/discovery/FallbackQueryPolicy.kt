@@ -1,5 +1,6 @@
 package com.example.feeder.discovery
 
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
@@ -849,6 +850,52 @@ object FallbackQueryPolicy {
         val blocked = recent.map { normalize(it).lowercase() }.filter { it.isNotEmpty() }.toSet()
         val fresh = if (blocked.isEmpty()) all else all.filter { it.lowercase() !in blocked }
         return (fresh.ifEmpty { all }).shuffled(random)
+    }
+
+    /**
+     * Stratified draw for one mix: keeps the requested weird share inside the
+     * 15-25% band instead of leaving it to hypergeometric luck on a shuffled
+     * pool. Order remains randomized and recent/cooldown filtering is applied
+     * by the caller before this selection.
+     */
+    fun mixedSelection(
+        pool: List<String>,
+        count: Int,
+        random: Random = Random.Default,
+        weirdShare: Double = WEIRD_SHARE,
+    ): List<String> {
+        if (count <= 0 || pool.isEmpty()) return emptyList()
+        val unique = pool.distinctBy { it.trim().lowercase() }
+        if (unique.size <= count) return unique.shuffled(random)
+        val weird = unique.filter { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
+        val clean = unique.filterNot { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
+        val share = if (weirdShare.isFinite()) weirdShare.coerceIn(0.0, 0.45) else WEIRD_SHARE
+        val desiredWeird = (count * share).roundToInt().coerceIn(0, count)
+        val pickedWeird = ArrayList<String>(desiredWeird)
+        val pickedClean = ArrayList<String>(count - desiredWeird)
+        for (item in weird) {
+            if (pickedWeird.size >= desiredWeird) break
+            pickedWeird += item
+        }
+        val remaining = count - pickedWeird.size
+        for (item in clean) {
+            if (pickedClean.size >= remaining) break
+            pickedClean += item
+        }
+        if (pickedWeird.size + pickedClean.size < count) {
+            val used = HashSet<String>(pickedWeird.size + pickedClean.size)
+            for (item in pickedWeird) used += item.trim().lowercase()
+            for (item in pickedClean) used += item.trim().lowercase()
+            val leftovers = unique.filter { it.trim().lowercase() !in used }
+            val need = count - pickedWeird.size - pickedClean.size
+            for (item in leftovers.take(need)) {
+                if (TopicSuffixPolicy.isWeirdQuery(item)) pickedWeird += item else pickedClean += item
+            }
+        }
+        val out = ArrayList<String>(pickedWeird.size + pickedClean.size)
+        out += pickedWeird
+        out += pickedClean
+        return out.shuffled(random)
     }
 
     private fun normalize(text: String): String =

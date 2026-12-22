@@ -37,7 +37,8 @@ class PromptSchemaTest {
     @Test
     fun `schema is valid JSON for every task`() {
         for (task in AiTask.all) {
-            Json.parseToJsonElement(PromptRegistry.jsonSchema(task))
+            val parsed = Json.parseToJsonElement(PromptRegistry.jsonSchema(task))
+            assertTrue(parsed.toString().isNotBlank())
         }
     }
 

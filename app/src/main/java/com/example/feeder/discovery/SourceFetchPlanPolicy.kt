@@ -77,6 +77,8 @@ object SourceFetchPlanPolicy {
 
     private const val MAX_OVERFETCH = 180
 
+    private val WHITESPACE = Regex("\\s+")
+
     private val SHORT_FORM_SOURCES = setOf("TIKTOK", "INSTAGRAM", "X")
     private val LONG_ONLY_SUFFIXES = setOf("documentary", "full", "breakdown", "history", "tutorial", "guide")
     private val CRISP_SUFFIX_WORDS = LONG_ONLY_SUFFIXES + setOf(
@@ -153,6 +155,9 @@ object SourceFetchPlanPolicy {
         dials: FetchDials = FetchDials(),
         capabilities: EndpointCapabilities = capabilitiesFor(source),
         random: Random = Random.Default,
+        attemptedQueries: Collection<String> = emptySet(),
+        menuSubreddits: List<RedditDiscoveryPolicy.MenuSubreddit> = emptyList(),
+        menuTopics: List<RedditDiscoveryPolicy.MenuTopic> = emptyList(),
     ): SourceFetchPlan {
         val safeQuota = quota.coerceAtLeast(0)
         val format = if (dials.formatMix.isFinite()) dials.formatMix.coerceIn(0.0, 1.0) else 0.5
@@ -198,7 +203,21 @@ object SourceFetchPlanPolicy {
         } else {
             languageEligible
         }
-        val distinctMenuItems = eligible
+        // Cross-round freshness: within one discovery run, Rounds 2+ must
+        // advance through untried pool entries instead of replaying sparse or
+        // failing Round-1 queries. Only wrap/reuse after fresh entries are
+        // genuinely exhausted.
+        val attempted = attemptedQueries
+            .map { it.trim().replace(WHITESPACE, " ").lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val fresh = if (attempted.isEmpty()) {
+            eligible
+        } else {
+            eligible.filter { it.text.trim().replace(WHITESPACE, " ").lowercase() !in attempted }
+        }
+        val selectionPool = fresh.ifEmpty { eligible }
+        val distinctMenuItems = selectionPool
             .asSequence()
             .filter { it.reason == QueryMixPolicy.REASON_MENU && it.menuItem.isNotBlank() }
             .map { it.menuItem.lowercase() }
@@ -212,10 +231,10 @@ object SourceFetchPlanPolicy {
             effectiveCap,
             maxOf(1, safeQuota),
         )
-        val sampled = if (safeQuota <= 0 || queryCount <= 0 || eligible.isEmpty()) {
+        val sampled = if (safeQuota <= 0 || queryCount <= 0 || selectionPool.isEmpty()) {
             emptyList()
         } else {
-            QuerySamplingPolicy.sampleStratified(eligible, queryCount, random)
+            QuerySamplingPolicy.sampleStratified(selectionPool, queryCount, random)
         }
         // Guarantee that bare menu keywords (e.g. "Minecraft") for the menu
         // items present in this slice are included and searched FIRST, rather
@@ -223,7 +242,7 @@ object SourceFetchPlanPolicy {
         val withBareGuaranteed = if (sampled.isEmpty()) {
             emptyList()
         } else {
-            val bareByItem = eligible
+            val bareByItem = selectionPool
                 .filter {
                     it.reason == QueryMixPolicy.REASON_MENU &&
                         it.menuItem.isNotBlank() &&
@@ -259,6 +278,18 @@ object SourceFetchPlanPolicy {
                     it.text.equals(it.menuItem, ignoreCase = true)
             }.thenByDescending { it.weight },
         )
+        val pairing = if (sourceUpper == "REDDIT" && menuSubreddits.isNotEmpty()) {
+            RedditDiscoveryPolicy.planMenuPairing(
+                menuSubreddits = menuSubreddits,
+                menuTopics = menuTopics,
+                maxPaired = 2,
+                maxStandaloneSubreddits = 1,
+                maxStandaloneTopics = 1,
+                random = random,
+            )
+        } else {
+            RedditDiscoveryPolicy.MenuPairingPlan()
+        }
         val plannedQueries = if (sourceUpper == "REDDIT") {
             // Subreddit matching is per menu item. Preserve the comfort-driven
             // menu/free counts, but replace duplicate same-item menu queries
@@ -272,7 +303,7 @@ object SourceFetchPlanPolicy {
             val presentItems = menuIndices.mapTo(HashSet()) {
                 result[it].menuItem.lowercase()
             }
-            val bareByItem = eligible.asSequence()
+            val bareByItem = selectionPool.asSequence()
                 .filter {
                     it.reason == QueryMixPolicy.REASON_MENU &&
                         it.menuItem.isNotBlank() &&
@@ -305,7 +336,49 @@ object SourceFetchPlanPolicy {
                 result[replaceIdx] = bare
                 presentItems += key
             }
-            result
+            if (pairing.all.isNotEmpty()) {
+                // Bounded menu-pairing mix: paired (user subreddit + user
+                // topic) first, then standalone subreddit and standalone topic
+                // slots; keep a couple of sampled free/random queries so
+                // random discovery still runs alongside explicit menu slots.
+                val maxPlanQueries = maxOf(effectiveCap, pairing.all.size + 2).coerceAtMost(8)
+                val merged = ArrayList<QueryMixPolicy.Query>(maxPlanQueries)
+                fun keyOf(q: QueryMixPolicy.Query) =
+                    "${RedditDiscoveryPolicy.slotKindOf(q)}|" +
+                        "${RedditDiscoveryPolicy.normalizeSubreddit(q.targetSubreddit)}|" +
+                        RedditDiscoveryPolicy.queryKey(q.text)
+                val usedKeys = HashSet<String>()
+                fun offer(q: QueryMixPolicy.Query): Boolean {
+                    if (merged.size >= maxPlanQueries) return false
+                    if (!usedKeys.add(keyOf(q))) return false
+                    merged += q
+                    return true
+                }
+                pairing.paired.forEach(::offer)
+                pairing.standaloneSubreddits.forEach(::offer)
+                pairing.standaloneTopics.forEach(::offer)
+                // Keep sampled queries, but avoid a second identical
+                // standalone-topic label; free/RANDOM queries remain.
+                for (q in result) {
+                    if (merged.size >= maxPlanQueries) break
+                    val normalized = if (RedditDiscoveryPolicy.slotKindOf(q) == RedditDiscoveryPolicy.SLOT_MENU_TOPIC &&
+                        pairing.standaloneTopics.any {
+                            RedditDiscoveryPolicy.queryKey(it.text) ==
+                                RedditDiscoveryPolicy.queryKey(q.text)
+                        }
+                    ) {
+                        q.copy(slotKind = RedditDiscoveryPolicy.SLOT_MENU_TOPIC)
+                    } else if (RedditDiscoveryPolicy.slotKindOf(q) == RedditDiscoveryPolicy.SLOT_MENU_TOPIC) {
+                        q.copy(slotKind = RedditDiscoveryPolicy.SLOT_MENU_TOPIC)
+                    } else {
+                        q.copy(slotKind = RedditDiscoveryPolicy.SLOT_RANDOM)
+                    }
+                    offer(normalized)
+                }
+                merged
+            } else {
+                result
+            }
         } else {
             orderedSampled
         }
@@ -329,16 +402,30 @@ object SourceFetchPlanPolicy {
         val overFetch = (safeQuota.toLong() * capabilities.overFetchFactor.coerceAtLeast(1))
             .coerceAtMost(MAX_OVERFETCH.toLong())
             .toInt()
+        // Final intra-plan guard: a multi-slot fetch round must never dispatch
+        // the same query text twice even if a sampler/replacement path changed.
+        // Reddit menu-pairing slots are keyed by slot kind + target too (the
+        // same user topic can be paired with a subreddit and also searched
+        // standalone), while every random/free slot keeps unique query text.
+        val uniqueQueries = if (sourceUpper == "REDDIT") {
+            plannedQueries.distinctBy {
+                "${RedditDiscoveryPolicy.slotKindOf(it)}|" +
+                    "${RedditDiscoveryPolicy.normalizeSubreddit(it.targetSubreddit)}|" +
+                    it.text.trim().lowercase()
+            }
+        } else {
+            plannedQueries.distinctBy { it.text.trim().lowercase() }
+        }
         return SourceFetchPlan(
             source = source.uppercase(),
             quota = safeQuota,
             overFetchTarget = overFetch,
             requestCap = capabilities.requestCap,
             deadlineMs = capabilities.deadlineMs.coerceIn(1_000L, FetchBudgetPolicy.HARD_DEADLINE_MS),
-            queries = plannedQueries,
+            queries = uniqueQueries,
             params = params,
             queryModifiersApplied = false,
-            reasonCounts = QuerySamplingPolicy.reasonCounts(plannedQueries),
+            reasonCounts = QuerySamplingPolicy.reasonCounts(uniqueQueries),
             cutoffEpochMs = dials.timeRangeCutoffMs.coerceAtLeast(0L),
         )
     }

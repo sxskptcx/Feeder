@@ -33,8 +33,14 @@ class DiscoveryHttpTest {
     @After
     fun tearDown() {
         stop.set(true)
-        runCatching { server.close() }
-        runCatching { serverThread.join(500) }
+        try {
+            server.close()
+        } catch (_: Exception) {
+        }
+        try {
+            serverThread.join(500)
+        } catch (_: Exception) {
+        }
     }
 
     private fun startServer(handler: (Socket) -> Unit): Int {
@@ -49,7 +55,10 @@ class DiscoveryHttpTest {
                             handler(socket)
                         } catch (_: Exception) {
                         } finally {
-                            runCatching { socket.close() }
+                            try {
+                                socket.close()
+                            } catch (_: Exception) {
+                            }
                         }
                     }.apply { isDaemon = true }.start()
                 }
@@ -141,10 +150,11 @@ class DiscoveryHttpTest {
         val port = startServer { socket ->
             readRequest(socket)
             Thread.sleep(2_000)
-            runCatching {
+            try {
                 socket.getOutputStream().write(
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray(),
                 )
+            } catch (_: Exception) {
             }
         }
         try {

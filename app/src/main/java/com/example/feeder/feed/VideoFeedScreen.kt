@@ -26,6 +26,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -95,6 +98,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateListOf
@@ -106,6 +110,7 @@ import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -227,6 +232,36 @@ private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
 private const val DEFER_TIMEOUT_MS = 20_000L
 
 private const val FEED_TAG = "FeederFeed"
+private const val ZOOM_TAG = "FeederZoom"
+
+private val ZoomStateSaver = listSaver<FullscreenZoomPolicy.ZoomState, Any>(
+    save = {
+        listOf(
+            it.stage.name,
+            it.fillProgress,
+            it.extraScale,
+            it.panX,
+            it.panY,
+        )
+    },
+    restore = { values ->
+        val stage = runCatching {
+            FullscreenZoomPolicy.ZoomStage.valueOf(values.getOrNull(0) as? String ?: "FIT")
+        }.getOrDefault(FullscreenZoomPolicy.ZoomStage.FIT)
+        fun floatAt(index: Int, fallback: Float): Float =
+            (values.getOrNull(index) as? Float)?.takeIf { v -> v.isFinite() } ?: fallback
+        FullscreenZoomPolicy.ZoomState(
+            stage = stage,
+            fillProgress = floatAt(1, 0f).coerceIn(0f, 1f),
+            extraScale = floatAt(2, 1f).coerceIn(1f, FullscreenZoomPolicy.MAX_EXTRA_ZOOM),
+            panX = floatAt(3, 0f),
+            panY = floatAt(4, 0f),
+        )
+    },
+)
+
+private fun zoomFmt(value: Float): String =
+    String.format(java.util.Locale.US, "%.3f", if (value.isFinite()) value else 0f)
 
 /** Best-effort connectivity check so a transient outage never quarantines the whole pool. */
 private fun isNetworkAvailable(context: Context): Boolean {
@@ -412,6 +447,9 @@ fun VideoFeedScreen(
     var settingsTouchedFilters by remember { mutableStateOf(false) }
     // Top debug bar visibility (persisted setting, default OFF = clean feed).
     var debugMode by remember { mutableStateOf(false) }
+    // Measured debug-bar height in px (includes status/cutout insets and grows
+    // with font scale) so the unfolded InfoPanel clears it dynamically.
+    var debugBarHeightPx by remember { mutableIntStateOf(0) }
     // 3.5f: platforms the user kept above 0% (all by default, one in strict mode).
     var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     // Slice 8: full weights for weighted cross-source served-order mixing.
@@ -456,6 +494,14 @@ fun VideoFeedScreen(
     // Persistent feed-level fullscreen boolean: survives page scrolls and is
     // only toggled off explicitly (bottom-right button / Back precedence).
     var fullscreenMode by rememberSaveable { mutableStateOf(false) }
+    // Feed-level two-stage pinch zoom/pan state, independent of pageUrl and
+    // persisted across scrolls (rememberSaveable via primitive fields). Reset
+    // to FIT only when fullscreen exits (button / Back / ON_STOP).
+    val zoomState = rememberSaveable(stateSaver = ZoomStateSaver) {
+        mutableStateOf(FullscreenZoomPolicy.fit())
+    }
+    var viewportWidthPx by remember { mutableFloatStateOf(0f) }
+    var viewportHeightPx by remember { mutableFloatStateOf(0f) }
     // Unfolded side menu open/collapsed state, stable across video scrolls.
     var infoPanelOpen by rememberSaveable { mutableStateOf(true) }
     val panelFraction = remember { Animatable(if (infoPanelOpen) 1f else 0f) }
@@ -1278,12 +1324,98 @@ fun VideoFeedScreen(
             hasEmbed = settledEmbed != null,
         )
 
+    fun currentFillRatio(): Float = FullscreenZoomPolicy.fillRatio(
+        viewportWidthPx,
+        viewportHeightPx,
+        feed.videoWidth.toFloat(),
+        feed.videoHeight.toFloat(),
+    )
+
+    fun resetZoomToFit(reason: String) {
+        val previous = zoomState.value
+        zoomState.value = FullscreenZoomPolicy.exit()
+        feed.resetPlayerTransform()
+        Log.i(
+            ZOOM_TAG,
+            "reset reason=$reason fromStage=${previous.stage} " +
+                "fromFillProgress=${zoomFmt(previous.fillProgress)} " +
+                "fromExtraScale=${zoomFmt(previous.extraScale)} " +
+                "fromPan=${zoomFmt(previous.panX)},${zoomFmt(previous.panY)} " +
+                "-> stage=FIT fillProgress=0.000 extraScale=1.000 totalScale=1.000 pan=0.000,0.000",
+        )
+    }
+
+    fun applyPinchZoom(zoomChange: Float, panX: Float, panY: Float) {
+        val current = zoomState.value
+        val next = FullscreenZoomPolicy.applyPinch(
+            state = current,
+            zoomChange = zoomChange,
+            panDeltaX = panX,
+            panDeltaY = panY,
+            viewportW = viewportWidthPx,
+            viewportH = viewportHeightPx,
+            videoW = feed.videoWidth.toFloat(),
+            videoH = feed.videoHeight.toFloat(),
+        )
+        if (next == current) return
+        zoomState.value = next
+        val fill = currentFillRatio()
+        val total = FullscreenZoomPolicy.effectiveScale(next, fill)
+        Log.d(
+            ZOOM_TAG,
+            "pinch update stage=${next.stage} fillProgress=${zoomFmt(next.fillProgress)} " +
+                "fillRatio=${zoomFmt(fill)} extraScale=${zoomFmt(next.extraScale)} " +
+                "totalScale=${zoomFmt(total)} panX=${zoomFmt(next.panX)} panY=${zoomFmt(next.panY)} " +
+                "viewport=${viewportWidthPx.toInt()}x${viewportHeightPx.toInt()} " +
+                "videoSize=${feed.videoWidth}x${feed.videoHeight} " +
+                "zoomChange=${zoomFmt(zoomChange)} panDelta=${zoomFmt(panX)},${zoomFmt(panY)}",
+        )
+        if (next.stage != current.stage) {
+            Log.i(
+                ZOOM_TAG,
+                "stage transition ${current.stage}->${next.stage} " +
+                    "fillProgress=${zoomFmt(next.fillProgress)} fillRatio=${zoomFmt(fill)} " +
+                    "extraScale=${zoomFmt(next.extraScale)} totalScale=${zoomFmt(total)} " +
+                    "panX=${zoomFmt(next.panX)} panY=${zoomFmt(next.panY)} " +
+                    "viewport=${viewportWidthPx.toInt()}x${viewportHeightPx.toInt()} " +
+                    "videoSize=${feed.videoWidth}x${feed.videoHeight}",
+            )
+        }
+    }
+
+    val onPinchStart: () -> Unit = {
+        val current = zoomState.value
+        val fill = currentFillRatio()
+        Log.i(
+            ZOOM_TAG,
+            "pinch start stage=${current.stage} fillProgress=${zoomFmt(current.fillProgress)} " +
+                "fillRatio=${zoomFmt(fill)} extraScale=${zoomFmt(current.extraScale)} " +
+                "totalScale=${zoomFmt(FullscreenZoomPolicy.effectiveScale(current, fill))} " +
+                "panX=${zoomFmt(current.panX)} panY=${zoomFmt(current.panY)} " +
+                "viewport=${viewportWidthPx.toInt()}x${viewportHeightPx.toInt()} " +
+                "videoSize=${feed.videoWidth}x${feed.videoHeight}",
+        )
+    }
+    val onPinchEnd: () -> Unit = {
+        val current = zoomState.value
+        val fill = currentFillRatio()
+        Log.i(
+            ZOOM_TAG,
+            "pinch end stage=${current.stage} fillProgress=${zoomFmt(current.fillProgress)} " +
+                "fillRatio=${zoomFmt(fill)} extraScale=${zoomFmt(current.extraScale)} " +
+                "totalScale=${zoomFmt(FullscreenZoomPolicy.effectiveScale(current, fill))} " +
+                "panX=${zoomFmt(current.panX)} panY=${zoomFmt(current.panY)} " +
+                "viewport=${viewportWidthPx.toInt()}x${viewportHeightPx.toInt()} " +
+                "videoSize=${feed.videoWidth}x${feed.videoHeight}",
+        )
+    }
+
     // Toggle is feed-level: entering uses the current playable direct stream,
     // exiting is always allowed even after scrolling onto any page.
     fun toggleFullscreen(item: FeedItem? = settledItem) {
         if (fullscreenActive) {
             fullscreenMode = false
-            feed.resetPlayerTransform()
+            resetZoomToFit("explicit_exit")
             Log.i(FEED_TAG, "Fullscreen exited explicitly")
             return
         }
@@ -1293,7 +1425,7 @@ fun VideoFeedScreen(
             hasEmbed = embedFor(target) != null,
         )
         if (canEnter) {
-            feed.resetPlayerTransform()
+            resetZoomToFit("enter_fullscreen")
             fullscreenMode = true
             Log.i(FEED_TAG, "Fullscreen entered page=${target.pageUrl}")
         }
@@ -1317,15 +1449,61 @@ fun VideoFeedScreen(
         }
     }
 
-    // Scrolling resets any zoom/pan applied to the shared player view.
-    LaunchedEffect(pagerState.currentPage, pagerState.isScrollInProgress) {
-        if (pagerState.isScrollInProgress) feed.resetPlayerTransform()
+    // Page scroll preserves the feed-level zoom stage/extraScale and only
+    // re-centers pan for the new clip (which computes its own fillRatio).
+    LaunchedEffect(settledPage, fullscreenActive) {
+        if (!fullscreenActive) return@LaunchedEffect
+        val before = zoomState.value
+        val after = FullscreenZoomPolicy.onPageChanged(before)
+        zoomState.value = after
+        val fill = currentFillRatio()
+        Log.i(
+            ZOOM_TAG,
+            "page=$settledPage preserved stage=${after.stage} " +
+                "fillProgress=${zoomFmt(after.fillProgress)} extraScale=${zoomFmt(after.extraScale)} " +
+                "fillRatio=${zoomFmt(fill)} " +
+                "totalScale=${zoomFmt(FullscreenZoomPolicy.effectiveScale(after, fill))} " +
+                "panX=${zoomFmt(after.panX)} panY=${zoomFmt(after.panY)} " +
+                "viewport=${viewportWidthPx.toInt()}x${viewportHeightPx.toInt()} " +
+                "videoSize=${feed.videoWidth}x${feed.videoHeight}",
+        )
+    }
+
+    // Fold/unfold/rotation or a newly reported video size keeps stage and
+    // extraScale while recomputing against the new metrics and clamping pan.
+    LaunchedEffect(
+        fullscreenActive,
+        viewportWidthPx,
+        viewportHeightPx,
+        feed.videoWidth,
+        feed.videoHeight,
+    ) {
+        if (!fullscreenActive) return@LaunchedEffect
+        if (viewportWidthPx <= 0f || viewportHeightPx <= 0f) return@LaunchedEffect
+        val before = zoomState.value
+        val reconciled = FullscreenZoomPolicy.reconcile(
+            before,
+            viewportWidthPx,
+            viewportHeightPx,
+            feed.videoWidth.toFloat(),
+            feed.videoHeight.toFloat(),
+        )
+        if (reconciled != before) zoomState.value = reconciled
+        val fill = currentFillRatio()
+        Log.i(
+            ZOOM_TAG,
+            "metrics viewport=${viewportWidthPx.toInt()}x${viewportHeightPx.toInt()} " +
+                "video=${feed.videoWidth}x${feed.videoHeight} fillRatio=${zoomFmt(fill)} " +
+                "stage=${reconciled.stage} fillProgress=${zoomFmt(reconciled.fillProgress)} " +
+                "extraScale=${zoomFmt(reconciled.extraScale)} " +
+                "totalScale=${zoomFmt(FullscreenZoomPolicy.effectiveScale(reconciled, fill))} " +
+                "panX=${zoomFmt(reconciled.panX)} panY=${zoomFmt(reconciled.panY)}",
+        )
     }
 
     // Feed the settled page's already-validated stream into the shared player.
     LaunchedEffect(settledPage, settledItem?.id, settledStream?.streamUrl, settledEmbed) {
         if (savedOpen) return@LaunchedEffect
-        feed.resetPlayerTransform()
         // A SurfaceView draws over other views: hide it on embed pages.
         feed.setSurfaceVisible(settledEmbed == null)
         if (settledItem != null && settledStream != null && settledEmbed == null) {
@@ -1507,7 +1685,7 @@ fun VideoFeedScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP && fullscreenMode) {
                 fullscreenMode = false
-                feed.resetPlayerTransform()
+                resetZoomToFit("on_stop")
                 Log.i(FEED_TAG, "Fullscreen cleared on leaving foreground")
             }
         }
@@ -1522,16 +1700,31 @@ fun VideoFeedScreen(
         ) == FullscreenModePolicy.BackTarget.EXIT_FULLSCREEN,
     ) {
         fullscreenMode = false
-        feed.resetPlayerTransform()
+        resetZoomToFit("back")
         Log.i(FEED_TAG, "Fullscreen exited via Back")
     }
+
+    // Applies the feed-level zoom/pan to the shared TextureView-backed
+    // PlayerView every time it changes, without recomposing the whole feed.
+    ApplyPlayerZoom(
+        feed = feed,
+        zoomState = zoomState,
+        fullscreenActive = fullscreenActive,
+        viewportW = viewportWidthPx,
+        viewportH = viewportHeightPx,
+    )
 
     var rootWidthPx by remember { mutableIntStateOf(0) }
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .onSizeChanged { rootWidthPx = it.width }
+            .clipToBounds()
+            .onSizeChanged {
+                rootWidthPx = it.width
+                viewportWidthPx = it.width.toFloat()
+                viewportHeightPx = it.height.toFloat()
+            }
             // Swipe right-to-left anywhere on the feed to slide the Menu in.
             // Vertical drags are left to the VerticalPager and horizontal
             // drags on the scrub bar are consumed by its Slider first. The
@@ -1602,12 +1795,17 @@ fun VideoFeedScreen(
         // filling the window in fullscreen). Pages only draw overlays, so
         // scrolling never re-creates the video surface.
         val surfaceModifier = when {
-            fullscreenActive -> Modifier.fillMaxSize()
+            fullscreenActive -> Modifier
+                .fillMaxSize()
+                .clipToBounds()
             useSplitLayout -> Modifier
                 .fillMaxHeight()
                 .width(videoWidthDp)
                 .align(Alignment.CenterStart)
-            else -> Modifier.fillMaxSize()
+                .clipToBounds()
+            else -> Modifier
+                .fillMaxSize()
+                .clipToBounds()
         }
         PlayerSurface(feed = feed, modifier = surfaceModifier)
 
@@ -1615,7 +1813,7 @@ fun VideoFeedScreen(
             feedItems.size,
             refeedRequested && discoveryLedger.refeedPending,
         )
-        if (initialLoading) {
+        if (initialLoading && !fullscreenActive) {
             // Loading-only initial cold-start state: never an error screen and
             // never shown by Refeed while a video is already playing.
             FredLoadingOverlay(
@@ -1624,7 +1822,7 @@ fun VideoFeedScreen(
                 label = "Finding available videos…",
             )
         } else if (!useSplitLayout || fullscreenActive) {
-            val showOverlay = true
+            val showOverlay = !fullscreenActive
             FeedPager(
                 feed = feed,
                 pagerState = pagerState,
@@ -1654,6 +1852,11 @@ fun VideoFeedScreen(
                 },
                 onEmbedFailed = { failed ->
                     scope.launch { removePage(failed, "embed player failed") }
+                },
+                onPinchStart = onPinchStart,
+                onPinchEnd = onPinchEnd,
+                onPinch = { zoomChange, panX, panY ->
+                    applyPinchZoom(zoomChange, panX, panY)
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1688,6 +1891,11 @@ fun VideoFeedScreen(
                 onEmbedFailed = { failed ->
                     scope.launch { removePage(failed, "embed player failed") }
                 },
+                onPinchStart = onPinchStart,
+                onPinchEnd = onPinchEnd,
+                onPinch = { zoomChange, panX, panY ->
+                    applyPinchZoom(zoomChange, panX, panY)
+                },
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(videoWidthDp)
@@ -1706,7 +1914,10 @@ fun VideoFeedScreen(
                         items = feedItems,
                         resolvedStreams = resolvedStreams,
                         breakdowns = curationBreakdowns,
-                        debugMode = debugMode,
+                        debugBarVisible = debugMode && FeedDebug.isDebuggable(context),
+                        debugBarHeightDp = with(density) {
+                            debugBarHeightPx.toDp().value
+                        },
                         onAction = { actionItem = it },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1738,6 +1949,21 @@ fun VideoFeedScreen(
                     }
                 }
             }
+        }
+
+        // Fullscreen contract: the ONLY visible chrome is this single 48dp
+        // bottom-right Exit fullscreen toggle (clear of cutouts/nav insets).
+        if (fullscreenActive) {
+            FullscreenCornerButton(
+                isFullscreen = true,
+                enabled = true,
+                onClick = { toggleFullscreen(settledItem) },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(12.dp),
+            )
         }
 
         // Folded / fullscreen bottom-right button lives inline with the VideoPage
@@ -1817,13 +2043,14 @@ fun VideoFeedScreen(
                 ),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .onSizeChanged { debugBarHeightPx = it.height }
                     .statusBarsPadding()
                     .displayCutoutPadding()
                     .padding(start = 8.dp, end = 8.dp, top = 4.dp),
             )
         }
 
-        if (devOverlay && FeedDebug.isDebuggable(context)) {
+        if (!fullscreenActive && devOverlay && FeedDebug.isDebuggable(context)) {
             DiscoveryDebugOverlay(
                 diagnostics = discoveryDiagnostics,
                 onHide = {
@@ -1840,7 +2067,7 @@ fun VideoFeedScreen(
 
         // Progressive Refeed / Menu regeneration status: visible ONLY while
         // the user-requested update is in flight, never on the normal feed.
-        if (RefeedUiPolicy.shouldShowUpdateChip(
+        if (!fullscreenActive && RefeedUiPolicy.shouldShowUpdateChip(
                 refeedRequested = refeedRequested,
                 refeedPending = discoveryLedger.refeedPending,
             )
@@ -1875,7 +2102,7 @@ fun VideoFeedScreen(
 
         // Automatic cook: a non-blocking chip while it runs, then a short
         // apply/review card. Playback is never interrupted.
-        if (cookStatus.running) {
+        if (!fullscreenActive && cookStatus.running) {
             Surface(
                 color = Color.Black.copy(alpha = 0.75f),
                 shape = RoundedCornerShape(24.dp),
@@ -1902,7 +2129,7 @@ fun VideoFeedScreen(
                     }
                 }
             }
-        } else if (cookStatus.proposal != null &&
+        } else if (!fullscreenActive && cookStatus.proposal != null &&
             cookStatus.trigger == "automatic" &&
             cookStatus.autoApplyAt > 0
         ) {
@@ -2162,6 +2389,11 @@ internal class FeedController(context: Context) {
     /** Width/height aspect of the current video; used for fullscreen fill zoom. */
     var videoAspect by mutableStateOf(FullscreenZoomPolicy.DEFAULT_VIDEO_ASPECT)
         private set
+    /** Actual reported video dimensions; 0 until ExoPlayer reports them. */
+    var videoWidth by mutableStateOf(0)
+        private set
+    var videoHeight by mutableStateOf(0)
+        private set
 
     init {
         // Application startup normally initializes the singleton first; this is
@@ -2235,11 +2467,16 @@ internal class FeedController(context: Context) {
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
                     val ratio = videoSize.width * videoSize.pixelWidthHeightRatio /
                         videoSize.height
                     if (ratio.isFinite() && ratio > 0f) {
                         videoAspect = ratio
                     }
+                } else {
+                    videoWidth = 0
+                    videoHeight = 0
                 }
             }
         })
@@ -2373,7 +2610,13 @@ internal class FeedController(context: Context) {
             return
         }
 
-        if (currentPage != page) resetPlayerTransform()
+        if (currentPage != page) {
+            // Keep the feed-level zoom stage/extraScale; the next clip reports
+            // its own dimensions and computes its own exact fillRatio.
+            videoWidth = 0
+            videoHeight = 0
+            videoAspect = FullscreenZoomPolicy.DEFAULT_VIDEO_ASPECT
+        }
         currentPage = page
         currentPageUrl = stream.pageUrl
         expectedStreamUrl = streamUrl
@@ -2472,6 +2715,33 @@ internal class FeedController(context: Context) {
     }
 }
 
+/** Applies feed-level zoom/pan to the shared PlayerView without parent recomposition. */
+@Composable
+private fun ApplyPlayerZoom(
+    feed: FeedController,
+    zoomState: androidx.compose.runtime.State<FullscreenZoomPolicy.ZoomState>,
+    fullscreenActive: Boolean,
+    viewportW: Float,
+    viewportH: Float,
+) {
+    val state = zoomState.value
+    val videoW = feed.videoWidth.toFloat()
+    val videoH = feed.videoHeight.toFloat()
+    androidx.compose.runtime.SideEffect {
+        if (!fullscreenActive) {
+            feed.setPlayerTransform(1f, 0f, 0f)
+            return@SideEffect
+        }
+        val fill = FullscreenZoomPolicy.fillRatio(viewportW, viewportH, videoW, videoH)
+        val clamped = FullscreenZoomPolicy.clampPan(state, viewportW, viewportH, videoW, videoH)
+        feed.setPlayerTransform(
+            FullscreenZoomPolicy.effectiveScale(clamped, fill),
+            clamped.panX,
+            clamped.panY,
+        )
+    }
+}
+
 @Composable
 private fun FeedPager(
     feed: FeedController,
@@ -2491,6 +2761,9 @@ private fun FeedPager(
     onFullscreen: (FeedItem) -> Unit,
     onEmbedFailed: (FeedItem) -> Unit,
     onEmbedOutcome: (success: Boolean, transient: Boolean) -> Unit,
+    onPinchStart: () -> Unit = {},
+    onPinchEnd: () -> Unit = {},
+    onPinch: (zoomChange: Float, panX: Float, panY: Float) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -2574,6 +2847,9 @@ private fun FeedPager(
                 onFullscreen = { onFullscreen(item) },
                 onEmbedFailed = onEmbedFailed,
                 onEmbedOutcome = onEmbedOutcome,
+                onPinchStart = onPinchStart,
+                onPinchEnd = onPinchEnd,
+                onPinch = onPinch,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -2640,9 +2916,11 @@ private fun PlayerSurface(
         },
         update = { view ->
             playerView.value = view
+            view.clipChildren = true
+            (view.parent as? android.view.ViewGroup)?.clipChildren = true
             feed.attachPlayerView(view)
         },
-        modifier = modifier,
+        modifier = modifier.clipToBounds(),
     )
     DisposableEffect(feed) {
         onDispose {
@@ -2720,6 +2998,9 @@ private fun VideoPage(
     onFullscreen: () -> Unit,
     onEmbedFailed: (FeedItem) -> Unit,
     onEmbedOutcome: (success: Boolean, transient: Boolean) -> Unit,
+    onPinchStart: () -> Unit = {},
+    onPinchEnd: () -> Unit = {},
+    onPinch: (zoomChange: Float, panX: Float, panY: Float) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -2921,6 +3202,8 @@ private fun VideoPage(
     var lastTapTime by remember { mutableStateOf(0L) }
     var lastTapPosition by remember { mutableStateOf(Offset.Zero) }
     var pendingTapJob by remember { mutableStateOf<Job?>(null) }
+    var pinchInProgress by remember { mutableStateOf(false) }
+    var lastPinchEndMs by remember { mutableStateOf(0L) }
 
     Box(
         modifier = modifier
@@ -3064,7 +3347,9 @@ private fun VideoPage(
                     detectTapGestures(
                         // onTap receives the exact tap Offset in this Compose version.
                         onTap = { offset ->
-                            if (currentIsActive) {
+                            if (currentIsActive && !pinchInProgress &&
+                                System.currentTimeMillis() - lastPinchEndMs > 500L
+                            ) {
                                 val now = System.currentTimeMillis()
                                 val timeSinceLastTap = now - lastTapTime
                                 lastTapTime = now
@@ -3111,36 +3396,80 @@ private fun VideoPage(
                             }
                         },
                     )
+                }
+                // Fullscreen two-finger pinch/pan: consumes multi-touch events
+                // so the pager/tap/long-press/menu never fire; single-finger
+                // events are left untouched so vertical pager scrolling works
+                // even while filled or free-zoomed.
+                .pointerInput(fullscreenActive) {
+                    if (!fullscreenActive) return@pointerInput
+                    awaitEachGesture {
+                        var pinchActive = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (!pinchActive && pressedCount >= 2) {
+                                pinchActive = true
+                                pinchInProgress = true
+                                pendingTapJob?.cancel()
+                                pendingTapJob = null
+                                onPinchStart()
+                                event.changes.forEach { it.consume() }
+                            } else if (pinchActive) {
+                                if (pressedCount >= 2) {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    event.changes.forEach { it.consume() }
+                                    onPinch(zoomChange, panChange.x, panChange.y)
+                                } else {
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                            val anyPressed = event.changes.any { it.pressed }
+                            if (!anyPressed) {
+                                if (pinchActive) {
+                                    pinchInProgress = false
+                                    lastPinchEndMs = System.currentTimeMillis()
+                                    onPinchEnd()
+                                }
+                                break
+                            }
+                        }
+                    }
                 },
         )
 
-        if (embedPostId != null) {
-            if (!embedReady) {
+        // Fullscreen strict zero-chrome contract: no loading/pause affordance
+        // or resting status icon over the video.
+        if (!fullscreenActive) {
+            if (embedPostId != null) {
+                if (!embedReady) {
+                    FredLoadingOverlay(
+                        modifier = Modifier.fillMaxSize(),
+                        mascotSize = 72.dp,
+                    )
+                } else if (!embedPlaying) {
+                    PlayAffordance(Modifier.align(Alignment.Center))
+                }
+            } else if (stream == null) {
+                // Only shown transiently while the next validated item resolves.
                 FredLoadingOverlay(
                     modifier = Modifier.fillMaxSize(),
                     mascotSize = 72.dp,
                 )
-            } else if (!embedPlaying) {
-                PlayAffordance(Modifier.align(Alignment.Center))
-            }
-        } else if (stream == null) {
-            // Only shown transiently while the next validated item resolves.
-            FredLoadingOverlay(
-                modifier = Modifier.fillMaxSize(),
-                mascotSize = 72.dp,
-            )
-        } else {
-            if (feed.isBuffering || feed.playbackError != null) {
-                FredLoadingOverlay(
-                    modifier = Modifier.fillMaxSize(),
-                    mascotSize = 72.dp,
-                )
-            }
-            // Errors are never rendered: FeedController reports them and the
-            // screen silently quarantines + skips the item.
-            if (!feed.isPlaying && !feed.isBuffering && feed.playbackError == null) {
-                // Paused: play affordance in the center.
-                PlayAffordance(Modifier.align(Alignment.Center))
+            } else {
+                if (feed.isBuffering || feed.playbackError != null) {
+                    FredLoadingOverlay(
+                        modifier = Modifier.fillMaxSize(),
+                        mascotSize = 72.dp,
+                    )
+                }
+                // Errors are never rendered: FeedController reports them and the
+                // screen silently quarantines + skips the item.
+                if (!feed.isPlaying && !feed.isBuffering && feed.playbackError == null) {
+                    // Paused: play affordance in the center.
+                    PlayAffordance(Modifier.align(Alignment.Center))
+                }
             }
         }
 
@@ -3364,7 +3693,8 @@ private fun InfoPanel(
     items: List<FeedItem>,
     resolvedStreams: Map<String, ResolvedStream>,
     breakdowns: Map<String, CurationBreakdown>,
-    debugMode: Boolean,
+    debugBarVisible: Boolean,
+    debugBarHeightDp: Float,
     onAction: (FeedItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -3396,9 +3726,13 @@ private fun InfoPanel(
                 start = 16.dp,
                 end = 16.dp,
                 bottom = 16.dp,
-                // With the top debug bar ON, start below it so the right-pane
-                // header never overlaps the video title in the InfoPanel.
-                top = if (debugMode) 104.dp else 16.dp,
+                // Dynamic clearance below the measured top debug bar (never a
+                // hardcoded dp): follows collapsed/expanded bar state and font
+                // scale; zero extra spacer when debug mode is OFF.
+                top = InfoPanelMotionPolicy.panelTopPaddingDp(
+                    debugBarVisible = debugBarVisible,
+                    measuredDebugBarHeightDp = debugBarHeightDp,
+                ).dp,
             ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {

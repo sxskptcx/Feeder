@@ -180,17 +180,16 @@ object SubredditDeckPolicy {
         // Augment with the highest-subscriber SFW rows from the bundled index
         // (useful for custom/test indices and keeps the pool at SFW_POOL_SIZE).
         if (out.size < SFW_POOL_SIZE && entries.isNotEmpty()) {
-            val extras = entries.asSequence()
-                .filter { entry ->
+            val extras = topBySubscribers(
+                entries = entries,
+                limit = SFW_POOL_SIZE - out.size,
+                predicate = { entry ->
                     val lower = entry.name.lowercase()
-                    !entry.over18 && lower !in seen && lower !in nsfwNames &&
-                        !RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name) &&
-                        entry.subscribers >= SFW_MIN_SUBSCRIBERS
-                }
-                .distinctBy { it.name.lowercase() }
-                .sortedByDescending { it.subscribers }
-                .take(SFW_POOL_SIZE - out.size)
-                .toList()
+                    lower !in seen && lower !in nsfwNames &&
+                        entry.subscribers >= SFW_MIN_SUBSCRIBERS &&
+                        !entry.over18 && !RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name)
+                },
+            )
             out += extras
         }
         return out
@@ -209,19 +208,47 @@ object SubredditDeckPolicy {
                 ?: SubredditEntry(name = name, category = "NSFW", over18 = true)
         }
         if (out.size < NSFW_POOL_SIZE && entries.isNotEmpty()) {
-            val extras = entries.asSequence()
-                .filter { entry ->
+            val extras = topBySubscribers(
+                entries = entries,
+                limit = NSFW_POOL_SIZE - out.size,
+                predicate = { entry ->
                     val lower = entry.name.lowercase()
-                    (entry.over18 || RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name)) &&
-                        lower !in seen && entry.subscribers >= NSFW_MIN_SUBSCRIBERS
-                }
-                .distinctBy { it.name.lowercase() }
-                .sortedByDescending { it.subscribers }
-                .take(NSFW_POOL_SIZE - out.size)
-                .toList()
+                    lower !in seen && entry.subscribers >= NSFW_MIN_SUBSCRIBERS &&
+                        (entry.over18 || RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name))
+                },
+            )
             out += extras
         }
         return out
+    }
+
+    /**
+     * Bounded O(n log k) top-subscriber scan; avoids sorting the entire
+     * 138k-row bundled metadata index every Reddit fetch.
+     */
+    private fun topBySubscribers(
+        entries: List<SubredditEntry>,
+        limit: Int,
+        predicate: (SubredditEntry) -> Boolean,
+    ): List<SubredditEntry> {
+        if (limit <= 0) return emptyList()
+        val heap = java.util.PriorityQueue<SubredditEntry>(
+            limit + 1,
+            compareBy<SubredditEntry> { it.subscribers },
+        )
+        val seenLower = HashSet<String>()
+        for (entry in entries) {
+            if (!predicate(entry)) continue
+            val lower = entry.name.lowercase()
+            if (!seenLower.add(lower)) continue
+            if (heap.size < limit) {
+                heap.add(entry)
+            } else if (entry.subscribers > (heap.peek()?.subscribers ?: Long.MIN_VALUE)) {
+                heap.poll()
+                heap.add(entry)
+            }
+        }
+        return heap.sortedByDescending { it.subscribers }
     }
 
     /** How many distinct subreddit slots a Reddit fetch should draw. */
@@ -364,6 +391,37 @@ object SubredditDeckPolicy {
         /** Distinct random NSFW subreddit (only when user allows it). */
         @Synchronized
         fun drawNsfw(): String? = draw(nsfwQueue, nsfwNames, nsfwSet)
+
+        /**
+         * Draws a unique subreddit, preferring a query/category-matched
+         * candidate when it is available in the appropriate pool and not on
+         * cooldown/used/excluded. Falls back to a normal shuffled-deck draw
+         * with [exclude] blocked.
+         */
+        @Synchronized
+        fun drawUnique(
+            preferred: List<String> = emptyList(),
+            wantNsfw: Boolean = false,
+            exclude: Collection<String> = emptySet(),
+        ): String? {
+            val blocked = exclude.mapTo(HashSet()) {
+                it.trim().removePrefix("r/").trim().lowercase()
+            }.filterTo(HashSet()) { it.isNotEmpty() }
+            val pickNsfw = wantNsfw && nsfwNames.isNotEmpty()
+            val pool = if (pickNsfw) nsfwNames else sfwNames
+            val poolSet = if (pickNsfw) nsfwSet else sfwSet
+            val queue = if (pickNsfw) nsfwQueue else sfwQueue
+            val avoid = cooldownSet + usedThisDeck + blocked
+            for (raw in preferred) {
+                val name = raw.trim().removePrefix("r/").trim().lowercase()
+                if (name.isEmpty() || name !in poolSet || name in avoid) continue
+                queue.remove(name)
+                usedThisDeck += name
+                drawn += name
+                return name
+            }
+            return draw(queue, pool, poolSet, blocked)
+        }
 
         /**
          * Fresh replacement for a failed/empty subreddit: never returns a name

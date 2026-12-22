@@ -99,6 +99,10 @@ class ResolveTimeoutException(
     val timeoutMs: Long,
 ) : IOException("Resolve timeout after ${timeoutMs}ms for $pageUrl")
 
+/** Internal signal: a Reddit link post points at an external video page. */
+private class RedditExternalVideoException(val url: String) :
+    IOException("Reddit post links to external video $url")
+
 /**
  * Application-scoped stream resolver and extraction cache.
  *
@@ -382,8 +386,14 @@ object StreamResolver {
         priority: ResolvePriority,
     ): ResolvedStream = withContext(Dispatchers.IO) {
         when (val reddit = RedditUrl.parse(pageUrl)) {
-            is RedditUrl.Post -> withLane(fastLane, ResolverLane.FAST, priority) {
-                resolveRedditPost(reddit.postId, reddit.subreddit)
+            is RedditUrl.Post -> try {
+                withLane(fastLane, ResolverLane.FAST, priority) {
+                    resolveRedditPost(reddit.postId, reddit.subreddit)
+                }
+            } catch (external: RedditExternalVideoException) {
+                // Link posts (e.g. r/videos -> YouTube) resolve through the
+                // same keyless external resolver after the fast lane releases.
+                resolveUncached(external.url, priority).copy(pageUrl = pageUrl)
             }
             is RedditUrl.Video -> withLane(fastLane, ResolverLane.FAST, priority) {
                 resolveRedditVideo(reddit.videoId)
@@ -1124,6 +1134,8 @@ object StreamResolver {
                 return resolveRedditEmbedPost(postId, subreddit)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (external: RedditExternalVideoException) {
+                throw external
             } catch (embedError: Exception) {
                 try {
                     return resolveRxdditPost(postId)
@@ -1157,6 +1169,12 @@ object StreamResolver {
         )
         val post = parseRedditEmbedPost(html)
             ?: throw IOException("Reddit embed post $postId exposes no player media")
+        if (post.streamUrl.isBlank()) {
+            if (post.externalUrl.isNotBlank()) {
+                throw RedditExternalVideoException(post.externalUrl)
+            }
+            throw IOException("Reddit embed post $postId exposes no player media")
+        }
         val ownerSub = post.subreddit.ifBlank { subreddit }
         return createResolvedStream(
             pageUrl = if (ownerSub.isNotBlank()) {

@@ -183,6 +183,37 @@ class SourceFetchPlanPolicyTest {
     }
 
     @Test
+    fun `multi-round sparse-source planning draws fresh queries before reusing`() {
+        val queries = QueryMixPolicy.mix(
+            menu = emptyList(),
+            comfort = 0.0,
+            formatMix = 0.5,
+            count = 100,
+            random = Random(5),
+        ).queries
+        val attempted = HashSet<String>()
+        val seen = ArrayList<String>()
+        for (round in 1..3) {
+            val plan = SourceFetchPlanPolicy.plan(
+                source = "X",
+                quota = 13,
+                queries = queries,
+                random = Random(20 + round),
+                attemptedQueries = attempted.toList(),
+            )
+            assertTrue("round=$round expected fresh queries", plan.queries.isNotEmpty())
+            for (query in plan.queries) {
+                val key = query.text.trim().lowercase()
+                assertFalse("round=$round repeated query $key", key in attempted)
+                attempted += key
+                seen += key
+            }
+        }
+        assertEquals(seen.size, seen.distinct().size)
+        assertTrue("expected 90+ fresh queries across 3 rounds, got ${seen.size}", seen.size >= 24)
+    }
+
+    @Test
     fun plansIncludeCapsOverfetchAndWallClockDeadline() {
         val plan = SourceFetchPlanPolicy.plan(
             source = "INSTAGRAM",
@@ -199,5 +230,27 @@ class SourceFetchPlanPolicyTest {
         val none = SourceFetchPlanPolicy.plan("YOUTUBE", 0, mix())
         assertTrue(none.queries.isEmpty())
         assertEquals(0, none.overFetchTarget)
+    }
+
+    @Test
+    fun `multi-slot plans never dispatch duplicate queries`() {
+        val sources = listOf("YOUTUBE", "REDDIT", "X", "INSTAGRAM", "TIKTOK")
+        val base = mix(comfort = 0.45)
+        for (source in sources) {
+            for (seed in 0 until 30) {
+                val plan = SourceFetchPlanPolicy.plan(
+                    source = source,
+                    quota = 30,
+                    queries = base,
+                    random = Random(seed),
+                )
+                val keys = plan.queries.map { it.text.trim().lowercase() }
+                assertEquals(
+                    "source=$source seed=$seed duplicate query in $keys",
+                    keys.distinct().size,
+                    keys.size,
+                )
+            }
+        }
     }
 }

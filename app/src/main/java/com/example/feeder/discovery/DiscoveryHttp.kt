@@ -49,6 +49,7 @@ internal class HttpStatusException(
     val status: Int,
     url: String,
     val retryAfterSec: Long = 0L,
+    val bodySnippet: String = "",
 ) : IOException("HTTP $status for $url")
 
 /** HTTP 429 or a message carrying it, used for telemetry throttled state. */
@@ -162,7 +163,12 @@ internal suspend fun httpGetString(
             val code = conn.responseCode
             if (code !in 200..299) {
                 val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull() ?: 0L
-                throw HttpStatusException(code, url, retryAfter)
+                val snippet = runCatching {
+                    conn.errorStream?.use { stream ->
+                        stream.bufferedReader().use { it.readText().take(240) }
+                    }.orEmpty().replace(Regex("\\s+"), " ").trim()
+                }.getOrDefault("")
+                throw HttpStatusException(code, url, retryAfter, snippet)
             }
             conn.inputStream.use { it.bufferedReader().readText() }
         },
@@ -498,7 +504,7 @@ internal fun feedItem(
  * WHY each video was served. Bounded; never a preference signal.
  */
 internal fun tagDiscoveryQuery(items: List<FeedItem>, query: String?): List<FeedItem> {
-    val clean = query?.trim().orEmpty().take(80)
+    val clean = query?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
     if (clean.isEmpty()) return items
     return items.map { it.copy(discoveryQuery = clean) }
 }
@@ -774,6 +780,8 @@ internal data class RedditEmbedPost(
     val durationSec: Int,
     val thumbnailUrl: String = "",
     val nsfw: Boolean = false,
+    /** External video-page URL for link posts (e.g. YouTube), resolved later. */
+    val externalUrl: String = "",
 )
 
 private val HTML_ENTITY_REGEX = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);""")
@@ -839,7 +847,23 @@ private fun elementTextByAttr(html: String, attr: String): String? {
  * Feed blocks carry `data-postdata` JSON, title text, and a `<shreddit-player>`
  * (or v.redd.it preview) only for playable video/multi-media posts.
  */
-internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<FeedItem> {
+internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<FeedItem> =
+    parseRedditEmbedFeedInternal(html, subreddit, requirePlayableMedia = true)
+
+/**
+ * Parses ALL post blocks (title/author/permalink/thumbnail) from the embed
+ * feed, including external-link posts whose new embedv2 markup uses a
+ * thumbnail (`faceplate-img`) instead of `<shreddit-player>`. Used only for
+ * explicit Menu slots where each candidate is verified through its post page.
+ */
+internal fun parseRedditEmbedFeedCandidates(html: String, subreddit: String = ""): List<FeedItem> =
+    parseRedditEmbedFeedInternal(html, subreddit, requirePlayableMedia = false)
+
+private fun parseRedditEmbedFeedInternal(
+    html: String,
+    subreddit: String,
+    requirePlayableMedia: Boolean,
+): List<FeedItem> {
     if (html.isBlank()) return emptyList()
     val postDataMatches = Regex("""data-postdata="([^"]+)"""").findAll(html).toList()
     if (postDataMatches.isEmpty()) return emptyList()
@@ -867,7 +891,7 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
         val previewVideoId = Regex("""preview="https?://v\.redd\.it/([A-Za-z0-9]+)""")
             .find(block)?.groupValues?.get(1)
-        if (playerSrc.isNullOrBlank() && previewVideoId.isNullOrBlank()) continue
+        if (requirePlayableMedia && playerSrc.isNullOrBlank() && previewVideoId.isNullOrBlank()) continue
         if (!seen.add(pageUrl)) continue
         val title = elementTextByAttr(block, "data-testid=\"post-title\"")
             ?.takeIf { it.isNotBlank() }
@@ -883,11 +907,17 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             ?: 0
         val poster = Regex("""\bposter="([^"]+)"""").find(block)
             ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
-        val nsfwFlag = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true
+            .ifBlank {
+                Regex("""<faceplate-img[^>]+src="([^"]+)"""").find(block)
+                    ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+            }
+        val nsfwFlag = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true ||
+            obj["over_18"]?.jsonPrimitive?.booleanOrNull == true ||
+            obj["over18"]?.jsonPrimitive?.booleanOrNull == true
         val subredditOver18 = obj["subreddit_over_18"]?.jsonPrimitive?.booleanOrNull == true ||
             RedditNsfwPolicy.isKnownNsfwSubreddit(effectiveSub)
-        val nsfw = nsfwFlag || subredditOver18 ||
-            RedditNsfwPolicy.isNsfwFlair(obj["link_flair_text"]?.jsonPrimitive?.content.orEmpty())
+        val flair = obj["link_flair_text"]?.jsonPrimitive?.content.orEmpty()
+        val nsfw = nsfwFlag || subredditOver18 || RedditNsfwPolicy.isNsfwFlair(flair)
         val createdMs = obj["created_timestamp"]?.jsonPrimitive?.longOrNull
             ?: obj["created_utc"]?.jsonPrimitive?.longOrNull?.let { it * 1000L }
             ?: 0L
@@ -895,6 +925,13 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             obj["ai_generated"]?.jsonPrimitive?.booleanOrNull == true ||
             obj["is_aigc"]?.jsonPrimitive?.booleanOrNull == true ||
             obj["aigc"]?.jsonPrimitive?.booleanOrNull == true
+        val description = buildString {
+            if (nsfw) append("nsfw")
+            if (flair.isNotBlank()) {
+                if (isNotEmpty()) append('\n')
+                append(flair)
+            }
+        }
         out += FeedItem(
             id = 0L,
             pageUrl = pageUrl,
@@ -903,7 +940,7 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
             creator = "u/$author",
             durationSec = durationSec.coerceAtLeast(0),
             thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
-            description = if (nsfw) "nsfw" else "",
+            description = description,
             publishedAt = createdMs.coerceAtLeast(0L),
             isNsfw = nsfw,
             isAiGenerated = aiFlag,
@@ -911,6 +948,30 @@ internal fun parseRedditEmbedFeed(html: String, subreddit: String = ""): List<Fe
         if (out.size >= 50) break
     }
     return out
+}
+
+/**
+ * Extracts an external video link from a Reddit embed post page (e.g. an
+ * r/videos YouTube link post: `"post":{"id":...,"url":"https://youtube..."}`).
+ */
+internal fun extractRedditExternalVideoUrl(html: String): String {
+    if (html.isBlank()) return ""
+    val decoded = decodeHtmlEntities(html).replace("\\u0026", "&")
+    val postUrlRegex = Regex(
+        """"post"\s*:\s*\{[^{}]{0,600}?"url"\s*:\s*"([^"]+)"""",
+        RegexOption.DOT_MATCHES_ALL,
+    )
+    val candidates = ArrayList<String>()
+    postUrlRegex.findAll(decoded).forEach { candidates += it.groupValues[1] }
+    val vendorRegex = Regex(
+        """https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)[A-Za-z0-9_-]+|youtu\.be/[A-Za-z0-9_-]+|vimeo\.com/\d+|streamable\.com/[A-Za-z0-9]+|dailymotion\.com/video/[A-Za-z0-9]+|clips\.twitch\.tv/[A-Za-z0-9_-]+|twitch\.tv/videos/\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    for (raw in candidates) {
+        val clean = raw.replace("\\/", "/").trim()
+        if (vendorRegex.matches(clean)) return clean
+    }
+    return vendorRegex.find(decoded)?.value.orEmpty()
 }
 
 /** Parses a single `embed.reddit.com/r/<sub>/comments/<id>/?embed=true` page. */
@@ -934,7 +995,8 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
     val streamUrl = playerSrc
         ?: mp4Url
         ?: previewVideoId?.let { "https://v.redd.it/$it/HLSPlaylist.m3u8" }
-        ?: return null
+    val externalUrl = if (streamUrl == null) extractRedditExternalVideoUrl(html) else ""
+    if (streamUrl == null && externalUrl.isBlank()) return null
     val postId = Regex("""(?:t3_|/comments/)([a-z0-9]{5,8})""").find(html)
         ?.groupValues?.get(1).orEmpty()
     val subreddit = Regex("""/r/([A-Za-z0-9_]+)/comments/""").find(html)
@@ -949,6 +1011,8 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
         ?.groupValues?.get(1)?.toIntOrNull() ?: 0
     val decoded = decodeHtmlEntities(html)
     val nsfw = Regex(""""nsfw"\s*:\s*true""").containsMatchIn(decoded) ||
+        Regex(""""over_18"\s*:\s*true""").containsMatchIn(decoded) ||
+        Regex(""""over18"\s*:\s*true""").containsMatchIn(decoded) ||
         Regex(""""subreddit_over_18"\s*:\s*true""").containsMatchIn(decoded) ||
         RedditNsfwPolicy.isKnownNsfwSubreddit(subreddit)
     val poster = Regex("""\bposter="([^"]+)"""").find(html)
@@ -958,10 +1022,11 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
         subreddit = subreddit,
         title = title.take(180),
         author = author,
-        streamUrl = streamUrl,
+        streamUrl = streamUrl.orEmpty(),
         durationSec = durationSec.coerceAtLeast(0),
         thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
         nsfw = nsfw,
+        externalUrl = externalUrl,
     )
 }
 
@@ -1051,6 +1116,77 @@ internal fun oldestArcticShiftCreatedUtc(body: String): Long? {
         if (value > 0 && (oldest == null || value < oldest)) oldest = value
     }
     return oldest
+}
+
+/** One search-engine result pointing at a Reddit post (with snippet context). */
+internal data class RedditSearchHit(
+    val subreddit: String,
+    val postId: String,
+    val pageUrl: String,
+    val title: String,
+    val snippet: String,
+)
+
+/**
+ * Extracts Reddit post results from search-engine HTML. Strictly filters to
+ * the requested [subreddit] when supplied (case-insensitive exact match, never
+ * cross-subreddit leakage) and returns the surrounding stripped text context
+ * so the caller can verify query-token relevance in title/snippet.
+ */
+internal fun parseRedditSearchHits(
+    html: String,
+    subreddit: String? = null,
+    limit: Int = 20,
+): List<RedditSearchHit> {
+    if (html.isBlank() || limit <= 0) return emptyList()
+    val wantedSub = subreddit?.trim()?.removePrefix("r/")?.lowercase().orEmpty()
+    val candidates = listOf(
+        html.replace("&amp;", "&").replace("\\/", "/"),
+        runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
+            .replace("&amp;", "&").replace("\\/", "/"),
+    )
+    val urlRegex = Regex(
+        """(?:https?://)?(?:www\.)?reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})(?:/([^"'\s<>\\]*))?""",
+        RegexOption.IGNORE_CASE,
+    )
+    val out = ArrayList<RedditSearchHit>()
+    val seen = HashSet<String>()
+    for (source in candidates) {
+        for (match in urlRegex.findAll(source)) {
+            val sub = match.groupValues[1]
+            val id = match.groupValues[2].lowercase()
+            if (wantedSub.isNotEmpty() && !sub.equals(wantedSub, ignoreCase = true)) continue
+            val slug = match.groupValues[3].trim('/').take(120)
+            val key = "${sub.lowercase()}|$id"
+            if (!seen.add(key)) continue
+            val start = (match.range.first - 160).coerceAtLeast(0)
+            val end = (match.range.last + 300).coerceAtMost(source.length)
+            val contextHtml = source.substring(start, end)
+            val snippet = stripHtmlTags(contextHtml).take(420)
+            // Prefer a nearby heading as a clean title.
+            val title = Regex(
+                """<(?:h[1-4]|a)[^>]*>(.*?)</(?:h[1-4]|a)>""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ).findAll(contextHtml)
+                .map { stripHtmlTags(it.groupValues[1]) }
+                .map { it.trim() }
+                .filter { it.length in 3..180 && it.any { ch -> ch.isLetter() } }
+                .minByOrNull { kotlin.math.abs(it.length - 64) }
+                .orEmpty()
+            val pageUrl = "https://www.reddit.com/r/$sub/comments/$id/" +
+                if (slug.isNotBlank()) "$slug/" else ""
+            out += RedditSearchHit(
+                subreddit = sub,
+                postId = id,
+                pageUrl = pageUrl,
+                title = title,
+                snippet = snippet,
+            )
+            if (out.size >= limit) return out
+        }
+        if (out.isNotEmpty()) break
+    }
+    return out
 }
 
 /** Extracts deduped Reddit post IDs from search-engine HTML (for Arctic Shift lookup). */

@@ -104,6 +104,8 @@ object DiscoveryRelevancePolicy {
                     return@any true
                 }
             }
+            // Stem/prefix-aware match ("nature" matches "natural"/"naturally").
+            if (RedditDiscoveryPolicy.matchQuery(token, haystack).matched) return@any true
             false
         }
     }

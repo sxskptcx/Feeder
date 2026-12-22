@@ -63,6 +63,13 @@ object QueryMixPolicy {
         val itemWeight: Double = weight,
         /** The originating menu item's entity/subcategory (for SubredditMatcher). */
         val menuSubcategory: String = "",
+        /**
+         * Explicit Reddit slot provenance: MENU_PAIRED / MENU_SUBREDDIT /
+         * MENU_TOPIC / RANDOM. Blank means "infer from reason".
+         */
+        val slotKind: String = "",
+        /** For paired/menu-subreddit slots: the fixed user subreddit (r/name). */
+        val targetSubreddit: String = "",
     )
 
     data class Mix(
@@ -449,7 +456,15 @@ object QueryMixPolicy {
             } else {
                 base.filter { it.lowercase() !in recent }.ifEmpty { base }
             }
-            for (text in fresh) {
+            val remainingSlots = minOf(freeAllowance - freeDrawn, total - picked.size)
+                .coerceAtLeast(0)
+            val selected = FallbackQueryPolicy.mixedSelection(
+                pool = fresh,
+                count = remainingSlots,
+                random = random,
+                weirdShare = FallbackQueryPolicy.WEIRD_SHARE,
+            )
+            for (text in selected) {
                 if (freeDrawn >= freeAllowance || picked.size >= total) break
                 if (addDraft(text, REASON_FALLBACK)) freeDrawn++
             }

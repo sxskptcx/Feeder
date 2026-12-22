@@ -23,7 +23,29 @@ object EndpointBudgetPolicy {
         EMPTY,
         THROTTLE,
         NETWORK_ERROR,
+        HTTP_ERROR,
         PARSE_ERROR,
+    }
+
+    /**
+     * Outcome for a thrown request error: HTTP status failures map to
+     * HTTP_ERROR (logged with the exact status, e.g. HTTP_500); NETWORK_ERROR
+     * is reserved strictly for transport/DNS/timeout exceptions.
+     */
+    fun classifyError(error: Throwable): Outcome = when {
+        error.isHttpThrottle() -> Outcome.THROTTLE
+        error is HttpStatusException -> Outcome.HTTP_ERROR
+        error is kotlinx.serialization.SerializationException -> Outcome.PARSE_ERROR
+        error.isHttpTimeout() || error is java.io.IOException -> Outcome.NETWORK_ERROR
+        else -> Outcome.PARSE_ERROR
+    }
+
+    /** Human log label: HTTP_<code> for status failures, else enum name. */
+    fun outcomeLabel(error: Throwable?): String {
+        val status = (error as? HttpStatusException)?.status
+        if (status != null) return "HTTP_$status"
+        val outcome = error?.let { classifyError(it) } ?: return "-"
+        return outcome.name
     }
 
     // YouTube endpoints (InnerTube primary, Piped/Invidious backups)
@@ -127,6 +149,7 @@ object EndpointBudgetPolicy {
         // outage) start a cooldown/backoff.
         Outcome.THROTTLE -> record(endpoint, success = false, nowMs = nowMs, transient = true)
         Outcome.NETWORK_ERROR -> record(endpoint, success = false, nowMs = nowMs, transient = false)
+        Outcome.HTTP_ERROR -> record(endpoint, success = false, nowMs = nowMs, transient = false)
         Outcome.PARSE_ERROR -> record(endpoint, success = false, nowMs = nowMs, transient = false)
     }
 

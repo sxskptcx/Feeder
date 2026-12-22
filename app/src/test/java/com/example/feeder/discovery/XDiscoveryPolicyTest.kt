@@ -101,6 +101,20 @@ class XDiscoveryPolicyTest {
             listOf("minecraft", "minecraft tutorial", "🐢"),
         )
         assertEquals(listOf("minecraft", "minecraft tutorial"), variants)
+        assertEquals(
+            listOf(
+                "cabin build before and after",
+                "crystal growing slow motion",
+                "travel vlog street tour",
+            ),
+            XDiscoveryPolicy.queryVariants(
+                listOf(
+                    "cabin build before and after",
+                    "crystal growing slow motion",
+                    "travel vlog street tour",
+                ),
+            ),
+        )
     }
 
     @Test

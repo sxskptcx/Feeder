@@ -71,4 +71,38 @@ class FeedUiStatePolicyTest {
         assertTrue(InfoPanelMotionPolicy.shouldShowNotch(0.5f))
         assertFalse(InfoPanelMotionPolicy.shouldShowNotch(1f))
     }
+
+    @Test
+    fun `info panel top padding follows measured debug bar height and zero when off`() {
+        assertEquals(
+            16f,
+            InfoPanelMotionPolicy.panelTopPaddingDp(
+                debugBarVisible = false,
+                measuredDebugBarHeightDp = 200f,
+            ),
+            0.001f,
+        )
+        val normalFont = InfoPanelMotionPolicy.panelTopPaddingDp(
+            debugBarVisible = true,
+            measuredDebugBarHeightDp = 96f,
+        )
+        val largeFont = InfoPanelMotionPolicy.panelTopPaddingDp(
+            debugBarVisible = true,
+            measuredDebugBarHeightDp = 150f,
+        )
+        assertEquals(112f, normalFont, 0.001f)
+        assertEquals(166f, largeFont, 0.001f)
+        assertTrue(largeFont > normalFont)
+        // Hostile/NaN measurements never produce a negative or NaN top pad.
+        assertEquals(
+            16f,
+            InfoPanelMotionPolicy.panelTopPaddingDp(true, Float.NaN),
+            0.001f,
+        )
+        assertEquals(
+            16f,
+            InfoPanelMotionPolicy.panelTopPaddingDp(true, -50f),
+            0.001f,
+        )
+    }
 }

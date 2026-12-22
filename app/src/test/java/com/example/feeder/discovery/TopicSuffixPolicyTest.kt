@@ -188,11 +188,127 @@ class TopicSuffixPolicyTest {
         assertFalse(TopicSuffixPolicy.audit("cuttlefish tutorial").coherent)
         assertFalse(TopicSuffixPolicy.audit("esp32 highlights").coherent)
         assertFalse(TopicSuffixPolicy.audit("neural network gameplay").coherent)
+        assertFalse(TopicSuffixPolicy.audit("cleaning tips restoration").coherent)
+        assertFalse(TopicSuffixPolicy.audit("sari draping tour").coherent)
         assertTrue(TopicSuffixPolicy.audit("cuttlefish footage").coherent)
         assertTrue(TopicSuffixPolicy.audit("esp32 teardown").coherent)
+        // Borderline pairs deliberately retained: restoring a Formula 1 car is
+        // physical-object restoration, and fail geology experiment is a
+        // coherent weird experiment modifier.
+        assertTrue(TopicSuffixPolicy.audit("formula 1 restoration").coherent)
+        assertTrue(TopicSuffixPolicy.audit("fail geology experiment").coherent)
         val weirdAudit = TopicSuffixPolicy.audit("cursed soldering iron build")
         assertTrue(weirdAudit.weird)
         assertTrue(weirdAudit.coherent)
         assertEquals("Engineering", weirdAudit.category)
+    }
+
+    @Test
+    fun `intra-category sub-topic bleed is rejected and never generated`() {
+        val bad = listOf(
+            "cleaning tips gardening",
+            "tea ceremony cooking",
+            "crochet restoration",
+            "cleaning tips restoration",
+            "sari draping tour",
+        )
+        for (query in bad) {
+            val audit = TopicSuffixPolicy.audit(query)
+            assertFalse("expected incoherent audit for $query -> $audit", audit.coherent)
+        }
+        assertFalse(TopicSuffixPolicy.isSuffixAllowed("Home & Garden", "cleaning tips", "gardening"))
+        assertFalse(TopicSuffixPolicy.isSuffixAllowed("Home & Garden", "cleaning tips", "restoration"))
+        assertFalse(TopicSuffixPolicy.isSuffixAllowed("Culture & Traditions", "sari draping", "tour"))
+        assertFalse(TopicSuffixPolicy.isSuffixAllowed("Food & Cooking", "tea ceremony", "cooking"))
+        assertFalse(TopicSuffixPolicy.isSuffixAllowed("Textiles & Fiber", "crochet", "restoration"))
+        val pool = FallbackQueryPolicy.expandedPool(0.5, 0.5).map { it.lowercase() }
+        for (query in bad) {
+            assertFalse("bleed combo present in pool: $query", query in pool)
+        }
+        for (seed in 0 until 30) {
+            val mix = QueryMixPolicy.mix(
+                menu = listOf(
+                    QueryMixPolicy.MenuSeed("cleaning tips", 1.0, "Home & Garden"),
+                    QueryMixPolicy.MenuSeed("sari draping", 1.0, "Culture & Traditions"),
+                ),
+                comfort = 0.3,
+                formatMix = 0.5,
+                count = 80,
+                random = Random(seed),
+            )
+            for (query in mix.queries) {
+                val lower = query.text.lowercase()
+                assertFalse("seed=$seed generated cleaning tips restoration", lower == "cleaning tips restoration")
+                assertFalse("seed=$seed generated sari draping tour", lower == "sari draping tour")
+            }
+        }
+        // All 30 categories still have coherent positive suffix examples.
+        assertTrue(TopicSuffixPolicy.isSuffixAllowed("Home & Garden", "cleaning tips", "process"))
+        assertTrue(TopicSuffixPolicy.isSuffixAllowed("Food & Cooking", "tea ceremony", "technique"))
+        assertTrue(TopicSuffixPolicy.isSuffixAllowed("Textiles & Fiber", "sewing machine", "restoration"))
+        assertTrue(TopicSuffixPolicy.isSuffixAllowed("Culture & Traditions", "sari draping", "technique"))
+    }
+
+    @Test
+    fun `clean and niche seed topics are never classified as weird`() {
+        val seeds = FallbackQueryPolicy.TOPIC_POOL.map { it.first }
+        assertTrue("expected many seed topics", seeds.size >= 500)
+        for (seed in seeds) {
+            val audit = TopicSuffixPolicy.audit(seed)
+            assertFalse("clean seed flagged weird: $seed -> $audit", audit.weird)
+            assertFalse("clean seed flagged incoherent: $seed -> $audit", !audit.coherent && audit.suffix.isNotEmpty())
+        }
+        // Modifier-like clean seeds and their suffixed forms stay clean.
+        for (query in listOf(
+            "retro gaming",
+            "retro tech",
+            "vintage computing",
+            "vintage computing teardown",
+            "cursed objects",
+            "underground tunnels",
+            "underground tunnels documentary",
+            "miniature worlds",
+            "miniature worlds timelapse",
+            "lost media",
+            "lost media analysis",
+        )) {
+            val audit = TopicSuffixPolicy.audit(query)
+            assertFalse("false weird classification: $query -> $audit", audit.weird)
+            assertTrue("expected coherent clean query: $query -> $audit", audit.coherent)
+        }
+        // Genuine weird modifier + topic is still weird and coherent.
+        val realWeird = TopicSuffixPolicy.audit("cursed soldering iron build")
+        assertTrue(realWeird.weird)
+        assertTrue(realWeird.coherent)
+    }
+
+    @Test
+    fun `every sampled 100-query draw stays within weird share bounds`() {
+        for (seed in 0 until 80) {
+            val mix = QueryMixPolicy.mix(
+                menu = emptyList(),
+                comfort = 0.0,
+                formatMix = 0.5,
+                count = 100,
+                random = Random(seed),
+            )
+            assertEquals(100, mix.queries.size)
+            val weird = mix.queries.count { TopicSuffixPolicy.isWeirdQuery(it.text) }
+            val share = weird.toDouble() / mix.queries.size.toDouble()
+            assertTrue(
+                "seed=$seed weird=$weird/100 share=$share",
+                weird in 15..25,
+            )
+            assertTrue(
+                "seed=$seed share=$share",
+                share in 0.15..0.25,
+            )
+            for (query in mix.queries) {
+                assertTrue(
+                    "seed=$seed incoherent query: ${query.text} -> ${TopicSuffixPolicy.audit(query.text)}",
+                    TopicSuffixPolicy.audit(query.text).coherent,
+                )
+            }
+        }
     }
 }

@@ -37,12 +37,16 @@ object XDiscoveryPolicy {
         return chosen.joinToString(" ")
     }
 
-    /** Clean keyword variants (preserving bare queries first). */
+    /**
+     * Sends the full coherent query text (never stop-word stripped or cut to a
+     * fixed word count) so multi-word suffixes such as `before and after`,
+     * `slow motion` and `street tour` reach the wire intact.
+     */
     fun queryVariants(queries: List<String>, maxVariants: Int = BING_MAX_QUERIES): List<String> {
         val out = LinkedHashSet<String>()
         for (raw in queries) {
-            val compact = compactQuery(raw, 4)
-            if (compact.isNotBlank() && isSearchableQuery(compact)) out += compact
+            val clean = raw.trim().replace(Regex("\\s+"), " ")
+            if (clean.isNotBlank() && isSearchableQuery(clean)) out += clean
             if (out.size >= maxVariants) break
         }
         return out.take(maxVariants)

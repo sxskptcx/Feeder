@@ -662,7 +662,54 @@ object CreatorFetcher {
                     val parsed = parseRedditEmbedFeed(html, subreddit)
                     addAll(parsed, "embed")
                     if (parsed.isEmpty()) {
-                        Log.w(TAG, "Reddit embed r/$subreddit returned 0 playable video posts (HTTP blocked/JS-rendered)")
+                        // Embedv2 may render native/external video posts with
+                        // only a thumbnail block (no <shreddit-player>), e.g.
+                        // r/videos link posts. Verify candidates via their
+                        // embed post page (native player or external video).
+                        val candidates = parseRedditEmbedFeedCandidates(html, subreddit)
+                        val cap = minOf(limit, 6)
+                        var checked = 0
+                        for (candidate in candidates) {
+                            if (found.size >= cap || checked >= 8) break
+                            if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
+                            val postId = Regex("""/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
+                                .find(candidate.pageUrl)?.groupValues?.getOrNull(1)
+                                ?.lowercase()
+                                .orEmpty()
+                            if (postId.isEmpty()) continue
+                            checked++
+                            try {
+                                val postBudget = budgetMs(deadlineAtMs, 4_000L)
+                                if (postBudget <= 0) break
+                                val postHtml = httpGetString(
+                                    url = "https://embed.reddit.com/r/${subreddit.encodeQuery()}/comments/$postId/?embed=true",
+                                    accept = "text/html",
+                                    connectTimeoutMs = minOf(2_500, postBudget.toInt()),
+                                    readTimeoutMs = postBudget.toInt(),
+                                    userAgent = DESKTOP_SEARCH_UA,
+                                )
+                                val post = parseRedditEmbedPost(postHtml) ?: continue
+                                if (post.streamUrl.isBlank() && post.externalUrl.isBlank()) continue
+                                val merged = candidate.copy(
+                                    title = candidate.title.takeIf { it.isNotBlank() && it != "(Reddit video)" }
+                                        ?: post.title,
+                                    durationSec = post.durationSec.takeIf { it > 0 } ?: candidate.durationSec,
+                                    thumbnailUrl = candidate.thumbnailUrl.ifBlank { post.thumbnailUrl },
+                                    isNsfw = candidate.isNsfw || post.nsfw,
+                                    description = candidate.description.ifBlank {
+                                        if (post.nsfw) "nsfw" else ""
+                                    },
+                                )
+                                addAll(listOf(merged), "embed-verified")
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                Log.w(TAG, "Reddit embed post r/$subreddit/$postId failed: ${error.message}")
+                            }
+                        }
+                    }
+                    if (found.isEmpty()) {
+                        Log.w(TAG, "Reddit embed r/$subreddit returned 0 verified video posts (HTTP blocked/JS-rendered)")
                     }
                 }
             } catch (cancelled: CancellationException) {

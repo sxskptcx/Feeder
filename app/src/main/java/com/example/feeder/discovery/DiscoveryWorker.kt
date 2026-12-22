@@ -187,6 +187,11 @@ class DiscoveryWorker(
     private val cooldowns = PlatformCooldowns(context)
     /** Per-URL detected language cache for this run (never persisted). */
     private val languageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Attempted queries per platform within one discovery run (cross-round). */
+    private val dispatchedInRun = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    private fun runQueryKey(text: String): String =
+        text.trim().replace(Regex("\\s+"), " ").lowercase()
 
     private data class RunSnapshot(
         val profile: StoredUserProfile,
@@ -327,6 +332,7 @@ class DiscoveryWorker(
     }
 
     private suspend fun discover(): Result {
+        dispatchedInRun.clear()
         val now = System.currentTimeMillis()
         // Persisted ledger state keeps retries/process-death restarts in Refeed
         // mode even if a background fill worker was enqueued in parallel.
@@ -416,6 +422,21 @@ class DiscoveryWorker(
                 emptyList()
             }
             for (item in priorStaged) existingUrls.add(item.pageUrl)
+            val redditSubredditsInRun = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+            for (row in existingRows) {
+                if (row.source.equals("REDDIT", ignoreCase = true) && !row.played && !row.rejected) {
+                    RedditNsfwPolicy.subredditOf(row.pageUrl).takeIf { it.isNotBlank() }?.let {
+                        redditSubredditsInRun += it
+                    }
+                }
+            }
+            for (item in priorStaged) {
+                if (item.source.equals("REDDIT", ignoreCase = true)) {
+                    RedditNsfwPolicy.subredditOf(item.pageUrl).takeIf { it.isNotBlank() }?.let {
+                        redditSubredditsInRun += it
+                    }
+                }
+            }
             val stagedBySource = LinkedHashMap<String, MutableList<FeedItem>>()
             var insertedTotal = 0
             val insertedBySource = LinkedHashMap<String, Int>()
@@ -519,6 +540,13 @@ class DiscoveryWorker(
                     val source = result.source.uppercase()
                     if (result.items.isNotEmpty()) {
                         commitMutex.withLock {
+                            if (source.equals("REDDIT", ignoreCase = true)) {
+                                for (item in result.items) {
+                                    RedditNsfwPolicy.subredditOf(item.pageUrl)
+                                        .takeIf { it.isNotBlank() }
+                                        ?.let { redditSubredditsInRun += it }
+                                }
+                            }
                             if (refeed) {
                                 val target = targets[source] ?: 0
                                 val list = stagedBySource.getOrPut(source) { ArrayList() }
@@ -591,7 +619,20 @@ class DiscoveryWorker(
                     }
                 },
                 fetch = { source, quota, round ->
-                    fetchSource(snapshot, source, quota, round, refeed, existingUrls)
+                    val upper = source.uppercase()
+                    val attempted = dispatchedInRun.getOrPut(upper) {
+                        java.util.concurrent.ConcurrentHashMap.newKeySet()
+                    }
+                    fetchSource(
+                        snapshot = snapshot,
+                        source = source,
+                        quota = quota,
+                        round = round,
+                        refeed = refeed,
+                        existingUrls = existingUrls,
+                        attemptedQueries = attempted,
+                        excludedRedditSubreddits = redditSubredditsInRun.toSet(),
+                    )
                 },
             )
             if (refeed) {
@@ -835,6 +876,8 @@ class DiscoveryWorker(
         round: Int,
         refeed: Boolean,
         existingUrls: Set<String>,
+        attemptedQueries: MutableSet<String>,
+        excludedRedditSubreddits: Set<String>,
     ): FetchResult {
         if (quota <= 0) {
             DiscoveryTelemetry.platformSkipped(source)
@@ -856,13 +899,51 @@ class DiscoveryWorker(
         DiscoveryTelemetry.platformRunning(source)
         val sink = RecordingTelemetrySink()
         val start = System.currentTimeMillis()
+        val redditMenuSubreddits = snapshot.profile.menuItems
+            .filter {
+                it.kind == com.example.feeder.storage.MenuItemKind.SUBREDDIT &&
+                    it.platform == com.example.feeder.storage.SourcePlatform.REDDIT
+            }
+            .map {
+                RedditDiscoveryPolicy.MenuSubreddit(
+                    targetSubreddit = RedditDiscoveryPolicy.normalizeSubreddit(
+                        it.targetHandle.ifBlank { it.topic },
+                    ),
+                    label = it.topic,
+                    weight = it.weight,
+                )
+            }
+        val menuTopicSeeds = snapshot.profile.menuItems
+            .filter { it.kind == com.example.feeder.storage.MenuItemKind.TOPIC }
+            .map {
+                RedditDiscoveryPolicy.MenuTopic(
+                    query = com.example.feeder.menu.MenuPolicy.searchTopic(it),
+                    menuItem = it.topic,
+                    category = it.category,
+                    subcategory = it.subcategory,
+                    weight = it.weight,
+                )
+            }
         val plan = SourceFetchPlanPolicy.plan(
             source = source,
             quota = quota,
             queries = snapshot.routes[source].orEmpty(),
             dials = snapshot.dials,
             random = Random.Default,
+            attemptedQueries = attemptedQueries.toSet(),
+            menuSubreddits = redditMenuSubreddits,
+            menuTopics = menuTopicSeeds,
         )
+        for (query in plan.queries) attemptedQueries += runQueryKey(query.text)
+        if (!source.equals("REDDIT", ignoreCase = true)) {
+            plan.queries.forEachIndexed { index, query ->
+                android.util.Log.d(
+                    "FeederDiscovery",
+                    "round=$round dispatch slot=$index platform=$source " +
+                        "searchScope=query target=- query=\"${query.text}\"",
+                )
+            }
+        }
         // Leave a small margin before the fill's hard per-source timeout so
         // fetchers return partial results cleanly instead of being cancelled
         // mid-request and losing everything they already found.
@@ -904,6 +985,8 @@ class DiscoveryWorker(
         var creatorSummary: CreatorFetcher.FetchSummary? = null
         var fetchError: String? = null
         var throttled = false
+        var redditMeta: Map<String, RedditDiscoveryPolicy.ItemProvenance> = emptyMap()
+        var redditQueries: List<String> = emptyList()
         val surfaceOutcomes = LinkedHashMap<String, Boolean>()
         try {
             val topicRaw = if (topicQuota > 0 || creatorItems.isEmpty()) {
@@ -917,15 +1000,24 @@ class DiscoveryWorker(
                         endpointIds = endpointIds,
                         deadlineAtMs = deadlineAt,
                     )
-                    "REDDIT" -> PlatformFetchers.fetchReddit(
-                        limit = plan.overFetchTarget,
-                        queries = plan.queries,
-                        telemetry = sink,
-                        plan = plan,
-                        endpointIds = endpointIds,
-                        deadlineAtMs = deadlineAt,
-                        hideRedditNsfw = snapshot.settings.hideRedditNsfw,
-                    )
+                    "REDDIT" -> {
+                        val detailed = PlatformFetchers.fetchRedditDetailed(
+                            limit = plan.overFetchTarget,
+                            queries = plan.queries,
+                            telemetry = sink,
+                            plan = plan,
+                            endpointIds = endpointIds,
+                            deadlineAtMs = deadlineAt,
+                            hideRedditNsfw = snapshot.settings.hideRedditNsfw,
+                            round = round,
+                            excludedSubreddits = excludedRedditSubreddits,
+                            attemptedQueries = attemptedQueries.toSet(),
+                        )
+                        redditMeta = detailed.metaByUrl
+                        redditQueries = detailed.queries
+                        for (query in detailed.queries) attemptedQueries += runQueryKey(query)
+                        detailed.items
+                    }
                     "X" -> {
                         // Resolution is expensive; request only a small margin over
                         // the quota rather than the full generic over-fetch target.
@@ -975,25 +1067,29 @@ class DiscoveryWorker(
                 )
                 creatorSummary = summary
                 val creatorRaw = summary.items
-                val topicCapped = topicRaw.take(topicQuota.coerceAtLeast(if (creatorItems.isEmpty()) quota else 0))
+                val orderedTopicRaw = if (source.equals("REDDIT", ignoreCase = true)) {
+                    val menuFirst = topicRaw.filter { redditMeta[it.pageUrl]?.menuTargeted == true }
+                    val rest = topicRaw.filter { redditMeta[it.pageUrl]?.menuTargeted != true }
+                    menuFirst + rest
+                } else {
+                    topicRaw
+                }
+                val topicCapped = orderedTopicRaw.take(
+                    topicQuota.coerceAtLeast(if (creatorItems.isEmpty()) quota else 0),
+                )
                 val creatorCapped = creatorRaw.take(creatorQuota)
                 val merged = ArrayList<FeedItem>(quota)
-                merged += topicCapped
-                merged += creatorCapped
-                if (merged.size < quota) {
-                    val used = merged.mapTo(HashSet()) { it.pageUrl }
-                    for (item in creatorRaw.drop(creatorCapped.size)) {
+                val usedUrls = HashSet<String>()
+                fun addUnique(items: Iterable<FeedItem>) {
+                    for (item in items) {
                         if (merged.size >= quota) break
-                        if (used.add(item.pageUrl)) merged += item
+                        if (usedUrls.add(item.pageUrl)) merged += item
                     }
                 }
-                if (merged.size < quota) {
-                    val used = merged.mapTo(HashSet()) { it.pageUrl }
-                    for (item in topicRaw.drop(topicCapped.size)) {
-                        if (merged.size >= quota) break
-                        if (used.add(item.pageUrl)) merged += item
-                    }
-                }
+                addUnique(topicCapped)
+                addUnique(creatorCapped)
+                if (merged.size < quota) addUnique(creatorRaw.drop(creatorCapped.size))
+                if (merged.size < quota) addUnique(orderedTopicRaw.drop(topicCapped.size))
                 raw = merged
                 android.util.Log.i(
                     WORKER_TAG,
@@ -1093,17 +1189,62 @@ class DiscoveryWorker(
             )
         }
         for ((slot, item) in keptFinal.withIndex()) {
-            val subreddit = if (source.equals("REDDIT", ignoreCase = true)) {
-                RedditNsfwPolicy.subredditOf(item.pageUrl)
+            val reddit = source.equals("REDDIT", ignoreCase = true)
+            val subreddit = if (reddit) RedditNsfwPolicy.subredditOf(item.pageUrl) else ""
+            val meta = if (reddit) redditMeta[item.pageUrl] else null
+            val searchScope = when {
+                !reddit -> RedditDiscoveryPolicy.SCOPE_QUERY
+                meta != null -> meta.searchScope
+                else -> RedditDiscoveryPolicy.SCOPE_GLOBAL
+            }
+            // Never infer/mirror targetSubreddit from resultSubreddit: only
+            // record an explicit request target from the backend provenance.
+            val targetSubreddit = if (reddit && meta?.targetSubreddit != null) {
+                "r/${RedditDiscoveryPolicy.normalizeSubreddit(meta.targetSubreddit)}"
+            } else {
+                "-"
+            }
+            val resultSubreddit = if (reddit && subreddit.isNotBlank()) "r/$subreddit" else "-"
+            val audit = TopicSuffixPolicy.audit(item.discoveryQuery)
+            val backendField = meta?.backend?.takeIf { it.isNotBlank() }?.let { " backend=$it" }.orEmpty()
+            val wireField = if (reddit && meta != null) {
+                " wireQuery=\"${meta.wireQuery.replace('"', ' ')}\""
             } else {
                 ""
             }
-            val audit = TopicSuffixPolicy.audit(item.discoveryQuery)
+            val reuseField = if (meta?.subReuseFallback == true) {
+                " subReuseFallback=true reason=\"${RedditDiscoveryPolicy.SUB_REUSE_REASON}\""
+            } else {
+                ""
+            }
+            val assignedField = if (reddit) {
+                " assignedQuery=\"${(meta?.assignedQuery ?: "-").replace('"', ' ')}\""
+            } else {
+                ""
+            }
+            val userFacingField = if (reddit) {
+                " userFacingQuery=\"${item.discoveryQuery.replace('"', ' ')}\""
+            } else {
+                ""
+            }
+            val slotKindField = if (reddit) {
+                " slotKind=${meta?.slotKind?.ifBlank { RedditDiscoveryPolicy.SLOT_RANDOM } ?: RedditDiscoveryPolicy.SLOT_RANDOM}"
+            } else {
+                ""
+            }
+            val matchedTokens = meta?.matchedTokens.orEmpty()
+            val matchedField = if (reddit && matchedTokens.isNotBlank()) {
+                " matchedTokens=\"${matchedTokens.replace('"', ' ')}\""
+            } else {
+                ""
+            }
             android.util.Log.d(
                 "FeederDiscovery",
-                "round=$round slot=$slot platform=$source " +
-                    "subreddit=${subreddit.ifEmpty { "-" }} " +
-                    "query=\"${item.discoveryQuery.replace('"', ' ')}\" " +
+                "round=$round item=$slot platform=$source$backendField$slotKindField " +
+                    "searchScope=$searchScope targetSubreddit=$targetSubreddit " +
+                    "resultSubreddit=$resultSubreddit " +
+                    "query=\"${item.discoveryQuery.replace('"', ' ')}\"$assignedField$wireField" +
+                    "$userFacingField$matchedField$reuseField " +
                     "category=${audit.category.replace(' ', '_').ifEmpty { "open" }} " +
                     "suffix=${audit.suffix.replace(' ', '_').ifEmpty { "-" }} " +
                     "weird=${audit.weird} coherent=${audit.coherent} " +
@@ -1136,7 +1277,11 @@ class DiscoveryWorker(
             elapsedMs = elapsed,
             error = fetchError,
             throttled = throttled,
-            queries = sink.queries,
+            queries = if (source.equals("REDDIT", ignoreCase = true)) {
+                redditQueries.ifEmpty { sink.queries }
+            } else {
+                sink.queries
+            },
             languageHistogram = histogram,
             endpointsUsed = combinedOutcomes.keys.toList().ifEmpty { listOf(endpoint.id) },
             endpointOutcomes = combinedOutcomes,

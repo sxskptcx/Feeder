@@ -91,4 +91,26 @@ object InfoPanelMotionPolicy {
         val fraction = if (panelFraction.isFinite()) panelFraction.coerceIn(0f, 1f) else 1f
         return fraction < 0.98f
     }
+
+    /**
+     * Dynamic top clearance for the unfolded InfoPanel. When the debug bar is
+     * visible its measured height (already including status/cutout insets and
+     * its own padding, so larger font scales grow it) is added to the normal
+     * 16dp margin. With the bar OFF (or fullscreen) the base margin alone is
+     * returned, preserving the zero-extra-spacer behavior.
+     */
+    fun panelTopPaddingDp(
+        debugBarVisible: Boolean,
+        measuredDebugBarHeightDp: Float,
+        basePaddingDp: Float = 16f,
+    ): Float {
+        val base = if (basePaddingDp.isFinite()) basePaddingDp.coerceAtLeast(0f) else 16f
+        if (!debugBarVisible) return base
+        val measured = if (measuredDebugBarHeightDp.isFinite()) {
+            measuredDebugBarHeightDp.coerceAtLeast(0f)
+        } else {
+            0f
+        }
+        return base + measured
+    }
 }

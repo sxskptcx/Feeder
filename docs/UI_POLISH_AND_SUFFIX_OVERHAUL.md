@@ -3,13 +3,218 @@
 Base: clean tree after the Discovery Diversity / Filters / Release Date pass (`5b121ca`).
 Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a), cover display
 `968×2376 @ 420dpi` (95 px cutout/status inset), inner display `1856×2160 @ 420dpi`.
-Build: `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:minifyReleaseWithR8 --offline` —
-**919 tests, 0 failures, 0 errors, 0 skipped; 0 Kotlin/R8 warnings; BUILD SUCCESSFUL**.
-Debug APK: `app/build/outputs/apk/debug/app-debug.apk` — 140,566,875 bytes (~134 MiB),
-installed on device only via `adb install -r` (no `connectedAndroidTest` run).
-All constraints preserved: zero login/cookies, no profiling/tracking, `EatEvent` only via explicit
-double-tap, no Room, no changes to `StorageIntegrity.kt`, storage envelopes, `.bak`/`.journal`,
-`StorageVault`, monthly eat archives or `files/models/`.
+
+## Final follow-up pass 3 — Reddit menu pairing/scoped search, zero-chrome fullscreen, two-stage persistent pinch zoom, diagnostics (2026-12-22)
+
+- **Final build:** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:minifyReleaseWithR8 --offline` —
+  **945 tests, 0 failures, 0 errors, 0 skipped; 0 Kotlin/R8 warnings; BUILD SUCCESSFUL**.
+  Debug APK: `app/build/outputs/apk/debug/app-debug.apk` — **141,051,124 bytes**. Installed strictly via `adb install -r`.
+
+### Reddit discovery (menu pairing, real scoped query, honest provenance, diagnostics)
+- `QueryMixPolicy.Query` carries `slotKind` (`MENU_PAIRED`, `MENU_SUBREDDIT`, `MENU_TOPIC`, `RANDOM`) and
+  `targetSubreddit`. `RedditDiscoveryPolicy.planMenuPairing()` detects Menu subreddit items (e.g. `r/videos`)
+  and topic items (e.g. `nature`), emitting a bounded mix of paired `(subreddit, full topic query)` slots plus
+  standalone subreddit and standalone topic slots; multi-word queries are never truncated.
+  `SourceFetchPlanPolicy.plan()` merges this mix for Reddit and preserves full multi-word text.
+- `RedditDiscoveryFetchers` executes `MENU_PAIRED` in priority order: (1) `site:reddit.com/r/<sub> <query>`
+  web search (Yahoo/Bing/DuckDuckGo HTML) with strict `/r/<sub>/comments/` URL filtering (case-insensitive)
+  and token/snippet relevance, (2) query-capable Reddit archive/API endpoints (Arctic Shift scoped query
+  only when circuit closed + PullPush subreddit+q), (3) `reddit-embed` feed candidates strictly filtered by
+  query tokens against title/selftext/flair (stem/prefix aware) and verified via the embed post page (native
+  player or external video link). Zero matches emit an honest `paired_miss` with backend counts/reasons and
+  never return or stamp unrelated posts; `r/realgirls` is never labeled with an unrelated assigned query.
+- Separate `assignedQuery`, `wireQuery`, `userFacingQuery` on provenance and item logs; only
+  `userFacingQuery` is stored on `FeedCandidate.discoveryQuery` / rendered as `🔍 <query>`. Subreddit-only
+  browse items (`searchScope=subreddit`, `wireQuery="-"`) have blank `userFacingQuery` (UI shows the
+  `r/<subreddit>` line only). `RANDOM` slots keep max 1 video/resultSubreddit (exhaustion-only
+  `subReuseFallback` capped at 2); failover swaps clear the assigned query.
+- Comfort=100% is a pure menu mix (no random free slots injected). Final live test with Menu `r/videos` +
+  `nature`: `slots=5 menu=5 paired=1 menuSubreddit=1 menuTopic=3 random=0`; r/videos standalone returned 3
+  verified video posts from r/videos; standalone `nature` returned 3 verified videos from
+  r/natureisfuckinglit (`🔍 nature`); paired `(r/videos, nature)` emitted honest `paired_miss`
+  (`embedCandidates=24 embedMatched=0`, PullPush timeout detail `outcome=NETWORK_ERROR`, web search empty).
+  Raw log appended to [live_query_coherence.log](docs/evidence/live_query_coherence.log).
+- Diagnostics: `EndpointCircuitBreaker.recordFailure` returns true only on the closed→open transition
+  (thread-safe once-per-transition log, verified under 12 concurrent failures in `RedditMenuPairingTest`);
+  `EndpointBudgetPolicy` maps HTTP status failures to `HTTP_ERROR` / `outcome=HTTP_500` and reserves
+  `NETWORK_ERROR` strictly for transport/timeout exceptions; PullPush/Yahoo failures log endpoint, HTTP
+  status, outcome, exception/message, body snippet, timeout, cancelled and elapsed ms;
+  `discoveredSummaryLine()` always emits `limitTrimmed=` (e.g. Run 1 `preDedupe=31 raw=31 uniqueSubDropped=0 limitTrimmed=1 → 30`,
+  Run 2 `preDedupe=34 raw=34 timeKept=33 uniqueSubDropped=0 limitTrimmed=3 → 30`).
+- Embed fallback reliability: bounded retry/backoff, 8-way concurrency for quota-30 refeeds, new embedv2
+  candidate parsing for explicit menu slots with post-page verification; random refeed Run 1 returned
+  30/30 distinct resultSubreddits (item lines 30/30, all `userFacingQuery=""`, single `circuit=OPEN`
+  transition, `outcome=HTTP_500`) and Run 2 returned 30/30 distinct resultSubreddits (30/30 item lines,
+  all `userFacingQuery=""`, single `circuit=OPEN` transition, `outcome=HTTP_500`). Full raw summaries and
+  all 60 item lines archived verbatim in [live_query_coherence.log](docs/evidence/live_query_coherence.log).
+
+### Fullscreen strict zero-chrome + two-stage persistent pinch-to-zoom
+- Fullscreen (`fullscreenMode == true`) renders **only** the single 48dp bottom-right `Exit fullscreen`
+  button (clear of cutouts/nav bars). All resting chrome is removed: title, stats/date, creator·duration,
+  `r/<subreddit>`, expandable description, `🔍 query`, scrubber/timestamps, `🍽️ Eaten`, Saved/platform
+  pills, top/bottom scrims, debug bar (`DEBUG · FETCHED VIDEOS`), InfoPanel/`"Why this video"`,
+  `Show side menu` notch, and resting play/pause icon. System bars stay hidden (`FullscreenSystemBars`).
+  Gestures remain active invisibly: vertical single-finger scroll (`VerticalPager`), single tap pause/resume
+  (no stuck icon), double-tap transient emoji burst + `EatEvent` (no persistent badge), long-press action
+  sheet (visible only while open), Back precedence `sheet → overlay → exit fullscreen → platform`, and
+  `ON_STOP` exit.
+- `FullscreenZoomPolicy` rewritten as a pure two-stage policy: `FIT → FILL → FREE_ZOOM`
+  (`fillProgress` 0..1 with 4% detent around exact `fillRatio`; `extraScale` 1..4 in `FREE_ZOOM`), reverse
+  `FREE_ZOOM → FILL → FIT`, pan only in `FREE_ZOOM` clamped to `(rendered - viewport)/2`, zero-dim video
+  `fillRatio=1` with NaN/Infinity guards. State lives at feed level via `rememberSaveable` primitive
+  Saver, persists across vertical scrolls and posture/rotation changes (next video recomputes its own
+  `fillRatio`; pan re-centers/resets), and resets to `FIT` only on exit (toggle button, Back, `ON_STOP`).
+- Integration: `VideoFeedScreen` keeps the player `TextureView` (`texture_player_view.xml`, scaled via
+  `ApplyPlayerZoom` → `setPlayerTransform` with `clipToBounds`/`clipChildren`), removes all scroll/load
+  transform resets, adds a fullscreen two-finger `pointerInput` using `awaitEachGesture` (consumes
+  only `pressedCount >= 2`, suppresses pager/tap/long-press/menu, never blocks single-finger vertical
+  scroll), and logs `FeederZoom` start/update/end/stage transition/metrics/page preservation/reset lines.
+- Live Fold 6 verification (final build): XML dumps across folded, folded scrolled pages 1/2, unfolded,
+  fold→unfold, rotated fullscreen and rotation reset all show `nodes=8, texts=0, only content-desc="Exit
+  fullscreen"`; screenshots and dumps archived under `docs/evidence/dumps/` and `docs/screenshots/`.
+  Tap pause/resume, double-tap EatEvent (hash change, transient burst, no badge), long-press sheet, Back
+  chain, and `ON_STOP` cleared fullscreen verified; details/raw hashes in
+  [live_ui_polish.log](docs/evidence/live_ui_polish.log).
+- Pinch verification: Android 17 production build denies shell `sendevent` writes (`Permission denied`);
+  a temporary dev-only `com.example.feeder.DEBUG_PINCH` broadcast trigger drove scripted two-finger
+  span/centroid sequences through the same `onPinchStart/onPinch/onPinchEnd` callbacks and was **removed
+  before the final build**. Logs/screenshots show FIT→FILL exact 4.364, FILL→FREE_ZOOM extra 1.800,
+  pan clamped exactly to overflow bounds, FREE_ZOOM and FILL preserved across vertical scrolls with each
+  new clip's own fillRatio (2.455 / 1.381 / etc.), pinch-in FREE_ZOOM→FILL→FIT, fold/unfold recompute,
+  and reset-to-FIT on exit/re-entry. See `docs/screenshots/final_pinch_*.png` and
+  [live_ui_polish.log](docs/evidence/live_ui_polish.log).
+- Tests added/updated: `FullscreenZoomPolicyTest` (stage progression/detent, reverse/clamp, pan bounds,
+  fillRatio on 4 aspects × cover/inner viewports, page-scroll preservation, viewport changes, exit reset,
+  zero-dim safety), `RedditMenuPairingTest` (menu pairing slots + full multi-word, SourceFetchPlan slot
+  kinds, strict scoped parser, token/stem relevance, circuit breaker concurrent single OPEN transition,
+  HTTP_500 vs NETWORK_ERROR, `limitTrimmed=`, menu exemption vs random cap, embedv2 external candidates
+  and post external URL extraction), plus updated `RedditEmbedParseTest` etc. All 945 tests pass.
+- Baseline data restored exactly (`eat_events.json`, `user_menu.json`, `feed_candidates.json`,
+  `user_settings.json`, and all `files/models/*` SHA-256 match pre-test baseline); device reset folded
+  (`cmd device_state state 0`), auto-rotation on, `font_scale 1.0`. Exact pre-test and post-restore
+  `sha256sum` outputs are verbatim in [live_ui_polish.log](docs/evidence/live_ui_polish.log).
+
+## Follow-up pass 2 — unique-subreddit random Reddit discovery, Arctic Shift diagnosis & coherence fixes (2026-12-22) — historical
+
+1. **Random Reddit discovery re-architected (unique subreddit per video + random coherent queries).**
+   - Previous behavior returned every parsed video from a subreddit slot (`r/bmx` flooded 6/12 items) and
+     derived each query from the subreddit name (`r/mtb -> "mtb"`), which is not random-query discovery.
+   - New [RedditDiscoveryPolicy.kt](app/src/main/java/com/example/feeder/discovery/RedditDiscoveryPolicy.kt)
+     selects full, coherent random queries from the plan/fallback pool (with a unique-subreddit gate across
+     `arctic`/`embed`/`pullpush`/`backup`, menu-item exception allowing multiple videos from a matched topic
+     subreddit, and a rare exhaustion-only `subReuseFallback=true` path capped at 2 videos per subreddit with
+     an explicit reason).
+   - New [RedditDiscoveryFetchers.kt](app/src/main/java/com/example/feeder/discovery/RedditDiscoveryFetchers.kt)
+     drives up to 36 unique query/subreddit slots for a quota-30 refeed, picks unique subreddits (matched
+     via `SubredditMatcher` when possible, else deck draw, excluding current pool/recent cooldown), and logs
+     request provenance honestly:
+     - subreddit-scoped requests (`arctic-shift`, `reddit-embed`): `searchScope=subreddit targetSubreddit=r/…
+       query="-" assignedQuery="<full random query>"`;
+     - query-capable backup (`pullpush`, `yahoo-reddit` on the wire) sends the full random query,
+       `searchScope=query targetSubreddit=-` (never mirrors `resultSubreddit` back into `targetSubreddit`);
+     - every failover emits `dispatch slot=… failover … oldTarget=r/old replacementTarget=r/new query=…
+       failureReason=…`; the worker item log carries `backend`, `wireQuery`, `targetSubreddit`,
+       `resultSubreddit`, `subReuseFallback` and accurate `over18`.
+   - `parseRedditEmbedFeed`/`parseRedditEmbedPost` now also honor `over_18`/`over18` flags (including posts
+     in non-NSFW subreddits); hide-NSFW filtering and the 1-in-7 ratio cap remain intact.
+2. **Arctic Shift `NETWORK_ERROR` root cause & circuit breaker.** Upstream `arctic-shift.photon-reddit.com`
+   root returns HTTP 200 but every `/api/posts/search` (and `/api/posts/ids`, `/api/subreddits/search`)
+   request returns HTTP 500 body `{"data": null, "error": "Technical difficulties"}`. `DiscoveryHttp`
+   now captures the HTTP error body (`HttpStatusException.bodySnippet`), and failures log endpoint/host,
+   HTTP status, exception class/message, body, timeout flag, cancellation flag and elapsed ms. A 2-failure /
+   5-minute `EndpointCircuitBreaker` logs `circuit=OPEN` and skips guaranteed-failing rounds (`circuit=OPEN skip`)
+   so embed/query backup runs immediately. Live fold-6 proof shows the exact HTTP 500/body and OPEN skip.
+3. **Query string preservation + honest summary counts.** Removed Reddit's 3-word `redditSearchTerm`
+   truncation and X's stop-word/4-word `compactQuery` use in `queryVariants`; full coherent queries
+   (`before and after`, `slow motion`, `street tour`, `behind the scenes`) reach the wire and all summary
+   `queries=` lists, matching dispatch/item logs. Reddit summary now reports `asked, slots, arctic, embed,
+   backup, preDedupe, urlDupDropped, raw, timeKept, nsfwDropped, uniqueSubDropped, excludedSubDropped,
+   limitTrimmed, subReuseFallback, arcticCircuit, hideNsfw, queries=…`.
+4. **Residual suffix bleed tightened.** `cleaning tips restoration` is blocked (Home & Garden restoration
+   removed; restoration reserved for physical/craft/machine topics); `sari draping tour` is blocked and
+   plain `tour` is globally restricted to travel/place/venue/museum/architecture topics. Swept
+   Home & Garden, Craft & DIY, Culture & Traditions, Travel & Places and Transport (added sub-topic
+   denies/allowlists); `formula 1 restoration` (physical race-car restoration) and `fail geology experiment`
+   (coherent weird modifier + Science experiment) confirmed intentional and audit `coherent=true`.
+5. **Same-platform cross-round repeats stopped.** `DiscoveryWorker` tracks `dispatchedInRun[platform]`
+   (`attemptedQueries` passed to `SourceFetchPlanPolicy.plan` and Reddit selection) so Rounds 2+ draw fresh
+   untried queries before any exhaustion reuse. `QueryHistoryStore`'s pre-outcome 150-term cooldown is
+   documented as intentional for both failed and succeeded queries. Live sparse-X run: Round 1 dispatched
+   `cursed mountain hiking … secret maple syrup`; Round 2 dispatched 7 different queries
+   (`physics demo … drone show explained`) with zero R1 repeats.
+6. **Live verification (Fold 6, final APK, no connectedAndroidTest):**
+   - Fresh Refeed #1/#2: `REDDIT=30` each time, **30 item lines / 30 distinct resultSubreddits, max 1 per
+     subreddit, `subReuseFallback=false`**; all three query mixes `free=100 weird=20 coherent=100/100`;
+     zero `coherent=false`, zero `cleaning tips restoration` / `sari draping tour`; summaries show full
+     queries and clear pre/post-filter counts (final follow-up runs verbatim: Run 1 `preDedupe=31,
+     urlDupDropped=0, raw=31, timeKept=31, nsfwDropped=0, uniqueSubDropped=0, excludedSubDropped=0,
+     limitTrimmed=1 → 30`; Run 2 `preDedupe=34, urlDupDropped=0, raw=34, timeKept=33, nsfwDropped=0,
+     uniqueSubDropped=0, excludedSubDropped=0, limitTrimmed=3 → 30`).
+   - Raw evidence: [live_query_coherence.log](docs/evidence/live_query_coherence.log).
+   - Unfolded fullscreen, fold→unfold and rotation full-dump XML checks all show 0 matches for
+     `Item X of Y` / `Show side menu` / `DEBUG · FETCHED VIDEOS` while `Exit fullscreen` remains; archived
+     dumps under [docs/evidence/dumps](docs/evidence/dumps/). 4th Back step (no sheet/overlay/fullscreen)
+     returns to `com.sec.android.app.launcher/.activities.LauncherActivity` (raw dumpsys/logcat in
+     [live_ui_polish.log](docs/evidence/live_ui_polish.log)).
+   - Baseline data restored exactly: `eat_events.json`, `user_menu.json`, `feed_candidates.json`,
+     `user_settings.json` and all `files/models/*` SHA-256 hashes match pre-test baseline; device folded
+     (`cmd device_state state 0`), auto-rotation on, `font_scale 1.0`.
+   - Tests/build: **933 tests, 0 failures, 0 errors, 0 skipped; 0 Kotlin/R8 warnings; BUILD SUCCESSFUL**;
+     debug APK **140,156,918 bytes**.
+
+## Follow-up pass (historical — bare-subreddit query derivation in items 1–2 superseded by pass 2 above) (2026-12-22)
+
+1. **Intra-round duplicate slots/queries.** The `round=1 slot=…` lines in the worker log are
+   per-result-item indices, so two videos fetched by one Reddit deck slot (a single subreddit
+   bucket) appeared as two identical `subreddit`/`query` lines. In addition,
+   `resolveRedditGroups()` could repeat queries via `slotQueries[slot % slotQueries.size]` when
+   fewer unique query texts existed than deck slots, failover kept the old query after switching
+   subreddits, and the worker had no explicit dispatch-slot log. Fixed:
+   - `RedditScopePolicy` enforces unique `(query, targetSubreddit)` per slot in a round;
+     `resolveRedditGroups()` no longer wraps/reuses query text; failover rebinds the query to the
+     replacement subreddit (`RedditScopePolicy.queryForSubreddit(sub.name)`).
+   - `SourceFetchPlanPolicy.plan()` now performs a final case-insensitive `distinctBy` guard over
+     planned queries; `FallbackQueryPolicy`/`QueryHistoryStore` 150-query cooldown and shuffled
+     deck cooldown semantics remain intact.
+   - `DiscoveryWorker` logs unique `round=<r> dispatch slot=<i> …` lines for every dispatched
+     slot, and result lines use `item=<n>` with `searchScope` / `targetSubreddit` /
+     `resultSubreddit` (no ambiguous `slot` / `subreddit` pairing).
+2. **Cross-wired Reddit `subreddit=` / `query=` pairs.** Arctic Shift's deck request is scoped
+   by `subreddit=` (`…/api/posts/search?subreddit=<sub>&limit=25&sort=desc`); no `query=` is sent
+   because keyword search is unsupported on very active subreddits. Previously `query` was an
+   independent random free/fallback label paired with an unrelated deck subreddit, and failover
+   never updated it. Now every Reddit deck query is derived from and scoped to its exact target
+   subreddit (`r/oceanography → "oceanography"`, `r/bookbinding → "bookbinding"`), failover
+   rebinds it, `RedditScopePolicy.isQueryScopedTo()` rejects unrelated pairs, and logs use
+   `searchScope=subreddit|global|query`, `targetSubreddit=r/…`, `resultSubreddit=r/…`. Global
+   Yahoo/PullPush backup lines remain honestly marked `searchScope=global`.
+3. **Intra-category suffix bleed & weak audit.** Broad category suffix lists applied to
+   sub-topics in the same bucket and `audit()` only checked coarse category membership. Added
+   sub-topic allowlists/denials across categories in [TopicSuffixPolicy.kt](app/src/main/java/com/example/feeder/discovery/TopicSuffixPolicy.kt)
+   (e.g. Home & Garden `gardening` only for garden topics; Food & Cooking beverage/sculpture
+   topics; Textiles `restoration` only for `sewing machine`/`upholstery`; Science/Engineering/
+   Space/Gaming/Tech/Animals/Transport/History/Travel/Fitness/Comedy/Film/Books/Culture rules)
+   and `audit()` now uses the same guarded `suffixesFor()` so `coherent=X/Y` detects sub-topic
+   mismatches (`cleaning tips gardening`, `tea ceremony cooking`, `crochet restoration` are
+   rejected and never generated).
+4. **Per-draw weird share variance.** `WEIRD_SHARE = 0.20` was only the pool's global share;
+   taking the first 100 of a shuffled pool left per-draw counts to hypergeometric variance
+   (observed 27/19/20). `FallbackQueryPolicy.mixedSelection()` now stratifies each draw to
+   `round(count × WEIRD_SHARE)` weird entries (20 of 100) while preserving shuffled order,
+   cooldown filtering and remaining-pool fallback. Live 100-query draws logged `weird=20` in all
+   three fresh runs; an 80-seed unit test asserts every draw stays within 15–25%.
+5. **Niche seeds vs `WEIRD_MODIFIERS`.** `isWeirdQuery()`/`audit()` now treat a full known clean
+   topic prefix as authoritative, so `retro gaming`, `retro tech`, `vintage computing`,
+   `cursed objects`, `underground tunnels`, `miniature worlds` and `lost media` (and their
+   suffixed forms) stay `weird=false`; a test iterates every `TOPIC_POOL` seed plus suffixed
+   clean examples.
+6. **Hardcoded `104 dp` InfoPanel clearance.** Replaced with measured debug-bar height:
+   `DebugFetchBottomBar` reports its total height (including status/cutout insets and growing
+   with font scale) via `onSizeChanged`; `InfoPanel` computes top padding with
+   `InfoPanelMotionPolicy.panelTopPaddingDp(debugBarVisible, measuredHeightDp)` = base `16 dp`
+   when OFF/fullscreen, else `16 dp + measured bar height`. Live unfolded bounds: font 1.0 debug
+   text bottom `y=253`, InfoPanel header top `y=322` (69 px clearance); font 1.5 debug text
+   bottom `y=317`, header top `y=386` (69 px clearance); font reset to `1.0`.
 
 ---
 
@@ -47,34 +252,39 @@ Implemented in:
   secret, lost footage, fever dream, chaotic, untold, absurd, retro, vintage, miniature, giant,
   glitch).
 - `expandedPool()` adds weird-prefixed topic / topic+suffix candidates selected evenly across
-  categories to hit a **20% pool share** (`WEIRD_SHARE = 0.20`, measured ~20% on live and tests),
-  always retaining coherent category suffixes. Curated examples included in the pool:
+  categories to hit a **20% pool share** (`WEIRD_SHARE = 0.20`), always retaining coherent
+  category suffixes. Follow-up: per-draw selection is stratified to 20 of 100 via
+  `FallbackQueryPolicy.mixedSelection()` so individual mixes reliably stay in 15–25%
+  (live `weird=20` in all three fresh runs). Curated examples included in the pool:
   `obscure medieval history documentary`, `cursed soldering iron build`,
   `forgotten arcade speedrun`, `bizarre deep sea footage`.
 - `TopicSuffixPolicy.audit()` exposes category/suffix/weird/coherent for logging and tests;
-  clean topics starting with modifier words (`retro gaming`, `retro tech`) are not misclassified.
+  clean seed topics starting with modifier words (`retro gaming`, `retro tech`,
+  `vintage computing`, `cursed objects`, `underground tunnels`, `miniature worlds`) are not
+  misclassified, and sub-topic guards make `coherent=X/Y` reject intra-category bleed.
 
 ### Live coherence log proof
 Raw excerpts: [live_query_coherence.log](docs/evidence/live_query_coherence.log)
 
-| Kind | Observed live query | Category / suffix | coherent |
-|---|---|---|---|
-| weird | `absurd piano live` | Music / live | true |
-| weird | `absurd fatbike` | Extreme & Stunts / bare | true |
-| weird | `iceberg night market` | Travel & Places / bare | true |
-| weird | `rabbit hole terrarium` | Animals & Pets / bare | true |
-| coherent | `bookbinding process` | Craft & DIY / process | true |
-| coherent | `archery slow motion` | Sports & Movement / slow motion | true |
-| coherent | `star party observation` | Astronomy / observation | true |
-| coherent | `roguelike build` | Gaming / build | true |
-| coherent | `rubens tube documentary` | Science / documentary | true |
-| coherent | `sushi technique` | Food & Cooking / technique | true |
-| coherent | `pc build review` | Tech / review | true |
-| blocked nonsense (0 generated) | `neural network gameplay`, `wine making gameplay`, `ancient rome gameplay`, `badminton gameplay`, `cuttlefish tutorial`, `esp32 highlights` | -- | rejected/absent |
+Historical suffix-pass final-build runs logged `query mix free=100 weird=20 coherent=100/100` three
+times (Refeed + fill; superseded by the pass 3 live runs in
+[live_query_coherence.log](docs/evidence/live_query_coherence.log), which also logged
+`free=100 weird=20 coherent=100/100`), with zero `coherent=false` result lines and zero forbidden combos.
 
-Fresh runs logged `query mix free=100 weird=27 coherent=100/100`, `weird=20 coherent=100/100`,
-`weird=19 coherent=100/100`. Per-item `FeederDiscovery` lines now carry
-`category=… suffix=… weird=… coherent=…` for every fetched candidate.
+| Kind | Live query sample | Audit |
+|---|---|---|
+| weird, coherent | `oddly satisfying loom weaving` | `Textiles_&_Fiber:- weird=true coherent=true` |
+| weird, coherent | `vintage bookbinding making` | `Craft_&_DIY:making weird=true coherent=true` |
+| weird, coherent | `iceberg speedcubing solve` | `Mind_&_Puzzles:solve weird=true coherent=true` |
+| clean seed guard | `cursed objects behind the scenes` | `Culture_&_Traditions:behind the scenes weird=false coherent=true` |
+| clean, coherent | `math puzzle solve` | `Mind_&_Puzzles:solve weird=false coherent=true` |
+| clean, coherent | `esp32 setup` | `Tech:setup weird=false coherent=true` |
+| rejected sub-topic bleed | `cleaning tips gardening`, `tea ceremony cooking`, `crochet restoration` | `coherent=false` (unit-tested; absent from pool/live draws) |
+| Reddit random slot (pass 2) | `r/recipes assignedQuery="handmade pasta recipe"` (`query="-"` on wire) | `searchScope=subreddit target=result`, 30/30 unique subs |
+
+Fresh Refeed dispatch slots: all platforms/rnds had unique query texts per round
+(REDDIT 10/10, TIKTOK 6/6, X 10/10, YOUTUBE 8/8, INSTAGRAM 6/6 in round 1). Raw `adb logcat`
+lines are in [live_query_coherence.log](docs/evidence/live_query_coherence.log).
 
 ---
 
@@ -92,9 +302,13 @@ Fresh runs logged `query mix free=100 weird=27 coherent=100/100`, `weird=20 cohe
   `DEBUG · FETCHED VIDEOS` / `TAP TO COLLAPSE` bar is only composed when
   `debugMode && !fullscreenActive && FeedDebug.isDebuggable(context)` (both folded and unfolded),
   leaving no spacer; folded top badge/title clearance uses only status/cutout insets + 12 dp when OFF.
-- Unfolded bonus: `InfoPanel` top content padding is 104 dp when `debugMode` is ON so its header
-  starts below the debug bar. Live UI bounds: debug bar bottom `y=253`, InfoPanel header `y=284`,
-  video title `y=369` — no overlap.
+- Unfolded: `InfoPanel` top content padding is dynamic from the measured `DebugFetchBottomBar`
+  height (`InfoPanelMotionPolicy.panelTopPaddingDp`): base 16 dp when OFF/fullscreen, otherwise
+  16 dp + measured bar height (bar height includes status/cutout insets and scales with font
+  size). Live unfolded bounds: font 1.0 debug text bottom `y=253` → InfoPanel header top
+  `y=322`; font 1.5 debug text bottom `y=317` → header top `y=386` (69 px clearance both; no
+  overlap). Screenshots: [unfolded_debug_font100_clearance.png](docs/screenshots/unfolded_debug_font100_clearance.png),
+  [unfolded_debug_font150_clearance.png](docs/screenshots/unfolded_debug_font150_clearance.png).
 
 Live proof:
 - Settings ON screenshot: [settings_debug_mode_on.jpg](docs/screenshots/settings_debug_mode_on.jpg)
@@ -158,6 +372,9 @@ Long-press action sheet verified live in folded and fullscreen modes.
   (ExoPlayer `LOAD` logs), `Exit fullscreen` remained present, no `exited` event until explicit
   bottom-right tap; tap paused/resumed (`playWhenReady=false/true`), long-press opened the sheet,
   double-tap recorded a new eat and showed `🍽️ Eaten` + emoji burst.
+  Follow-up pass live-verified Back precedence (`sheet → settings overlay → exit fullscreen →
+  platform`), explicit bottom-right exit, and `ON_STOP` clearing fullscreen on Home/background
+  return; raw logs/dumps are in [live_ui_polish.log](docs/evidence/live_ui_polish.log).
   Screenshots: [folded_fullscreen_on.jpg](docs/screenshots/folded_fullscreen_on.jpg),
   [folded_fullscreen_scrolled_page1.jpg](docs/screenshots/folded_fullscreen_scrolled_page1.jpg),
   [folded_fullscreen_scrolled_page2.jpg](docs/screenshots/folded_fullscreen_scrolled_page2.jpg),
@@ -192,24 +409,43 @@ Long-press action sheet verified live in folded and fullscreen modes.
 
 ## Phase 6 — Tests, build & device verification
 
-### New/updated unit tests (919 total, all passing)
-- `TopicSuffixPolicyTest` (9 tests): all categories have curated suffixes; cross-domain suffix
-  rejection; unknown/open topics use only safe universal suffixes (no gameplay/tutorial); pool
-  and hundreds of sampled mix draws contain zero forbidden nonsense combos; weird share 15–25%
-  and all weird queries coherent; weird quota survives 150-query cooldown; audit detects nonsense;
-  menu category guard for Badminton/Sourdough/Octopus.
+### New/updated unit tests (933 total, all passing)
+- `TopicSuffixPolicyTest` (12 tests): all categories have curated suffixes; cross-domain suffix
+  rejection; intra-category sub-topic rejections (`cleaning tips gardening`, `tea ceremony
+  cooking`, `crochet restoration`, `cleaning tips restoration`, `sari draping tour` never
+  generated); unknown/open topics use only safe universal suffixes (no gameplay/tutorial); pool
+  and hundreds of sampled mix draws contain zero forbidden nonsense combos; all clean/niche seed
+  topics (`TOPIC_POOL` plus modifier-word seeds and suffixed forms) audit `weird=false`; 80
+  sampled 100-query draws all have weird share within 15–25% and all queries coherent; audit
+  detects nonsense/mismatches and confirms `formula 1 restoration`/`fail geology experiment`
+  intentional; menu category guard for Badminton/Sourdough/Octopus.
+- `RedditDiscoveryPolicyTest` (7 tests): random mode keeps at most one video per unique result
+  subreddit across merged backends; excluded pool/recent subreddits dropped; exhaustion-only
+  `subReuseFallback=true` capped at 2/subreddit; menu-targeted mode permits multiple videos from
+  the same subreddit; full `before and after`/`slow motion`/`street tour` query preservation;
+  cross-round random selection advances to untried entries; upstream circuit breaker opens/closes.
+  (Replaced the superseded bare-subreddit `RedditScopePolicyTest`.)
+- `RedditEmbedParseTest`: added `over_18=true` on a non-NSFW subreddit with hide-NSFW drop and
+  off-mode ratio retention.
+- `XDiscoveryPolicyTest`: added full multi-word suffix preservation in `queryVariants` on the wire.
+- `SourceFetchPlanPolicyTest`: added multi-slot plan uniqueness across all 5 sources and 30 seeds
+  per source, plus 3-round sparse-X planning proving fresh untried queries before reuse.
+- `FeedUiStatePolicyTest`: added dynamic `InfoPanel` top padding test (OFF = 16 dp only; ON adds
+  measured bar height; larger font height grows clearance; NaN/negative safe).
 - `DiscoverySettingsCompatTest`: legacy JSON without `debugMode` decodes `false`; round-trip ON.
 - `VideoMetadataTest`: Reddit subreddit line present only for known Reddit subreddit, blank for
   non-Reddit/missing/unknown; discovery query line trim/omit; creator·duration formatting.
-- `FeedUiStatePolicyTest` (5 tests): fullscreen persistence/scrollability/toggle/Back precedence;
-  InfoPanel drag fraction, velocity/fraction snap, expanded video width, notch visibility.
+- `FeedUiStatePolicyTest` (original 5 tests): fullscreen persistence/scrollability/toggle/Back
+  precedence; InfoPanel drag fraction, velocity/fraction snap, expanded video width, notch
+  visibility.
 - Adjusted legacy `QueryMixPolicyTest` forbidden filler list to allow the new intentional weird
   modifiers `obscure`/`vintage` while keeping fake-engagement/sentence/year junk forbidden.
 
 ### Build
 `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:minifyReleaseWithR8 --offline`
-→ **BUILD SUCCESSFUL**, **919 tests / 0 failures / 0 errors / 0 skipped**, no Kotlin compiler
-warnings, no R8 missing-class/metadata warnings.
+→ **BUILD SUCCESSFUL**, **933 tests / 0 failures / 0 errors / 0 skipped**, no Kotlin compiler
+warnings, no R8 missing-class/metadata warnings (re-run after the follow-up fixes; debug APK
+140,156,918 bytes installed via `adb install -r` only).
 
 ### Live Fold 6 (`SM-F956B`, `RFCX71FZAFB`) verification
 - Data backed up before testing (`run-as tar` of `files/feeder_storage`, `shared_prefs`,
@@ -218,23 +454,56 @@ warnings, no R8 missing-class/metadata warnings.
 - Folded overlay: no duplicate top line, no semantic line, no `⋮`, Reddit `r/Minecraft` under creator,
   query above scrubber, single bottom-right fullscreen button; long-press action sheet works.
 - Fullscreen: remained active across 3 videos (Reddit → X → TikTok), tap-to-pause, double-tap eat
-  burst / eat record, long-press action sheet, explicit exit only when toggled; Back exit/overlay
-  precedence covered by policy tests.
+  burst / eat record, long-press action sheet, explicit exit only when toggled; Back precedence live-verified
+  step-by-step: sheet → Settings overlay → fullscreen exit → launcher/platform on the 4th Back (raw
+  dumpsys/logcat in [live_ui_polish.log](docs/evidence/live_ui_polish.log)).
 - Unfolded: single fullscreen button with panel open or collapsed; top debug bar no overlap with
   InfoPanel header; edge drag collapse; notch drag reopen without Menu; global menu gesture works;
   `"Why this video"` card intact.
 - Saved Videos spot-check: saved current video, opened Saved list (1 item, pinned thumbnail),
   opened isolated player (active AudioTrack playback), returned cleanly; `eat_events.json` hash
   stayed `ff28c22b...` across the Saved test.
-- Backup restore: restored `files/feeder_storage`, `shared_prefs`, `profileInstalled`,
-  `files/saved_thumbs`; removed test-created `saved_links.json`/settings via restore.
-  - `eat_events.json`: `e1d5f4ec8393e4ecae37eab091591bb1f413d8a3be953e7d55e626cdc24e3dc9` (baseline match)
-  - `user_menu.json`: `314d475db79304af24a43df300cd2dea662c396db00134cda16cfb57508fa0dd` (baseline match)
-  - `feed_candidates.json`: `b8e150af0d70be9a9076278a8e14f07dc1aa6566083d0f211589fe3cf1ea3499` (baseline match)
+- Backup restore (follow-up clean restore): backed up via `adb exec-out run-as com.example.feeder tar`
+  to `/tmp/opencode/feeder_backup/feeder_data_baseline.tar` before testing (includes
+  `files/feeder_storage`, `shared_prefs`, `files/profileInstalled`, `files/saved_thumbs`,
+  `files/models/` hashed separately); installed only via `adb install -r`, no
+  `connectedAndroidTest`. After tests, paths were removed and re-extracted from the baseline
+  archive; extra test journals were absent and no test-created files remained.
+  - `eat_events.json`: baseline `e1d5f4ec8393e4ecae37eab091591bb1f413d8a3be953e7d55e626cdc24e3dc9`
+    → post-restore `e1d5f4ec8393e4ecae37eab091591bb1f413d8a3be953e7d55e626cdc24e3dc9` (match;
+    live double-tap mutated it to `ca49a3538cc25a2c42fbd052953b6123f27ec8d51b962a47b6d08a2fe723e43e`
+    then Eaten badge shown before restore).
+  - `user_menu.json`: baseline `7d85af15d8ac5e042377174bb897ae751fa24162a93fde80bbb35c209c857a65`
+    → post-restore `7d85af15d8ac5e042377174bb897ae751fa24162a93fde80bbb35c209c857a65` (match).
+  - `feed_candidates.json`: baseline `bba870689b93cda153e4ce8d6ef0ee521e0a3fab8cbb0bdd7e853b8eba2f4854`
+    → post-restore `bba870689b93cda153e4ce8d6ef0ee521e0a3fab8cbb0bdd7e853b8eba2f4854` (match).
+  - `user_settings.json`: **present in baseline** with
+    `079a9af8256d38356339d3d961b26d8b70c82a83a11e05eb7c71696cecec08d9`; present after restore
+    with the same hash (match).
   - `files/models/*` SHA-256 before/after identical:
     - `Qwen3-0.6B-abliterated.Q4_K_M.gguf` `405ecd904c83015cabaf2f30a8ecb52b5d71711752a78a363f7abad5fa1b5c97`
     - `Qwen3-1.7B-abliterated.Q4_K_M.gguf` `6fb5977ef935e2a54c0bd5ec45e841d5ba4256b2223c25b4f707553abac8f448`
     - `Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf` `2ce8d9df06c01bdc6e17c5fa754bc31b6ee4fe9ea1634a8a20c3dfd84b18b317`
     - `all-MiniLM-L6-v2-qint8.onnx` `4278337fd0ff3c68bfb6291042cad8ab363e1d9fbc43dcb499fe91c871902474`
+  - Device state reset to folded (`cmd device_state state 0`), rotation reset, and `font_scale`
+    reset to `1.0`.
+- Follow-up live checks: tap pause/resume (`playWhenReady=false/true`); folded and fullscreen
+  long-press action sheet open/Back-close; Back precedence `sheet → Settings overlay → fullscreen
+  exit → platform`; explicit bottom-right exit; `ON_STOP` cleared fullscreen and return showed
+  `Fullscreen` (not `Exit fullscreen`); unfolded fullscreen hid `InfoPanel`, notch and debug bar
+  while scrolling page 1/2; fold→unfold and rotation-transition while fullscreen kept fullscreen
+  active with no side panel/notch/debug bar; edge-drag collapse, notch-drag reopen without Menu,
+  and global menu gesture verified raw. New screenshots:
+  [unfolded_fullscreen_after_fix.png](docs/screenshots/unfolded_fullscreen_after_fix.png),
+  [unfolded_fullscreen_scrolled_after_fix.png](docs/screenshots/unfolded_fullscreen_scrolled_after_fix.png),
+  [unfolded_fullscreen_after_unfold_posture.png](docs/screenshots/unfolded_fullscreen_after_unfold_posture.png),
+  [unfolded_fullscreen_rotated_after_fix.png](docs/screenshots/unfolded_fullscreen_rotated_after_fix.png),
+  [unfolded_debug_font100_clearance.png](docs/screenshots/unfolded_debug_font100_clearance.png),
+  [unfolded_debug_font150_clearance.png](docs/screenshots/unfolded_debug_font150_clearance.png),
+  [folded_eat_badge_after_fix.png](docs/screenshots/folded_eat_badge_after_fix.png),
+  [folded_eat_emoji_burst_after_fix.png](docs/screenshots/folded_eat_emoji_burst_after_fix.png),
+  [unfolded_side_menu_collapsed_after_fix.png](docs/screenshots/unfolded_side_menu_collapsed_after_fix.png),
+  [unfolded_side_menu_notch_reopened_after_fix.png](docs/screenshots/unfolded_side_menu_notch_reopened_after_fix.png),
+  [unfolded_global_menu_gesture_after_fix.png](docs/screenshots/unfolded_global_menu_gesture_after_fix.png).
 - Live log excerpts: [live_query_coherence.log](docs/evidence/live_query_coherence.log),
   [live_ui_polish.log](docs/evidence/live_ui_polish.log).

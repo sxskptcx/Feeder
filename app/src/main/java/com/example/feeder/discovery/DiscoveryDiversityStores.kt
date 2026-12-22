@@ -117,6 +117,14 @@ class SubredditDeckStore(context: Context) {
  * Rolling cooldown history for open-discovery free queries (last 150 terms).
  * Passed to [QueryMixPolicy.mix] so repeated fetches/refills never recycle the
  * same random queries until the rolling window has moved past them.
+ *
+ * Intentional failed-vs-succeeded behavior: queries are recorded when the
+ * per-run query mix is generated, before network outcomes are known. A query
+ * that failed (timeout/empty/error) therefore cools down exactly like a
+ * succeeded one for the rolling window, preventing later runs from repeatedly
+ * hammering the same dead query; within a single discovery run [DiscoveryWorker]
+ * additionally tracks `dispatchedInRun[platform]` so Rounds 2+ advance to fresh
+ * untried pool entries before any reuse.
  */
 class QueryHistoryStore(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext
