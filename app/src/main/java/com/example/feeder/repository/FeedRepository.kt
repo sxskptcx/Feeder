@@ -15,6 +15,7 @@ import com.example.feeder.menu.BlacklistPolicy
 import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.preference.PreferenceEngineFactory
+import com.example.feeder.saved.SavedLinkMetadata
 import com.example.feeder.storage.EvidencePolicy
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
@@ -625,32 +626,128 @@ class FeedRepository(
     }
 
     // ------------------------------------------------------------------
-    // Saved Links (Phase 2.5e)
+    // Saved Links (Phase 2.5e + Phase 2.6 Saved Videos)
     // ------------------------------------------------------------------
 
-    /** Persist a feed item's link on device for the future Saved section. */
-    suspend fun saveLink(feedItem: FeedItem): Boolean =
-        StorageBoundary.run(false, ::logStorageError) {
+    /**
+     * Persist a feed item's link on device for the Saved Videos page.
+     * Every field already known on the [FeedItem] is snapshotted immediately
+     * (zero UI lag); a background coroutine then pins the thumbnail file
+     * locally so offline miniatures never rot (Coil's LRU disk cache evicts,
+     * and TikTok/Instagram CDN URLs expire).
+     */
+    suspend fun saveLink(feedItem: FeedItem): Boolean {
+        val savedAt = System.currentTimeMillis()
+        val stored = StorageBoundary.run(false, ::logStorageError) {
             storage.saveLink(
                 StoredSavedLink(
                     pageUrl = feedItem.pageUrl,
                     title = feedItem.title,
                     creator = feedItem.creator,
                     source = feedItem.source,
-                    savedAt = System.currentTimeMillis(),
+                    savedAt = savedAt,
+                    platform = SavedLinkMetadata.platformFor(feedItem.source, feedItem.pageUrl),
+                    thumbnailUrl = feedItem.thumbnailUrl.takeIf { it.isNotBlank() },
+                    durationMs = feedItem.durationSec.takeIf { it > 0 }?.let { it * 1000L },
+                    viewCount = feedItem.viewCount.takeIf { it > 0 },
+                    likeCount = feedItem.likeCount.takeIf { it > 0 },
+                    metadataFetchedAt = savedAt,
                 ),
             )
         }
+        // Best-effort pinned thumbnail; failures never block the save.
+        scope.launch {
+            SavedLinkMetadata.pinThumbnail(storage, feedItem.pageUrl, feedItem.thumbnailUrl)
+        }
+        return stored
+    }
 
-    /** Remove a previously saved link. */
-    suspend fun removeSavedLink(pageUrl: String): Boolean =
-        StorageBoundary.run(false, ::logStorageError) { storage.removeSavedLink(pageUrl) }
+    /**
+     * Snapshot a resolved stream's richer metadata (resolved at play time)
+     * into the already-saved row, without moving its position.
+     */
+    suspend fun updateSavedLinkFromStream(stream: ResolvedStream): Boolean {
+        val existing = getSavedLink(stream.pageUrl) ?: return false
+        return StorageBoundary.run(false, ::logStorageError) {
+            storage.updateSavedLinkMetadata(
+                pageUrl = stream.pageUrl,
+                update = existing.copy(
+                    title = stream.title.takeIf { it.isNotBlank() && it != "(untitled)" }
+                        ?: existing.title,
+                    creator = stream.creator.takeIf { it.isNotBlank() && it != "Unknown" }
+                        ?: existing.creator,
+                    durationMs = stream.durationSec.takeIf { it > 0 }
+                        ?.let { it * 1000L } ?: existing.durationMs,
+                    viewCount = stream.viewCount.takeIf { it > 0 } ?: existing.viewCount,
+                    likeCount = stream.likeCount.takeIf { it > 0 } ?: existing.likeCount,
+                    metadataFetchedAt = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    /** The saved row for [pageUrl] (Undo target), or null when not saved. */
+    suspend fun getSavedLink(pageUrl: String): StoredSavedLink? =
+        StorageBoundary.run(null, ::logStorageError) { storage.savedLinkFor(pageUrl) }
+
+    /**
+     * Removes a previously saved link. When the user later taps Undo, the
+     * row returned here is re-inserted with its ORIGINAL `savedAt` so it
+     * snaps back to the exact same sorted position. The pinned thumbnail file
+     * is NOT deleted yet; the caller deletes it only after Undo expires.
+     */
+    suspend fun removeSavedLink(pageUrl: String): StoredSavedLink? {
+        val removed = StorageBoundary.run(null, ::logStorageError) {
+            val row = storage.savedLinkFor(pageUrl)
+            storage.removeSavedLink(pageUrl)
+            row
+        }
+        return removed
+    }
+
+    /** Re-inserts a removed row with its original `savedAt` (Undo). */
+    suspend fun restoreSavedLink(link: StoredSavedLink): Boolean =
+        StorageBoundary.run(false, ::logStorageError) { storage.restoreSavedLink(link) }
+
+    /**
+     * Deletes the pinned thumbnail file for [pageUrl] (called only after the
+     * Undo snackbar expired/dismissed). Missing files are a no-op.
+     */
+    suspend fun deletePinnedThumb(pageUrl: String) {
+        StorageBoundary.run(Unit, ::logStorageError) {
+            SavedLinkMetadata.deletePinnedThumb(storage, pageUrl)
+        }
+    }
 
     /** Page URLs already saved on device. */
     suspend fun savedPageUrls(): Set<String> =
         StorageBoundary.run(emptySet(), ::logStorageError) { storage.savedPageUrls() }
 
-    /** All saved links (newest first) for the future Saved section. */
+    /**
+     * All saved links in strict display order: latest saved first
+     * ([SavedLinkPolicy.sortForDisplay]); legacy `savedAt == 0` rows sit at
+     * the bottom in reversed insertion order.
+     */
     suspend fun getSavedLinks(): List<StoredSavedLink> =
-        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadSavedLinks() }
+        StorageBoundary.run(emptyList(), ::logStorageError) {
+            val links = storage.loadSavedLinks()
+            withContext(Dispatchers.IO) { SavedLinkMetadata.sortForDisplay(links) }
+        }
+
+    /**
+     * Backfills metadata + pinned miniatures for the saved rows that are
+     * still missing data, bounded to [maxConcurrent] parallel fetches. Runs
+     * only while the Saved Videos screen is open; safe to cancel on exit.
+     */
+    suspend fun backfillSavedLinks(maxConcurrent: Int = 3) {
+        val pending = StorageBoundary.run(emptyList(), ::logStorageError) {
+            storage.loadSavedLinks().filter { SavedLinkMetadata.needsBackfill(it) }
+        }
+        if (pending.isEmpty()) return
+        SavedLinkMetadata.backfill(
+            storage = storage,
+            links = pending,
+            maxConcurrent = maxConcurrent,
+        )
+    }
 }

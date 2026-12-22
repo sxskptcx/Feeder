@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -158,9 +159,12 @@ import com.example.feeder.language.LanguageDetector
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.settings.CookReviewSheet
+import com.example.feeder.saved.SavedBookmarkBadge
+import com.example.feeder.saved.SavedVideosScreen
 import com.example.feeder.settings.SettingsSheet
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
+import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.ui.components.FredLoadingMascot
 import com.example.feeder.ui.components.FredLoadingOverlay
 import kotlinx.coroutines.CancellationException
@@ -442,6 +446,9 @@ fun VideoFeedScreen(
     // Long-press action sheet target + links already saved on device.
     var actionItem by remember { mutableStateOf<FeedItem?>(null) }
     var savedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var savedLinks by remember { mutableStateOf<List<StoredSavedLink>>(emptyList()) }
+    var savedOpen by rememberSaveable { mutableStateOf(false) }
+    val savedListState = rememberLazyListState()
     val openMenuThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
 
     // Phase 2.5c: preference engine, loaded lazily from the repository so the
@@ -605,6 +612,8 @@ fun VideoFeedScreen(
             repository.retireLegacyTestVideoSeeds()
             repository.savedPageUrls()
         }
+        savedLinks = withContext(Dispatchers.IO) { repository.getSavedLinks() }
+        savedUrls = savedLinks.map { it.pageUrl }.toSet()
         if (discoveryGate.compareAndSet(0L, System.currentTimeMillis())) {
             DiscoveryWorker.enqueue(context)
         }
@@ -1173,6 +1182,22 @@ fun VideoFeedScreen(
         }
     }
 
+    // Saved Videos is a separate page: the feed's player pauses and its
+    // surface is hidden while it is open, then resumes exactly where it was.
+    // The feed PagerState/index/pool are never mutated by this page.
+    var savedPausedFeedWasPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(savedOpen) {
+        if (savedOpen) {
+            savedPausedFeedWasPlaying = feed.player.playWhenReady
+            feed.player.pause()
+            feed.setSurfaceVisible(false)
+        } else {
+            feed.setSurfaceVisible(settledEmbed == null)
+            if (savedPausedFeedWasPlaying) feed.player.play()
+            savedPausedFeedWasPlaying = false
+        }
+    }
+
     // Scrolling resets any zoom/pan applied to the shared player view.
     LaunchedEffect(pagerState.currentPage, pagerState.isScrollInProgress) {
         if (pagerState.isScrollInProgress) feed.resetPlayerTransform()
@@ -1180,6 +1205,7 @@ fun VideoFeedScreen(
 
     // Feed the settled page's already-validated stream into the shared player.
     LaunchedEffect(settledPage, settledItem?.id, settledStream?.streamUrl, settledEmbed) {
+        if (savedOpen) return@LaunchedEffect
         feed.resetPlayerTransform()
         // A SurfaceView draws over other views: hide it on embed pages.
         feed.setSurfaceVisible(settledEmbed == null)
@@ -1720,10 +1746,20 @@ fun VideoFeedScreen(
             VideoActionSheet(
                 item = item,
                 isSaved = item.pageUrl in savedUrls,
+                savedCount = savedLinks.size,
                 onDismiss = { actionItem = null },
                 onOpenSettings = {
                     actionItem = null
                     settingsOpen = true
+                },
+                onOpenSaved = {
+                    actionItem = null
+                    scope.launch {
+                        val links = withContext(Dispatchers.IO) { repository.getSavedLinks() }
+                        savedLinks = links
+                        savedUrls = links.map { it.pageUrl }.toSet()
+                        savedOpen = true
+                    }
                 },
                 onToggleSave = {
                     val wasSaved = item.pageUrl in savedUrls
@@ -1733,6 +1769,7 @@ fun VideoFeedScreen(
                             withContext(Dispatchers.IO) {
                                 if (wasSaved) {
                                     repository.removeSavedLink(item.pageUrl)
+                                    repository.deletePinnedThumb(item.pageUrl)
                                 } else {
                                     repository.saveLink(item)
                                 }
@@ -1748,6 +1785,10 @@ fun VideoFeedScreen(
                             } else {
                                 savedUrls + item.pageUrl
                             }
+                            savedLinks = withContext(Dispatchers.IO) {
+                                repository.getSavedLinks()
+                            }
+                            savedUrls = savedLinks.map { it.pageUrl }.toSet()
                             toast(
                                 context,
                                 if (wasSaved) "Removed from saved" else "Saved on this device",
@@ -1757,6 +1798,20 @@ fun VideoFeedScreen(
                         }
                     }
                 },
+            )
+        }
+
+        if (savedOpen) {
+            SavedVideosScreen(
+                repository = repository,
+                links = savedLinks,
+                listState = savedListState,
+                onLinksChanged = { refreshed ->
+                    savedLinks = refreshed
+                    savedUrls = refreshed.map { it.pageUrl }.toSet()
+                },
+                onClose = { savedOpen = false },
+                modifier = Modifier.fillMaxSize(),
             )
         }
         }
@@ -3290,8 +3345,10 @@ private fun ExpandableDescription(
 private fun VideoActionSheet(
     item: FeedItem,
     isSaved: Boolean,
+    savedCount: Int,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSaved: () -> Unit,
     onToggleSave: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -3377,6 +3434,17 @@ private fun VideoActionSheet(
                 leading = { Icon(Icons.Default.Settings, contentDescription = null) },
             ) {
                 onOpenSettings()
+            }
+            ActionRow(
+                title = "Show saved",
+                subtitle = if (savedCount > 0) {
+                    "$savedCount saved on this device"
+                } else {
+                    "Videos you saved appear here"
+                },
+                leading = { SavedBookmarkBadge(count = savedCount) },
+            ) {
+                onOpenSaved()
             }
         }
     }

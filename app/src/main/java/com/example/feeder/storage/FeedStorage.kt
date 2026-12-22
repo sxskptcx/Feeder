@@ -63,7 +63,13 @@ data class StoredEatEvent(
     val evidence: EatEvidence? = null,
 )
 
-/** One link the user saved from the feed, stored on-device for a future Saved section. */
+/**
+ * One link the user saved from the feed, stored on-device for a future Saved section.
+ *
+ * Every field added after the first release is nullable/defaulted so legacy
+ * `saved_links.json` rows (URL + title/creator/source only) decode cleanly
+ * with no migration step.
+ */
 @Serializable
 data class StoredSavedLink(
     val pageUrl: String,
@@ -71,6 +77,24 @@ data class StoredSavedLink(
     val creator: String = "",
     val source: String = "",
     val savedAt: Long = 0,
+    /** Platform inferred from the URL when [source] is blank (legacy rows). */
+    val platform: SourcePlatform? = null,
+    /** Remote thumbnail URL at save time; TikTok/IG CDN URLs expire, so the
+     *  pinned [localThumbPath] below is the durable copy. */
+    val thumbnailUrl: String? = null,
+    /** Relative filename under `files/saved_thumbs/` (deterministic from the
+     *  URL SHA-256); null until the thumbnail was pinned to disk. */
+    val localThumbPath: String? = null,
+    /** Video duration in ms; null = unknown (never render a fake 0:00). */
+    val durationMs: Long? = null,
+    /** Public view count; null = unknown (never render fake "0 views"). */
+    val viewCount: Long? = null,
+    /** Public like/upvote count; null = unknown. */
+    val likeCount: Long? = null,
+    /** Creator handle (e.g. "@handle") when known, else null. */
+    val creatorHandle: String? = null,
+    /** Epoch ms of the last successful metadata backfill; 0 = never. */
+    val metadataFetchedAt: Long = 0L,
 )
 
 /** What a menu item represents: a search topic, a direct creator, or a subreddit. */
@@ -300,6 +324,13 @@ class FeedStorage private constructor(
 ) {
 
     private val appContext = context.applicationContext
+
+    /** App files directory; Saved Videos pins thumbnails under `saved_thumbs/`. */
+    internal val filesDirPath: File get() = appContext.filesDir
+
+    /** Application context for rare best-effort probes (e.g. saved IG metadata). */
+    internal val appContextRef: Context get() = appContext
+
     private val json = Json { ignoreUnknownKeys = true }
     /** Documents whose header/default fields must be spelled out on disk. */
     private val fullJson = Json {
@@ -1139,6 +1170,38 @@ class FeedStorage private constructor(
         val updated = SavedLinkPolicy.add(existing, link)
         writePayload(StorageFiles.SAVED_LINKS, json.encodeToString(StoredSavedLinksList(updated)))
         !wasSaved
+    }
+
+    /**
+     * Re-inserts a previously removed [link] (Undo) WITHOUT changing its
+     * original `savedAt`, so it snaps back to the exact same display spot.
+     */
+    suspend fun restoreSavedLink(link: StoredSavedLink): Boolean = io {
+        val existing = loadSavedLinksUnlocked()
+        val wasSaved = existing.any { it.pageUrl == link.pageUrl }
+        val updated = SavedLinkPolicy.restore(existing, link)
+        writePayload(StorageFiles.SAVED_LINKS, json.encodeToString(StoredSavedLinksList(updated)))
+        !wasSaved
+    }
+
+    /**
+     * Merges backfilled metadata (title/thumb/duration/views/likes/pinned
+     * thumb path) into the row for [pageUrl] without moving its position.
+     */
+    suspend fun updateSavedLinkMetadata(
+        pageUrl: String,
+        update: StoredSavedLink,
+    ): Boolean = io {
+        val existing = loadSavedLinksUnlocked()
+        val updated = SavedLinkPolicy.mergeMetadata(existing, pageUrl, update)
+        if (updated == existing) return@io false
+        writePayload(StorageFiles.SAVED_LINKS, json.encodeToString(StoredSavedLinksList(updated)))
+        true
+    }
+
+    /** The removed row for [pageUrl] (for the Undo snackbar), or null. */
+    suspend fun savedLinkFor(pageUrl: String): StoredSavedLink? = io {
+        loadSavedLinksUnlocked().firstOrNull { it.pageUrl == pageUrl }
     }
 
     /** Removes a saved link. Returns true when a row was actually removed. */
