@@ -283,6 +283,11 @@ data class StoredAppSettings(
      * existing feed behavior until the user opts in).
      */
     val hideAiGenerated: Boolean = false,
+    /**
+     * Show the top discovery/fetch debug pool bar. Default OFF so the feed
+     * opens clean; backward-compatible for legacy settings JSON.
+     */
+    val debugMode: Boolean = false,
     val updatedAt: Long = 0,
 )
 

@@ -179,6 +179,59 @@ class VideoMetadataTest {
     }
 
     @Test
+    fun `overlay helpers format reddit subreddit only when known`() {
+        assertEquals(
+            "r/videos",
+            VideoMetadata.redditSubredditLine(
+                source = "REDDIT",
+                pageUrl = "https://www.reddit.com/r/videos/comments/abc123/title/",
+            ),
+        )
+        assertEquals(
+            "r/ArcticShift",
+            VideoMetadata.redditSubredditLine(
+                source = "reddit",
+                pageUrl = "https://embed.reddit.com/r/ArcticShift/comments/1/v/",
+            ),
+        )
+        assertEquals(
+            "",
+            VideoMetadata.redditSubredditLine(
+                source = "YOUTUBE",
+                pageUrl = "https://www.reddit.com/r/videos/comments/abc123/title/",
+            ),
+        )
+        assertEquals(
+            "",
+            VideoMetadata.redditSubredditLine(
+                source = "REDDIT",
+                pageUrl = "https://www.reddit.com/comments/abc123",
+            ),
+        )
+        assertEquals(
+            "",
+            VideoMetadata.redditSubredditLine(
+                source = "REDDIT",
+                pageUrl = "https://www.reddit.com/r/unknown/comments/abc123",
+            ),
+        )
+    }
+
+    @Test
+    fun `overlay discovery query line trims and omits blanks`() {
+        assertEquals("🔍 street art gameplay", VideoMetadata.discoveryQueryLine("  street art   gameplay  "))
+        assertEquals("", VideoMetadata.discoveryQueryLine(""))
+        assertEquals("", VideoMetadata.discoveryQueryLine("   "))
+    }
+
+    @Test
+    fun `creator duration line formats minutes and hours`() {
+        assertEquals("The Transport Enthusiast · 10:10", VideoMetadata.creatorDurationLine("The Transport Enthusiast", 610))
+        assertEquals("Doc · 1:02:03", VideoMetadata.creatorDurationLine("Doc", 3723))
+        assertEquals("--:--", VideoMetadata.creatorDurationLine("", 0))
+    }
+
+    @Test
     fun `merge never keeps negative counts`() {
         val merged = VideoMetadata.merge(
             candidate(views = -5, likes = -2),

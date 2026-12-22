@@ -275,6 +275,20 @@ class DiscoveryWorker(
                 .filter { it.reason != QueryMixPolicy.REASON_MENU }
                 .map { it.text },
         )
+        val freeMixQueries = mix.queries.filter { it.reason != QueryMixPolicy.REASON_MENU }
+        val weirdFree = freeMixQueries.filter { TopicSuffixPolicy.isWeirdQuery(it.text) }
+        android.util.Log.d(
+            "FeederDiscovery",
+            "query mix free=${freeMixQueries.size} weird=${weirdFree.size} " +
+                "coherent=${freeMixQueries.count { TopicSuffixPolicy.audit(it.text).coherent }}" +
+                "/${freeMixQueries.size} samples=" +
+                freeMixQueries.take(8).joinToString(" | ") {
+                    val audit = TopicSuffixPolicy.audit(it.text)
+                    "${it.text} [${audit.category.replace(' ', '_').ifEmpty { "open" }}:" +
+                        "${audit.suffix.ifEmpty { "-" }} weird=${audit.weird} " +
+                        "coherent=${audit.coherent}]"
+                },
+        )
         // Query budget preference: the platform whose fetched videos matched
         // the menu best on recent runs gets a bounded share of search queries
         // (base quota targets remain the balanced user weights).
@@ -1084,11 +1098,15 @@ class DiscoveryWorker(
             } else {
                 ""
             }
+            val audit = TopicSuffixPolicy.audit(item.discoveryQuery)
             android.util.Log.d(
                 "FeederDiscovery",
                 "round=$round slot=$slot platform=$source " +
                     "subreddit=${subreddit.ifEmpty { "-" }} " +
                     "query=\"${item.discoveryQuery.replace('"', ' ')}\" " +
+                    "category=${audit.category.replace(' ', '_').ifEmpty { "open" }} " +
+                    "suffix=${audit.suffix.replace(' ', '_').ifEmpty { "-" }} " +
+                    "weird=${audit.weird} coherent=${audit.coherent} " +
                     "over18=${RedditNsfwPolicy.isNsfw(item)} aiFiltered=false",
             )
         }

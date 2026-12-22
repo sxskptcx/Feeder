@@ -668,10 +668,36 @@ object FallbackQueryPolicy {
         "desalination" to "Science",
         "water purification" to "Science",
         "permaculture design" to "Home & Garden",
+        // Oddball / niche topic seeds for weird-but-coherent combos.
+        "medieval history" to "History",
+        "deep sea" to "Nature & Wildlife",
+        "abandoned places" to "Travel & Places",
+        "lost media" to "Film & TV",
+        "vintage computing" to "Tech",
+        "underground tunnels" to "Engineering",
+        "miniature worlds" to "Craft & DIY",
+        "cursed objects" to "Culture & Traditions",
     )
 
     private val SHORT_SUFFIXES = listOf("shorts", "clips", "highlights", "edit")
     private val LONG_SUFFIXES = listOf("documentary", "tutorial", "gameplay", "guide")
+
+    /** Target share of weird/unexpected phrases in the generated fallback pool. */
+    const val WEIRD_SHARE: Double = 0.20
+
+    /** Curated weird-but-coherent examples guaranteed to be in the pool. */
+    private val CURATED_WEIRD_PHRASES = listOf(
+        "obscure medieval history documentary",
+        "cursed soldering iron build",
+        "forgotten arcade speedrun",
+        "bizarre deep sea footage",
+        "unexplained deep sea sounds",
+        "liminal abandoned places walking tour",
+        "forgotten lost media analysis",
+        "weird vintage computing teardown",
+        "absurd miniature worlds timelapse",
+        "secret underground tunnels documentary",
+    )
 
     /** Clean, deduped topic list (query, category). */
     val TOPIC_POOL: List<Pair<String, String>> = TOPICS
@@ -684,31 +710,126 @@ object FallbackQueryPolicy {
         }
         .distinctBy { it.first.lowercase() }
 
+    private val TOPIC_INDEX: Map<String, String> by lazy {
+        TOPIC_POOL.associate { (topic, category) -> topic.lowercase() to category }
+    }
+
+    private val TOPIC_ENTRIES_BY_LENGTH: List<Pair<String, String>> by lazy {
+        TOPIC_POOL
+            .map { (topic, category) -> topic.lowercase() to category }
+            .sortedByDescending { it.first.length }
+    }
+
+    /** Category of a known fallback topic, or null for open/user topics. */
+    fun categoryOfTopic(topic: String): String? =
+        TOPIC_INDEX[topic.trim().lowercase().replace(Regex("\\s+"), " ")]
+
+    /** Longest known fallback topic that prefixes [lowerQuery], with category. */
+    fun longestTopicPrefix(lowerQuery: String): Pair<String, String>? {
+        val clean = lowerQuery.trim().lowercase()
+        if (clean.isEmpty()) return null
+        for ((topic, category) in TOPIC_ENTRIES_BY_LENGTH) {
+            if (clean == topic || clean.startsWith("$topic ")) {
+                return topic to category
+            }
+        }
+        return null
+    }
+
+    /** True when [text] starts with a known topic (bare topic + optional suffix). */
+    fun isKnownTopicOrSuffix(text: String): Boolean =
+        longestTopicPrefix(text) != null
+
+    private fun orderedSuffixes(category: String, topic: String, formatMix: Double): List<String> {
+        val suffixes = TopicSuffixPolicy.suffixesFor(category, topic)
+        fun wordCount(value: String) = value.split(' ').count { it.isNotBlank() }
+        return when {
+            formatMix >= 0.6 -> suffixes.sortedByDescending { wordCount(it) }
+            formatMix <= 0.4 -> suffixes.sortedBy { wordCount(it) }
+            else -> suffixes
+        }
+    }
+
     /**
-     * Deterministic multi-domain expanded pool (bare concrete topics plus
-     * clean 2-3 word suffix variants). Several hundred distinct phrases so a
-     * shuffled-deck exhaustion cycle can run without repeating any term.
+     * Deterministic multi-domain expanded pool: bare concrete topics, only
+     * category-matched 2-3 word suffix variants, and a controlled ~20% blend
+     * of weird/unexpected modifiers (still attached to coherent topics/suffixes).
+     * Several thousand distinct phrases so a shuffled-deck exhaustion cycle can
+     * run without repeating any term.
      */
     fun expandedPool(
         formatMix: Double = 0.5,
         popularityMix: Double = 0.5,
     ): List<String> {
         val format = if (formatMix.isFinite()) formatMix.coerceIn(0.0, 1.0) else 0.5
-        val preferredSuffixes = if (format >= 0.55) LONG_SUFFIXES else SHORT_SUFFIXES
-        val secondarySuffixes = if (format >= 0.55) SHORT_SUFFIXES else LONG_SUFFIXES
-        val out = LinkedHashSet<String>()
-        for ((topic, _) in TOPIC_POOL) {
+        val base = LinkedHashSet<String>()
+        for ((topic, category) in TOPIC_POOL) {
             val cleanTopic = normalize(topic)
-            if (QueryMixPolicy.isRealQuery(cleanTopic)) out += cleanTopic
+            if (QueryMixPolicy.isRealQuery(cleanTopic)) base += cleanTopic
             val words = cleanTopic.split(' ').count { it.isNotBlank() }
             if (words <= 2) {
-                for (suffix in (preferredSuffixes + secondarySuffixes).distinct()) {
+                for (suffix in orderedSuffixes(category, topic, format)) {
                     if (cleanTopic.contains(suffix, ignoreCase = true)) continue
                     val phrase = normalize("$cleanTopic $suffix")
-                    if (QueryMixPolicy.isRealQuery(phrase)) out += phrase
+                    if (QueryMixPolicy.isRealQuery(phrase)) base += phrase
                 }
             }
         }
+
+        val modifiers = TopicSuffixPolicy.WEIRD_MODIFIERS
+        val weirdCandidates = LinkedHashSet<String>()
+        for (variant in 0 until 3) {
+            for ((index, pair) in TOPIC_POOL.withIndex()) {
+                val (topic, category) = pair
+                val cleanTopic = normalize(topic)
+                val modifier = modifiers[(index + variant * 5) % modifiers.size]
+                if (cleanTopic.startsWith("$modifier ")) continue
+                val suffixes = orderedSuffixes(category, topic, format)
+                    .filterNot { cleanTopic.contains(it, ignoreCase = true) }
+                val suffix = when (variant) {
+                    0 -> null
+                    1 -> suffixes.getOrNull(0)
+                    else -> suffixes.getOrNull(1) ?: suffixes.getOrNull(0)
+                }
+                val raw = if (suffix == null) {
+                    "$modifier $cleanTopic"
+                } else {
+                    "$modifier $cleanTopic $suffix"
+                }
+                val phrase = normalize(raw)
+                if (phrase.lowercase() in base) continue
+                if (!QueryMixPolicy.isRealQuery(phrase)) continue
+                weirdCandidates += phrase
+            }
+        }
+
+        val curated = CURATED_WEIRD_PHRASES
+            .map { normalize(it) }
+            .filter { QueryMixPolicy.isRealQuery(it) && it.lowercase() !in base }
+        val share = WEIRD_SHARE.coerceIn(0.0, 0.49)
+        val desiredWeird = if (share <= 0.0) 0 else {
+            (base.size * share / (1.0 - share)).toInt().coerceAtLeast(curated.size)
+        }
+        val selected = LinkedHashSet<String>()
+        selected += curated
+        val remaining = (desiredWeird - selected.size).coerceAtLeast(0)
+        if (remaining > 0) {
+            val available = weirdCandidates.filterNot { it in selected }
+            if (available.isNotEmpty()) {
+                val count = remaining.coerceAtMost(available.size)
+                if (count >= available.size) {
+                    selected += available
+                } else {
+                    val step = available.size.toDouble() / count.toDouble()
+                    for (i in 0 until count) {
+                        val pick = (i * step).toInt().coerceIn(0, available.lastIndex)
+                        selected += available[pick]
+                    }
+                }
+            }
+        }
+        val out = LinkedHashSet<String>(base)
+        out += selected
         return out.toList()
     }
 

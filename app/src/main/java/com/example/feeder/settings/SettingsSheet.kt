@@ -113,6 +113,7 @@ fun SettingsSheet(
     repository: FeedRepository,
     onClose: () -> Unit,
     onDiscoveryFiltersChanged: () -> Unit = {},
+    onDebugModeChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -229,6 +230,28 @@ fun SettingsSheet(
                     },
                 )
                 onDiscoveryFiltersChanged()
+            } finally {
+                busy = null
+                refresh()
+            }
+        }
+    }
+
+    fun saveDebugMode(enabled: Boolean) {
+        scope.launch {
+            busy = "Saving…"
+            try {
+                val updated = (appSettings ?: StoredAppSettings()).copy(debugMode = enabled)
+                withContext(Dispatchers.IO) { storage.saveAppSettings(updated) }
+                appSettings = updated
+                onDebugModeChanged(enabled)
+                notify(
+                    if (enabled) {
+                        "Debug mode on: top pool bar shown"
+                    } else {
+                        "Debug mode off: top pool bar hidden"
+                    },
+                )
             } finally {
                 busy = null
                 refresh()
@@ -756,6 +779,13 @@ fun SettingsSheet(
                         },
                     )
                 }
+                item {
+                    DebugModeCard(
+                        settings = appSettings,
+                        busy = busy,
+                        onDebugModeChange = { enabled -> saveDebugMode(enabled) },
+                    )
+                }
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
                 item {
                     CookCard(
@@ -1280,6 +1310,54 @@ private fun StorageActions(
             enabled = busy == null,
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Import backup (.zip)") }
+    }
+}
+
+@Composable
+private fun DebugModeCard(
+    settings: StoredAppSettings?,
+    busy: String?,
+    onDebugModeChange: (Boolean) -> Unit,
+) {
+    val debugMode = settings?.debugMode ?: false
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = busy == null) {
+                    onDebugModeChange(!debugMode)
+                }
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Debug mode",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    if (debugMode) {
+                        "Showing top video pool & fetch debug bar"
+                    } else {
+                        "Top debug pool bar hidden"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Shows the top discovery pool/fetch debug bar; playback is never interrupted.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = debugMode,
+                onCheckedChange = onDebugModeChange,
+                enabled = busy == null,
+            )
+        }
     }
 }
 

@@ -42,34 +42,8 @@ object QueryMixPolicy {
     /** Bare menu keywords get a strong boost so they are searched frequently. */
     private const val BARE_TOPIC_BOOST: Double = 4.0
 
-    /** Clean, single-word format/intent keywords for 2-3 word menu combos. */
-    private val SHORT_KEYWORDS = listOf(
-        "shorts", "clips", "highlights", "moments", "edit", "compilation",
-    )
-    private val LONG_KEYWORDS = listOf(
-        "documentary", "gameplay", "tutorial", "guide", "review", "history", "breakdown", "full",
-    )
-    /**
-     * Large, domain-spanning keyword bank for menu combos. Each topic draws a
-     * fresh shuffled subset instead of recycling the same tiny list forever.
-     * "animation" / "pottery" are deliberately absent: they used to dominate
-     * open discovery and are no longer staples.
-     */
-    private val KEYWORD_BANK = listOf(
-        "gameplay", "speedrun", "shorts", "clips", "build", "tutorial",
-        "tips", "guide", "highlights", "review", "moments", "compilation",
-        "mods", "challenge", "reaction", "live", "breakdown", "restoration",
-        "experiment", "time lapse", "comparison", "demo",
-        "build log", "explained", "analysis", "walkthrough", "showcase",
-        "collection", "tour", "process", "setup", "first look", "ranking",
-        "history", "secrets", "mistakes", "essentials", "beginner", "advanced",
-        "diy", "satisfying", "close up", "slow motion", "timelapse",
-        "documentary", "full", "night", "outdoor", "indoor", "asmr", "recipe",
-        "technique", "tool", "repair", "unboxing", "tested", "field test",
-    )
-    private val CORE_KEYWORDS = listOf(
-        "shorts", "clips", "highlights", "speedrun", "tutorial", "review",
-    )
+    /** Menu combinations stay within this many words for crisp keywords. */
+    private const val MAX_MENU_QUERY_WORDS: Int = 3
 
     data class MenuSeed(
         val topic: String,
@@ -150,28 +124,33 @@ object QueryMixPolicy {
         add(topic, bare = true)
 
         val topicWords = topic.split(Regex("\\s+")).filter { it.isNotBlank() }.size
-        // Keep combos concise (2-3 words total whenever possible; cap at 4 words
-        // for longer multi-word menu titles).
-        if (topicWords <= 3) {
-            val formatPreferred = when {
-                formatMix <= 0.4 -> SHORT_KEYWORDS.shuffled(random)
-                formatMix >= 0.6 -> LONG_KEYWORDS.shuffled(random)
-                else -> emptyList()
+        // Keep combos concise (2-3 words total). Suffixes are guarded by the
+        // topic's domain category; unknown/open topics use only safe universal
+        // suffixes and never get gameplay/tutorial blindly.
+        if (topicWords <= MAX_MENU_QUERY_WORDS) {
+            val domainSuffixes = TopicSuffixPolicy.suffixesFor(category, topic)
+            // Safe universal suffixes may extend any topic without breaking
+            // domain sense; gameplay/tutorial are never universal.
+            val allSuffixes = (domainSuffixes + TopicSuffixPolicy.UNIVERSAL_SUFFIXES)
+                .distinct()
+            fun wordCount(value: String) =
+                value.split(' ').count { it.isNotBlank() }
+            val ordered = when {
+                formatMix <= 0.4 -> allSuffixes.sortedBy { wordCount(it) }
+                formatMix >= 0.6 -> allSuffixes.sortedByDescending { wordCount(it) }
+                else -> allSuffixes.shuffled(random)
             }
-            val rotating = KEYWORD_BANK
-                .filter { it !in CORE_KEYWORDS }
-                .shuffled(random)
-                .take(8)
-            val keywords = (formatPreferred + CORE_KEYWORDS.shuffled(random) + rotating).distinct()
+            val keywords = (ordered + allSuffixes.shuffled(random)).distinct()
             for (kw in keywords) {
-                if (topic.lowercase().contains(kw)) continue
+                if (topic.lowercase().contains(kw.lowercase())) continue
                 val kwWords = kw.split(' ').count { it.isNotBlank() }
-                if (topicWords + kwWords > 3) continue
+                if (topicWords + kwWords > MAX_MENU_QUERY_WORDS) continue
                 add("$topic $kw")
             }
             val cleanCategory = cleanQuery(category).lowercase()
             if (cleanCategory.isNotBlank() &&
                 isRealQuery(cleanCategory) &&
+                TopicSuffixPolicy.normalizeCategory(cleanCategory) != null &&
                 !topic.lowercase().contains(cleanCategory) &&
                 cleanCategory.split(' ').size == 1
             ) {

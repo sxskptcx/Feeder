@@ -1,0 +1,33 @@
+# Fold 6 live UI-polish / fullscreen / side-panel excerpts
+# Device: SM-F956B (RFCX71FZAFB), Android 17, debug APK installed via adb install -r.
+
+# Debug mode setting persistence + live in-place toggle
+12-22 20:43:11.406 D/FeederFeed(28246): Loaded debugMode=false
+12-22 20:44:09.976 D/FeederFeed(28246): Debug mode toggled in place: true
+12-22 20:44:29.165 D/FeederFeed(29112): Loaded debugMode=true
+12-22 20:48:44.546 D/FeederFeed(32580): Debug mode toggled in place: false
+
+# Persistent fullscreen across vertical scrolls (no exited event between page changes)
+12-22 20:44:46.271 I/FeederFeed(29112): Fullscreen entered page=https://www.reddit.com/r/birding/comments/1yr789s/redbrown_morph_screech_owl_handsculpted_and_cast/
+12-22 20:44:55.344 I/FeederPlayback(29112): LOAD source=X page=1 url=https://x.com/talkfastlftv/status/2134736369947738379 ...
+12-22 20:45:35.600 I/FeederPlayback(29112): LOAD source=TIKTOK page=2 url=https://www.tiktok.com/@yungjetlag/video/7460003523929853226 ...
+12-22 20:45:57.476 I/FeederFeed(29112): Fullscreen exited explicitly
+
+# Fullscreen input checks (from logcat / UI dump)
+# Tap-to-pause: FeederPlayback playWhenReady=false then true on second tap.
+# Long-press: action sheet opened in fullscreen ("Close sheet", Share, Copy link, Save, Download, Settings, Show saved).
+# Double-tap: eat_events.json changed e1d5f4ec... -> ff28c22b..., "🍽️ Eaten" badge appeared, Eaten emoji burst captured.
+# Scroll: UI dump on page 1 (X) and page 2 (TikTok) both showed content-desc="Exit fullscreen".
+
+# Unfolded split (cmd device_state state 3, 1856x2160):
+# InfoPanel open: Item 3 of 7 header bounds y=284, debug bar bottom y=253 (no overlap)
+# Fullscreen buttons in UI dump: 1 (bounds [1698,1963][1824,2089])
+# Edge drag left-to-right collapsed panel; only Fullscreen + Show side menu notch bounds [1798,977][1856,1145] remained.
+# Notch drag right-to-left reopened panel without opening MenuScreen.
+# Global right-to-left gesture on video area opened Menu (Items/Dials/Languages/Sources/Refeed).
+
+# Backup / restore verification
+# Baseline eat_events.json SHA-256: e1d5f4ec8393e4ecae37eab091591bb1f413d8a3be953e7d55e626cdc24e3dc9
+# Baseline user_menu.json SHA-256:  314d475db79304af24a43df300cd2dea662c396db00134cda16cfb57508fa0dd
+# Baseline feed_candidates.json:    b8e150af0d70be9a9076278a8e14f07dc1aa6566083d0f211589fe3cf1ea3499
+# After restore: all three hashes matched baseline; files/models/* SHA-256 matched before/after exactly.

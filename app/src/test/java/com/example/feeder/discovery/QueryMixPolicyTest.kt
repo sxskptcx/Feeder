@@ -450,9 +450,12 @@ class QueryMixPolicyTest {
 
     @Test
     fun pureKeywordMixContainsNoEraYearOrFillerJunk() {
+        // Weird-but-coherent discovery modifiers ("obscure"/"vintage") are
+        // intentionally part of the fallback pool in this phase; filler junk
+        // and fake engagement wording remain forbidden.
         val forbidden = listOf(
-            "similar to", "more like", "amateur", "obscure", "hidden gem",
-            "millions of views", "few views", "small channel", "vintage",
+            "similar to", "more like", "amateur", "hidden gem",
+            "millions of views", "few views", "small channel",
             "archival", "throwback", "best ", "how to", "ultimate",
         )
         for (seed in 0 until 10) {

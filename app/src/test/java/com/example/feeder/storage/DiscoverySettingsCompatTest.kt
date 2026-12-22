@@ -17,7 +17,19 @@ class DiscoverySettingsCompatTest {
         val decoded = json.decodeFromString<StoredAppSettings>(legacy)
         assertTrue(decoded.hideRedditNsfw)
         assertFalse(decoded.hideAiGenerated)
+        assertFalse(decoded.debugMode)
         assertEquals("month", decoded.watchHistoryRetention)
+    }
+
+    @Test
+    fun `debug mode defaults off and round trips when enabled`() {
+        assertFalse(StoredAppSettings().debugMode)
+        assertFalse(StoredAppSettings(hideAiGenerated = true).debugMode)
+        val encoded = encodingJson.encodeToString(
+            StoredAppSettings.serializer(),
+            StoredAppSettings(debugMode = true),
+        )
+        assertTrue(json.decodeFromString<StoredAppSettings>(encoded).debugMode)
     }
 
     @Test

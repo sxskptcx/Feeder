@@ -73,6 +73,53 @@ object VideoMetadata {
         return number + units[unit]
     }
 
+    private val SUBREDDIT_URL_REGEX = Regex("""/r/([A-Za-z0-9_]{2,21})""", RegexOption.IGNORE_CASE)
+    private val UNKNOWN_SUBREDDITS = setOf(
+        "all", "popular", "unknown", "deleted", "frontpage", "rand", "random",
+    )
+
+    /**
+     * Formatted subreddit line for Reddit videos only ("r/videos"), placed
+     * directly under the creator/duration line. Returns "" for non-Reddit rows
+     * or when the URL has no known subreddit so the UI omits the line cleanly.
+     */
+    fun redditSubredditLine(source: String, pageUrl: String): String {
+        if (!source.trim().equals("REDDIT", ignoreCase = true)) return ""
+        val name = SUBREDDIT_URL_REGEX.find(pageUrl)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            .orEmpty()
+        if (name.isEmpty()) return ""
+        if (name.lowercase() in UNKNOWN_SUBREDDITS) return ""
+        return "r/$name"
+    }
+
+    /** Bottom discovery query line; "" when the query is blank so UI omits it. */
+    fun discoveryQueryLine(query: String): String {
+        val clean = query.replace(Regex("\\s+"), " ").trim()
+        if (clean.isEmpty()) return ""
+        return "🔍 $clean"
+    }
+
+    /** Creator + duration line used in both folded overlay and unfolded InfoPanel. */
+    fun creatorDurationLine(creator: String, durationSec: Int): String {
+        val cleanCreator = creator.trim()
+        val duration = if (durationSec > 0) {
+            val h = durationSec / 3600
+            val m = (durationSec % 3600) / 60
+            val s = durationSec % 60
+            if (h > 0) {
+                String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+            } else {
+                String.format(Locale.US, "%d:%02d", m, s)
+            }
+        } else {
+            "--:--"
+        }
+        return if (cleanCreator.isEmpty()) duration else "$cleanCreator · $duration"
+    }
+
     private const val STATS_SEPARATOR = "  ·  "
     private const val MAX_PLAUSIBLE_EPOCH_MS = 253_402_300_799_000L // 9999-12-31T23:59:59Z
 

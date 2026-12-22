@@ -21,12 +21,19 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -111,6 +118,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalDensity
@@ -402,6 +410,8 @@ fun VideoFeedScreen(
     // User-controlled discovery filters (NSFW Reddit-only + AI all-platforms).
     var discoveryFilterSettings by remember { mutableStateOf(DiscoveryFilterSettings()) }
     var settingsTouchedFilters by remember { mutableStateOf(false) }
+    // Top debug bar visibility (persisted setting, default OFF = clean feed).
+    var debugMode by remember { mutableStateOf(false) }
     // 3.5f: platforms the user kept above 0% (all by default, one in strict mode).
     var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     // Slice 8: full weights for weighted cross-source served-order mixing.
@@ -443,8 +453,12 @@ fun VideoFeedScreen(
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     // Phase 2.7: storage settings, opened from the long-press action sheet.
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
-    // Fullscreen overlay target (page URL); null = normal feed.
-    var fullscreenUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    // Persistent feed-level fullscreen boolean: survives page scrolls and is
+    // only toggled off explicitly (bottom-right button / Back precedence).
+    var fullscreenMode by rememberSaveable { mutableStateOf(false) }
+    // Unfolded side menu open/collapsed state, stable across video scrolls.
+    var infoPanelOpen by rememberSaveable { mutableStateOf(true) }
+    val panelFraction = remember { Animatable(if (infoPanelOpen) 1f else 0f) }
     var sheetsWereOpen by remember { mutableStateOf(false) }
     var settingsWasOpen by remember { mutableStateOf(false) }
     var menuConfigDirty by remember { mutableStateOf(false) }
@@ -454,7 +468,8 @@ fun VideoFeedScreen(
     var savedLinks by remember { mutableStateOf<List<StoredSavedLink>>(emptyList()) }
     var savedOpen by rememberSaveable { mutableStateOf(false) }
     val savedListState = rememberLazyListState()
-    val openMenuThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
+    val density = LocalDensity.current
+    val openMenuThresholdPx = with(density) { 72.dp.toPx() }
 
     // Phase 2.5c: preference engine, loaded lazily from the repository so the
     // UI never blocks waiting for it. Learns exclusively from explicit eat
@@ -668,6 +683,10 @@ fun VideoFeedScreen(
         discoveryFilterSettings = withContext(Dispatchers.IO) {
             repository.getDiscoveryFilterSettings()
         }
+        debugMode = withContext(Dispatchers.IO) {
+            repository.getAppSettings().debugMode
+        }
+        Log.d("FeederFeed", "Loaded debugMode=$debugMode")
         savedUrls = withContext(Dispatchers.IO) {
             // Phase 2.8: apply retention, fold journals and archive eats once
             // per start before the pool is read.
@@ -1245,36 +1264,42 @@ fun VideoFeedScreen(
         }
     }
 
-    val fullscreenItem = fullscreenUrl?.let { url -> feedItems.firstOrNull { it.pageUrl == url } }
-    val fullscreenStream = fullscreenItem?.let { resolvedStreams[it.pageUrl] }
-    val fullscreenEmbed = fullscreenItem?.let { item ->
+    fun embedFor(item: FeedItem): String? =
         embedPages[item.pageUrl] ?: if (forceEmbed && item.source == "TIKTOK") {
             TikTokEmbedPolicy.postId(item.pageUrl)
         } else {
             null
         }
-    }
-    val fullscreenActive = fullscreenItem != null &&
-        fullscreenStream != null &&
-        fullscreenEmbed == null
 
-    fun openFullscreen(item: FeedItem) {
-        val embed = embedPages[item.pageUrl] ?: if (forceEmbed && item.source == "TIKTOK") {
-            TikTokEmbedPolicy.postId(item.pageUrl)
-        } else {
-            null
-        }
-        if (embed == null && resolvedStreams[item.pageUrl] != null) {
+    val fullscreenActive = fullscreenMode
+    val settledCanFullscreen = settledItem != null &&
+        FullscreenModePolicy.canEnter(
+            hasStream = settledStream != null,
+            hasEmbed = settledEmbed != null,
+        )
+
+    // Toggle is feed-level: entering uses the current playable direct stream,
+    // exiting is always allowed even after scrolling onto any page.
+    fun toggleFullscreen(item: FeedItem? = settledItem) {
+        if (fullscreenActive) {
+            fullscreenMode = false
             feed.resetPlayerTransform()
-            fullscreenUrl = item.pageUrl
+            Log.i(FEED_TAG, "Fullscreen exited explicitly")
+            return
+        }
+        val target = item ?: return
+        val canEnter = FullscreenModePolicy.canEnter(
+            hasStream = resolvedStreams[target.pageUrl] != null,
+            hasEmbed = embedFor(target) != null,
+        )
+        if (canEnter) {
+            feed.resetPlayerTransform()
+            fullscreenMode = true
+            Log.i(FEED_TAG, "Fullscreen entered page=${target.pageUrl}")
         }
     }
 
-    LaunchedEffect(fullscreenUrl, feedItems) {
-        if (fullscreenUrl != null && fullscreenItem == null) {
-            fullscreenUrl = null
-        }
-    }
+    FullscreenSystemBars(enabled = fullscreenActive)
 
     // Saved Videos is a separate page: the feed's player pauses and its
     // surface is hidden while it is open, then resumes exactly where it was.
@@ -1469,33 +1494,110 @@ fun VideoFeedScreen(
     }
 
     // WindowWidthSizeClass.Medium starts at 600dp: wide windows use the
-    // 60/40 split; compact windows keep the full-screen player and overlay.
+    // 60/40 split with a collapsible side InfoPanel; compact windows keep the
+    // full-screen player overlay. Fullscreen mode keeps the pager live and
+    // scrollable across both layouts.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-    Box(
+    val sheetOpen = actionItem != null || cookReviewOpen
+    val overlayOpen = menuOpen || settingsOpen || savedOpen
+    // Leaving the app (background/foreground switch) ends fullscreen instead
+    // of surprising the user on return; explicit Back/overlay precedence is
+    // handled below.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && fullscreenMode) {
+                fullscreenMode = false
+                feed.resetPlayerTransform()
+                Log.i(FEED_TAG, "Fullscreen cleared on leaving foreground")
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    BackHandler(
+        enabled = FullscreenModePolicy.backTarget(
+            sheetOpen = sheetOpen,
+            overlayOpen = overlayOpen,
+            fullscreenActive = fullscreenActive,
+        ) == FullscreenModePolicy.BackTarget.EXIT_FULLSCREEN,
+    ) {
+        fullscreenMode = false
+        feed.resetPlayerTransform()
+        Log.i(FEED_TAG, "Fullscreen exited via Back")
+    }
+
+    var rootWidthPx by remember { mutableIntStateOf(0) }
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
+            .onSizeChanged { rootWidthPx = it.width }
             // Swipe right-to-left anywhere on the feed to slide the Menu in.
             // Vertical drags are left to the VerticalPager and horizontal
-            // drags on the scrub bar are consumed by its Slider first.
-            .pointerInput(menuOpen, fullscreenActive, openMenuThresholdPx) {
+            // drags on the scrub bar are consumed by its Slider first. The
+            // collapsed right-edge pull notch owns its own drag region.
+            .pointerInput(menuOpen, fullscreenActive, useSplitLayout, openMenuThresholdPx) {
                 if (menuOpen || fullscreenActive) return@pointerInput
+                val notchExclusionPx = with(density) { 44.dp.toPx() }
                 var totalDragX = 0f
+                var ignore = false
                 detectHorizontalDragGestures(
-                    onDragStart = { totalDragX = 0f },
+                    onDragStart = { offset ->
+                        ignore = useSplitLayout && rootWidthPx > 0 &&
+                            offset.x >= rootWidthPx - notchExclusionPx
+                        totalDragX = 0f
+                    },
                     onHorizontalDrag = { _, dragAmount ->
-                        totalDragX += dragAmount
+                        if (!ignore) totalDragX += dragAmount
                     },
                     onDragEnd = {
-                        if (totalDragX <= -openMenuThresholdPx) {
+                        if (!ignore && totalDragX <= -openMenuThresholdPx) {
                             menuOpen = true
                         }
                         totalDragX = 0f
+                        ignore = false
                     },
-                    onDragCancel = { totalDragX = 0f },
+                    onDragCancel = {
+                        totalDragX = 0f
+                        ignore = false
+                    },
                 )
             },
     ) {
+        val rootWidthPxFloat = constraints.maxWidth.toFloat().takeIf { it > 0f }
+            ?: rootWidthPx.toFloat()
+        val panelWidthPx = rootWidthPxFloat * InfoPanelMotionPolicy.PANEL_WIDTH_FRACTION
+        val currentPanelFraction = panelFraction.value
+        val videoWidthPx = rootWidthPxFloat *
+            InfoPanelMotionPolicy.videoWidthFraction(currentPanelFraction)
+        val videoWidthDp = with(density) { videoWidthPx.toDp() }
+        val panelWidthDp = with(density) { panelWidthPx.toDp() }
+        val panelDragState = rememberDraggableState { delta ->
+            val next = InfoPanelMotionPolicy.fractionForDrag(
+                startFraction = panelFraction.value,
+                dragX = delta,
+                panelWidthPx = panelWidthPx,
+            )
+            scope.launch { panelFraction.snapTo(next) }
+        }
+        fun settlePanel(dragVelocityPxPerSec: Float) {
+            val open = InfoPanelMotionPolicy.shouldStayOpen(
+                fraction = panelFraction.value,
+                dragVelocityPxPerSec = dragVelocityPxPerSec,
+                panelWidthPx = panelWidthPx,
+            )
+            infoPanelOpen = open
+            scope.launch {
+                panelFraction.animateTo(if (open) 1f else 0f, animationSpec = tween(240))
+            }
+        }
+        fun openPanel() {
+            infoPanelOpen = true
+            scope.launch {
+                panelFraction.animateTo(1f, animationSpec = tween(240))
+            }
+        }
+
         // One player surface for the whole feed, fixed behind the pager (or
         // filling the window in fullscreen). Pages only draw overlays, so
         // scrolling never re-creates the video surface.
@@ -1503,34 +1605,17 @@ fun VideoFeedScreen(
             fullscreenActive -> Modifier.fillMaxSize()
             useSplitLayout -> Modifier
                 .fillMaxHeight()
-                .fillMaxWidth(0.6f)
+                .width(videoWidthDp)
                 .align(Alignment.CenterStart)
             else -> Modifier.fillMaxSize()
         }
         PlayerSurface(feed = feed, modifier = surfaceModifier)
 
-        if (fullscreenActive) {
-            val fsItem = fullscreenItem
-            val fsStream = fullscreenStream
-            val fsTitle = fsStream.title
-                .takeIf { it.isNotBlank() && it != "(untitled)" }
-                ?: fsItem.title
-            val fsCreator = fsStream.creator
-                .takeIf { it.isNotBlank() && it != "Unknown" && it != "Unknown creator" }
-                ?: fsItem.creator
-            FullscreenVideoOverlay(
-                feed = feed,
-                title = fsTitle,
-                creator = fsCreator,
-                onExit = { fullscreenUrl = null },
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-        if (RefeedUiPolicy.shouldShowInitialLoading(
-                feedItems.size,
-                refeedRequested && discoveryLedger.refeedPending,
-            )
-        ) {
+        val initialLoading = RefeedUiPolicy.shouldShowInitialLoading(
+            feedItems.size,
+            refeedRequested && discoveryLedger.refeedPending,
+        )
+        if (initialLoading) {
             // Loading-only initial cold-start state: never an error screen and
             // never shown by Refeed while a video is already playing.
             FredLoadingOverlay(
@@ -1538,7 +1623,8 @@ fun VideoFeedScreen(
                 mascotSize = 88.dp,
                 label = "Finding available videos…",
             )
-        } else if (!useSplitLayout) {
+        } else if (!useSplitLayout || fullscreenActive) {
+            val showOverlay = true
             FeedPager(
                 feed = feed,
                 pagerState = pagerState,
@@ -1547,13 +1633,14 @@ fun VideoFeedScreen(
                 resolvedStreams = resolvedStreams,
                 embedPostIds = embedPages,
                 forceEmbed = forceEmbed,
-                breakdowns = curationBreakdowns,
                 repository = repository,
-                showOverlay = true,
+                showOverlay = showOverlay,
+                fullscreenActive = fullscreenActive,
+                debugMode = debugMode,
                 eatenUrls = eatenUrls,
                 onLongPress = { actionItem = it },
                 onEaten = { cookService.onEatRecorded() },
-                onFullscreen = { item -> openFullscreen(item) },
+                onFullscreen = { item -> toggleFullscreen(item) },
                 onEmbedOutcome = { success, transient ->
                     embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
                     FeedDebug.recordEmbedOutcome(
@@ -1571,53 +1658,156 @@ fun VideoFeedScreen(
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
-            Row(modifier = Modifier.fillMaxSize()) {
-                FeedPager(
-                    feed = feed,
-                    pagerState = pagerState,
-                    items = feedItems,
-                    placeholderCount = placeholderCount,
-                    resolvedStreams = resolvedStreams,
-                    embedPostIds = embedPages,
-                    forceEmbed = forceEmbed,
-                    breakdowns = curationBreakdowns,
-                    repository = repository,
-                    showOverlay = false,
-                    eatenUrls = eatenUrls,
-                    onLongPress = { actionItem = it },
-                    onEaten = { cookService.onEatRecorded() },
-                    onFullscreen = { item -> openFullscreen(item) },
-                    onEmbedOutcome = { success, transient ->
-                        embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
-                        FeedDebug.recordEmbedOutcome(
-                            context,
-                            when {
-                                success -> "ready"
-                                transient -> "throttled"
-                                else -> "failed"
-                            },
+            FeedPager(
+                feed = feed,
+                pagerState = pagerState,
+                items = feedItems,
+                placeholderCount = placeholderCount,
+                resolvedStreams = resolvedStreams,
+                embedPostIds = embedPages,
+                forceEmbed = forceEmbed,
+                repository = repository,
+                showOverlay = false,
+                fullscreenActive = false,
+                debugMode = debugMode,
+                eatenUrls = eatenUrls,
+                onLongPress = { actionItem = it },
+                onEaten = { cookService.onEatRecorded() },
+                onFullscreen = { item -> toggleFullscreen(item) },
+                onEmbedOutcome = { success, transient ->
+                    embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
+                    FeedDebug.recordEmbedOutcome(
+                        context,
+                        when {
+                            success -> "ready"
+                            transient -> "throttled"
+                            else -> "failed"
+                        },
+                    )
+                },
+                onEmbedFailed = { failed ->
+                    scope.launch { removePage(failed, "embed player failed") }
+                },
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(videoWidthDp)
+                    .align(Alignment.CenterStart),
+            )
+            if (currentPanelFraction > 0.001f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(panelWidthDp)
+                        .offset { IntOffset(videoWidthPx.roundToInt(), 0) },
+                ) {
+                    InfoPanel(
+                        feed = feed,
+                        pagerState = pagerState,
+                        items = feedItems,
+                        resolvedStreams = resolvedStreams,
+                        breakdowns = curationBreakdowns,
+                        debugMode = debugMode,
+                        onAction = { actionItem = it },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Hide gesture: drag left-to-right strictly from the left
+                    // edge strip of the side panel (never collides with the
+                    // global right-to-left menu gesture).
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .fillMaxHeight()
+                            .width(InfoPanelMotionPolicy.EDGE_DRAG_WIDTH_DP.dp)
+                            .draggable(
+                                state = panelDragState,
+                                orientation = Orientation.Horizontal,
+                                onDragStopped = { velocity -> settlePanel(velocity) },
+                            ),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(start = 3.dp)
+                                .width(4.dp)
+                                .height(44.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                                    RoundedCornerShape(2.dp),
+                                ),
                         )
-                    },
-                    onEmbedFailed = { failed ->
-                        scope.launch { removePage(failed, "embed player failed") }
-                    },
-                    modifier = Modifier.weight(0.6f),
-                )
-                InfoPanel(
-                    feed = feed,
-                    pagerState = pagerState,
-                    items = feedItems,
-                    resolvedStreams = resolvedStreams,
-                    breakdowns = curationBreakdowns,
-                    canFullscreen = settledEmbed == null && settledStream != null,
-                    onFullscreen = { settledItem?.let(::openFullscreen) },
-                    onAction = { actionItem = it },
-                    modifier = Modifier.weight(0.4f),
-                )
+                    }
+                }
             }
         }
 
-        if (!fullscreenActive && FeedDebug.isDebuggable(context)) {
+        // Folded / fullscreen bottom-right button lives inline with the VideoPage
+        // SeekBar row. In unfolded split view the single button is pinned to the
+        // screen's bottom-right corner (visible whether the side menu is open
+        // or collapsed).
+        if (useSplitLayout && !fullscreenActive && !initialLoading && feedItems.isNotEmpty()) {
+            FullscreenCornerButton(
+                isFullscreen = false,
+                enabled = settledCanFullscreen,
+                onClick = { toggleFullscreen(settledItem) },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(12.dp),
+            )
+        }
+
+        // Collapsed side menu: sleek vertical pull notch docked flush to the
+        // right edge. It consumes its drag inside its own bounds (and excludes
+        // the system Back gesture) so it never triggers the global menu.
+        if (useSplitLayout && !fullscreenActive && !initialLoading &&
+            InfoPanelMotionPolicy.shouldShowNotch(currentPanelFraction)
+        ) {
+            val notchWidth = InfoPanelMotionPolicy.NOTCH_WIDTH_DP.dp
+            val notchHeight = InfoPanelMotionPolicy.NOTCH_HEIGHT_DP.dp
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .navigationBarsPadding()
+                    .width(notchWidth)
+                    .height(notchHeight)
+                    .systemGestureExclusion()
+                    .draggable(
+                        state = panelDragState,
+                        orientation = Orientation.Horizontal,
+                        onDragStopped = { velocity -> settlePanel(velocity) },
+                    )
+                    .clickable { openPanel() }
+                    .semantics { contentDescription = "Show side menu" },
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    // Three-dot vertical grip inside the notch.
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        repeat(3) {
+                            Box(
+                                modifier = Modifier
+                                    .width(4.dp)
+                                    .height(4.dp)
+                                    .background(
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                        CircleShape,
+                                    ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!fullscreenActive && debugMode && FeedDebug.isDebuggable(context)) {
             // Debug menu lives at the TOP (safe-inset aware) so the bottom
             // timebar/scrubber/caption/actions are never blocked.
             DebugFetchBottomBar(
@@ -1811,6 +2001,10 @@ fun VideoFeedScreen(
                 repository = repository,
                 onClose = { settingsOpen = false },
                 onDiscoveryFiltersChanged = { onDiscoveryFiltersChanged() },
+                onDebugModeChanged = { enabled ->
+                    debugMode = enabled
+                    Log.d("FeederFeed", "Debug mode toggled in place: $enabled")
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -1906,7 +2100,6 @@ fun VideoFeedScreen(
                 onClose = { savedOpen = false },
                 modifier = Modifier.fillMaxSize(),
             )
-        }
         }
     }
 }
@@ -2288,9 +2481,10 @@ private fun FeedPager(
     resolvedStreams: Map<String, ResolvedStream>,
     embedPostIds: Map<String, String>,
     forceEmbed: Boolean,
-    breakdowns: Map<String, CurationBreakdown>,
     repository: FeedRepository,
     showOverlay: Boolean,
+    fullscreenActive: Boolean,
+    debugMode: Boolean,
     eatenUrls: MutableSet<String>,
     onLongPress: (FeedItem) -> Unit,
     onEaten: () -> Unit,
@@ -2310,6 +2504,7 @@ private fun FeedPager(
         VerticalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
+            userScrollEnabled = FullscreenModePolicy.pagerScrollEnabled(fullscreenActive),
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
@@ -2367,11 +2562,12 @@ private fun FeedPager(
                     } else {
                         null
                     },
-                breakdown = breakdowns[item.pageUrl],
                 isActive = page == pagerState.settledPage,
                 feed = feed,
                 repository = repository,
                 showOverlay = showOverlay,
+                fullscreenActive = fullscreenActive,
+                debugMode = debugMode,
                 eatenUrls = eatenUrls,
                 onLongPress = onLongPress,
                 onEaten = onEaten,
@@ -2512,11 +2708,12 @@ private fun VideoPage(
     item: FeedItem,
     stream: ResolvedStream?,
     embedPostId: String?,
-    breakdown: CurationBreakdown?,
     isActive: Boolean,
     feed: FeedController,
     repository: FeedRepository,
     showOverlay: Boolean,
+    fullscreenActive: Boolean,
+    debugMode: Boolean,
     eatenUrls: MutableSet<String>,
     onLongPress: (FeedItem) -> Unit,
     onEaten: () -> Unit,
@@ -2948,13 +3145,14 @@ private fun VideoPage(
         }
 
         if (showOverlay) {
+            val topBadgePadding = if (debugMode) 92.dp else 12.dp
             SourceBadge(
                 source,
                 Modifier
                     .align(Alignment.TopStart)
                     .statusBarsPadding()
                     .displayCutoutPadding()
-                    .padding(start = 12.dp, top = 92.dp),
+                    .padding(start = 12.dp, top = topBadgePadding),
             )
 
             // "Eaten" badge: shows once the user has double-tapped this video.
@@ -2967,7 +3165,7 @@ private fun VideoPage(
                         .align(Alignment.TopEnd)
                         .statusBarsPadding()
                         .displayCutoutPadding()
-                        .padding(end = 12.dp, top = 92.dp)
+                        .padding(end = 12.dp, top = topBadgePadding)
                         .background(Color.Black.copy(alpha = 0.6f), CircleShape),
                 )
             }
@@ -2981,64 +3179,14 @@ private fun VideoPage(
                     .padding(16.dp),
             ) {
                 if (stream != null || embedPostId != null) {
-                    // Protected profile/query header line: rendered FIRST in
-                    // its own pill with maxLines=1 so long description wrapping
-                    // can never compress it, clip it, or push it off-screen.
-                    val protectedLabel = item.sourceLabel.ifBlank { item.discoveryQuery }
-                    if (protectedLabel.isNotBlank() || displayCreator.isNotBlank()) {
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 6.dp),
-                        ) {
-                            Text(
-                                text = buildList {
-                                    if (displayCreator.isNotBlank()) add(displayCreator)
-                                    if (protectedLabel.isNotBlank()) add("🔍 $protectedLabel")
-                                }.joinToString("  ·  "),
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = displayTitle,
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (stream != null && embedPostId == null) {
-                            IconButton(
-                                onClick = onFullscreen,
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .semantics { contentDescription = "Fullscreen" },
-                            ) {
-                                FullscreenGlyph(
-                                    modifier = Modifier.size(20.dp),
-                                    tint = Color.White,
-                                )
-                            }
-                        }
-                        IconButton(
-                            onClick = { onLongPress(item) },
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "Video actions",
-                                tint = Color.White,
-                            )
-                        }
-                    }
+                    Text(
+                        text = displayTitle,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     StatsLine(
                         viewCount = displayViewCount,
                         likeCount = displayLikeCount,
@@ -3047,35 +3195,24 @@ private fun VideoPage(
                         style = MaterialTheme.typography.labelMedium,
                     )
                     Text(
-                        text = "$displayCreator • ${formatDuration(displayDuration)}",
+                        text = VideoMetadata.creatorDurationLine(
+                            creator = displayCreator,
+                            durationSec = displayDuration,
+                        ),
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    // The query that surfaced this video: the user asked to
-                    // see WHY every video is in the feed. Always shown when
-                    // known; never a preference signal.
-                    if (item.discoveryQuery.isNotBlank() &&
-                        item.discoveryQuery != protectedLabel
-                    ) {
+                    val subredditLine = VideoMetadata.redditSubredditLine(
+                        source = item.source,
+                        pageUrl = item.pageUrl,
+                    )
+                    if (subredditLine.isNotBlank()) {
                         Text(
-                            text = "🔍 \"${item.discoveryQuery}\"",
-                            color = Color.White.copy(alpha = 0.7f),
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    // Phase 2.9e: compact explanation, only when it says
-                    // something (a first-run random pick needs no badge).
-                    if (breakdown != null &&
-                        (breakdown.topicMatch > 0.0 || breakdown.hiddenGem > 0.0)
-                    ) {
-                        Text(
-                            text = breakdown.compactLine(),
-                            color = Color.White.copy(alpha = 0.7f),
-                            style = MaterialTheme.typography.labelSmall,
+                            text = subredditLine,
+                            color = Color.White.copy(alpha = 0.78f),
+                            style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -3088,6 +3225,56 @@ private fun VideoPage(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                    // Discovery query at the bottom, directly above the SeekBar
+                    // row so expanding descriptions can never hide it.
+                    val queryLine = VideoMetadata.discoveryQueryLine(item.discoveryQuery)
+                    if (queryLine.isNotBlank()) {
+                        Text(
+                            text = queryLine,
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    // Bottom row: Scrubbing slider + single bottom-right
+                    // fullscreen toggle (48dp touch target, inline at the
+                    // right end, clear of the navigation pill).
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (embedPostId != null) {
+                            if (embedDurationMs > 0) {
+                                SeekableScrubBar(
+                                    progress = embedPositionMs.toFloat() / embedDurationMs,
+                                    durationMs = embedDurationMs,
+                                    onSeek = { ms -> embedHandle.value?.send("seekTo", ms / 1000.0) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Box(modifier = Modifier.weight(1f))
+                            }
+                        } else {
+                            SeekableScrubBar(
+                                progress = progress,
+                                durationMs = feed.player.duration,
+                                onSeek = { feed.seekTo(it) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (fullscreenActive || (stream != null && embedPostId == null)) {
+                            FullscreenToggleButton(
+                                isFullscreen = fullscreenActive,
+                                onClick = onFullscreen,
+                                modifier = Modifier.size(48.dp),
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         text = item.pageUrl,
@@ -3096,44 +3283,6 @@ private fun VideoPage(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                }
-                if (embedPostId != null) {
-                    // No events means no duration: omit the scrub bar rather
-                    // than show a dead control (embed/v2 has no protocol).
-                    if (embedDurationMs > 0) {
-                        SeekableScrubBar(
-                            progress = embedPositionMs.toFloat() / embedDurationMs,
-                            durationMs = embedDurationMs,
-                            onSeek = { ms -> embedHandle.value?.send("seekTo", ms / 1000.0) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                } else {
-                    SeekableScrubBar(
-                        progress = progress,
-                        durationMs = feed.player.duration,
-                        onSeek = { feed.seekTo(it) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-        } else if (isActive && stream != null && embedPostId == null) {
-            // Split layout hides the bottom overlay: keep a small fullscreen
-            // control on the video itself.
-            Surface(
-                color = Color.Black.copy(alpha = 0.55f),
-                shape = CircleShape,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp),
-            ) {
-                IconButton(
-                    onClick = onFullscreen,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .semantics { contentDescription = "Fullscreen" },
-                ) {
-                    FullscreenGlyph(modifier = Modifier.size(20.dp), tint = Color.White)
                 }
             }
         }
@@ -3156,6 +3305,57 @@ private fun SourceBadge(source: Source, modifier: Modifier = Modifier) {
     }
 }
 
+/** Single bottom-right fullscreen toggle with a >=48dp touch target. */
+@Composable
+private fun FullscreenToggleButton(
+    isFullscreen: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+            .clickable(onClick = onClick)
+            .semantics {
+                contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        FullscreenGlyph(
+            modifier = Modifier.size(22.dp),
+            tint = Color.White,
+        )
+    }
+}
+
+/** Unfolded split-view single fullscreen toggle anchored bottom-right. */
+@Composable
+private fun FullscreenCornerButton(
+    isFullscreen: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .background(
+                Color.Black.copy(alpha = if (enabled) 0.62f else 0.3f),
+                CircleShape,
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics {
+                contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        FullscreenGlyph(
+            modifier = Modifier.size(22.dp),
+            tint = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
+        )
+    }
+}
+
 /** Right pane on Medium/Expanded screens: current item info + algorithm panel placeholder. */
 @Composable
 private fun InfoPanel(
@@ -3164,8 +3364,7 @@ private fun InfoPanel(
     items: List<FeedItem>,
     resolvedStreams: Map<String, ResolvedStream>,
     breakdowns: Map<String, CurationBreakdown>,
-    canFullscreen: Boolean,
-    onFullscreen: () -> Unit,
+    debugMode: Boolean,
     onAction: (FeedItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -3193,7 +3392,14 @@ private fun InfoPanel(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                bottom = 16.dp,
+                // With the top debug bar ON, start below it so the right-pane
+                // header never overlaps the video title in the InfoPanel.
+                top = if (debugMode) 104.dp else 16.dp,
+            ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
@@ -3206,19 +3412,6 @@ private fun InfoPanel(
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f),
             )
-            if (canFullscreen) {
-                IconButton(
-                    onClick = onFullscreen,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .semantics { contentDescription = "Fullscreen" },
-                ) {
-                    FullscreenGlyph(
-                        modifier = Modifier.size(20.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
         }
 
         if (stream == null) {
@@ -3242,11 +3435,24 @@ private fun InfoPanel(
                 style = MaterialTheme.typography.labelMedium,
             )
             Text(
-                text = "by $displayCreator • ${formatDuration(displayDuration)}",
+                text = "by " + VideoMetadata.creatorDurationLine(displayCreator, displayDuration),
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            val subredditLine = VideoMetadata.redditSubredditLine(
+                source = item.source,
+                pageUrl = item.pageUrl,
+            )
+            if (subredditLine.isNotBlank()) {
+                Text(
+                    text = subredditLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (item.sourceLabel.isNotBlank() || item.discoveryQuery.isNotBlank()) {
                 Text(
                     text = "Discovery query: \"${item.sourceLabel.ifBlank { item.discoveryQuery }}\"",
@@ -3687,10 +3893,3 @@ private fun toast(context: Context, message: String) {
     }
 }
 
-private fun formatDuration(totalSec: Int): String {
-    if (totalSec <= 0) return "--:--"
-    val h = totalSec / 3600
-    val m = (totalSec % 3600) / 60
-    val s = totalSec % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}
