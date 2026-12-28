@@ -429,6 +429,103 @@ class EntityGraphSamplerTest {
     }
 
     @Test
+    fun `seeded hop1 hub is emitted through one-step popularity widening`() {
+        val driver = JdbcSqlDriver.inMemory()
+        val core = EntityGraphCore(driver)
+        core.initialize()
+        driver.use {
+            val seedId = core.add(
+                name = "Alpha Quest",
+                kind = EntityKinds.GAME,
+                popularity = 0.70,
+                releaseYear = 2022,
+            )
+            val hubId = core.add(
+                name = "Hub Studio",
+                kind = EntityKinds.CREATOR,
+                popularity = 0.30,
+                categories = listOf("Games"),
+            )
+            core.insertRelation(seedId, "developer", hubId, 0.9)
+            val sampler = EntityGraphSampler(core, Random(17))
+            val queries = sampler.buildQueries(
+                topic = "Alpha Quest",
+                category = "Gaming",
+                profile = GraphSamplingProfile(popularityMix = 0.0, noveltyMix = 0.5, referenceYear = 2026),
+                maxQueries = 6,
+                random = Random(11),
+            )
+            assertTrue("expected widened hop1 hub candidates", queries.isNotEmpty())
+            assertAllValid(queries)
+            val hop1 = queries.filter { it.samplingPath == EntitySamplingPath.HOP1 }
+            assertTrue("expected at least one widened hop1 candidate", hop1.isNotEmpty())
+            assertTrue(hop1.all { it.hopDepth == 1 && it.targetEntityId == hubId })
+            assertTrue(hop1.all { it.seedEntityId == seedId && it.viaPredicate == "developer" })
+            assertTrue(hop1.all { it.popularityTier == PopularityTierPolicy.MID })
+            assertTrue(hop1.all { it.noveltyTier == NoveltyTier.EVERGREEN.id })
+            assertTrue(queries.none { it.samplingPath == EntitySamplingPath.BUCKET_FALLBACK })
+        }
+    }
+
+    @Test
+    fun `connected exact-name alternate seed wins over isolated preferred kind`() {
+        val driver = JdbcSqlDriver.inMemory()
+        val core = EntityGraphCore(driver)
+        core.initialize()
+        driver.use {
+            val isolatedHistory = core.add(
+                name = "World War II",
+                kind = EntityKinds.HISTORY,
+                popularity = 0.70,
+                categories = listOf("History"),
+            )
+            val bookSeed = core.add(
+                name = "World War II",
+                kind = EntityKinds.BOOK,
+                popularity = 0.30,
+                releaseYear = 2006,
+                categories = listOf("History"),
+            )
+            val hubId = core.add(
+                name = "War Author",
+                kind = EntityKinds.CREATOR,
+                popularity = 0.30,
+                categories = listOf("Books"),
+            )
+            val siblingBook = core.add(
+                name = "World War II Atlas",
+                kind = EntityKinds.BOOK,
+                popularity = 0.31,
+                releaseYear = 2007,
+                categories = listOf("History"),
+            )
+            core.insertRelation(bookSeed, "author", hubId, 0.9)
+            core.insertRelation(siblingBook, "author", hubId, 0.8)
+
+            val sampler = EntityGraphSampler(core, Random(23))
+            val queries = sampler.buildQueries(
+                topic = "World War II",
+                category = "History",
+                profile = GraphSamplingProfile(popularityMix = 0.5, noveltyMix = 0.5, referenceYear = 2026),
+                maxQueries = 10,
+                random = Random(29),
+            )
+            assertTrue("expected queries from connected exact-name seed", queries.isNotEmpty())
+            assertAllValid(queries)
+            assertTrue(queries.all { it.seedEntityId == bookSeed })
+            assertTrue(queries.none { it.seedEntityId == isolatedHistory })
+            assertTrue("expected hop1 hub", queries.any { it.samplingPath == EntitySamplingPath.HOP1 })
+            assertTrue("expected hop2 sibling", queries.any { it.samplingPath == EntitySamplingPath.HOP2 })
+            assertTrue(
+                queries.filter { it.hopDepth == 2 }.all {
+                    it.targetEntityId == siblingBook && it.hubEntityId == hubId &&
+                        it.viaPredicate == "author"
+                },
+            )
+        }
+    }
+
+    @Test
     fun `candidateFilter hook rejects and is respected`() {
         val driver = JdbcSqlDriver.inMemory()
         val core = EntityGraphCore(driver)

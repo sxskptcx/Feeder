@@ -11,6 +11,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -31,6 +32,8 @@ fun QueryLabCard(
     busy: Boolean,
     onSeedChange: (String) -> Unit,
     onPreview: () -> Unit,
+    comparisonText: String = "",
+    onCompareGraph: (() -> Unit)? = null,
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -60,6 +63,13 @@ fun QueryLabCard(
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (busy) "Rolling…" else "Preview query mix") }
+            if (onCompareGraph != null) {
+                OutlinedButton(
+                    onClick = onCompareGraph,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (busy) "Rolling…" else "Compare before/after graph") }
+            }
             if (text.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -68,6 +78,23 @@ fun QueryLabCard(
                 ) {
                     Text(
                         text = text,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .heightIn(max = 340.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp),
+                    )
+                }
+            }
+            if (comparisonText.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = comparisonText,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier

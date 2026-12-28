@@ -391,11 +391,12 @@ class EntityGraphSampler(
         val cap = maxQueries.coerceIn(1, 200)
         val matchedTopic = topic.replace(Regex("\\s+"), " ").trim()
         if (matchedTopic.isEmpty()) return emptyList()
-        val seed = builder.findSeedEntities(
+        val seeds = builder.findSeedEntities(
             query = matchedTopic,
             limit = 5,
             preferredKinds = preferredKinds,
-        ).firstOrNull() ?: return emptyList()
+        )
+        val seed = selectConnectedSeed(seeds, matchedTopic) ?: return emptyList()
         return Session(
             profile = profile,
             random = random,
@@ -486,6 +487,36 @@ class EntityGraphSampler(
         }
         return out.take(cap)
     }
+
+    /**
+     * Keeps the top-ranked seed unless it has no high-signal relations and an
+     * exact-name alternate entity (e.g. the book/TV entry behind a shared topic
+     * title) does. That preserves preferred-kind matching for connected seeds
+     * and avoids losing genuine hop1/hop2 siblings to an isolated same-name row.
+     */
+    private fun selectConnectedSeed(
+        seeds: List<EntityRecord>,
+        matchedTopic: String,
+    ): EntityRecord? {
+        val first = seeds.firstOrNull() ?: return null
+        if (hasHighSignalNeighbor(first)) return first
+        val normalizedTopic = EntityTextPolicy.normalizeName(
+            EntityQueryGuards.stripEditionJunk(matchedTopic),
+        )
+        return seeds.drop(1).firstOrNull { candidate ->
+            val exactName = candidate.normalizedName == normalizedTopic ||
+                EntityTextPolicy.normalizeName(EntityQueryGuards.stripEditionJunk(candidate.name)) ==
+                normalizedTopic
+            exactName && hasHighSignalNeighbor(candidate)
+        } ?: first
+    }
+
+    private fun hasHighSignalNeighbor(entity: EntityRecord): Boolean =
+        core.outgoingNeighbors(
+            entityId = entity.id,
+            limit = 1,
+            predicates = EntityQueryGuards.HIGH_SIGNAL_PREDICATES,
+        ).isNotEmpty()
 
     private data class BucketKey(
         val popularityTier: String,
@@ -637,7 +668,7 @@ class EntityGraphSampler(
             if (novNext != null && novNext != requested.noveltyTier) {
                 nextGraphCandidate(
                     BucketKey(requested.popularityTier, novNext),
-                    siblingsOnly = true,
+                    siblingsOnly = false,
                 )?.let { return it }
             }
             val popOrder = PopularityTierPolicy.widenOrder(requested.popularityTier, popMix)
@@ -645,7 +676,7 @@ class EntityGraphSampler(
             if (popNext != null && popNext != requested.popularityTier) {
                 nextGraphCandidate(
                     BucketKey(popNext, requested.noveltyTier),
-                    siblingsOnly = true,
+                    siblingsOnly = false,
                 )?.let { return it }
             }
             return null

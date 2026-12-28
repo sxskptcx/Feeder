@@ -133,6 +133,7 @@ fun SettingsSheet(
     var devOverlay by remember { mutableStateOf(FeedDebug.devOverlay(context)) }
     // Query Lab: inspect the weighted mix instead of scrolling.
     var queryLabText by remember { mutableStateOf("") }
+    var queryLabComparison by remember { mutableStateOf("") }
     var queryLabSeed by remember { mutableStateOf("1") }
     var queryLabBusy by remember { mutableStateOf(false) }
 
@@ -661,6 +662,7 @@ fun SettingsSheet(
                             seed = queryLabSeed,
                             busy = queryLabBusy,
                             onSeedChange = { queryLabSeed = it },
+                            comparisonText = queryLabComparison,
                             onPreview = {
                                 scope.launch {
                                     queryLabBusy = true
@@ -673,6 +675,7 @@ fun SettingsSheet(
                                                     topic = it.topic,
                                                     weight = it.weight,
                                                     category = it.category,
+                                                    subcategory = it.subcategory,
                                                 )
                                             },
                                             comfort = menu.comfortMix,
@@ -696,6 +699,66 @@ fun SettingsSheet(
                                                 routing = plan,
                                                 allowedLanguages = allowedLanguages,
                                             ).text
+                                    } finally {
+                                        queryLabBusy = false
+                                    }
+                                }
+                            },
+                            onCompareGraph = {
+                                scope.launch {
+                                    queryLabBusy = true
+                                    try {
+                                        queryLabComparison = withContext(Dispatchers.IO) {
+                                            val menu = repository.getUserProfile()
+                                            val blacklist = repository.getBlacklistedTopics()
+                                            val weights = repository.sourceWeights()
+                                            val seed = queryLabSeed.toIntOrNull() ?: 1
+                                            val holder = app?.entityGraph
+                                            val pool = if (holder == null) {
+                                                com.example.feeder.discovery.GraphQueryPool(
+                                                    fallbackReason = "missing",
+                                                )
+                                            } else {
+                                                com.example.feeder.discovery.GraphQueryProvider(
+                                                    openCore = { holder.existingOrNull()?.core },
+                                                    historyReader = { emptyList() },
+                                                    clock = { System.currentTimeMillis() },
+                                                    referenceYear = 2026,
+                                                ).planForProfile(
+                                                    profile = menu,
+                                                    blacklist = blacklist,
+                                                    targetCount =
+                                                        com.example.feeder.discovery.QueryMixPolicy.MAX_QUERIES,
+                                                    noveltyMix =
+                                                        com.example.feeder.discovery.GraphQueryProfilePolicy
+                                                            .DEFAULT_NOVELTY_MIX,
+                                                    referenceYear = 2026,
+                                                    nowMs = 0L,
+                                                    random = kotlin.random.Random(seed),
+                                                )
+                                            }
+                                            com.example.feeder.discovery.QueryLabComparison.compare(
+                                                menu = menu.menuItems.map {
+                                                    com.example.feeder.discovery.QueryMixPolicy.MenuSeed(
+                                                        topic = it.topic,
+                                                        weight = it.weight,
+                                                        category = it.category,
+                                                        subcategory = it.subcategory,
+                                                    )
+                                                },
+                                                comfort = menu.comfortMix,
+                                                formatMix = menu.formatMix,
+                                                blacklist = blacklist,
+                                                popularityMix = menu.popularityMix,
+                                                seed = seed,
+                                                graphPool = pool,
+                                                sourceWeights = weights,
+                                            ).text
+                                        }
+                                    } catch (error: Exception) {
+                                        Log.w(SETTINGS_TAG, "Query comparison failed", error)
+                                        queryLabComparison =
+                                            "Comparison failed: ${error.javaClass.simpleName}"
                                     } finally {
                                         queryLabBusy = false
                                     }
