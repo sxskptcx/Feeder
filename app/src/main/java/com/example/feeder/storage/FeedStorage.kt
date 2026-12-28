@@ -4,12 +4,12 @@ import android.content.Context
 import android.util.Log
 import com.example.feeder.ai.AiMenuChange
 import com.example.feeder.ai.AiMenuChangesPolicy
-import com.example.feeder.ai.EatEnrichmentPolicy
+import com.example.feeder.evidence.EatEnrichmentPolicy
 import com.example.feeder.ai.ModelStorePolicy
 import com.example.feeder.ai.StoredAiMenuChanges
 import com.example.feeder.ai.StoredAiModels
-import com.example.feeder.ai.StoredEatEnrichment
-import com.example.feeder.ai.StoredEnrichmentEntry
+import com.example.feeder.evidence.StoredEatEnrichment
+import com.example.feeder.evidence.StoredEnrichmentEntry
 import com.example.feeder.discovery.StoredTikTokGraph
 import com.example.feeder.discovery.TikTokSnowballPolicy
 import com.example.feeder.menu.BlacklistPolicy

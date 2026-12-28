@@ -1,4 +1,4 @@
-package com.example.feeder.ai
+package com.example.feeder.menu
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

@@ -1,4 +1,4 @@
-package com.example.feeder.ai
+package com.example.feeder.util
 
 import java.security.MessageDigest
 

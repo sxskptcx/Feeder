@@ -2,7 +2,7 @@ package com.example.feeder
 
 import android.app.Application
 import android.content.pm.ApplicationInfo
-import com.example.feeder.ai.EvidenceEnrichmentWorker
+import com.example.feeder.evidence.EvidenceEnrichmentWorker
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker

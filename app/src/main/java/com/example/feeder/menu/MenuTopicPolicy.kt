@@ -1,4 +1,4 @@
-package com.example.feeder.ai
+package com.example.feeder.menu
 
 /**
  * Phase 3.1g - menu topic naming rules.

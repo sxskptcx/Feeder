@@ -1,6 +1,5 @@
 package com.example.feeder.menu
 
-import com.example.feeder.ai.MenuRebuildPolicy
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
 import org.junit.Assert.assertEquals

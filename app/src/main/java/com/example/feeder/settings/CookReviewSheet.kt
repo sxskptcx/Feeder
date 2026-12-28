@@ -47,7 +47,7 @@ import com.example.feeder.ai.CookProposal
 import com.example.feeder.ai.CookReview
 import com.example.feeder.ai.CookReviewPolicy
 import com.example.feeder.ai.MenuRebuildItem
-import com.example.feeder.ai.LabelPolicy
+import com.example.feeder.menu.LabelPolicy
 import com.example.feeder.menu.MenuPolicy
 
 /**

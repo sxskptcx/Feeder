@@ -6,7 +6,7 @@ import com.example.feeder.ai.MenuRebuildOutput
 import com.example.feeder.ai.MenuRebuildPolicy
 import com.example.feeder.ai.SemanticInterest
 import com.example.feeder.ai.SemanticProfilePolicy
-import com.example.feeder.ai.StableHash
+import com.example.feeder.util.StableHash
 import com.example.feeder.discovery.DiscoveryFilterPolicy
 import com.example.feeder.discovery.DiscoveryFilterSettings
 import com.example.feeder.discovery.DiscoveryTelemetry

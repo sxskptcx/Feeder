@@ -455,15 +455,15 @@ object MenuPolicy {
         // discovery queries; require at least two letters.
         if (topic.count { it.isLetter() } < 2) return TopicValidation.TooShort
         if (topic.length > MAX_TOPIC_LENGTH) return TopicValidation.TooLong
-        val targetCanonical = com.example.feeder.ai.LabelPolicy.canonicalLabel(topic)
-        val targetStem = com.example.feeder.ai.MenuTopicPolicy.stemPhrase(targetCanonical)
+        val targetCanonical = LabelPolicy.canonicalLabel(topic)
+        val targetStem = MenuTopicPolicy.stemPhrase(targetCanonical)
         val isDup = existing.any { item ->
             if (excludeId != null && item.id == excludeId) return@any false
             val itemTopic = normalizeTopic(item.topic)
             if (itemTopic.equals(topic, ignoreCase = true)) return@any true
-            val itemCanonical = com.example.feeder.ai.LabelPolicy.canonicalLabel(itemTopic)
+            val itemCanonical = LabelPolicy.canonicalLabel(itemTopic)
             if (itemCanonical.isNotEmpty() && itemCanonical == targetCanonical) return@any true
-            val itemStem = com.example.feeder.ai.MenuTopicPolicy.stemPhrase(itemCanonical)
+            val itemStem = MenuTopicPolicy.stemPhrase(itemCanonical)
             targetStem.isNotEmpty() && itemStem == targetStem
         }
         if (isDup) return TopicValidation.Duplicate
@@ -672,7 +672,7 @@ object MenuPolicy {
             popularityMix = sanitizeUnit(profile.popularityMix, DEFAULT_POPULARITY_MIX),
         )
         // Heal legacy duplicate unlocked AI rows on load; USER/locked rows are kept.
-        return com.example.feeder.ai.MenuRebuildPolicy.dedupeForSanitize(sanitized)
+        return MenuRebuildPolicy.dedupeForSanitize(sanitized)
     }
 
     /** Adds a USER topic. Returns null when validation fails. */

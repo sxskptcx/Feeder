@@ -1,6 +1,7 @@
-package com.example.feeder.ai
+package com.example.feeder.evidence
 
 import com.example.feeder.storage.EatEvidence
+import com.example.feeder.util.StableHash
 import com.example.feeder.storage.EvidencePolicy
 import com.example.feeder.storage.StoredEatEvent
 import kotlinx.serialization.Serializable

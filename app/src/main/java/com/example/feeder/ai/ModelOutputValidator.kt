@@ -1,5 +1,6 @@
 package com.example.feeder.ai
 
+import com.example.feeder.menu.LabelPolicy
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject

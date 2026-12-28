@@ -1,5 +1,6 @@
 package com.example.feeder.ai
 
+import com.example.feeder.menu.LabelPolicy
 import com.example.feeder.storage.StoredUserProfile
 import kotlinx.serialization.Serializable
 

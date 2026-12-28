@@ -1,5 +1,8 @@
 package com.example.feeder.ai
 
+import com.example.feeder.menu.LabelPolicy
+import com.example.feeder.menu.MenuTopicPolicy
+import com.example.feeder.util.StableHash
 import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.storage.EmbeddingTable
 import com.example.feeder.storage.StoredMenuItem

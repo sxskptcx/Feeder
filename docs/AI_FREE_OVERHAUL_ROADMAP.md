@@ -2,7 +2,7 @@
 
 ## SESSION HANDOFF
 
-- **Current phase / last completed checkbox:** Phase 0 complete (`0.1`–`0.5`). Next: Phase 1, checkbox `1.1`.
+- **Current phase / last completed checkbox:** Phase 1.1 complete (Bucket B deterministic helpers relocated). Next: `1.2` compatibility migration.
 - **Git branch / HEAD:** `master` / `19544efd3b5d3866274fe4f75955d463e74e86d2` (+ Phase 0 commit)
 - **Latest metrics:**
   - APK bytes: `141,051,124` (sha256 `1150b431...5eaa2560`)
@@ -48,7 +48,7 @@
 
 ## Phase 1 — AI Removal (Bucket B relocate → A delete → build cleanup → compat → device smoke)
 
-- [ ] `1.1` Relocate Bucket B deterministic code out of `ai/`: `EatEnrichment.kt`, `EvidenceEnrichmentWorker.kt`, `LabelPolicy.kt`, `MenuTopicPolicy.kt`, `StableHash.kt` and deterministic `MenuRebuildPolicy` parts → new packages (`store/`, `menu/`); update `FeederApplication.kt`, keep rules, imports, tests.
+- [x] `1.1` Relocate Bucket B deterministic code out of `ai/`: `EatEnrichment.kt`, `EvidenceEnrichmentWorker.kt`, `LabelPolicy.kt`, `MenuTopicPolicy.kt`, `StableHash.kt` and deterministic `MenuRebuildPolicy` parts → new packages (`store/`, `menu/`); update `FeederApplication.kt`, keep rules, imports, tests.
 - [ ] `1.2` Add backward-compatible migration: existing `source="AI"`/`locked=true` menu rows promoted to protected user rows; keep `ignoreUnknownKeys`; keep `StoredEatEvent.evidence` nullable; purge/ignore stale AI docs safely.
 - [ ] `1.3` Decouple non-AI consumers: `FeedStorage`, `FeedRepository`, `MenuPolicy`, `MenuScreen`, `VideoFeedScreen`, `SettingsSheet`, `CurationPolicy`, `SubredditMatcher`, `QueryMixPolicy`, `DiscoveryWorker`, `MainActivity`, `FeederApplication` — remove AI wiring while preserving non-AI heuristics & UX; ensure after-removal query generation >= Phase 0 quality.
 - [ ] `1.4` Delete pure AI Kotlin: `ai/` Bucket A files, AI-only settings cards (`CookCard`, `CookReviewSheet`, `EmbeddingCard`, `ModelStoreCard`, `TextModelCard`, `TextModelPicker`), `storage/EmbeddingTable.kt`, AI-only tests; split `DevServerCard` to non-AI TikTok/dev toggles; upgrade `QueryLabCard` as benchmark harness.
@@ -101,4 +101,5 @@
 | Slice | Commit | Tests | APK bytes | Notes |
 |-------|--------|-------|-----------|-------|
 | 0.0 | pending | — | — | Roadmap + handoff created |
-| 0.1–0.5 | pending | 945 pass / 0 fail | 141,051,124 | Phase 0 baseline metrics, query harness + before JSON, cook fixture + before JSON, backend health, device sanity |
+| 0.1–0.5 | c7b9bb0 | 945 pass / 0 fail | 141,051,124 | Phase 0 baseline metrics, query harness + before JSON, cook fixture + before JSON, backend health, device sanity |
+| 1.1 | pending | 945 pass / 0 fail | 141,051,124 | Relocated LabelPolicy/MenuTopicPolicy to menu, StableHash to util, EatEnrichment+EvidenceEnrichmentWorker to evidence, deterministic MenuRebuildPolicy to menu |

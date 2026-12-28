@@ -1,4 +1,4 @@
-package com.example.feeder.ai
+package com.example.feeder.menu
 
 /**
  * Small canonical label utility shared by the menu, cook and validator
