@@ -2,8 +2,8 @@
 
 ## SESSION HANDOFF
 
-- **Current phase / last completed checkbox:** Phase 2.1 complete (SQLite bundled + FTS5 schema/core/tests). Next: `2.2` probe live keyless sources with curl and record evidence.
-- **Git branch / HEAD:** `master` / see `git log -1`
+- **Current phase / last completed checkbox:** Phase 2.2 complete (live keyless endpoint probes recorded in `docs/evidence/endpoint_probes_phase2.md`). Next: `2.3` Python seed builder `scripts/generate_entity_seed.py` + `assets/entities_seed.bin`.
+- **Git branch / HEAD:** `master` / `8c44e3d` (slice 2.1; 2.2 commit follows)
 - **Latest metrics:**
   - APK bytes: `89,920,833` (Phase 1 was `89,132,612`; sqlite-bundled added ~788 KB)
   - Unit tests: 92 result files / **664 tests / 0 failures / 0 errors / 0 skipped** (includes 10 new entity-graph tests)
@@ -12,17 +12,19 @@
   - Cook baseline: `docs/benchmarks/cook_before.json`
 - **Active blockers / endpoint failures / warnings:**
   - Upstream discovery issues from Phase 0: Arctic Shift redirect loop (HTTP 301), Invidious `invidious.f5.si` HTTP 400 (`docs/benchmarks/backend_health_phase0.json`).
+  - Phase 2.2 probe findings (`docs/evidence/endpoint_probes_phase2.md`): itch.io RSS paths return HTTP 404 HTML (fallback browse HTML 200, no RSS; adapter blocked unless official feed found); Jikan timed out twice at 15 s (use AniList primary); MusicBrainz first probe hit HTTP 503 `Retry-After: 1` then succeeded on retry (strict 1 req/s); NHL `standings/now` returns 307 to dated URL (follow redirects). All other probed sources returned 200 with expected JSON/Atom shapes (iTunes uses `text/javascript`, steamspy `all` is an appid-keyed object).
   - Connected Android device online (`RFCX71FZAFB`, arm64-v8a API 37). Entity graph core is tested on host via sqlite-jdbc using the SAME schema/SQL; production uses `androidx.sqlite:sqlite-bundled:2.7.1` `BundledSQLiteDriver` (binding index conventions: bind 1-based, column read 0-based). Must verify on-device in Phase 2.9.
+  - `EntityGraphCore.kt` line 209 already executes `PRAGMA foreign_keys = ON` (line 210 sets WAL); no missing foreign-key pragma gap for 2.4.
   - Stale AI model files remain in app-private `files/models` on device (ignored, not in APK).
   - No specific device model names in code/docs.
   - Never use deprecated endpoints (`ISteamApps/GetAppList/v2`, `IStoreService`, `api.wikimedia.org`, TheSportsDB key `3`, Google Play HTML scraping, live keyless OpenAlex).
-  - Respect per-host rate limits; use contactable `User-Agent` for Wikimedia/MusicBrainz/Open Library.
+  - Respect per-host rate limits; use contactable `User-Agent` for Wikimedia/MusicBrainz/Open Library/itch.io.
 - **Exact command to resume next slice:**
   ```bash
-  cd /home/sick/AndroidStudioProjects/Feeder && scripts/probe... # create docs/evidence/endpoint_probes_phase2.md via curl probes (slice 2.2)
+  cd /home/sick/AndroidStudioProjects/Feeder && python3 scripts/generate_entity_seed.py # create assets/entities_seed.bin + deterministic header/hash (slice 2.3)
   ./gradlew testDebugUnitTest && ./gradlew assembleDebug
   ```
-  Then open this file, start at checkbox `2.2`.
+  Then open this file, start at checkbox `2.3`.
 
 ---
 
@@ -61,11 +63,13 @@
 ## Phase 2 — On-Device Entity & Topic Knowledge Graph (SQLite + FTS5)
 
 - [x] `2.1` Add `androidx.sqlite:sqlite-bundled:2.7.1`; design/create `EntityGraphDatabase` schema: entities (id, name, normalized_name, kind/type, categories, popularity/obscurity score, release/start year, tags, aliases, source, source_id, last_synced), relations (subject_id, predicate, object_id, weight), FTS5 virtual table + triggers, sync_state/checkpoints/quotas. JVM unit tests for schema/insert/FTS5 BM25 queries.
-- [ ] `2.2` Probe live keyless sources with `curl` and record evidence (`docs/evidence/endpoint_probes_phase2.md`): SteamSpy, Steam Store, itch.io RSS, FreeToGame, CheapShark, MusicBrainz, Wikidata/Wikipedia/Wikimedia REST, TVmaze, AniList/Jikan, Open Library, Apple iTunes Search/RSS, TheSportsDB key `123`, OpenF1/Jolpica, NHL, MLB, OpenLigaDB, HN Firebase/Algolia, arXiv. Record status/headers/rate limits/fields; flag failures.
+- [x] `2.2` Probe live keyless sources with `curl` and record evidence (`docs/evidence/endpoint_probes_phase2.md`): SteamSpy, Steam Store, itch.io RSS, FreeToGame, CheapShark, MusicBrainz, Wikidata/Wikipedia/Wikimedia REST, TVmaze, AniList/Jikan, Open Library, Apple iTunes Search/RSS, TheSportsDB key `123`, OpenF1/Jolpica, NHL, MLB, OpenLigaDB, HN Firebase/Algolia, arXiv. Record status/headers/rate limits/fields; flag failures.
 - [ ] `2.3` Python seed builder `scripts/generate_entity_seed.py` + `assets/entities_seed.bin` (compact snapshot, tens/hundreds of thousands entities prioritized across games incl. obscure indie, music underground, anime/TV/movies/books, sports/athletes, science/tech/history; deterministic schema/version/hash; unit test for parser/header).
 - [ ] `2.4` `EntityGraphDatabase` seed loader/importer (first-boot streaming insert in transaction, idempotent, progress flow, FTS rebuild/optimize, asset hash/version check).
 - [ ] `2.5` Per-host rate limiter + HTTP client policy (`RateLimiter`, contactable `User-Agent`, `Retry-After`/429 handling, exponential backoff, single-connection arXiv/MusicBrainz throttles, persisted sync cursors) with unit tests.
-- [ ] `2.6` `EntitySourceAdapter` interface + parser/adapter implementations for verified sources: Steam (SteamSpy+Store), itch.io RSS, FreeToGame/CheapShark, MusicBrainz, Wikidata/Wikipedia, TVmaze, AniList/Jikan, Open Library, Apple iTunes/RSS, Sports (TheSportsDB 123, F1, NHL, MLB, OpenLigaDB), HN/arXiv. Parser unit tests with captured fixtures.
+- [ ] `2.6a` `EntitySourceAdapter` interface + parser/adapter implementations for gaming/play sources: Steam (SteamSpy+Store), itch.io RSS (blocked unless official feed found), FreeToGame, CheapShark. Parser unit tests with captured fixtures.
+- [ ] `2.6b` `EntitySourceAdapter` implementations for music/TV/anime/books sources: MusicBrainz, TVmaze, AniList/Jikan, Apple iTunes Search/RSS. Parser unit tests with captured fixtures.
+- [ ] `2.6c` `EntitySourceAdapter` implementations for general knowledge/sports/science sources: Wikidata/Wikipedia, Open Library, sports (TheSportsDB key `123`, OpenF1/Jolpica, NHL, MLB, OpenLigaDB), HN/arXiv. Parser unit tests with captured fixtures.
 - [ ] `2.7` First-boot hydrator + `EntitySyncWorker` (WorkManager periodic incremental delta sync from update feeds/new releases/upcoming; resumable checkpoints; network/battery constraints; unique work; backoff).
 - [ ] `2.8` Settings "Knowledge database" card: entity counts by type, seed/sync status, update now, last synced, reset/rebuild; wire into `FeederApplication` + SettingsSheet; keep rules updated.
 - [ ] `2.9` Live device hydration test: install/launch, verify rows/FTS queries, update sync, logcat scan; commit Phase 2.
@@ -106,4 +110,5 @@
 | 1.1 | 1a7c476 | 945 pass / 0 fail | 141,051,124 | Relocated LabelPolicy/MenuTopicPolicy to menu, StableHash to util, EatEnrichment+EvidenceEnrichmentWorker to evidence, deterministic MenuRebuildPolicy to menu |
 | 1.2 | b604f42 | 951 pass / 0 fail | 141,051,124 | `MenuPolicy.migrateLegacyMenu` promotes legacy AI/locked rows to protected USER rows; persisted on load |
 | 1.3–1.8 | c4fe3f9 | 654 pass / 0 fail | 89,132,612 | Decoupled non-AI consumers; deleted AI runtime/tests/cards/native/deps; packaging cleanup; device smoke + migration verified; queries_phase1 identical to baseline |
-| 2.1 | pending | 664 pass / 0 fail | 89,920,833 | Added androidx.sqlite:sqlite-bundled:2.7.1; EntityGraphCore schema (entities/relations/FTS5+triggers/sync_state/sync_quotas/meta), upsert/search BM25/neighbors/quotas; host JDBC tests with same SQL |
+| 2.1 | 8c44e3d | 664 pass / 0 fail | 89,920,833 | Added androidx.sqlite:sqlite-bundled:2.7.1; EntityGraphCore schema (entities/relations/FTS5+triggers/sync_state/sync_quotas/meta), upsert/search BM25/neighbors/quotas; host JDBC tests with same SQL |
+| 2.2 | pending | 664 pass / 0 fail | 89,920,833 | Live keyless endpoint probes recorded (`docs/evidence/endpoint_probes_phase2.md`): ready/degraded/blocked table, headers, rate limits, fields; itch.io RSS 404, Jikan timeout, MusicBrainz 503→retry 200, NHL 307 redirect; 2.6 split into 2.6a/2.6b/2.6c |
