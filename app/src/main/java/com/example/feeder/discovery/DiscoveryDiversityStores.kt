@@ -130,34 +130,62 @@ class QueryHistoryStore(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext
         .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun recent(): List<String> = read()
+    /** Legacy-compatible rolling query strings (last [COOLDOWN] entries). */
+    fun recent(): List<String> = recentEntries().map { it.query }.takeLast(COOLDOWN)
 
-    fun record(queries: Collection<String>) {
-        val merged = ArrayList<String>(read())
-        for (raw in queries) {
-            val clean = raw.trim().replace(Regex("\\s+"), " ")
-            if (clean.isEmpty()) continue
-            val key = clean.lowercase()
-            merged.removeAll { it.equals(key, ignoreCase = true) }
-            merged += clean
+    /** Rich history with optional graph cooldown metadata; legacy entries decode with defaults. */
+    fun recentEntries(): List<QueryHistoryEntry> = QueryHistoryCodec.decode(
+        entriesJson = prefs.getString(KEY_ENTRIES, ""),
+        legacyRaw = prefs.getString(KEY, ""),
+    )
+
+    fun record(
+        queries: Collection<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val entries = queries.mapNotNull { raw ->
+            val clean = QueryHistoryCodec.cleanQuery(raw)
+            if (clean.isEmpty()) {
+                null
+            } else {
+                QueryHistoryEntry(query = clean, lastUsedAtMs = nowMs.coerceAtLeast(0L))
+            }
         }
-        val kept = merged.takeLast(COOLDOWN)
-        prefs.edit().putString(KEY, kept.joinToString("\n")).apply()
+        appendEntries(entries)
+    }
+
+    /** Appends rich graph-planner records (used by Phase 3.4 wiring / tests). */
+    fun appendEntries(entries: Collection<QueryHistoryEntry>) {
+        val merged = QueryHistoryCodec.merge(recentEntries(), entries)
+        persist(merged)
+    }
+
+    /** Replaces the complete history snapshot, e.g. from planner.recordEmitted persistence. */
+    fun replaceEntries(entries: Collection<QueryHistoryEntry>) {
+        val clean = entries.mapNotNull(QueryHistoryCodec::sanitize)
+            .takeLast(QueryHistoryCodec.MAX_ENTRIES)
+        persist(clean)
     }
 
     fun clear() {
-        prefs.edit().remove(KEY).apply()
+        prefs.edit().remove(KEY).remove(KEY_ENTRIES).apply()
     }
 
-    private fun read(): List<String> {
-        val raw = prefs.getString(KEY, "").orEmpty()
-        if (raw.isBlank()) return emptyList()
-        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.takeLast(COOLDOWN)
+    private fun persist(entries: List<QueryHistoryEntry>) {
+        val edit = prefs.edit()
+        if (entries.isEmpty()) {
+            edit.remove(KEY).remove(KEY_ENTRIES)
+        } else {
+            edit.putString(KEY, QueryHistoryCodec.legacyQueries(entries, COOLDOWN))
+            edit.putString(KEY_ENTRIES, QueryHistoryCodec.encode(entries))
+        }
+        edit.apply()
     }
 
     companion object {
         private const val PREFS = "discovery_query_history"
         private const val KEY = "recent"
+        private const val KEY_ENTRIES = "recent_entries_v1"
         const val COOLDOWN = FallbackQueryPolicy.COOLDOWN_SIZE
     }
 }

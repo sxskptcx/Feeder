@@ -416,6 +416,8 @@ class EntityGraphSampler(
         maxQueries: Int = EntityGraphQueryBuilder.DEFAULT_MIX_QUERIES,
         random: Random = this.random,
         candidateFilter: (GraphQueryCandidate) -> Boolean = { true },
+        /** Optional empty-menu kind restriction used by the Phase 3.3 domain-quota planner. */
+        emptyMenuKinds: Collection<String> = emptyList(),
     ): List<GraphQueryCandidate> {
         val cap = maxQueries.coerceIn(1, 500)
         if (topics.isEmpty()) {
@@ -426,6 +428,7 @@ class EntityGraphSampler(
                 seed = null,
                 matchedTopic = "",
                 emptyMenu = true,
+                emptyMenuKinds = emptyMenuKinds.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
             ).generate(cap)
         }
         val perTopic = minOf(
@@ -500,6 +503,8 @@ class EntityGraphSampler(
         val viaPredicate: String,
         val popularityTier: String,
         val noveltyTier: NoveltyTier,
+        val hubEntityId: Long = 0L,
+        val hubName: String = "",
     ) {
         var emitted: Int = 0
         var exhausted: Boolean = false
@@ -518,6 +523,7 @@ class EntityGraphSampler(
         private val matchedTopic: String,
         private val emptyMenu: Boolean,
         initialSeen: Set<String> = emptySet(),
+        private val emptyMenuKinds: List<String> = emptyList(),
     ) {
         private val popMix: Double = profile.safePopularityMix
         private val novMix: Double = profile.safeNoveltyMix
@@ -551,7 +557,14 @@ class EntityGraphSampler(
                             EntitySamplingPath.HOP2
                         }
                         val depth = if (neighbor.hopDepth == 1) 1 else 2
-                        registerGraphState(neighbor.entity, path, depth, neighbor.viaPredicate)
+                        registerGraphState(
+                            entity = neighbor.entity,
+                            path = path,
+                            hopDepth = depth,
+                            viaPredicate = neighbor.viaPredicate,
+                            hubEntityId = neighbor.hubEntityId,
+                            hubName = neighbor.hubName,
+                        )
                     }
                 }
             }
@@ -578,6 +591,8 @@ class EntityGraphSampler(
             path: String,
             hopDepth: Int,
             viaPredicate: String,
+            hubEntityId: Long = 0L,
+            hubName: String = "",
         ): TargetState {
             statesById[entity.id]?.let { return it }
             val popularityTier = PopularityTierPolicy.classify(entity.popularity)
@@ -589,6 +604,8 @@ class EntityGraphSampler(
                 viaPredicate = viaPredicate,
                 popularityTier = popularityTier,
                 noveltyTier = noveltyTier,
+                hubEntityId = hubEntityId,
+                hubName = hubName,
             )
             statesById[entity.id] = state
             if (noveltyTier != NoveltyTier.FAR_FUTURE) {
@@ -683,7 +700,9 @@ class EntityGraphSampler(
         }
 
         private fun fallbackKindSets(): List<List<String>> {
-            if (emptyMenu || seed == null) return listOf(emptyList())
+            if (emptyMenu || seed == null) {
+                return listOf(if (emptyMenuKinds.isEmpty()) emptyList() else emptyMenuKinds)
+            }
             val seedKind = seed.kind
             val domain = EntityDomainPolicy.domainFor(seed)
             val domainKinds = kindsForDomain(domain)
@@ -939,6 +958,8 @@ class EntityGraphSampler(
                 popularityTier = state.popularityTier,
                 noveltyTier = state.noveltyTier.id,
                 samplingPath = state.path,
+                hubEntityId = state.hubEntityId,
+                hubName = state.hubName,
             )
             if (!candidateFilter(candidate)) return null
             seen += query

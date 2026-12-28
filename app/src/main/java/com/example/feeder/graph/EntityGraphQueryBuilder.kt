@@ -39,6 +39,9 @@ data class GraphQueryCandidate(
     val popularityTier: String = "",
     val noveltyTier: String = "",
     val samplingPath: String = "",
+    /** 0 for seed/bucket-fallback; hub entity id for hop1/hop2 traversal provenance. */
+    val hubEntityId: Long = 0L,
+    val hubName: String = "",
 )
 
 /** A traversed neighbor with hop provenance (1 = outgoing hub, 2 = sibling through hub). */
@@ -648,6 +651,8 @@ class EntityGraphQueryBuilder(
             viaPredicate: String,
             templateId: String,
             disallowedNames: Set<String> = seedDisallowed,
+            hubEntityId: Long = 0L,
+            hubName: String = "",
         ): Boolean {
             if (!EntityQueryGuards.isQueryableEntity(target, disallowedNormalizedNames = disallowedNames)) {
                 return false
@@ -682,6 +687,8 @@ class EntityGraphQueryBuilder(
                     1 -> EntitySamplingPath.HOP1
                     else -> EntitySamplingPath.HOP2
                 },
+                hubEntityId = hubEntityId,
+                hubName = hubName,
             )
             if (!candidateFilter(candidate)) return false
             seen += key
@@ -698,6 +705,8 @@ class EntityGraphQueryBuilder(
             templateId: String,
             maxVariants: Int = MAX_SUFFIX_VARIANTS_PER_TARGET,
             disallowedNames: Set<String> = seedDisallowed,
+            hubEntityId: Long = 0L,
+            hubName: String = "",
         ) {
             val entityWords = EntityQueryGuards.wordCount(targetPhrase)
             if (entityWords <= 0 || entityWords >= 4) return
@@ -726,6 +735,8 @@ class EntityGraphQueryBuilder(
                         viaPredicate = viaPredicate,
                         templateId = templateId,
                         disallowedNames = disallowedNames,
+                        hubEntityId = hubEntityId,
+                        hubName = hubName,
                     )
                 ) {
                     added++
@@ -772,6 +783,8 @@ class EntityGraphQueryBuilder(
                         neighbor.viaPredicate,
                         GraphQueryTemplates.NEIGHBOR_BARE,
                         disallowedNames = seedDisallowed,
+                        hubEntityId = neighbor.hubEntityId,
+                        hubName = neighbor.hubName,
                     )
                 }
                 val pair = "$seedPhrase $targetPhrase"
@@ -787,6 +800,8 @@ class EntityGraphQueryBuilder(
                         neighbor.viaPredicate,
                         GraphQueryTemplates.SEED_NEIGHBOR_PAIR,
                         disallowedNames = seedDisallowed,
+                        hubEntityId = neighbor.hubEntityId,
+                        hubName = neighbor.hubName,
                     )
                 }
             } else if (neighbor.hopDepth == 2) {
@@ -799,6 +814,8 @@ class EntityGraphQueryBuilder(
                         neighbor.viaPredicate,
                         GraphQueryTemplates.SIBLING_BARE,
                         disallowedNames = seedDisallowed,
+                        hubEntityId = neighbor.hubEntityId,
+                        hubName = neighbor.hubName,
                     )
                 }
                 addSuffixQueries(
@@ -808,6 +825,8 @@ class EntityGraphQueryBuilder(
                     2,
                     neighbor.viaPredicate,
                     GraphQueryTemplates.SIBLING_SUFFIX,
+                    hubEntityId = neighbor.hubEntityId,
+                    hubName = neighbor.hubName,
                 )
             }
         }
