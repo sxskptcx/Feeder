@@ -67,6 +67,12 @@ android {
     buildFeatures {
         compose = true
     }
+    testOptions {
+        unitTests.all {
+            it.systemProperty("feeder.benchmark.out", System.getProperty("feeder.benchmark.out", ""))
+            it.systemProperty("feeder.cookbenchmark.out", System.getProperty("feeder.cookbenchmark.out", ""))
+        }
+    }
 }
 
 dependencies {

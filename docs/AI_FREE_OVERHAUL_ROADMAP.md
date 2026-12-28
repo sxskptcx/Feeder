@@ -1,0 +1,104 @@
+# Feeder — AI-Free Overhaul Roadmap (Persistent Multi-Session Checklist)
+
+## SESSION HANDOFF
+
+- **Current phase / last completed checkbox:** Phase 0 complete (`0.1`–`0.5`). Next: Phase 1, checkbox `1.1`.
+- **Git branch / HEAD:** `master` / `19544efd3b5d3866274fe4f75955d463e74e86d2` (+ Phase 0 commit)
+- **Latest metrics:**
+  - APK bytes: `141,051,124` (sha256 `1150b431...5eaa2560`)
+  - Unit tests: 114 result files / 945 tests / 0 failures / 0 errors / 0 skipped
+  - Entity DB row count: 0 (Phase 2 not started)
+  - Baseline query quality (`docs/benchmarks/queries_before.json`, 5×100): distinctness 97.6% (488/500), plausible 100%, junk 0%, 2–4 keyword-valid 95.0%, 2–4 words 93.0%, category spread 31, entity specificity 79.8%, known-topic grounded 88.0%
+  - Baseline Cook (`docs/benchmarks/cook_before.json`): 30-eat fixed fixture + device AI-cook snapshot (3/3 items with category/subcategory); runtime model files present on connected device
+  - Device cold start: 463 ms; PSS 555,698 KB; RSS 692,060 KB
+- **Active blockers / endpoint failures / warnings:**
+  - Phase 0 backend health (`docs/benchmarks/backend_health_phase0.json`): Arctic Shift (`arctic-shift.photon-reddit.com`) returned HTTP 301 redirect loop (curl max 50 redirects); Invidious `invidious.f5.si` returned HTTP 400; Piped/Invidious primary, Release/other feeds OK. Upstream issue, not query quality.
+  - Connected Android device is online (`RFCX71FZAFB`, arm64-v8a API 37) with existing model files and user menu (3 AI-authored items + 30 eats) — preserve data on install (`adb install -r`).
+  - No specific device model names in code/docs.
+  - Never use deprecated endpoints (`ISteamApps/GetAppList/v2`, `IStoreService`, `api.wikimedia.org`, TheSportsDB key `3`, Google Play HTML scraping, live keyless OpenAlex).
+  - Respect per-host rate limits; use contactable `User-Agent` for Wikimedia/MusicBrainz/Open Library.
+- **Exact command to resume next slice:**
+  ```bash
+  cd /home/sick/AndroidStudioProjects/Feeder && ./gradlew testDebugUnitTest && ./gradlew assembleDebug
+  ```
+  Then open this file, start at first unchecked box `1.1`.
+
+---
+
+## Ground Rules (apply to every slice)
+
+1. One atomic checkbox per commit. Never mix phases.
+2. After every slice: `./gradlew testDebugUnitTest` = 0 failures; `./gradlew assembleDebug` succeeds.
+3. At end of every phase (and any UI/storage/worker/network change): install on connected Android device, launch, inspect `logcat` for crashes/ANRs/429s/exceptions, verify screen via `uiautomator dump`/screenshot.
+4. Commit format: `phaseX(slice): short summary`, updating this file (checkbox + SESSION HANDOFF) in the same commit.
+5. **MUST KEEP non-AI code/assets:** `assets/subreddits_index.bin`, `scripts/generate_subreddit_index.py`, `AiContentFilterPolicy` + `hideAiGenerated`/`isAiGenerated`, `RedditNsfwPolicy`, `LanguageDetector`/`LanguagePolicy`/`LanguageCatalog`, `MenuMatcher`, `CurationPolicy` lexical path, `SimplePreferenceEngine`, `FallbackQueryPolicy`, `TopicSuffixPolicy`, `SubredditDeckPolicy`, `SourceQueryRouter`, `DiscoveryRelevancePolicy`, `EatEvidence`, `EatEnrichment`, `EvidenceEnrichmentWorker` (relocated out of `ai/`), `LabelPolicy`, `MenuTopicPolicy`, `StableHash`, deterministic parts of `MenuRebuildPolicy` (`dedupeForSanitize`, `undo`, `normalizeCategory`, textual `matches`/`mergeItems` → relocate to `menu/`), `QueryLabCard` (upgrade to Before/After harness), non-AI TikTok/dev toggles from `DevServerCard`.
+6. Backward compatibility: `FeedStorage` decodes with `ignoreUnknownKeys=true`; promote existing `source="AI"` / `locked=true` menu rows to protected user rows (never drop user data); keep `StoredEatEvent.evidence: EatEvidence? = null`.
+7. No Room. Use `androidx.sqlite:sqlite-bundled:2.7.1` directly with FTS5 + BM25.
+8. Live adapters must be probed with `curl` and recorded (HTTP status, headers, sample fields) before implementation; log evidence under `docs/evidence/`.
+
+---
+
+## Phase 0 — Baseline Snapshot & Benchmark Harness
+
+- [x] `0.1` Baseline build/test/device snapshot: run `testDebugUnitTest` + `assembleDebug`, record APK bytes/sha256, unit test count, cold start, RSS/PSS, device online check (`docs/benchmarks/baseline_metrics.json`).
+- [x] `0.2` Deterministic query-benchmark harness: add JVM test/CLI-driven generator over `QueryMixPolicy` + `SourceQueryRouter` for 5 fixed seed profiles (empty menu; gaming+music menu; niche low-popularity=0.1; long-form format=0.9; mainstream=0.9), 100 queries/profile.
+- [x] `0.3` Capture `docs/benchmarks/queries_before.json` + metrics (distinctness %, 2–4 word validity %, gibberish/junk %, topic-category spread, entity specificity %) and live discovery backend status check.
+- [x] `0.4` Capture `docs/benchmarks/cook_before.json`: fixed 30-eat fixture (games, indie games, underground artists, duplicate/reworded eats, tutorials, blacklist hits) + current Cook/menu snapshot (document runtime model absence if applicable).
+- [x] `0.5` Live Phase-0 sanity check on connected device (launch, logcat crash/ANR/429 scan) + Phase 0 commit.
+
+## Phase 1 — AI Removal (Bucket B relocate → A delete → build cleanup → compat → device smoke)
+
+- [ ] `1.1` Relocate Bucket B deterministic code out of `ai/`: `EatEnrichment.kt`, `EvidenceEnrichmentWorker.kt`, `LabelPolicy.kt`, `MenuTopicPolicy.kt`, `StableHash.kt` and deterministic `MenuRebuildPolicy` parts → new packages (`store/`, `menu/`); update `FeederApplication.kt`, keep rules, imports, tests.
+- [ ] `1.2` Add backward-compatible migration: existing `source="AI"`/`locked=true` menu rows promoted to protected user rows; keep `ignoreUnknownKeys`; keep `StoredEatEvent.evidence` nullable; purge/ignore stale AI docs safely.
+- [ ] `1.3` Decouple non-AI consumers: `FeedStorage`, `FeedRepository`, `MenuPolicy`, `MenuScreen`, `VideoFeedScreen`, `SettingsSheet`, `CurationPolicy`, `SubredditMatcher`, `QueryMixPolicy`, `DiscoveryWorker`, `MainActivity`, `FeederApplication` — remove AI wiring while preserving non-AI heuristics & UX; ensure after-removal query generation >= Phase 0 quality.
+- [ ] `1.4` Delete pure AI Kotlin: `ai/` Bucket A files, AI-only settings cards (`CookCard`, `CookReviewSheet`, `EmbeddingCard`, `ModelStoreCard`, `TextModelCard`, `TextModelPicker`), `storage/EmbeddingTable.kt`, AI-only tests; split `DevServerCard` to non-AI TikTok/dev toggles; upgrade `QueryLabCard` as benchmark harness.
+- [ ] `1.5` Build/packaging cleanup: remove ONNX/Llamatik deps from `libs.versions.toml` + `app/build.gradle.kts`, remove CMake externalNativeBuild, `cpp/`, `jniLibs/`, `assets/ai/vocab.txt`; trim keep rules; remove `<uses-native-library>` OpenCL/FastRPC manifest entries; remove debug cleartext config if unused; keep `jniLibs` ABI and `subreddits_index.bin`.
+- [ ] `1.6` Build/test verification: `testDebugUnitTest` 0 failures, `assembleDebug` success, verify APK size drop (~95 MB uncompressed AI bloat gone), static scan for AI/model leftovers.
+- [ ] `1.7` Install on connected device, launch, live smoke test (feed/menu/settings/discovery), logcat scan for crashes/ANRs/exceptions, verify existing menu data migration.
+- [ ] `1.8` Re-run query benchmark after removal → `docs/benchmarks/queries_phase1.json`; verify >= Phase 0 (`queries_before.json`); commit Phase 1.
+
+## Phase 2 — On-Device Entity & Topic Knowledge Graph (SQLite + FTS5)
+
+- [ ] `2.1` Add `androidx.sqlite:sqlite-bundled:2.7.1`; design/create `EntityGraphDatabase` schema: entities (id, name, normalized_name, kind/type, categories, popularity/obscurity score, release/start year, tags, aliases, source, source_id, last_synced), relations (subject_id, predicate, object_id, weight), FTS5 virtual table + triggers, sync_state/checkpoints/quotas. JVM unit tests for schema/insert/FTS5 BM25 queries.
+- [ ] `2.2` Probe live keyless sources with `curl` and record evidence (`docs/evidence/endpoint_probes_phase2.md`): SteamSpy, Steam Store, itch.io RSS, FreeToGame, CheapShark, MusicBrainz, Wikidata/Wikipedia/Wikimedia REST, TVmaze, AniList/Jikan, Open Library, Apple iTunes Search/RSS, TheSportsDB key `123`, OpenF1/Jolpica, NHL, MLB, OpenLigaDB, HN Firebase/Algolia, arXiv. Record status/headers/rate limits/fields; flag failures.
+- [ ] `2.3` Python seed builder `scripts/generate_entity_seed.py` + `assets/entities_seed.bin` (compact snapshot, tens/hundreds of thousands entities prioritized across games incl. obscure indie, music underground, anime/TV/movies/books, sports/athletes, science/tech/history; deterministic schema/version/hash; unit test for parser/header).
+- [ ] `2.4` `EntityGraphDatabase` seed loader/importer (first-boot streaming insert in transaction, idempotent, progress flow, FTS rebuild/optimize, asset hash/version check).
+- [ ] `2.5` Per-host rate limiter + HTTP client policy (`RateLimiter`, contactable `User-Agent`, `Retry-After`/429 handling, exponential backoff, single-connection arXiv/MusicBrainz throttles, persisted sync cursors) with unit tests.
+- [ ] `2.6` `EntitySourceAdapter` interface + parser/adapter implementations for verified sources: Steam (SteamSpy+Store), itch.io RSS, FreeToGame/CheapShark, MusicBrainz, Wikidata/Wikipedia, TVmaze, AniList/Jikan, Open Library, Apple iTunes/RSS, Sports (TheSportsDB 123, F1, NHL, MLB, OpenLigaDB), HN/arXiv. Parser unit tests with captured fixtures.
+- [ ] `2.7` First-boot hydrator + `EntitySyncWorker` (WorkManager periodic incremental delta sync from update feeds/new releases/upcoming; resumable checkpoints; network/battery constraints; unique work; backoff).
+- [ ] `2.8` Settings "Knowledge database" card: entity counts by type, seed/sync status, update now, last synced, reset/rebuild; wire into `FeederApplication` + SettingsSheet; keep rules updated.
+- [ ] `2.9` Live device hydration test: install/launch, verify rows/FTS queries, update sync, logcat scan; commit Phase 2.
+
+## Phase 3 — Graph-Connected Query Generator + Novelty Engine
+
+- [ ] `3.1` `EntityGraphQueryBuilder`: FTS5 entity lookup + relation 2-hop neighbor traversal + 2–4 word query templates; integrate `TopicSuffixPolicy` guards & `QueryMixPolicy` validators; unit tests including junk/gibberish rejection and category spread.
+- [ ] `3.2` 2D sampler: `popularityMix` (obscure ↔ mainstream, using owner/popularity buckets) × `noveltyMix` (0.0 retro/archive ↔ 0.5 balanced ↔ 1.0 brand-new/upcoming via release/start dates); deterministic seeded sampling tests.
+- [ ] `3.3` Cooldown & diversity expansion: recent-query cooldown (`QueryHistoryStore`), entity/topic dedupe, category quotas, graph-neighbor exploration; tests.
+- [ ] `3.4` Integrate into `DiscoveryWorker`/`QueryMixPolicy`/`SourceQueryRouter` replacing/mixing fallback pool with graph queries; keep deterministic fallback when DB empty; wire profile dials; query provenance/logging.
+- [ ] `3.5` Before/After comparison harness (`QueryLabCard`/benchmark test): run 5 profiles × 100 queries; capture `docs/benchmarks/queries_after.json`; require beat Phase 0 on unique specific entity ratio, obscure long-tail coverage, novelty accuracy, zero junk, 2–4 word naturalness; write `docs/benchmarks/query_comparison_report.md`.
+- [ ] `3.6` Live device fetch check: install, trigger discovery, inspect queries/logcat/HTTP 429/500; confirm live topic freshness; commit Phase 3.
+
+## Phase 4 — AI-Free Cook & Menu Rebuild + Novelty Slider UI
+
+- [ ] `4.1` `EntityLinker` over SQLite FTS5: map eat titles/metadata/evidence to graph entities (kind/category/score); deterministic tests.
+- [ ] `4.2` Kotlin YAKE! keyphrase extractor: candidate n-grams, stopword filtering, case/position/frequency/co-occurrence scoring; unit tests with multilingual/edge cases.
+- [ ] `4.3` Graph + TF-IDF clustering & dedupe: deterministic topic extraction, category/subcategory hierarchy inference (`normalizeCategory`, `MenuTopicPolicy`, `LabelPolicy`, `TopicSuffixPolicy`), blacklist/protected filtering, textual/alias merge.
+- [ ] `4.4` Deterministic `AutoCookService` reusing `CookProposal` review/apply/undo UX & `CookTriggerPolicy`/cursor/checkpoint; remove model dependency; latency target <2s; unit tests for delta/cursor/proposal/apply/undo.
+- [ ] `4.5` Honest UI rename (Cook / AI references → deterministic auto-organize), update `MenuScreen`/Settings labels/badges while preserving review/apply/undo flows; update tests.
+- [ ] `4.6` Add `noveltyMix` to `StoredUserProfile` (+ decode default backward compat) and Novelty Slider in Menu UI (retro ↔ balanced ↔ new); add FTS5 entity autocomplete for menu topic add/edit.
+- [ ] `4.7` Full Before/After Cook benchmark: `docs/benchmarks/cook_after.json` + `docs/benchmarks/cook_comparison_report.md` (entity precision, zero hallucinations, duplicate-merge, hierarchy, blacklist, latency <2s); E2E live device test; commit Phase 4.
+
+## Phase 5 — Final Cleanup, Docs & Release Audit
+
+- [ ] `5.1` Remove remaining dead code/stale AI comments/fixtures; static scan confirms zero AI/model runtime dependencies; verify kept non-AI list intact.
+- [ ] `5.2` Update docs (`README`, release notes, architecture, source provenance/licenses incl. FreeToGame attribution, MusicBrainz CC0, TVmaze CC BY-SA 4.0, etc.); no device-model-specific names.
+- [ ] `5.3` Final verification: full `testDebugUnitTest` + `assembleDebug` + device install/launch/logcat/screenscheck; final metrics & APK size in roadmap; commit release audit.
+
+---
+
+## Slice Log
+
+| Slice | Commit | Tests | APK bytes | Notes |
+|-------|--------|-------|-----------|-------|
+| 0.0 | pending | — | — | Roadmap + handoff created |
+| 0.1–0.5 | pending | 945 pass / 0 fail | 141,051,124 | Phase 0 baseline metrics, query harness + before JSON, cook fixture + before JSON, backend health, device sanity |

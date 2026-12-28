@@ -1,0 +1,4890 @@
+{
+    "schema": "feeder-query-benchmark-v1",
+    "generator": "com.example.feeder.benchmark.QueryBenchmarkHarness",
+    "queries_per_profile": 100,
+    "metric_definitions": {
+        "distinctness_pct": "unique lowercase query texts / total queries",
+        "plausible_pct": "queries passing QueryMixPolicy.isPlausibleQuery",
+        "gibberish_junk_pct": "100 - plausible_pct",
+        "keyword_2_to_4_valid_pct": "queries passing QueryMixPolicy.isKeywordQuery (2-4 keyword words, no sentence/question/punctuation)",
+        "word_count_2_to_4_pct": "queries whose whitespace/token word count is 2..4",
+        "topic_category_spread_count": "distinct topic categories detected via menu category or FallbackQueryPolicy topic prefix",
+        "entity_specificity_pct": "queries matching a menu entity or the fixed baseline ENTITY_LEXICON (concrete named entity)",
+        "known_topic_grounded_pct": "queries grounded in a menu item or FallbackQueryPolicy known topic prefix"
+    },
+    "profiles": [
+        {
+            "name": "empty_menu",
+            "description": "Empty menu: pure fallback exploration pool",
+            "seed": 101,
+            "parameters": {
+                "comfort": 0.5,
+                "formatMix": 0.5,
+                "popularityMix": 0.5,
+                "blacklist": []
+            },
+            "menu": [],
+            "mix": {
+                "menuShare": 0.0,
+                "fallbackShare": 1.0,
+                "aiShare": 0.0
+            },
+            "routing": {
+                "total": 100,
+                "dropped": 0,
+                "perSource": {
+                    "YOUTUBE": 20,
+                    "REDDIT": 20,
+                    "X": 20,
+                    "INSTAGRAM": 20,
+                    "TIKTOK": 20
+                }
+            },
+            "metrics": {
+                "total_queries": 100,
+                "distinct_queries": 100,
+                "distinctness_pct": 100.0,
+                "plausible_pct": 100.0,
+                "gibberish_junk_pct": 0.0,
+                "keyword_2_to_4_valid_pct": 93.0,
+                "word_count_2_to_4_pct": 93.0,
+                "word_count_distribution": {
+                    "1": 4,
+                    "2": 37,
+                    "3": 44,
+                    "4": 12,
+                    "5": 3
+                },
+                "avg_words": 2.73,
+                "topic_category_spread_count": 26,
+                "topic_category_distribution": {
+                    "Animals & Pets": 5,
+                    "Art & Design": 4,
+                    "Craft & DIY": 5,
+                    "Culture & Traditions": 1,
+                    "Engineering": 4,
+                    "Extreme & Stunts": 4,
+                    "Film & TV": 5,
+                    "Fitness & Health": 1,
+                    "Food & Cooking": 2,
+                    "Gaming": 1,
+                    "History": 2,
+                    "Home & Garden": 5,
+                    "Machines & Workshop": 3,
+                    "Mind & Puzzles": 1,
+                    "Music": 8,
+                    "Nature & Wildlife": 7,
+                    "Other": 20,
+                    "Photography": 1,
+                    "Science": 3,
+                    "Space": 1,
+                    "Sports & Movement": 2,
+                    "Tech": 3,
+                    "Textiles & Fiber": 1,
+                    "Transport": 7,
+                    "Travel & Places": 2,
+                    "Water & Ocean": 2
+                },
+                "entity_specificity_pct": 64.0,
+                "known_topic_grounded_pct": 80.0,
+                "menu_query_share_pct": 0.0,
+                "routed_query_pct": 65.0
+            },
+            "queries": [
+                {
+                    "text": "untold underground tunnels explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "lost footage reverse engineering teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "retro bulldozer build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "untold heavy machinery build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "underground water cooling",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "quadcopter teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "breakdancing",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "skimboard documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "medieval combat",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "fingerstyle guitar performance",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "ancient rome timeline",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "engine rebuild review",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "barbecue street food",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "street art",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "secret archaeology story",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "secret wind tunnel explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "physics demo experiment",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "skateboarding breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "aquascaping close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "guitar solo cover",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "miniature worlds guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "microscope slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "foraging encounter",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "car detailing build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "rare photo restoration",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "tool restoration workshop",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "linear motor demonstration",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "lawn care makeover",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "abandoned places",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "indie games walkthrough",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "timelapse nature close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "eagle nest",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "paragliding slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "fever dream mountaineering",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "pinball restore repair",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "sitcom clips documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "car drift review",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "trams walkaround",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "practical effects scene breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "tattoo art technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "sheet metal build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "bonsai makeover",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "house tour",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "lost media",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "sailing underwater",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "live concert",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "secret dressage behavior",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "smart home teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "paragliding highlights",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "giant hanbok documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "dog training",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "guitar building technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "cursed optical illusion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "ballet ceremony",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "wildcats",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "cabin build guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "iceberg rockhounding",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "foundry process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "declutter timelapse",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "fever dream raspberry pi teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "origami guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "poster design",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "national park travel vlog",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "fever dream aquarium behavior",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "glitch prank",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "geology explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "beatbox rehearsal",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "fly fishing close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "farrier care",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "photography review",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "miniature reef tank care",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "volcano slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "bread making taste test",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "shibori timelapse",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "practical effects behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "water cooling guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "glitch cheese making",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "kirigami",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "chaotic interior design",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "quadcopter",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "breathwork training",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "drum solo remix",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "live concert tutorial",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "chaotic city walk",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "model trains rebuild",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "documentary behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "water cooling benchmark",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "lockpicking explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "beekeeping care",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "skimboard record",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "mycology slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "tall ship comparison",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "busker tutorial",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "harp tutorial",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "iss tour close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "charcoal drawing tutorial",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "cat training",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "karting review",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "timelapse nature sounds",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "blacksmithing workshop",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                }
+            ]
+        },
+        {
+            "name": "gaming_music_menu",
+            "description": "Gaming + music menu at balanced dials",
+            "seed": 202,
+            "parameters": {
+                "comfort": 0.5,
+                "formatMix": 0.5,
+                "popularityMix": 0.5,
+                "blacklist": []
+            },
+            "menu": [
+                {
+                    "topic": "Minecraft",
+                    "weight": 0.9,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Elden Ring",
+                    "weight": 0.8,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Hades",
+                    "weight": 0.7,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Stardew Valley",
+                    "weight": 0.6,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Aphex Twin",
+                    "weight": 0.8,
+                    "category": "Music",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Radiohead",
+                    "weight": 0.7,
+                    "category": "Music",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "King Gizzard",
+                    "weight": 0.6,
+                    "category": "Music",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Massive Attack",
+                    "weight": 0.5,
+                    "category": "Music",
+                    "subcategory": ""
+                }
+            ],
+            "mix": {
+                "menuShare": 0.5,
+                "fallbackShare": 0.5,
+                "aiShare": 0.0
+            },
+            "routing": {
+                "total": 100,
+                "dropped": 0,
+                "perSource": {
+                    "YOUTUBE": 20,
+                    "REDDIT": 20,
+                    "X": 20,
+                    "INSTAGRAM": 20,
+                    "TIKTOK": 20
+                }
+            },
+            "metrics": {
+                "total_queries": 100,
+                "distinct_queries": 100,
+                "distinctness_pct": 100.0,
+                "plausible_pct": 100.0,
+                "gibberish_junk_pct": 0.0,
+                "keyword_2_to_4_valid_pct": 95.0,
+                "word_count_2_to_4_pct": 95.0,
+                "word_count_distribution": {
+                    "1": 5,
+                    "2": 37,
+                    "3": 51,
+                    "4": 7
+                },
+                "avg_words": 2.6,
+                "topic_category_spread_count": 25,
+                "topic_category_distribution": {
+                    "Animals & Pets": 2,
+                    "Art & Design": 1,
+                    "Astronomy": 1,
+                    "Craft & DIY": 2,
+                    "Culture & Traditions": 4,
+                    "Engineering": 3,
+                    "Extreme & Stunts": 2,
+                    "Film & TV": 1,
+                    "Fitness & Health": 1,
+                    "Food & Cooking": 2,
+                    "Gaming": 28,
+                    "History": 1,
+                    "Machines & Workshop": 1,
+                    "Mind & Puzzles": 2,
+                    "Music": 23,
+                    "Nature & Wildlife": 4,
+                    "Other": 10,
+                    "Photography": 1,
+                    "Space": 2,
+                    "Sports & Movement": 2,
+                    "Tech": 1,
+                    "Textiles & Fiber": 1,
+                    "Transport": 1,
+                    "Travel & Places": 3,
+                    "Water & Ocean": 1
+                },
+                "entity_specificity_pct": 84.0,
+                "known_topic_grounded_pct": 90.0,
+                "menu_query_share_pct": 50.0,
+                "routed_query_pct": 43.0
+            },
+            "queries": [
+                {
+                    "text": "Minecraft",
+                    "reason": "menu",
+                    "weight": 0.035714,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Elden Ring",
+                    "reason": "menu",
+                    "weight": 0.025974,
+                    "menuItem": "Elden Ring",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Aphex Twin",
+                    "reason": "menu",
+                    "weight": 0.035714,
+                    "menuItem": "Aphex Twin",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Hades",
+                    "reason": "menu",
+                    "weight": 0.025,
+                    "menuItem": "Hades",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Radiohead",
+                    "reason": "menu",
+                    "weight": 0.025,
+                    "menuItem": "Radiohead",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Stardew Valley",
+                    "reason": "menu",
+                    "weight": 0.021429,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "King Gizzard",
+                    "reason": "menu",
+                    "weight": 0.021429,
+                    "menuItem": "King Gizzard",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Massive Attack",
+                    "reason": "menu",
+                    "weight": 0.029762,
+                    "menuItem": "Massive Attack",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Minecraft reaction",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "King Gizzard tutorial",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "King Gizzard",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring build",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "Stardew Valley story",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": []
+                },
+                {
+                    "text": "Radiohead pov",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Radiohead",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft deep dive",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Hades clips",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Hades",
+                    "routedSources": []
+                },
+                {
+                    "text": "Aphex Twin acoustic",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Aphex Twin",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Stardew Valley tips",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": []
+                },
+                {
+                    "text": "Hades pov",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Hades",
+                    "routedSources": []
+                },
+                {
+                    "text": "Hades gameplay",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Hades",
+                    "routedSources": []
+                },
+                {
+                    "text": "King Gizzard acoustic",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "King Gizzard",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring speedrun",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "King Gizzard live",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "King Gizzard",
+                    "routedSources": []
+                },
+                {
+                    "text": "Radiohead explained",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Radiohead",
+                    "routedSources": []
+                },
+                {
+                    "text": "Stardew Valley walkthrough",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring explained",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "Massive Attack pov",
+                    "reason": "menu",
+                    "weight": 0.00744,
+                    "menuItem": "Massive Attack",
+                    "routedSources": []
+                },
+                {
+                    "text": "Stardew Valley lore",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": []
+                },
+                {
+                    "text": "Stardew Valley breakdown",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": []
+                },
+                {
+                    "text": "Aphex Twin rehearsal",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Aphex Twin",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Hades lore",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Hades",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft edit",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Hades clutch",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Hades",
+                    "routedSources": []
+                },
+                {
+                    "text": "King Gizzard clips",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "King Gizzard",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft boss fight",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Radiohead deep dive",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Radiohead",
+                    "routedSources": []
+                },
+                {
+                    "text": "Aphex Twin session",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Aphex Twin",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Minecraft lore",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring lore",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring walkthrough",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "Radiohead history",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Radiohead",
+                    "routedSources": []
+                },
+                {
+                    "text": "Massive Attack story",
+                    "reason": "menu",
+                    "weight": 0.00744,
+                    "menuItem": "Massive Attack",
+                    "routedSources": []
+                },
+                {
+                    "text": "King Gizzard story",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "King Gizzard",
+                    "routedSources": []
+                },
+                {
+                    "text": "Radiohead remix",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Radiohead",
+                    "routedSources": []
+                },
+                {
+                    "text": "Radiohead tutorial",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Radiohead",
+                    "routedSources": []
+                },
+                {
+                    "text": "Hades mod",
+                    "reason": "menu",
+                    "weight": 0.00625,
+                    "menuItem": "Hades",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring tips",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "Aphex Twin remix",
+                    "reason": "menu",
+                    "weight": 0.008929,
+                    "menuItem": "Aphex Twin",
+                    "routedSources": []
+                },
+                {
+                    "text": "Elden Ring story",
+                    "reason": "menu",
+                    "weight": 0.006494,
+                    "menuItem": "Elden Ring",
+                    "routedSources": []
+                },
+                {
+                    "text": "Stardew Valley gameplay",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "Stardew Valley",
+                    "routedSources": []
+                },
+                {
+                    "text": "King Gizzard history",
+                    "reason": "menu",
+                    "weight": 0.005357,
+                    "menuItem": "King Gizzard",
+                    "routedSources": []
+                },
+                {
+                    "text": "sheet metal",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "strongman stunts ceremony",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "rug tufting technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "untold space history documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "rare farrier",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "secret vinyl dj performance",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "ant colony footage",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "large format",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "aerial silk process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "drumming live",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "go game solution",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "rabbit hole gyroscope experiment",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "joinery",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "forgotten gyroscope",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "carnival craft",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "giant esp32 build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "formula 1 explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "lathe work test",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "secret gyroscope explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "yoga flow coach",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "planetarium discovery",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "bird flight",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "night walk guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "restoration archive deep dive",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "fencing competition",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "foraging habitat",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "ant farm behavior",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "lego builds diy",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "iceberg computer setup build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "quadcopter teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "deep sea slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "pinball restore process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "handmade pasta plating",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "absurd archery highlights",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "skateboarding run",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "telescope breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "indoor skydiving",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "pc build explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "wheat harvest history",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "math puzzle walkthrough",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "street food process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "skimboard documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "national park travel vlog",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "watercolor showcase",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "absurd camcorder",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "aurora",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "scuba diving guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "animatronics edit",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "mars rover discovery",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "market tour documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                }
+            ]
+        },
+        {
+            "name": "niche_low_popularity",
+            "description": "Niche profile: popularityMix=0.1, indie games + underground artists",
+            "seed": 303,
+            "parameters": {
+                "comfort": 0.5,
+                "formatMix": 0.4,
+                "popularityMix": 0.1,
+                "blacklist": []
+            },
+            "menu": [
+                {
+                    "topic": "Signalis",
+                    "weight": 0.8,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Outer Wilds",
+                    "weight": 0.7,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Disco Elysium",
+                    "weight": 0.7,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Tunic",
+                    "weight": 0.5,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Midori Takada",
+                    "weight": 0.6,
+                    "category": "Music",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Nala Sinephro",
+                    "weight": 0.6,
+                    "category": "Music",
+                    "subcategory": ""
+                }
+            ],
+            "mix": {
+                "menuShare": 0.5,
+                "fallbackShare": 0.5,
+                "aiShare": 0.0
+            },
+            "routing": {
+                "total": 100,
+                "dropped": 0,
+                "perSource": {
+                    "YOUTUBE": 20,
+                    "REDDIT": 20,
+                    "X": 20,
+                    "INSTAGRAM": 20,
+                    "TIKTOK": 20
+                }
+            },
+            "metrics": {
+                "total_queries": 100,
+                "distinct_queries": 100,
+                "distinctness_pct": 100.0,
+                "plausible_pct": 100.0,
+                "gibberish_junk_pct": 0.0,
+                "keyword_2_to_4_valid_pct": 97.0,
+                "word_count_2_to_4_pct": 97.0,
+                "word_count_distribution": {
+                    "1": 3,
+                    "2": 34,
+                    "3": 53,
+                    "4": 10
+                },
+                "avg_words": 2.7,
+                "topic_category_spread_count": 22,
+                "topic_category_distribution": {
+                    "Animals & Pets": 3,
+                    "Books & Words": 1,
+                    "Craft & DIY": 2,
+                    "Culture & Traditions": 4,
+                    "Engineering": 1,
+                    "Everyday Physics": 1,
+                    "Extreme & Stunts": 1,
+                    "Film & TV": 1,
+                    "Fitness & Health": 1,
+                    "Food & Cooking": 4,
+                    "Gaming": 33,
+                    "History": 1,
+                    "Music": 19,
+                    "Nature & Wildlife": 4,
+                    "Other": 10,
+                    "Photography": 3,
+                    "Science": 1,
+                    "Sports & Movement": 3,
+                    "Tech": 1,
+                    "Transport": 3,
+                    "Travel & Places": 1,
+                    "Water & Ocean": 2
+                },
+                "entity_specificity_pct": 83.0,
+                "known_topic_grounded_pct": 90.0,
+                "menu_query_share_pct": 50.0,
+                "routed_query_pct": 60.0
+            },
+            "queries": [
+                {
+                    "text": "Signalis",
+                    "reason": "menu",
+                    "weight": 0.025641,
+                    "menuItem": "Signalis",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Outer Wilds",
+                    "reason": "menu",
+                    "weight": 0.035897,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Disco Elysium",
+                    "reason": "menu",
+                    "weight": 0.032634,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Midori Takada",
+                    "reason": "menu",
+                    "weight": 0.020513,
+                    "menuItem": "Midori Takada",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Nala Sinephro",
+                    "reason": "menu",
+                    "weight": 0.034188,
+                    "menuItem": "Nala Sinephro",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Tunic",
+                    "reason": "menu",
+                    "weight": 0.03663,
+                    "menuItem": "Tunic",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Tunic documentary",
+                    "reason": "menu",
+                    "weight": 0.009158,
+                    "menuItem": "Tunic",
+                    "routedSources": []
+                },
+                {
+                    "text": "Nala Sinephro concert",
+                    "reason": "menu",
+                    "weight": 0.008547,
+                    "menuItem": "Nala Sinephro",
+                    "routedSources": []
+                },
+                {
+                    "text": "Disco Elysium walkthrough",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Outer Wilds challenge",
+                    "reason": "menu",
+                    "weight": 0.008974,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": []
+                },
+                {
+                    "text": "Outer Wilds speedrun",
+                    "reason": "menu",
+                    "weight": 0.008974,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Signalis build",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Signalis clutch",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis clips",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Nala Sinephro documentary",
+                    "reason": "menu",
+                    "weight": 0.008547,
+                    "menuItem": "Nala Sinephro",
+                    "routedSources": []
+                },
+                {
+                    "text": "Midori Takada session",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Midori Takada performance",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Tunic speedrun",
+                    "reason": "menu",
+                    "weight": 0.009158,
+                    "menuItem": "Tunic",
+                    "routedSources": []
+                },
+                {
+                    "text": "Midori Takada music",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Signalis explained",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis boss fight",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Midori Takada edit",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis edit",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Disco Elysium clips",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Outer Wilds gaming",
+                    "reason": "menu",
+                    "weight": 0.008974,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Midori Takada history",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis breakdown",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Outer Wilds story",
+                    "reason": "menu",
+                    "weight": 0.008974,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": []
+                },
+                {
+                    "text": "Outer Wilds clutch",
+                    "reason": "menu",
+                    "weight": 0.008974,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": []
+                },
+                {
+                    "text": "Disco Elysium pov",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Disco Elysium lore",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": []
+                },
+                {
+                    "text": "Nala Sinephro live",
+                    "reason": "menu",
+                    "weight": 0.008547,
+                    "menuItem": "Nala Sinephro",
+                    "routedSources": []
+                },
+                {
+                    "text": "Midori Takada explained",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Nala Sinephro history",
+                    "reason": "menu",
+                    "weight": 0.008547,
+                    "menuItem": "Nala Sinephro",
+                    "routedSources": []
+                },
+                {
+                    "text": "Disco Elysium mod",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": []
+                },
+                {
+                    "text": "Disco Elysium tips",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Nala Sinephro tutorial",
+                    "reason": "menu",
+                    "weight": 0.008547,
+                    "menuItem": "Nala Sinephro",
+                    "routedSources": []
+                },
+                {
+                    "text": "Outer Wilds lore",
+                    "reason": "menu",
+                    "weight": 0.008974,
+                    "menuItem": "Outer Wilds",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Disco Elysium documentary",
+                    "reason": "menu",
+                    "weight": 0.008159,
+                    "menuItem": "Disco Elysium",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Midori Takada breakdown",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis speedrun",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis walkthrough",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis lore",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Tunic boss fight",
+                    "reason": "menu",
+                    "weight": 0.009158,
+                    "menuItem": "Tunic",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis deep dive",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Midori Takada pov",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Midori Takada story",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Midori Takada cover",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "Signalis gameplay",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Signalis",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Midori Takada concert",
+                    "reason": "menu",
+                    "weight": 0.005128,
+                    "menuItem": "Midori Takada",
+                    "routedSources": []
+                },
+                {
+                    "text": "gone wrong snake feeding",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "blacksmithing satisfying",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "vfx breakdown documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "glitch indigo dye pattern",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "zorb breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "darts slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "motorcycle comparison",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "giant esp32 build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "fresh pasta plating",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "kayaking",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "fail mycology footage",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "dolphin pod habitat",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "volcano sounds",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "market tour night walk",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "fresh pasta taste test",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "absurd anvil work build",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "reptile enclosure close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "conlang review",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "cursed knife skills kitchen",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "secret archaeology story",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "cooking food tour",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "helicopter rebuild",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "papercraft making",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "foraging documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "high voltage demo",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "yoga flow challenge",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "tea culture documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "fail glass blowing timelapse",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "anamorphic tips",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "wwii archive",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "sheep herding",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "railfan documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "server rack experiment",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "baking recipe",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "coffee farm history",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "aerial photography process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "rafting technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "wildcats migration",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "liminal street performer",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "kiteboarding run",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "indie games clips",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "resonance demonstration",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "pow wow explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "muay thai run",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "liminal macro photography breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "festival behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "pigeon racing feeding",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "dam engineering test",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "hang drum",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "photo restoration breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                }
+            ]
+        },
+        {
+            "name": "long_form_format",
+            "description": "Long-form profile: formatMix=0.9",
+            "seed": 404,
+            "parameters": {
+                "comfort": 0.5,
+                "formatMix": 0.9,
+                "popularityMix": 0.4,
+                "blacklist": []
+            },
+            "menu": [
+                {
+                    "topic": "World War II",
+                    "weight": 0.8,
+                    "category": "History",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Ancient Rome",
+                    "weight": 0.7,
+                    "category": "History",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Medieval History",
+                    "weight": 0.5,
+                    "category": "History",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Deep Sea",
+                    "weight": 0.6,
+                    "category": "Science",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Space Exploration",
+                    "weight": 0.7,
+                    "category": "Science",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Documentary Filmmaking",
+                    "weight": 0.6,
+                    "category": "Film & TV",
+                    "subcategory": ""
+                }
+            ],
+            "mix": {
+                "menuShare": 0.5,
+                "fallbackShare": 0.5,
+                "aiShare": 0.0
+            },
+            "routing": {
+                "total": 100,
+                "dropped": 0,
+                "perSource": {
+                    "YOUTUBE": 20,
+                    "REDDIT": 20,
+                    "X": 20,
+                    "INSTAGRAM": 20,
+                    "TIKTOK": 20
+                }
+            },
+            "metrics": {
+                "total_queries": 100,
+                "distinct_queries": 100,
+                "distinctness_pct": 100.0,
+                "plausible_pct": 100.0,
+                "gibberish_junk_pct": 0.0,
+                "keyword_2_to_4_valid_pct": 96.0,
+                "word_count_2_to_4_pct": 96.0,
+                "word_count_distribution": {
+                    "1": 2,
+                    "2": 17,
+                    "3": 75,
+                    "4": 4,
+                    "5": 1,
+                    "6+": 1
+                },
+                "avg_words": 2.88,
+                "topic_category_spread_count": 22,
+                "topic_category_distribution": {
+                    "Art & Design": 2,
+                    "Astronomy": 1,
+                    "Comedy": 1,
+                    "Craft & DIY": 2,
+                    "Culture & Traditions": 6,
+                    "Film & TV": 9,
+                    "Food Science": 1,
+                    "Gaming": 1,
+                    "History": 20,
+                    "Home & Garden": 1,
+                    "Machines & Workshop": 1,
+                    "Mind & Puzzles": 2,
+                    "Music": 2,
+                    "Nature & Wildlife": 2,
+                    "Other": 10,
+                    "Science": 25,
+                    "Space": 1,
+                    "Sports & Movement": 2,
+                    "Tech": 1,
+                    "Textiles & Fiber": 5,
+                    "Transport": 3,
+                    "Water & Ocean": 2
+                },
+                "entity_specificity_pct": 86.0,
+                "known_topic_grounded_pct": 90.0,
+                "menu_query_share_pct": 50.0,
+                "routed_query_pct": 48.0
+            },
+            "queries": [
+                {
+                    "text": "World War II",
+                    "reason": "menu",
+                    "weight": 0.082051,
+                    "menuItem": "World War II",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Ancient Rome",
+                    "reason": "menu",
+                    "weight": 0.025641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Space Exploration",
+                    "reason": "menu",
+                    "weight": 0.025641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Deep Sea",
+                    "reason": "menu",
+                    "weight": 0.019231,
+                    "menuItem": "Deep Sea",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Documentary Filmmaking",
+                    "reason": "menu",
+                    "weight": 0.027972,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Medieval History",
+                    "reason": "menu",
+                    "weight": 0.032051,
+                    "menuItem": "Medieval History",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Ancient Rome excavation",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration demo",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Ancient Rome analysis",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Space Exploration experiment",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration history",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Documentary Filmmaking analysis",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea science",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Ancient Rome archive",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Ancient Rome story",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration pov",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Ancient Rome pov",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": []
+                },
+                {
+                    "text": "Documentary Filmmaking explained",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "World War II history",
+                    "reason": "menu",
+                    "weight": 0.020513,
+                    "menuItem": "World War II",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Ancient Rome timeline",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Deep Sea experiment",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Documentary Filmmaking commentary",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "Ancient Rome map",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": []
+                },
+                {
+                    "text": "Documentary Filmmaking history",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration story",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Medieval History clips",
+                    "reason": "menu",
+                    "weight": 0.008013,
+                    "menuItem": "Medieval History",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea build",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea explained",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Ancient Rome explained",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea story",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration teardown",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Deep Sea edit",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea analysis",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Deep Sea pov",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Medieval History map",
+                    "reason": "menu",
+                    "weight": 0.008013,
+                    "menuItem": "Medieval History",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration breakdown",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Ancient Rome documentary",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Space Exploration documentary",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Documentary Filmmaking edit",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea clips",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "Documentary Filmmaking clips",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "Ancient Rome edit",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Ancient Rome",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea demo",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Space Exploration build",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Documentary Filmmaking trailer",
+                    "reason": "menu",
+                    "weight": 0.006993,
+                    "menuItem": "Documentary Filmmaking",
+                    "routedSources": []
+                },
+                {
+                    "text": "Medieval History edit",
+                    "reason": "menu",
+                    "weight": 0.008013,
+                    "menuItem": "Medieval History",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea benchmark",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Medieval History documentary",
+                    "reason": "menu",
+                    "weight": 0.008013,
+                    "menuItem": "Medieval History",
+                    "routedSources": []
+                },
+                {
+                    "text": "Space Exploration analysis",
+                    "reason": "menu",
+                    "weight": 0.00641,
+                    "menuItem": "Space Exploration",
+                    "routedSources": []
+                },
+                {
+                    "text": "Deep Sea breakdown",
+                    "reason": "menu",
+                    "weight": 0.004808,
+                    "menuItem": "Deep Sea",
+                    "routedSources": []
+                },
+                {
+                    "text": "cargo plane documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "star party explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "shoemaking showcase",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "morris dancing documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "music production breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "coffee farm behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "stained glass timelapse",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "forgotten jukebox restoration",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "lost footage vibration experiment",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "marimba cover",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "monastery behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "escape room trick",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "obscure hat making",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "airbrush close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "wire recording documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "harness weaving timelapse",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "sailing",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "boxing run",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "subway restoration",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "harness weaving technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "sari draping ceremony",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "honey harvest process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "juggling",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "arcade boss fight",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "weird chess",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "hidden camera clips",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "scale models process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "smart home guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "flight deck",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "documentary edit",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "untold dollhouse miniatures",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "gear cutting teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "fossil prep timeline",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "fever dream basketball",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "stilt walking history",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "untold log cabin before and after",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "freediving close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "wildcats slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "satellite tracking mission",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "secret smart home",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "ballet technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "lockpicking explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "glitch anvil work process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "synth building satisfying",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "unexplained workshop tour",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "room makeover guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "wildlife habitat",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "tailoring process",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "shibori technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "rubens tube analysis",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "mainstream",
+            "description": "Mainstream profile: popularityMix=0.9",
+            "seed": 505,
+            "parameters": {
+                "comfort": 0.5,
+                "formatMix": 0.5,
+                "popularityMix": 0.9,
+                "blacklist": []
+            },
+            "menu": [
+                {
+                    "topic": "Minecraft",
+                    "weight": 0.9,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Fortnite",
+                    "weight": 0.6,
+                    "category": "Gaming",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Marvel",
+                    "weight": 0.8,
+                    "category": "Film & TV",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Taylor Swift",
+                    "weight": 0.8,
+                    "category": "Music",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "The Beatles",
+                    "weight": 0.7,
+                    "category": "Music",
+                    "subcategory": ""
+                },
+                {
+                    "topic": "Premier League",
+                    "weight": 0.7,
+                    "category": "Sports & Movement",
+                    "subcategory": ""
+                }
+            ],
+            "mix": {
+                "menuShare": 0.5,
+                "fallbackShare": 0.5,
+                "aiShare": 0.0
+            },
+            "routing": {
+                "total": 100,
+                "dropped": 0,
+                "perSource": {
+                    "YOUTUBE": 20,
+                    "REDDIT": 20,
+                    "X": 20,
+                    "INSTAGRAM": 20,
+                    "TIKTOK": 20
+                }
+            },
+            "metrics": {
+                "total_queries": 100,
+                "distinct_queries": 100,
+                "distinctness_pct": 100.0,
+                "plausible_pct": 100.0,
+                "gibberish_junk_pct": 0.0,
+                "keyword_2_to_4_valid_pct": 94.0,
+                "word_count_2_to_4_pct": 94.0,
+                "word_count_distribution": {
+                    "1": 5,
+                    "2": 37,
+                    "3": 47,
+                    "4": 10,
+                    "5": 1
+                },
+                "avg_words": 2.65,
+                "topic_category_spread_count": 22,
+                "topic_category_distribution": {
+                    "Animals & Pets": 2,
+                    "Astronomy": 2,
+                    "Books & Words": 1,
+                    "Craft & DIY": 1,
+                    "Culture & Traditions": 1,
+                    "Engineering": 3,
+                    "Film & TV": 12,
+                    "Fitness & Health": 1,
+                    "Food & Cooking": 1,
+                    "Food Science": 1,
+                    "Gaming": 20,
+                    "History": 3,
+                    "Machines & Workshop": 1,
+                    "Music": 14,
+                    "Nature & Wildlife": 5,
+                    "Other": 10,
+                    "Space": 2,
+                    "Sports & Movement": 13,
+                    "Tech": 1,
+                    "Textiles & Fiber": 1,
+                    "Transport": 4,
+                    "Travel & Places": 1
+                },
+                "entity_specificity_pct": 82.0,
+                "known_topic_grounded_pct": 90.0,
+                "menu_query_share_pct": 50.0,
+                "routed_query_pct": 55.0
+            },
+            "queries": [
+                {
+                    "text": "Minecraft",
+                    "reason": "menu",
+                    "weight": 0.028571,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Marvel",
+                    "reason": "menu",
+                    "weight": 0.02735,
+                    "menuItem": "Marvel",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Taylor Swift",
+                    "reason": "menu",
+                    "weight": 0.035556,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "The Beatles",
+                    "reason": "menu",
+                    "weight": 0.034568,
+                    "menuItem": "The Beatles",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Premier League",
+                    "reason": "menu",
+                    "weight": 0.028283,
+                    "menuItem": "Premier League",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Fortnite",
+                    "reason": "menu",
+                    "weight": 0.024242,
+                    "menuItem": "Fortnite",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Premier League breakdown",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Marvel breakdown",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": []
+                },
+                {
+                    "text": "Marvel analysis",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": []
+                },
+                {
+                    "text": "Premier League history",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Minecraft explained",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Fortnite documentary",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft documentary",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Marvel pov",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": []
+                },
+                {
+                    "text": "Premier League match",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Marvel clips",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Fortnite history",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "Fortnite gaming",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "The Beatles acoustic",
+                    "reason": "menu",
+                    "weight": 0.008642,
+                    "menuItem": "The Beatles",
+                    "routedSources": []
+                },
+                {
+                    "text": "Taylor Swift remix",
+                    "reason": "menu",
+                    "weight": 0.008889,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "Taylor Swift cover",
+                    "reason": "menu",
+                    "weight": 0.008889,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": []
+                },
+                {
+                    "text": "Fortnite clips",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "Premier League pov",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": []
+                },
+                {
+                    "text": "Taylor Swift live",
+                    "reason": "menu",
+                    "weight": 0.008889,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Minecraft build",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Fortnite boss fight",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft deep dive",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Taylor Swift acoustic",
+                    "reason": "menu",
+                    "weight": 0.008889,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Marvel edit",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Minecraft boss fight",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "The Beatles explained",
+                    "reason": "menu",
+                    "weight": 0.008642,
+                    "menuItem": "The Beatles",
+                    "routedSources": []
+                },
+                {
+                    "text": "The Beatles story",
+                    "reason": "menu",
+                    "weight": 0.008642,
+                    "menuItem": "The Beatles",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft clips",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Minecraft breakdown",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Marvel trailer",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": []
+                },
+                {
+                    "text": "Taylor Swift documentary",
+                    "reason": "menu",
+                    "weight": 0.008889,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": []
+                },
+                {
+                    "text": "The Beatles cover",
+                    "reason": "menu",
+                    "weight": 0.008642,
+                    "menuItem": "The Beatles",
+                    "routedSources": []
+                },
+                {
+                    "text": "Fortnite lore",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "Premier League drills",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": []
+                },
+                {
+                    "text": "Marvel review",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Marvel documentary",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": [
+                        "REDDIT",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Taylor Swift session",
+                    "reason": "menu",
+                    "weight": 0.008889,
+                    "menuItem": "Taylor Swift",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "The Beatles documentary",
+                    "reason": "menu",
+                    "weight": 0.008642,
+                    "menuItem": "The Beatles",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft gaming",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "Fortnite edit",
+                    "reason": "menu",
+                    "weight": 0.006061,
+                    "menuItem": "Fortnite",
+                    "routedSources": []
+                },
+                {
+                    "text": "Minecraft clutch",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "Minecraft reaction",
+                    "reason": "menu",
+                    "weight": 0.007143,
+                    "menuItem": "Minecraft",
+                    "routedSources": []
+                },
+                {
+                    "text": "Premier League challenge",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "Premier League technique",
+                    "reason": "menu",
+                    "weight": 0.007071,
+                    "menuItem": "Premier League",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "Marvel deep dive",
+                    "reason": "menu",
+                    "weight": 0.006838,
+                    "menuItem": "Marvel",
+                    "routedSources": []
+                },
+                {
+                    "text": "pinball restore explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "batik making",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "forgotten nebula explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "bookbinding",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "subway explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "badminton technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "obscure rocket launch mission",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "ancient egypt deep dive",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "iceberg tesla coil explained",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "model trains teardown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X"
+                    ]
+                },
+                {
+                    "text": "lost media documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "star party breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "rare handmade pasta recipe",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "bread bakery behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "engineering documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "rocket launch breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "wolf pack wildlife",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "custom pc",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "tall ship rebuild",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "fail dumplings recipe",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "unexplained road trip guide",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "skiing drills",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "flight deck",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "speedrun history reaction",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "storm chasing slow motion",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "jazz piano rehearsal",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "football skills breakdown",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "boxing competition",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "paleontology analysis",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "cnc machining documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "stretching routine workout",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "oddly satisfying indoor skydiving",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                },
+                {
+                    "text": "cheese pull experiment",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "conlang behind the scenes",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "muay thai highlights",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "vintage street food technique",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "rare meteor shower",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "astronomy footage",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "liminal seismograph",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT"
+                    ]
+                },
+                {
+                    "text": "space junk footage",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "REDDIT",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "ice road aerial",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "X",
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "creature design documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "eagle nest documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "wildcats close up",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "TIKTOK"
+                    ]
+                },
+                {
+                    "text": "horse training documentary",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "cat",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE",
+                        "X"
+                    ]
+                },
+                {
+                    "text": "milling machine test",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "fossil prep",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "INSTAGRAM"
+                    ]
+                },
+                {
+                    "text": "cave diving behavior",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": []
+                },
+                {
+                    "text": "tea ceremony taste test",
+                    "reason": "fallback",
+                    "weight": 0.01,
+                    "menuItem": "",
+                    "routedSources": [
+                        "YOUTUBE"
+                    ]
+                }
+            ]
+        }
+    ],
+    "aggregate_metrics": {
+        "total_queries": 500,
+        "distinct_queries": 488,
+        "distinctness_pct": 97.6,
+        "plausible_pct": 100.0,
+        "gibberish_junk_pct": 0.0,
+        "keyword_2_to_4_valid_pct": 95.0,
+        "word_count_2_to_4_pct": 93.0,
+        "word_count_distribution": {
+            "1": 18,
+            "2": 157,
+            "3": 266,
+            "4": 42,
+            "5": 5,
+            "6+": 1
+        },
+        "avg_words": 2.712,
+        "topic_category_spread_count": 31,
+        "topic_category_distribution": {
+            "Animals & Pets": 12,
+            "Art & Design": 7,
+            "Astronomy": 4,
+            "Books & Words": 2,
+            "Comedy": 1,
+            "Craft & DIY": 12,
+            "Culture & Traditions": 16,
+            "Engineering": 11,
+            "Everyday Physics": 1,
+            "Extreme & Stunts": 7,
+            "Film & TV": 28,
+            "Fitness & Health": 4,
+            "Food & Cooking": 9,
+            "Food Science": 2,
+            "Gaming": 83,
+            "History": 27,
+            "Home & Garden": 6,
+            "Machines & Workshop": 6,
+            "Mind & Puzzles": 5,
+            "Music": 66,
+            "Nature & Wildlife": 22,
+            "Other": 60,
+            "Photography": 5,
+            "Science": 29,
+            "Space": 6,
+            "Sports & Movement": 22,
+            "Tech": 7,
+            "Textiles & Fiber": 8,
+            "Transport": 18,
+            "Travel & Places": 7,
+            "Water & Ocean": 7
+        },
+        "entity_specificity_pct": 79.8,
+        "known_topic_grounded_pct": 88.0,
+        "menu_query_share_pct": 40.0,
+        "routed_query_pct": 54.2
+    }
+}

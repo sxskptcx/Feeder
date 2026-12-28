@@ -1,0 +1,2423 @@
+================================================================================
+FEEDER — AI / ML / LLM / EMBEDDING / TOKENIZER / MODEL AUDIT
+STRICT READ-ONLY AUDIT (only this file was created)
+================================================================================
+
+1. HEADER & AUDIT METADATA
+================================================================================
+Audit timestamp (UTC):        2026-12-28T12:28:36Z (session date 2026-12-28)
+Repository:                  /home/sick/AndroidStudioProjects/Feeder
+Branch / commit:             master / 19544efd3b5d3866274fe4f75955d463e74e86d2
+Commit date:                 2026-12-22 23:44:34 +0100 ("haha")
+Tracked files (`git ls-files`): 455
+Main Kotlin source:          163 files, 52,901 lines (app/src/main/java)
+AI package Kotlin:           42 files, 9,203 lines (app/src/main/java/com/example/feeder/ai)
+Unit tests:                  114 files, 17,919 lines, 945 @Test methods (app/src/test/java)
+Instrumented tests:          3 files, 4 @Test methods (app/src/androidTest/java)
+Native C/C++ + headers:      27 files (app/src/main/cpp: CMakeLists, llama_jni.cpp,
+                             stub.cpp, 23 llama.cpp headers; includes 106,364,504 bytes
+                             of app/src/main/jniLibs arm64-v8a .so files)
+Bundled text assets:         app/src/main/assets/ai/vocab.txt (231,508 B)
+                             app/src/main/assets/subreddits_index.bin (6,493,340 B)
+Docs / scripts / evidence:   35 docs/evidence text files + scripts/*.py/*.sh +
+                             feeder_manifest_overhaul_prompt.md (searched for AI terms)
+Read-only verification:      Initial `git status --porcelain` was empty before this
+                             audit. No source, test, config, asset, model, binary,
+                             build, or git state was modified. The ONLY created file is
+                             this `ai_usage_audit.txt`. `git status --porcelain` after
+                             writing must show only untracked `ai_usage_audit.txt`.
+Secret / key scan:            No real API keys, tokens, or secrets found. The only
+                             credential-like path is `local.properties` (SDK path only;
+                             redacted in this audit). `vocab.txt` contains ordinary
+                             vocabulary entries such as "password"/"bearer"; these are
+                             tokenizer vocabulary tokens, not secrets. No key name/value
+                             needed redaction beyond that.
+
+Note on scope: this is an on-device-only AI app. There are no cloud LLM APIs, no
+OpenAI/Anthropic/Gemini/DeepSeek/Ollama/NVIDIA clients, no `google-services.json`, no
+Firebase AI Logic, no MediaPipe/ML Kit/LiteRT/TFLite/ExecuTorch, no Room database, and
+no API keys in the repository. Two runtimes are present: llama.cpp for text generation
+(custom JNI wrapper + Llamatik fallback) and ONNX Runtime for MiniLM embeddings.
+
+================================================================================
+2. EXECUTIVE SUMMARY
+================================================================================
+* [ACTIVE] Text generation stack: Qwen3/Llama3.2/Gemma4 GGUF models are user-downloaded
+  on demand from Hugging Face by `ModelStore`/`ModelFileDownloader`; no model weights
+  exist in git. Runtime is `NativeLlama`/`libfeeder_llama.so` (llama.cpp JNI, arm64-v8a;
+  Hexagon HTP NPU, Adreno OpenCL named, CPU fallback) with `LlamatikEngine`
+  (`com.llamatik:core-android:2.2.2`) as the CPU fallback.
+* [ACTIVE] Embedding stack: `all-MiniLM-L6-v2-qint8.onnx` (23,026,053 B, 384-d int8)
+  via ONNX Runtime Android 1.22.0, CPU only, bundled WordPiece vocab asset
+  (`assets/ai/vocab.txt`, 30,522 tokens). Used for semantic curation, cook digest
+  clustering, menu-merge cosine, and a candidate-vector session cache. A legacy
+  `SubredditMatcher` embedding-rerank path exists but production passes `embedder=null`.
+* [ACTIVE] Only live LLM product feature is "Cook": manual/automatic incremental menu
+  rebuild with `menu_rebuild` prompt v3 (+ optional `menu-polish` prompt v2), strict JSON
+  validation, one repair retry, review/apply/undo, cursor/checkpoint persistence, and
+  thermal/battery gates. Automatic cook runs in foreground after 10 new eats.
+* [DEAD/UNUSED] LLM random-query generation is disabled by hard-coded flag
+  `CookService.QUERY_MODEL_SEEDS_ENABLED = false`; discovery production path passes
+  `aiSeeds = emptyList()` in `DiscoveryWorker.loadSnapshot`. `feed_interests.json`
+  legacy model seeds are ignored by production discovery and only appear in debug Query
+  Lab if present. `SubredditMatcher` embedding rerank, `LlamaEngine.generateJson` grammar
+  mode, `LlamaTextGenerator`, `AiTask.fromId`, and `SearchIndex` have no production caller.
+* [FALLBACK] Non-AI discovery is fully operational: deterministic menu expansion
+  (`QueryMixPolicy`), curated keyword/category bank (`FallbackQueryPolicy`), category
+  suffix guards (`TopicSuffixPolicy`), shuffled-deck + cooldown (`SubredditDeckPolicy`,
+  `QueryHistoryStore`). It is the current shipping discovery path, not a stub.
+* [FALLBACK] Lexical curation (`MenuMatcher`/`CurationPolicy`) works without embeddings;
+  raw eat-line prompt digest works without embeddings; text matching in
+  `MenuRebuildPolicy` works without vectors. Removing embeddings degrades semantic
+  ranking/merge quality but does not break feed, menu, or discovery contracts.
+* [ACTIVE / NON-AI] Deterministic AI-adjacent heuristics exist and are easy to mistake
+  for ML: `AiContentFilterPolicy` (regex/subreddit/metadata "Hide AI-generated"),
+  `RedditNsfwPolicy` (keyword/subreddit lists), `LanguageDetector`/`LanguagePolicy`
+  (script/stopword/region rules), `CurationPolicy` (weighted score + random exploration),
+  `PreferenceEngine` (string matching), `SubredditMatcher` lexical scoring, and
+  `scripts/generate_subreddit_index.py` regex classification. They must not be labeled
+  as neural/AI models in the migration plan.
+* Biggest surprise/hidden item: `com.llamatik:core-android:2.2.2` transitively packages
+  unused speech ML libraries `libwhisper.so` and `libparakeet.so`, plus 7 CPU ISA
+  variants and `libllama_jni.so` (~39.5 MB); debug APK is 141,051,124 bytes and AI-only
+  packaged entries are ~95.2 MB uncompressed (~50.5 MB compressed). Also a debug-only
+  host llama-server HTTP path (`TextGenerationService.devServerUrl`) can send prompts
+  over cleartext localhost/10.0.2.2 in debuggable builds.
+* Coupling: moderate-to-high around Cook/menu and storage; low for discovery because the
+  AI query branch is already disabled. Main refactor blast radius is
+  `FeedStorage`/`FeedRepository`/`MenuPolicy`/`MenuScreen`/`VideoFeedScreen`/
+  `SettingsSheet`, plus 42 files in `ai/` and native/ProGuard/build metadata.
+* No AI-run code was executed, no Gradle task was run, no device state was queried or
+  changed; APK/native sizes come from already-present build outputs (timestamped
+  2026-12-22 23:31) and git-tracked files.
+
+================================================================================
+3. BUILD, DEPENDENCIES, NATIVE/CMAKE, MANIFEST & SIZE/ABI SNAPSHOT
+================================================================================
+3.1 Gradle / dependency declarations [BUILD/PACKAGING]
+--------------------------------------------------------------------------------
+* [BUILD/PACKAGING] `gradle/libs.versions.toml:16` `onnxruntime = "1.22.0"`.
+* [BUILD/PACKAGING] `gradle/libs.versions.toml:17` `llamatik = "2.2.2"`.
+* [BUILD/PACKAGING] `gradle/libs.versions.toml:47`
+  `onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }`.
+* [BUILD/PACKAGING] `gradle/libs.versions.toml:48`
+  `llamatik-core = { group = "com.llamatik", name = "core", version.ref = "llamatik" }`.
+* [BUILD/PACKAGING] `app/build.gradle.kts:94-97` applies both:
+  - line 94 comment "Phase 3.0b: on-device embedding inference (all-MiniLM-L6-v2 int8 ONNX)"
+  - line 95 `implementation(libs.onnxruntime.android)`
+  - line 96 comment "Phase 3.1a: llama.cpp runtime (Llamatik, MIT) for Qwen3 0.6B text generation"
+  - line 97 `implementation(libs.llamatik.core)`.
+* [BUILD/PACKAGING] `settings.gradle.kts:18-25` repositories: google/mavenCentral/jitpack;
+  no AI-specific repository. `build.gradle.kts:1-6` only Android/Kotlin/Compose/serialization
+  plugins; no AI plugin.
+* [BUILD/PACKAGING] `app/build.gradle.kts:23-33` NDK ABI filter and CMake arg:
+  - `23-26` `abiFilters += listOf("arm64-v8a")` (comment: Galaxy Z Fold 6 / Hexagon).
+  - `27-33` `externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }`
+    (comment: accelerated llama.cpp libs statically link STL).
+* [BUILD/PACKAGING] `app/build.gradle.kts:36-40` CMake path
+  `src/main/cpp/CMakeLists.txt`.
+* [BUILD/PACKAGING] `app/build.gradle.kts:42-52` packaging:
+  `useLegacyPackaging = true`, `keepDebugSymbols += "**/*.zip.so"` (comment covers
+  Python/FFmpeg zip libs; legacy packaging is also how extracted `.so` are installed).
+* [BUILD/PACKAGING] `app/build.gradle.kts:55-61` release optimization enabled with
+  `packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")`; no release signing
+  config (README/docs note release signing gap).
+
+3.2 Native / CMake / JNI [BUILD/PACKAGING]
+--------------------------------------------------------------------------------
+* [BUILD/PACKAGING] `app/src/main/cpp/CMakeLists.txt:7-34`: for arm64-v8a builds
+  `feeder_llama` from `llama_jni.cpp`, includes `llama/include`, links imported
+  `../jniLibs/${ANDROID_ABI}/libllama.so` and `libggml.so`, plus `android log`.
+  Lines 35-39 build `stub.cpp` for non-arm64 (empty `JNI_OnLoad`; NativeLlama reports
+  unavailable). `app/src/main/cpp/stub.cpp:1-7`.
+* [BUILD/PACKAGING] `app/src/main/cpp/llama_jni.cpp:1-356` is the custom JNI bridge
+  (`NativeLlama.nativeInit/nativeGenerate/nativeCancel/nativeFree`):
+  - lines 122-137 `configure_backend_env`: `GGML_HEXAGON_DEVICES=1` for htp1, `2` for
+    htp2; sets `ADSP_LIBRARY_PATH` to native lib dir if unset.
+  - lines 162-241 nativeInit: backend `gpu` -> `GPUOpenCL`; `htp1`/`htp2` -> `HTP0`
+    + optional `HTP1`; `cpu` -> `n_gpu_layers=0`; otherwise 99; model load from file;
+    context `max(512, context_tokens)`; HTP batch 256/ubatch 128 else 512/256; threads;
+    abort callback.
+  - lines 243-331 nativeGenerate: tokenize, truncate prompt to `n_ctx - 16` (lines
+    267-271), batched decode with cancel check lines 273-281, sampler: repeat penalty
+    (64 window) lines 286-291, temperature<=0 greedy lines 292-293, else top-k/top-p/
+    temp/dist with `std::time(nullptr)` seed lines 294-300, max token loop lines
+    304-318; catches C++ exceptions to avoid std::terminate lines 320-330.
+  - lines 333-356 nativeCancel sets atomic cancel; nativeFree frees ctx/model/session.
+* [BUILD/PACKAGING] `app/src/main/jniLibs/arm64-v8a/` (git-tracked prebuilt AI native
+  libs): total 106,364,504 bytes apparent bytes (du reports 103.9 MiB due links):
+  - `libllama.so` 46,650,688 B; `libggml.so` 389,088 B; `libggml-base.so` 8,407,416 B;
+    `libggml-cpu.so` 5,223,088 B; `libggml-hexagon.so` 10,140,112 B;
+    `libggml-opencl.so` 17,924,184 B; `libggml-rpc.so` 7,317,312 B;
+    `libggml-htp-v73.so` 2,049,992 B; `-v75` 2,054,440 B; `-v79` 2,050,472 B;
+    `-v81` 2,078,856 B; `-v85` 2,078,856 B.
+  - SHA-256 sample (all files were hashed during audit; full list can be regenerated):
+    `libllama.so` not shown here; e.g. `libggml-base.so`
+    `97c5344d26e21fcb39a46b7d4ac0201efb98a5ae7f181522bcf424562b946189`,
+    `libggml-hexagon.so` `b8be631bc01eafaed6b15803fe275a0e89c672af338d84b09c846901419c76a2`,
+    `libggml-opencl.so` `1ba47e6efcf035c9fbdb5a3722a4c1864b14a16e35c04d1f466efb107282a994`.
+* [BUILD/PACKAGING] `app/src/main/cpp/llama/include/` contains 23 upstream llama.cpp/
+  ggml headers (ggml*.h, gguf.h, llama*.h, mtmd*.h); no app logic. No other native
+  directories/JNI code exist in `app/src/main` outside `cpp/` and `jniLibs/`.
+* [BUILD/PACKAGING] `app/src/main/keepRules/rules.keep`:
+  - lines 11-15 keep `com.example.feeder.ai.NativeLlama` and all `native` methods.
+  - lines 44-45 keep all `com.example.feeder.storage.**` and `com.example.feeder.ai.**`.
+  - lines 47-53 keep `ai.onnxruntime.**`, `ai.onnxruntime.providers.**`,
+    `com.llamatik.**`.
+  - lines 61-63 keep WorkManager workers including `com.example.feeder.ai.EvidenceEnrichmentWorker`.
+  - These rules are coupled to AI; removal can delete ONNX/Llamatik/NativeLlama rules
+    and keep `EvidenceEnrichmentWorker` only if that non-AI worker is retained/relocated.
+
+3.3 Manifest / permissions / native library declarations [BUILD/PACKAGING]
+--------------------------------------------------------------------------------
+* [BUILD/PACKAGING] `app/src/main/AndroidManifest.xml:5-7` permissions:
+  `INTERNET`, `ACCESS_NETWORK_STATE`, `VIBRATE` (INTERNET serves feed/network fetches
+  and model downloads; no AI-specific permission exists).
+* [BUILD/PACKAGING] `app/src/main/AndroidManifest.xml:19-27`: `<uses-native-library>`
+  `libOpenCL.so` (required=false) and `libcdsprpc.so` (required=false), explicitly for
+  Adreno OpenCL GPU and Hexagon FastRPC NPU. These are pure AI-related manifest entries.
+* [BUILD/PACKAGING] No `<queries>`, no `<service>`/`<receiver>`/`<provider>` for AI,
+  no NPU/AICore metadata in app manifest. Manifest has only `MainActivity` launcher
+  activity and `FeederApplication` application class (`AndroidManifest.xml:9-41`).
+* [BUILD/PACKAGING] Merged debug manifest (read from existing build output
+  `app/build/intermediates/merged_manifests/debug/.../AndroidManifest.xml`) adds
+  WorkManager services/receivers, `WAKE_LOCK`, `RECEIVE_BOOT_COMPLETED`,
+  `FOREGROUND_SERVICE`, Room `MultiInstanceInvalidationService` (transitive from a
+  dependency; no Room code in app source), and debug `networkSecurityConfig`; no AI
+  services. Debug manifest `app/src/debug/AndroidManifest.xml:1-5` attaches
+  `network_security_config.xml`; that config allows cleartext only for `10.0.2.2`,
+  `127.0.0.1`, `localhost` (`app/src/debug/res/xml/network_security_config.xml:7-14`),
+  matching the debug-only host llama-server path.
+* [BUILD/PACKAGING] `.gitignore:1-15` ignores Gradle/build/IDE/local.properties only;
+  no model directory/submodule ignore. `app/.gitignore` ignores `/build`. `files/models`
+  is a runtime app-private path, never git-tracked.
+
+3.4 Size / ABI snapshot (read-only from existing artifacts)
+--------------------------------------------------------------------------------
+* [BUILD/PACKAGING] Git-tracked jniLibs only arm64-v8a; `abiFilters` arm64-v8a; debug
+  APK `app/build/outputs/apk/debug/app-debug.apk` (already present, 2026-12-22) is
+  141,051,124 bytes and contains only `lib/arm64-v8a/`.
+* [BUILD/PACKAGING] Existing debug APK AI-related packaged entries (uncompressed /
+  compressed bytes from zip metadata):
+  - `libllama_jni.so` 39,534,384 / 21,861,292 (Llamatik)
+  - `libonnxruntime.so` 18,214,224 / 8,525,766; `libonnxruntime4j_jni.so` 75,720 / 30,518
+  - `libggml-opencl.so` 5,029,080 / 1,740,082; `libggml-hexagon.so` 1,178,128 / 592,561
+  - `libggml-htp-v73..v85.so` each ~1.97 MB uncompressed (~1.39 MB compressed)
+  - `libllama.so` 4,639,520 / 2,441,857; `libllama-common.so` 4,532,280 / 2,139,374
+  - `libggml-base.so` 1,095,816 / 590,093; `libggml-cpu.so` 929,768 / 522,893;
+    `libggml.so` 31,408 / 17,153; `libggml-rpc.so` 831,600 / 350,567
+  - `libfeeder_llama.so` 1,093,616 / 431,201
+  - Llamatik CPU ISA variants `libggml-cpu-android_armv8.0_1` through `armv9.2_2`
+    (7 files, total ~6.2 MB uncompressed / ~3.25 MB compressed)
+  - `libomp.so` 973,944 / 437,808; `libparakeet.so` 149,368 / 79,592;
+    `libwhisper.so` 588,344 / 301,156 (speech ML libraries from Llamatik AAR; no app
+    source reference)
+  - `assets/ai/vocab.txt` 231,508 / 163,311; `assets/subreddits_index.bin`
+    6,493,340 / 6,848,222 (non-AI deterministic asset; listed for separation).
+  - AI-only subtotal excluding subreddits index: ~95,179,296 B uncompressed /
+    ~50,465,454 B compressed. Non-AI packaging includes Python/FFmpeg zip bundles
+    (e.g. `libffmpeg.zip.so` 35.6 MB, `libpython.zip.so` 14.3 MB).
+* [BUILD/PACKAGING] `libllama_jni.so`/`libwhisper.so`/`libparakeet.so` etc. are
+  attributed to `com.llamatik:core-android:2.2.2` in
+  `app/build/intermediates/merged_native_libs_blame/debug/.../native-libs-blame-debug-report.txt`;
+  `libllama.so`/`libggml*.so`/`libfeeder_llama.so` are Project (app/src/main/jniLibs +
+  CMake). `libqjs.so` in the APK belongs to youtubedl-android, not AI.
+
+================================================================================
+4. MODEL FILES, TOKENIZERS, ASSETS, DOWNLOADERS & RUNTIME STORAGE
+================================================================================
+4.1 Catalog models (declared in `app/src/main/java/com/example/feeder/ai/ModelCatalog.kt`)
+--------------------------------------------------------------------------------
+All entries are `version = 1`, `kind` is TEXT_GENERATION or EMBEDDING. Files are NOT
+in git; they are downloaded on demand to `files/models/<fileName>` and recorded in
+`ai_models.json`. Exact catalog lines: `ModelCatalog.kt:56-195`; catalog list lines
+198-206.
+
+ID | file | kind/family | bytes | SHA-256 | URL | license/minRam/ctx/threads/dim | cite
+---
+1. `qwen3-0.6b-q4-k-m` | `Qwen3-0.6B-Q4_K_M.gguf` | TEXT/QWEN3 | 396,705,472 | `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` | https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf | Apache-2.0, 2048 MB, 4096 ctx, 4 threads | `ModelCatalog.kt:56-71`
+2. `qwen3-0.6b-abliterated-q4-k-m` | `Qwen3-0.6B-abliterated.Q4_K_M.gguf` | TEXT/QWEN3 | 396,704,896 | `405ecd904c83015cabaf2f30a8ecb52b5d71711752a78a363f7abad5fa1b5c97` | https://huggingface.co/mradermacher/Qwen3-0.6B-abliterated-GGUF/resolve/main/Qwen3-0.6B-abliterated.Q4_K_M.gguf | Apache-2.0, 2048 MB, 4096 ctx, 4 threads | `ModelCatalog.kt:82-97`
+3. `qwen3-1.7b-abliterated-q4-k-m` | `Qwen3-1.7B-abliterated.Q4_K_M.gguf` | TEXT/QWEN3 | 1,107,409,024 | `6fb5977ef935e2a54c0bd5ec45e841d5ba4256b2223c25b4f707553abac8f448` | https://huggingface.co/mradermacher/Qwen3-1.7B-abliterated-GGUF/resolve/main/Qwen3-1.7B-abliterated.Q4_K_M.gguf | Apache-2.0, 6144 MB, 4096 ctx, 4 threads | `ModelCatalog.kt:107-122`
+4. `llama-3.2-1b-q4-k-m` | `Llama-3.2-1B-Instruct-Q4_K_M.gguf` | TEXT/LLAMA3 | 807,694,464 | `6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83` | https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf | Llama 3.2 Community License, 3072 MB, 8192 ctx, 4 threads | `ModelCatalog.kt:124-139`
+5. `gemma-4-e2b-it-q4-k-m` | `gemma-4-E2B-it-Q4_K_M.gguf` | TEXT/GEMMA4 | 3,106,738,272 | `740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8` | https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf | Gemma Terms of Use, 6144 MB, 8192 ctx, 4 threads | `ModelCatalog.kt:141-156`
+6. `qwen3-4b-instruct-2507-abliterated-q4-k-m` | `Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf` | TEXT/QWEN3 | 2,497,280,416 | `2ce8d9df06c01bdc6e17c5fa754bc31b6ee4fe9ea1634a8a20c3dfd84b18b317` | https://huggingface.co/mradermacher/Qwen3-4B-Instruct-2507-abliterated-i1-GGUF/resolve/main/Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf | Apache-2.0, 6144 MB, 4096 ctx, 4 threads | `ModelCatalog.kt:163-180`
+7. `all-minilm-l6-v2-int8` | `all-MiniLM-L6-v2-qint8.onnx` | EMBEDDING | 23,026,053 | `4278337fd0ff3c68bfb6291042cad8ab363e1d9fbc43dcb499fe91c871902474` | https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/onnx/model_qint8_arm64.onnx | Apache-2.0, 1024 MB, dimension=384 | `ModelCatalog.kt:182-195`
+
+* [ACTIVE] Total declared bytes for all 7 catalog files: 8,335,558,597 B (~7.76 GiB)
+  if a user downloads every model; text models alone 8,312,532,544 B.
+* [ACTIVE] `ModelCatalog.MINILM` is the only model consumed by `EmbeddingService`
+  (`EmbeddingService.kt:74,107,202`); all TEXT_GENERATION entries are selectable in
+  Settings but only one active text model is loaded at a time.
+* [DEAD/UNUSED] `QWEN3_0_6B_ABLITERATED` is documented as the RandomQueries model
+  (`ModelCatalog.kt:73-81`) and still appears in `ModelSelectionPolicy.QUERY_MODEL_PREFERENCE`
+  (`ModelSelectionPolicy.kt:23-28`), but RandomQueries is disabled in `CookService.kt:1282`.
+* [BUILD/PACKAGING] `ModelCatalog.kt:19-22` comments say catalog checksums/sizes were
+  taken from Hugging Face LFS metadata in Dec 2026; remote URLs were NOT fetched in this
+  read-only audit (no network verification).
+
+4.2 Bundled tokenizer/asset and non-model assets
+--------------------------------------------------------------------------------
+* [ACTIVE] `app/src/main/assets/ai/vocab.txt` — BERT uncased WordPiece vocabulary for
+  MiniLM. Exact: 231,508 bytes, 30,522 lines, SHA-256
+  `07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3`.
+  Loaded by `EmbeddingService.loadVocabulary` (`EmbeddingService.kt:243-254`, asset
+  constant `ai/vocab.txt` at `EmbeddingService.kt:264`); consumed by
+  `WordPieceTokenizer` (`WordPieceTokenizer.kt:37-70,249-252`); pinned by
+  `WordPieceTokenizerTest.kt:34-38` (30,522 entries).
+* [ACTIVE / NON-AI] `app/src/main/assets/subreddits_index.bin` — gzip TSV metadata
+  snapshot (138,723 rows; 6,493,340 bytes; SHA-256
+  `d604e66dad08881e937e0f755b3ace755060464b479cac7730a036fa686b44df`), non-`.gz`
+  suffix intentionally (comment in `SubredditMatcher.kt:327-330`). Parsed by
+  `SubredditIndex` (`SubredditMatcher.kt:251-395`), consumed by `SubredditMatcher`
+  (lexical + dead production embedder path), `SubredditDeckPolicy`, and Menu reddit
+  autocomplete (`MenuScreen.kt:860-877`). It is NOT an AI model; generated by
+  `scripts/generate_subreddit_index.py` (regex category rules lines 48-121; keyword
+  extraction lines 132-148; gzip output lines 378-388). Keep unless the broader
+  subreddit feature is intentionally removed.
+* [BUILD/PACKAGING] `app/src/main/jniLibs/arm64-v8a/*.so` are prebuilt AI native
+  libraries (see Section 3.2/3.4); `app/src/main/cpp/llama/include/*` are headers.
+* [ACTIVE / DEAD?] `app/src/test/java/com/example/feeder/ai/NativeLlamaTest.kt:25-30`
+  looks for runtime models under `files/models/`: `Qwen3-0.6B-Q4_K_M.gguf`,
+  `Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf`, `Qwen3-8B-Q4_K_M.gguf` (8B is
+  not in `ModelCatalog`). Assumes device runtime models; no such files are in git.
+
+4.3 Provisioning / install / verify / delete / missing-file behavior
+--------------------------------------------------------------------------------
+* [ACTIVE] Layout: bytes at `files/models/<catalog file name>` (`ModelStore.kt:17-24,
+  31, 60, 231-234`); manifest `ai_models.json` inside Feeder document store
+  (`ModelManifest.kt:6-13`, `ModelStore.kt:20-21`), which is mirrored/exported/backed
+  up like other documents. Bytes are excluded from Android backup in
+  `app/src/main/res/xml/backup_rules.xml:10-15` and `data_extraction_rules.xml:9-16`
+  (both exclude `file` path `models`); they are also absent from JSON vault mirror
+  because only `feeder_storage` docs are mirrored (`StorageVault.kt` and
+  `FeedStorage.snapshotPayloads` `FeedStorage.kt:1443-1452`).
+* [ACTIVE] Catalog validation and plan: `ModelStorePolicy` (`ModelManifest.kt:80-307`):
+  - `FORMAT = "feeder-ai-models"` line 82, `VERSION = 1` line 83, `MAX_MODELS=16`
+    line 86, `MAX_MODEL_BYTES=16L*1024^3` line 89 (comment at line 88 says 4 GiB —
+    mismatch, actual cap 16 GiB).
+  - IDs regex `^[a-z0-9][a-z0-9._-]{0,63}$` line 95; filenames reject traversal,
+    leading dot, `.part`/`.tmp` lines 96,109-116; SHA-256 lower-case 64 hex lines
+    97-103; URLs must HTTPS and host nonblank lines 124-136.
+  - `plan()` lines 147-206: INSTALL/UPGRADE/UP_TO_DATE/REPAIR/REINSTALL/DOWNGRADE/BLOCKED/
+    CONFLICT/INVALID; same version + different checksum -> CONFLICT needs explicit force;
+    downgrade blocked unless allowDowngrade; missing file -> REPAIR.
+  - `status()` lines 208-221: INVALID/NOT_INSTALLED/UPDATE_AVAILABLE/NEWER_INSTALLED/
+    CONFLICT/INSTALLED/MISSING.
+  - `sanitizeManifest` lines 247-268: drops invalid rows, newest wins by version then
+    installedAt, caps at 16, prevents two IDs sharing a filename.
+* [ACTIVE] Download: `ModelFileDownloader` (`ModelDownload.kt:104-418`):
+  - connect 15,000 ms, read 30,000 ms, UA "Feeder-Android/0.1 (model store)" (lines
+    104-108), 64 KiB buffer line 414, max 5 redirects lines 415, 100 ms progress
+    throttle line 416.
+  - `fetch` lines 115-268 validates SHA-256/size/filename/URL, follows redirects
+    manually (346-400), checks HTTP 2xx, content-length/size bounds, streams to
+    `<name>.part`, computes SHA-256, verifies expected size/checksum before returning
+    `PendingDownload`; on any error deletes part file (254-264).
+  - `commit` atomically moves part to target, fallback replace/rename (`ModelDownload.kt:47-80`);
+    `discard` deletes part lines 83-85. `verifyFile` re-hashes existing file lines
+    294-325 (size + SHA-256).
+* [ACTIVE] Install/delete/verify: `ModelStore` (`ModelStore.kt:106-229`):
+  - `install` under `Mutex` on `Dispatchers.IO` lines 106-188: loads manifest, checks
+    plan; INVALID/BLOCKED/CONFLICT/UP_TO_DATE returns without download; downloads;
+    creates `InstalledModel`; saves manifest BEFORE committing file (lines 152-162),
+    rolls manifest back if commit fails (163-175), deletes old filename if renamed
+    (176-178); cancellation rethrows (180-181); download errors return `Failed`.
+  - `delete` lines 191-205: saves manifest without row then deletes file (manifest
+    failure keeps file).
+  - `verify` lines 208-217: reads manifest + hashes file; `states()` lines 63-88 uses
+    only presence + exact byte length (`installedFileMatches` lines 95-98), not full
+    hash.
+  - `clearAllFiles` lines 224-229 deletes all `files/models` files; called only by
+    `SettingsSheet.factoryReset` line 312. `resetDataKeepingModels` (`SettingsSheet.kt:273-298`)
+    keeps model bytes, restores manifest for existing files, calls `storage.resetAll()`
+    which deletes `ai_models.json` via `StorageFiles.all` then re-saves kept manifest.
+* [ACTIVE] Settings UI install/delete/verify: `SettingsSheet.kt:327-423` invokes
+  `modelStore.install/delete/verify`, shows progress, confirmation dialogs
+  `1139-1200`; `ModelStoreCard.kt:34-225` renders catalog/orphan/status and actions.
+* Missing / corrupt / outdated behavior:
+  - [FALLBACK] Text model missing/not installed or too-large RAM: `TextGenerationService.status`
+    reports `modelInstalled=false` / selection reason; `CookService.runCook` checks
+    `initialModelStatus.modelInstalled` and returns honest error "Install a language model
+    first" (`CookService.kt:541-545`, `513-517`); `generateInternal` returns
+    `skippedNoModel` (`TextGenerationService.kt:225-234`).
+  - [FALLBACK] Embedding model missing: `EmbeddingService.backfill` closes session and
+    returns `skippedNoModel` (`EmbeddingService.kt:107-115`); `embedTexts` returns null
+    (`EmbeddingService.kt:197-218`); semantic curation stays lexical; Cook digest falls
+    back raw (`CookService.kt:1008-1071`); menu merge falls back text matching
+    (`CookService.kt:438-476`); `SubredditMatcher` production does not use embedder.
+  - [ACTIVE] Corrupt/wrong-size model file: `states()` marks MISSING when length differs
+    (`ModelStore.kt:95-98`); same-length bit-rot is only caught by explicit Verify
+    (`ModelStore.kt:208-217`) or runtime load failure (llama returns 0 / throws; ONNX
+    constructor throws and `EmbeddingService` catches -> null/message). `TextGenerationService`
+    treats failed load as "language model is not installed" (misleading message;
+    `TextGenerationService.kt:227-234, 545-551`).
+  - [ACTIVE] Outdated/catalog conflict: `ModelStorePolicy.plan/status` marks
+    UPDATE_AVAILABLE/CONFLICT/BLOCKED; `SettingsSheet` confirmation dialog
+    `1139-1176`; no silent replacement.
+  - [ACTIVE] Runtime-only files: `files/models/*` and `ai_models.json` are device state;
+    not in repo; docs claim 4 files installed on test device (`docs/FINAL_AUDIT...:4,205`;
+    `docs/RELEASE_1_0_NOTES.md:118-122`), unverifiable from git.
+
+================================================================================
+5. COMPLETE FILE-BY-FILE INVENTORY TABLE
+================================================================================
+Legend: tag = [ACTIVE] | [DEAD/UNUSED] | [FALLBACK] | [TEST-ONLY] | [BUILD/PACKAGING] |
+[DOCS/SCRIPT]. Bucket A = pure AI safe delete; B = hybrid AI + deterministic code
+(split noted); C = non-AI consumer/adjacent code coupled to AI seams/fields; D = shared
+build/infra/storage coupled to AI. "Depends on" = notable outgoing deps only.
+
+5.1 AI package (all files under app/src/main/java/com/example/feeder/ai/, 42 files)
+--------------------------------------------------------------------------------
+path | tag | bucket | role | depends on | depended on by
+----|-----|--------|------|------------|--------------
+AiContracts.kt | [ACTIVE] | A | AiTask/request/response/TextGenerator/Embedder contracts; RandomQueries is defined but shipping-disabled | none | CookService, ModelOutputValidator, TextGenerationService, ModelSelectionPolicy, PromptRegistry, tests
+AiOutput.kt | [ACTIVE] | A | MenuRebuildOutput/MenuRebuildItem/RandomQueriesOutput/ValidationResult DTOs | AiContracts | ModelOutputValidator, CookService, MenuRebuildPolicy, CookStateStore, Repository, UI
+AiUpdatePolicy.kt | [ACTIVE] | A | deterministic category/topic plausibility, JSON shape description, repair hints | MenuPolicy, JsonOutputParser | CookService, MenuRebuildPolicy, tests
+AiMenuChanges.kt | [ACTIVE] | A | AI menu-change ring log/Undo snapshot policy (format `feeder-ai-menu-changes`) | StoredUserProfile, CookCursor, MenuPolicy | Repository, FeedStorage, MenuScreen
+ChatPromptPolicy.kt | [ACTIVE] | A | model-family chat templates (Qwen3/Llama3/Gemma4) + token sanitization | Qwen3Prompt | TextGenerationService, tests
+CookDigest.kt | [ACTIVE] | A | embedding-based greedy cosine clustering + compact digest rendering (fallback input normally raw lines) | none | CookService, MenuRebuildPolicy, tests
+CookPolicy.kt | [ACTIVE] | A | pure cook batching/evidence lines/timeouts/ETA/char budgets | EatEvidence, StoredEatEvent | CookService, CookCard, MenuScreen, CookProposal tests
+CookProposal.kt | [ACTIVE] | A | pending Cook proposal/review/apply result DTOs + review policies | MenuRebuildPolicy | CookService, MenuScreen, SettingsSheet, Repository
+CookService.kt | [ACTIVE] | A | singleton Cook pipeline (manual+automatic), query refresh (disabled), model calls, timeout/checkpoint/undo, topic embeddings | TextGenerationService, EmbeddingService, ModelOutputValidator, PromptRegistry, MenuRebuildPolicy, FeedRepository, FeedStorage | VideoFeedScreen, SettingsSheet, MenuScreen, MainActivity
+CookStateStore.kt | [ACTIVE] | A | CookCursor/CookCheckpoint/CookProposal codec + SharedPreferences `ai_cook_state` | StoredUserProfile, CookProposal | CookService, tests
+CookTriggerPolicy.kt | [ACTIVE] | A | automatic cook threshold/debounce/cooldown/thermal/battery/cursor delta rules | StoredEatEvent | CookService, tests
+DeviceBackendPolicy.kt | [ACTIVE] | A | device/Qualcomm/arm64/RAM -> cpu/gpu/htp1/htp2 policy | none | ModelSelectionPolicy, TextGenerationService, tests
+EatEnrichment.kt | [ACTIVE] | B | deterministic eat evidence sidecar policy (key/merge/prune/overlay/backfill selection); no ML | EatEvidence, EvidencePolicy, StableHash | FeedStorage, EvidenceEnrichmentWorker, EmbeddingService, CookService, tests
+EmbeddingBackfill.kt | [ACTIVE] | A | plans/reconciles `feed_embeddings.json` jobs and pruning (video/topic) | StoredEmbedding, EmbeddingTable | EmbeddingService, tests
+EmbeddingMath.kt | [ACTIVE] | A | masked mean pooling + L2 normalization for MiniLM | none | OnnxEmbedder, tests
+EmbeddingService.kt | [ACTIVE] | A | singleton ONNX embedder lifecycle/backfill/embedTexts/persistence (`feed_embeddings.json`) | ModelStore, WordPieceTokenizer, OnnxEmbedder, FeedStorage, SemanticProfilePolicy | VideoFeedScreen, CookService, SettingsSheet, Repository, SemanticMatcher
+EvidenceEnrichmentWorker.kt | [ACTIVE / NON-AI] | B | WorkManager 30-min-cooldown evidence backfill via StreamResolver; lives in ai package and feeds `eat_enrichment.json` (no ML) | FeedStorage, StreamResolver, EatEnrichmentPolicy, EvidencePolicy | FeederApplication, keepRules, tests
+JsonOutputParser.kt | [ACTIVE] | A | extracts first balanced JSON object from model text, 64k char cap | kotlinx.serialization.json | CookService/validator/AiUpdatePolicy/tests
+LabelPolicy.kt | [ACTIVE] | B | deterministic label canonicalization shared by menu/UI and AI policies | none | MenuPolicy, MenuScreen, CookReviewSheet, CookService, MenuRebuildPolicy, MenuTopicPolicy, tests
+LlamaEngine.kt | [ACTIVE] | A | LlamaEngine interface + LlamatikEngine (com.llamatik LlamaBridge); generateJson default plain path (grammar unused) | com.llamatik.core | TextGenerationService, tests
+MenuRebuildPolicy.kt | [ACTIVE] | B | deterministic menu merge/protect/dedupe/validation + optional cosine vector matching (`MERGE_COSINE=0.82`) | MenuPolicy, StoredMenuItem, EmbeddingTable, StableHash, LabelPolicy, AiUpdatePolicy | FeedRepository, CookService, MenuPolicy, MenuScreen, tests
+MenuTopicPolicy.kt | [ACTIVE] | B | deterministic topic suffix stripper/stem/whole-word same-interest rules | LabelPolicy | MenuPolicy, MenuRebuildPolicy, tests
+ModelCatalog.kt | [ACTIVE] | A | compiled model catalog (7 entries: sizes, SHA-256, URLs, licenses, RAM, context, family, dim) | none | ModelStore, ModelSelectionPolicy, TextGenerationService, Settings UI, tests
+ModelDownload.kt | [ACTIVE] | A | streaming HTTPS download with size/SHA-256 verification, redirects, atomic commit/discard, verifyFile | ModelStorePolicy | ModelStore, ModelDownloaderTest
+ModelManifest.kt | [ACTIVE] | A | `ai_models.json` DTOs + ModelStorePolicy version/status/sanitize/plan rules | ModelCatalog | ModelStore, FeedStorage, SettingsSheet, ModelStoreCard, tests
+ModelOutputValidator.kt | [ACTIVE] | A | strict bounded validation/normalization of model JSON for MenuRebuild/RandomQueries | JsonOutputParser, AiOutput, QueryMixPolicy, LabelPolicy | CookService, tests
+ModelSelectionPolicy.kt | [ACTIVE] | A | device RAM/Hexagon model recommendation and per-task route (RandomQueries light model preference) | ModelCatalog, DeviceBackendPolicy, AiTask | TextGenerationService, tests
+ModelStore.kt | [ACTIVE] | A | downloads/installs/verifies/deletes files in `files/models`, manifest orchestration, mutex | ModelStorePolicy, ModelFileDownloader, FeedStorage, ModelCatalog | TextGenerationService, EmbeddingService, SettingsSheet, tests
+NativeLlama.kt | [ACTIVE] | A | loads `libfeeder_llama`, declares JNI methods, available only arm64 | native lib | NativeLlamaEngine, TextGenerationService, NativeLlamaTest
+NativeLlamaEngine.kt | [ACTIVE] | A | LlamaEngine adapter over NativeLlama | NativeLlama, LlamaEngine | TextGenerationService
+OnnxEmbedder.kt | [ACTIVE] | A | ONNX Runtime CPU embedder for MiniLM, 2 intra-op threads, mutex, input tensors, masked mean | ai.onnxruntime, WordPieceTokenizer, EmbeddingMath | EmbeddingService, tests (EmbeddingMath only)
+PromptBudget.kt | [ACTIVE] | A | deterministic section fitter/truncator, 4 chars/token estimate | none | PromptViewBuilder, tests
+PromptRegistry.kt | [ACTIVE] | A | versioned prompts/system text/JSON schemas/budgets; MenuRebuild active, RandomQueries shipping-disabled | AiTask | PromptViewBuilder, CookService, tests
+PromptViewBuilder.kt | [ACTIVE] | A | builds bounded menu/evidence/dial/language prompt user views + polish view | PromptBudget, PromptRegistry, LanguageCatalog, EatEvidence | CookService, tests
+Qwen3Prompt.kt | [ACTIVE] | A | ChatML renderer, thinking prefill, control-token sanitization, surrogate-safe truncation | none | ChatPromptPolicy, TextGenerationPolicy, TextGenerationService, tests
+SemanticIndex.kt | [ACTIVE] | A | immutable normalized interest index, exact cosine match, session LRU vector cache (512) | EmbeddingTable, SemanticProfile | SemanticMatcher, CurationPolicy via CandidateVectorSource, tests
+SemanticMatcher.kt | [ACTIVE] | A | bounded async candidate embedding queue (256/batch 8), session cache, interest matching | EmbeddingService, SemanticIndex, SemanticProfilePolicy | VideoFeedScreen, CurationPolicy, tests
+SemanticProfile.kt | [ACTIVE] | A | aggregates stored topic/video vectors into <=32 interests, merge/prune/score/recency rules | EmbeddingTable, StoredEmbedding, StoredMenuItem | Repository, EmbeddingService, SemanticIndex, CurationPolicy, tests
+StableHash.kt | [ACTIVE] | B | deterministic SHA-256 short ids/keys | none | EatEnrichmentPolicy, MenuRebuildPolicy, FeedRepository (AI change id), tests
+TextGenerationPolicy.kt | [ACTIVE] | A | sampling/thinking/context/thread/batch budgets, output cleaning/thinking stripping | LlamaEngine/ModelCatalog model family constants | TextGenerationService, NativeLlamaEngine, LlamatikEngine, tests
+TextGenerationService.kt | [ACTIVE] | A | singleton llama.cpp lifecycle, model routing/load, single-flight generation, cancellation, debug HTTP server, freeform smoke, dead LlamaTextGenerator adapter | ModelStore, ModelSelectionPolicy, DeviceBackendPolicy, ChatPromptPolicy, NativeLlama/Llamatik, FeedStorage | CookService, SettingsSheet, MainActivity, tests (no service test)
+WordPieceTokenizer.kt | [ACTIVE] | A | BERT WordPiece tokenizer (30,522 vocab, lowercase/accent strip, CJK, punctuation, 256 max) | assets/ai/vocab.txt | OnnxEmbedder, EmbeddingService, tests
+
+5.2 Non-AI package files that are hybrid/coupled/adjacent
+--------------------------------------------------------------------------------
+path | tag | bucket | role | depends on | depended on by
+----|-----|--------|------|------------|--------------
+FeederApplication.kt | [ACTIVE] | C | app init; enqueues deterministic `EvidenceEnrichmentWorker` line 37 | EvidenceEnrichmentWorker, DiscoveryWorker | Android framework
+MainActivity.kt | [ACTIVE] | C | onStop cancels Cook + unloads text model lines 32-41 | CookService, TextGenerationService | Android framework
+feed/VideoFeedScreen.kt | [ACTIVE] | B | orchestrates feed + Cook UI/triggers + embedding backfill + semantic matcher + model lifecycle (non-AI lines 362-1280 mixed with AI lines 374-398,540-543,756-792,926-932,983-985,1283-1291,2103-2169,2239-2256) | CookService, EmbeddingService, SemanticMatcher, CurationPolicy, Repository | UI root
+settings/SettingsSheet.kt | [ACTIVE] | B | settings UI + model store install/delete/verify + embedding/text cards + dev host server + reset/clear; AI split lines 70-78,132-161,187-210,264-324,327-423,790-927,929-1019,1139-1200,1667-1683 | ModelStore, TextGenerationService, EmbeddingService, CookService, ModelCatalogEntry/Policy | MainActivity/VideoFeedScreen
+settings/CookCard.kt | [ACTIVE] | A | Settings manual Cook card/progress/review/ack | CookService, CookPolicy | SettingsSheet
+settings/CookReviewSheet.kt | [ACTIVE] | A | review/accept/reject recipe-style cook proposal UI | CookProposal, CookReviewPolicy, LabelPolicy, MenuPolicy | VideoFeedScreen/SettingsSheet
+settings/EmbeddingCard.kt | [ACTIVE] | A | embedding status/update card | EmbeddingService | SettingsSheet
+settings/ModelStoreCard.kt | [ACTIVE] | A | model catalog/download/delete/verify UI | ModelStore, ModelCatalogEntry, ModelStorePolicy | SettingsSheet
+settings/TextModelCard.kt | [ACTIVE] | A | Qwen3 smoke-test prompt/thinking/run/unload UI | TextGenerationService | SettingsSheet
+settings/TextModelPicker.kt | [ACTIVE] | A | installed text model picker/recommendation card | ModelCatalog, ModelStorePolicy, TextGenerationService | SettingsSheet
+settings/DevServerCard.kt | [ACTIVE] | B | debug-only host llama-server URL/ignore-thermal + non-AI TikTok debug toggles | TextGenerationService/CookService callbacks | SettingsSheet (debug only)
+settings/QueryLabCard.kt | [ACTIVE] | B | debug query-mix inspector (deterministic; shows aiShare if legacy seeds passed) | QueryMixPolicy/SourceQueryRouter callbacks | SettingsSheet (debug only)
+menu/MenuScreen.kt | [ACTIVE] | B | Menu UI + AI Cook/AI Changes/Review/Undo UI (AI lines 98-101,153-216,247-263,352-387,617-629,779-1034,1184-1391,1460-1461,2482-2484,2680-2682) | CookService, CookPolicy/CookReviewPolicy, AiMenuChange, MenuPolicy, Repository | VideoFeedScreen
+menu/MenuPolicy.kt | [ACTIVE] | B | core menu validation/sanitize/grouping/protection; AI imports lines 458-467 (`LabelPolicy`, `MenuTopicPolicy`) and 675 (`MenuRebuildPolicy.dedupeForSanitize`) | LabelPolicy, MenuTopicPolicy, MenuRebuildPolicy | UI, Repository, CookService, MenuRebuildPolicy
+repository/FeedRepository.kt | [ACTIVE] | B | core feed/repository + AI menu changes/apply/undo (AI lines 4-9,260-283 semanticInterests, 292-300 retire legacy seeds, 422-466 discovery queries, 506-600 apply/undo AI menu) | FeedStorage, MenuRebuildPolicy, SemanticProfilePolicy, StableHash, PreferenceEngine | UI, CookService, DiscoveryWorker
+storage/FeedStorage.kt | [ACTIVE] | D | core JSON doc store + AI tables/sections (AI imports 5-12; caches 406,416-421; eat enrichment 980-1034; AI menu changes 1036-1096; AI models 1126-1159; interests 769-787; embeddings 1362-1413; FeedItem.isAiGenerated 1666-1671; reset/invalidate 1540-1575) | ai DTOs/policies, StorageDocumentStore, StorageVault | entire app
+storage/EmbeddingTable.kt | [ACTIVE] | A | StoredEmbedding/StoredEmbeddingDocument DTOs, base64 float32 encode/decode, cosine/upsert/find/prune | none | EmbeddingService, EmbeddingBackfill, SemanticProfile, SemanticIndex, SubredditMatcher (dead path), tests
+storage/EatEvidence.kt | [ACTIVE / NON-AI] | B | deterministic eat evidence card/sanitize/merge/platform identity; comments reference AI as consumer | none | FeedRepository, EvidenceEnrichmentWorker, EmbeddingService, CookService/PromptEvidence
+storage/SearchIndex.kt | [DEAD/UNUSED] | C | lexical prefix-AND full-text index; comments mention AI but no production callers; only SearchIndexTest | none | FeedStorage methods searchEatEvents/searchMenu (no UI callers)
+storage/StorageDocumentStore.kt | [ACTIVE] | D | names all data files including AI docs lines 189-223 | none | FeedStorage, StorageVault, BackupArchive
+storage/StorageVault.kt | [ACTIVE] | D | mirrors/exports/restores/deletes all `StorageFiles` including AI docs | StorageFiles | FeedStorage, SettingsSheet
+storage/BackupArchive.kt | [ACTIVE] | D | imports ZIP entries by `StorageFiles.isDataFile` including AI docs | StorageFiles | SettingsSheet
+storage/StorageIntegrity.kt | [ACTIVE] | D | generic envelope/checksum; comment mentions embeddings line 50; no AI API | none | all storage
+discovery/AiContentFilterPolicy.kt | [ACTIVE / NON-AI] | C | deterministic regex/hashtag/subreddit/metadata filter for AI-generated videos; no ML | FeedItem | DiscoveryFilterPolicy, DiscoveryWorker, tests
+discovery/DiscoveryFilterPolicy.kt | [ACTIVE / NON-AI] | C | queue filter wrapping AiContentFilterPolicy + RedditNsfwPolicy | AiContentFilterPolicy, RedditNsfwPolicy | Repository, VideoFeedScreen, DiscoveryWorker, tests
+discovery/RedditNsfwPolicy.kt | [ACTIVE / NON-AI] | C | deterministic Reddit NSFW flair/subreddit/ratio policy; no ML | FeedItem | DiscoveryFilterPolicy, DiscoveryWorker, tests
+discovery/QueryMixPolicy.kt | [ACTIVE] | B | deterministic menu/fallback query mix + model-seed keyword validator (`aiSeeds`/REASON_AI lines 336,374-379,441-444); production aiSeeds empty | TopicSuffixPolicy, FallbackQueryPolicy, LanguagePolicy | DiscoveryWorker, RedditDiscoveryPolicy, Settings QueryLab/debug, tests
+discovery/FallbackQueryPolicy.kt | [ACTIVE / FALLBACK-NON-AI] | C | curated ~500 topic keyword bank, category suffix expansion, weird-share mixer, shuffled pool/cooldown | TopicSuffixPolicy, QueryMixPolicy | QueryMixPolicy, RedditDiscoveryPolicy, tests
+discovery/TopicSuffixPolicy.kt | [ACTIVE / NON-AI] | C | category aliases/suffix allow/deny/weird modifier audit rules | FallbackQueryPolicy | QueryMixPolicy, FallbackQueryPolicy, DiscoveryWorker, tests
+discovery/QuerySamplingPolicy.kt | [ACTIVE / NON-AI] | C | weighted/stratified query sampling and interleave | QueryMixPolicy | SourceQueryRouter, tests
+discovery/SourceQueryRouter.kt | [ACTIVE / NON-AI] | C | per-platform weighted query routing | QueryMixPolicy, QuerySamplingPolicy, SourceWeightPolicy, LanguagePolicy | DiscoveryWorker, Settings QueryLab, tests
+discovery/SubredditMatcher.kt | [ACTIVE + DEAD path] | B | lexical menu->subreddit matcher + optional MiniLM cosine rerank; production caller passes embedder=null | EmbeddingTable, RedditNsfwPolicy, SubredditIndex | RedditDiscoveryFetchers (lexical only), tests
+discovery/SubredditDeckPolicy.kt | [ACTIVE / NON-AI] | C | curated SFW/NSFW pools + shuffled-deck/cooldown random subreddit selection | SubredditEntry, RedditNsfwPolicy | RedditDiscoveryFetchers, tests
+discovery/DiscoveryDiversityStores.kt | [ACTIVE / NON-AI] | C | SharedPreferences deck + QueryHistoryStore cooldown (last 150 free queries) | FallbackQueryPolicy constants | RedditDiscoveryFetchers/DiscoveryWorker
+discovery/RedditDiscoveryPolicy.kt | [ACTIVE / NON-AI] | C | slot provenance (RANDOM/MENU_*), menu pairing, query relevance stem/prefix, circuit breaker | QueryMixPolicy, RedditNsfwPolicy | RedditDiscoveryFetchers, DiscoveryWorker, tests
+discovery/RedditDiscoveryFetchers.kt | [ACTIVE] | C | Reddit fetchers; passes `embedder=null` to SubredditMatcher line 678; logs wire/assigned/userFacing query | SubredditMatcher, RedditDiscoveryPolicy, SubredditIndex | DiscoveryWorker
+discovery/PlatformFetchers.kt | [ACTIVE] | C | source fetchers; `initSubredditMatcher` lines 151-155 loads bundled metadata/deck, no ONNX | RedditDiscoveryFetchers, CreatorFetcher | DiscoveryWorker, FeederApplication
+discovery/DiscoveryWorker.kt | [ACTIVE] | B | background discovery; builds deterministic query mix with `aiSeeds = emptyList()` line 270; filters language/AI/NSFW lines 1125-1190; logs provenance lines 1208-1252 | QueryMixPolicy, FallbackQueryPolicy, SourceQueryRouter, Reddit fetchers, filters | WorkManager/FeederApplication/UI
+discovery/DiscoveryRelevancePolicy.kt | [ACTIVE / NON-AI] | C | lexical menu-match/relevance gate for discovery items | FeedItem, MenuMatcher | DiscoveryWorker, tests
+discovery/DiscoveryLedger.kt | [ACTIVE / NON-AI] | C | persisted refill/state incl. statistical `sourceMenuMatch` lines 50-55,269-281 | none | DiscoveryWorker, UI
+preference/CurationPolicy.kt | [ACTIVE] | B | deterministic composite curation score + optional semantic TopicMatch lines 247-257, 273-287; lexical fallback always works | MenuMatcher, SemanticIndex, CandidateVectorSource | VideoFeedScreen, tests
+preference/MenuMatcher.kt | [ACTIVE / NON-AI] | C | token-boundary lexical menu topic matching/specificity | StoredMenuItem | CurationPolicy, PreferenceEngine, DiscoveryRelevancePolicy, UI
+preference/PreferenceEngine.kt | [ACTIVE / NON-AI] | C | PreferenceEngine interface + SimplePreferenceEngine lexical engine; comments mention future LLM/embedding engines that do not exist; `preferEmbeddings` ignored lines 143-156 | FeedItem, StoredMenuItem, StoredUserProfile, MenuMatcher | FeedRepository, VideoFeedScreen
+language/LanguageDetector.kt | [ACTIVE / NON-AI] | C | script/stopword/diacritic/pattern heuristic language detector (not ML) | none | LanguagePolicy, PromptViewBuilder (only via languagesSection? PromptViewBuilder uses LanguageCatalog only), tests
+language/LanguagePolicy.kt | [ACTIVE / NON-AI] | C | language filter layers/region map/allowsText/filterAllowed; used by AI query generation and discovery | LanguageDetector, LanguageCatalog | QueryMixPolicy, CookService, SourceQueryRouter, DiscoveryWorker, tests
+language/LanguageCatalog.kt | [ACTIVE / NON-AI] | C | 47 language options/codes; not a model | none | LanguagePolicy, PromptViewBuilder
+menu/BlacklistPolicy.kt | [ACTIVE / NON-AI] | C | blacklist sanitize/migrate; consumed by Cook prompt/discovery | none | Repository, CookService, DiscoveryWorker
+
+5.3 Build, manifest, native, assets, resources
+--------------------------------------------------------------------------------
+path | tag | bucket | role | depends on | depended on by
+----|-----|--------|------|------------|--------------
+gradle/libs.versions.toml | [BUILD/PACKAGING] | D | declares onnxruntime 1.22.0, llamatik 2.2.2, aliases lines 16-17,47-48 | none | app build
+app/build.gradle.kts | [BUILD/PACKAGING] | D | AI deps lines 94-97, arm64 ABI lines 23-26, CMake lines 27-40, packaging lines 42-52, R8 scope 55-61 | libs | APK/build
+settings.gradle.kts | [BUILD/PACKAGING] | D | repositories JitPack/google/mavenCentral lines 18-25 (no AI repo) | none | Gradle
+app/src/main/keepRules/rules.keep | [BUILD/PACKAGING] | D | keep rules NativeLlama/ai.**/ONNX/Llamatik/EvidenceEnrichmentWorker lines 11-15,44-53,61-63 | none | R8
+app/src/main/AndroidManifest.xml | [BUILD/PACKAGING] | D | INTERNET + uses-native-library OpenCL/FastRPC lines 5-7,19-27 | none | manifest merge
+app/src/debug/AndroidManifest.xml + app/src/debug/res/xml/network_security_config.xml | [BUILD/PACKAGING] | D | debug cleartext policy for host llama-server lines 1-5 / 7-14 | none | debug manifest
+app/src/main/res/xml/backup_rules.xml + data_extraction_rules.xml | [BUILD/PACKAGING] | D | exclude `file` path `models` lines 10-15 / 9-16 | none | Android backup
+app/src/main/cpp/CMakeLists.txt + llama_jni.cpp + stub.cpp | [BUILD/PACKAGING] | A | native AI build/JNI bridge/dummy other-ABI stub | jniLibs prebuilt libllama/libggml | APK/native lib
+app/src/main/cpp/llama/include/*.h | [BUILD/PACKAGING] | A | upstream llama.cpp/ggml headers (23 files) | llama.cpp | llama_jni.cpp compilation
+app/src/main/jniLibs/arm64-v8a/*.so | [BUILD/PACKAGING] | A | prebuilt llama.cpp/ggml/OpenCL/Hexagon/HTP libs (12 files, 106,364,504 B) | none | CMake link + APK packaging
+app/src/main/assets/ai/vocab.txt | [ACTIVE] | A | MiniLM WordPiece vocab tokenizer asset (231,508 B) | none | EmbeddingService
+app/src/main/assets/subreddits_index.bin | [ACTIVE / NON-AI] | D | gzipped TSV subreddit metadata (6,493,340 B, 138,723 rows); not AI model | generated by script | SubredditIndex/Matcher/Deck/Menu autocomplete
+app/src/main/res/values/strings.xml | [ACTIVE] | D | only app_name; no AI strings | none | UI
+scripts/generate_subreddit_index.py | [DOCS/SCRIPT] | C | deterministic regex/keyword builder for bundled subreddit asset; no ML | Arctic Shift/Parquet/JSONL | subreddits_index.bin
+scripts/probe_endpoints.sh | [DOCS/SCRIPT] | C | keyless endpoint probe script; no AI | adb/curl | none
+
+5.4 Docs / prompts (all tagged [DOCS/SCRIPT]; not runtime inputs)
+--------------------------------------------------------------------------------
+path | tag | bucket | role | notes
+feeder_manifest_overhaul_prompt.md | [DOCS/SCRIPT] | C | product contract/spec mentioning models, prompts, cook, embedding, SHA-256; not compiled/loaded | lines 58-88, e.g. model names/hashes; no runtime code path
+docs/NEON_PREP_MAP.md | [DOCS/SCRIPT] | C | architecture map; contains stale claims (e.g. line 135 says QUERY_MODEL_SEEDS_ENABLED=true; source is false at CookService.kt:1282) | do not use as truth
+docs/FINAL_AUDIT_AND_ROADMAP_2026-12-21.md | [DOCS/SCRIPT] | C | live test/roadmap report; claims 4 runtime models; crash/Hexagon notes | lines 4,8-42,176-222
+docs/HONEST_OVERHAUL_ROADMAP_2026-12-20.md | [DOCS/SCRIPT] | C | AI query disable/prompt tuning roadmap | lines 14,98-119,233,257-262
+docs/POST_1_0_FIX_ROADMAP.md | [DOCS/SCRIPT] | C | roadmap/post-1.0 notes incl model hashes, AI-off Byok idea | lines 8-11,316-318,337-341
+docs/RELEASE_1_0_NOTES.md | [DOCS/SCRIPT] | C | release notes incl keep rules, cook/probe/query/model checks | lines 15,41,56,64-132
+docs/CREATORS_AND_DIALS_VERIFICATION.md | [DOCS/SCRIPT] | C | verification report incl model hashes | lines 9,41,250-253
+docs/DISCOVERY_DIVERSITY_AND_FILTERS.md | [DOCS/SCRIPT] | C | discovery/filter/AI content notes | lines 164-192,241-256
+docs/SAVED_VIDEOS_VERIFICATION.md | [DOCS/SCRIPT] | C | verification report incl Llamatik/ONNX/model hashes | lines 17,103,252-255
+docs/UI_POLISH_AND_SUFFIX_OVERHAUL.md | [DOCS/SCRIPT] | C | UI/suffix/model notes | lines 231-242,484-487
+docs/ENDPOINT_PROBES_2026-12-20.md | [DOCS/SCRIPT] | C | endpoint probe notes (non-AI) | searched; no runtime
+docs/evidence/*.log and docs/evidence/dumps/*.xml | [DOCS/SCRIPT] | C | captured device logs/UI dumps (may contain runtime AI log lines); not source | e.g. live_query_coherence.log, live_filter_toggle.log
+docs/archive/*.md | [DOCS/SCRIPT] | C | archived roadmaps including model routing/debloat notes | SLICE7_MODEL_ROUTING, SLICE9_DEBLOAT, roadmap, etc.
+vectorink-download~2.jpg | [DOCS/SCRIPT] | C | unrelated image in repo root; no AI references found | ignore
+
+================================================================================
+6. DETAILED PER-COMPONENT BREAKDOWN
+================================================================================
+
+6.1 COOK / METADATA -> MENU REBUILD [ACTIVE]
+--------------------------------------------------------------------------------
+Purpose and responsibility
+* [ACTIVE] Cook is the only production LLM feature. `CookService` (`CookService.kt:42-1320`)
+  is a process singleton with a StateFlow<Status>; it reads explicit eat events (never
+  watchtime) and menu, optionally clusters eats with MiniLM, calls the local text model
+  for `menu_rebuild` (and conditionally `menu-polish`), validates JSON, produces a
+  `CookProposal`, and changes storage only after user acceptance (or auto-accept after a
+  20 s window for automatic cooks).
+* [ACTIVE] Entry points:
+  - Manual: Settings `CookCard` "Cook now" -> `SettingsSheet.kt:790-799` ->
+    `cookService.cook()` (`CookService.kt:132-137`); Menu `CookAndAiCard` "Cook" ->
+    `MenuScreen.kt:352-358,1017-1034,1244-1251`.
+  - Automatic: `VideoFeedScreen` on eater callbacks `onEaten = { cookService.onEatRecorded() }`
+    (`VideoFeedScreen.kt:1840,1878`) -> 15 s debounce -> `maybeCookAutomatic`
+    (`CookService.kt:140-147,280-307`); also `onAppOpened` on ON_START
+    (`VideoFeedScreen.kt:379-385`, `CookService.kt:150-166`) resumes pending proposal/
+    checkpoint or schedules auto-cook; auto result applies after 20 s unless reviewed
+    (`CookService.kt:1135-1156`; `CookTriggerPolicy.kt:37-38`).
+  - Cancel/unload: `MainActivity.onStop` (`MainActivity.kt:32-41`) calls
+    `CookService.cancelIfInitialized()` (`CookService.kt:1305-1318`) then
+    `TextGenerationService.unloadOnStopIfInitialized()`.
+  - Automatic trigger conditions: `CookTriggerPolicy.decide` (`CookTriggerPolicy.kt:116-138`)
+    requires not running, no pending proposal, foreground, modelInstalled, >=10 new
+    eats (`MIN_NEW_EATS` line 23), thermal status < 2 (`MAX_THERMAL_STATUS` line 31),
+    battery temp < 38 C (`MAX_BATTERY_TEMP_C` line 35), 5 min cooldown (`COOLDOWN_MS`
+    line 29), 15 s debounce (`DEBOUNCE_MS` line 26). `ignoreThermal` is debug-only
+    (`CookService.kt:1241-1248`, `SettingsSheet.kt:929-969`).
+* [ACTIVE] Pipeline (`CookService.runCook` lines 482-876):
+  1. Delta selection: `CookTriggerPolicy.newEats(events, cursor)` lines 88-114; strict
+     delta for BOTH manual and automatic (lines 519-523); 0 new eats exits before any
+     model load (lines 531-540); cursor is `timestamp|pageUrl` plus `seenKeys` for
+     same-timestamp ties (`CookStateStore.kt:18-51`, `CookTriggerPolicy.kt:63-114`).
+  2. Checkpoint `CookCheckpoint` at stages PREPARED/DIGEST_READY/REBUILD_DONE/
+     POLISH_DONE (`CookStateStore.kt:77-113`), persisted to `ai_cook_state`
+     SharedPreferences (`CookStateStore.kt:141-234`); ON_STOP preserves checkpoint,
+     reopen resumes (`CookService.kt:1120-1133`).
+  3. Digest: `buildDigest` (`CookService.kt:1008-1071`). If <2 eats, raw fallback
+     (`CookPolicy.rawEatDigest`, `CookPolicy.kt:159-172`). Otherwise take last 500 eats
+     (`CookDigest.MAX_EATS=500`), build text from title + creator + tags + categories +
+     description truncated 400 chars, call `embeddingService.embedTexts(texts)`
+     (`EmbeddingService.kt:197-218`); on success render clusters via
+     `CookDigest.render` (`CookDigest.kt:140-152`); on missing/failed/wrong-size vectors
+     fall back to `CookPolicy.rawEatDigest` (lines 1030-1070). Automatic cooks with
+     clusters first run `loadMenuVectors` + `MenuRebuildPolicy.matchClusters`
+     (`CookService.kt:584-608`, `MenuRebuildPolicy.kt:376-405`) to update existing
+     unlocked AI items by support delta without LLM; only unmatched clusters are sent.
+  4. Prompt building: `PromptViewBuilder.build(AiTask.MenuRebuild, PromptContext(menu,
+     digest, blacklist))` (`CookService.kt:644-652`, `PromptViewBuilder.kt:76-107`);
+     system `PromptRegistry.system(MenuRebuild)` (`PromptRegistry.kt:30-33,35-67`);
+     user view sections: digest + ALREADY ON MENU + AVOID blacklist, budget 8,000 chars
+     (`PromptRegistry.kt:13-15`), fitted by `PromptBudget` with required sections.
+  5. Model call: `runTask` (`CookService.kt:887-956`) builds `AiRequest(task=MenuRebuild,
+     promptId=menu-rebuild.v3, system, user, temperature=0.0)` (`CookService.kt:893-899`);
+     `generateBounded` (`CookService.kt:963-991`) takes `generationMutex`, launches a
+     240 s watchdog (`CookPolicy.CALL_TIMEOUT_MS` line 30) that calls
+     `textService.cancel()`, invokes `textService.generate(request)`, and converts
+     timeout to failure. Overall run watchdog 480 s (`CookPolicy.OVERALL_TIMEOUT_MS`
+     line 33, `CookService.kt:495-499`).
+  6. Parsing/validation: `ModelOutputValidator.validate` (`ModelOutputValidator.kt:30-149`);
+     invalid response -> one repair retry appending `REPAIR: ...` + `AiUpdatePolicy.repairHint`
+     (`CookService.kt:913-943`, `AiUpdatePolicy.kt:108-128`); accepted output typed as
+     `MenuRebuildOutput` (or `RandomQueriesOutput` for disabled path).
+  7. Optional polish: only when `MenuRebuildPolicy.needsPolish` (more than 3 items,
+     missing/generic hierarchy, invalid topic, or normalizable hierarchy;
+     `MenuRebuildPolicy.kt:486-509`). `PromptViewBuilder.polishMenu` line 113-137
+     generates prompt with `PromptId("menu-polish", 2)` line 131; second LLM call lines
+     693-712.
+  8. Apply planning: `MenuRebuildPolicy.plan` (manual full, non-destructive merges; lines
+     142-257) or `planIncremental` (auto; lines 265-365), plus support deltas
+     (`withSupportDeltas` lines 470-484); `maxNewAdditions` 1-3 cap (`CookPolicy.kt:38-59,
+     CookService.kt:735-777`); proposals persisted to `pending_proposal` and status;
+     no menu write until `accept` (`CookService.kt:376-430`) calls
+     `repository.applyMenuRebuild` (`FeedRepository.kt:515-585`), which writes
+     `user_menu.json` + `ai_menu_changes.json` atomically inside storage
+     (`FeedStorage.kt:1082-1096`), then `CookStateStore.applyProposalCursor` advances
+     cursor + clears pending/checkpoint (`CookService.kt:418-419`,
+     `CookStateStore.kt:159-169`).
+  9. Undo: `AiMenuChange.previous` full profile + `previousCursor` (`AiMenuChanges.kt:23-38`);
+     only newest change undoable; `FeedRepository.undoAiMenuChange` (`FeedRepository.kt:587-600`)
+     calls `MenuRebuildPolicy.undo` (`MenuRebuildPolicy.kt:459-468`) and restores cursor
+     (`CookService.kt:360-366`). UI history/undo in `MenuScreen.kt:1364-1390`.
+  10. Apply also calls `embeddingService.backfill()` best-effort (`CookService.kt:411-413`).
+
+Inputs, preprocessing, truncation
+* [ACTIVE] Only explicit signals: `StoredEatEvent` (`FeedStorage.kt:48-64`), its
+  optional evidence card (`EatEvidence`, `EatEvidence.kt:18-44`) overlaid with optional
+  `eat_enrichment.json` (`EatEnrichment.kt:172-187`), user menu profile
+  (`StoredUserProfile`, `FeedStorage.kt:210-235`), blacklist (`StoredAppSettings.blacklistedTopics`
+  `FeedStorage.kt:266-271`). No watchtime/completion/scroll input in any prompt builder.
+* [ACTIVE] Evidence lines: `CookPolicy.evidenceLine` (`CookPolicy.kt:95-122`) strips
+  URLs (`https?://`, `www.` via `clean` lines 238-247), bounds title 120, creator 60,
+  platform 20, language 16, tags 8, categories 5, description 120, line 220 chars.
+* [ACTIVE] Digest section: `PromptViewBuilder.digestSection` lines 274-279 caps at
+  6,500 chars; menu section caps 40 items/60 chars/3 aliases/40-char subcategory
+  (lines 285-309); blacklist 30 entries/60 chars (311-320).
+* [ACTIVE] `PromptBudget` (`PromptBudget.kt:14-83`): required sections can be
+  truncated at char boundary (`bound` surrogate-safe), optional sections stop at first
+  non-fit; estimated tokens = ceil(len/4). `PromptRegistry.budgetChars(MenuRebuild)=8,000`
+  chars; `PromptRegistry.budgetChars(RandomQueries)=2,400`.
+* [ACTIVE] `PromptViewBuilder` menu rebuild sections: digest (required), ALREADY ON
+  MENU (optional), AVOID blacklist (optional) (`PromptViewBuilder.kt:81-97`).
+* [ACTIVE] `PromptViewBuilder.polishMenu` text lines 113-137: rename-only, keep count/
+  category, subcategory=entity 1-3 words, topic=leaf 1-3 words; examples given.
+* [ACTIVE] Server-side/request bounds: `TextGenerationService.generateInternal`
+  (`TextGenerationService.kt:215-324`) computes char budget from context tokens x3
+  chars/token minus output reserve (`TextGenerationPolicy.promptCharBudget`,
+  `TextGenerationPolicy.kt:76-84`), bounds system to max(1/3 budget, min(system len,
+  3/5 budget)) lines 245-253, bounds user chars by remaining minus 64 turn overhead
+  lines 254-263; renders via `ChatPromptPolicy.render` with family from model entry
+  lines 256-263; `Qwen3Prompt.truncate` head-first with `\n…[truncated]` marker.
+* [ACTIVE] Raw prompt/system text is in Section 12 (verbatim).
+
+Runtime, sampling, output parsing, failure
+* [ACTIVE] Model route: `ModelSelectionPolicy.choose/route` (`ModelSelectionPolicy.kt:81-195`)
+  selects installed text model based on RAM/Hexagon (`recommendedId` lines 43-62;
+  `usableOn` lines 71-75; CPU-only size ceiling 1.5 GB line 20); explicit selected
+  installed model wins if fits; else recommended/best usable; last resort heavy model.
+  Cook uses selected model (task `MenuRebuild` is not query task -> `choose`); only one
+  model loaded at a time (`TextGenerationService.ensureLoadedLocked` lines 447-552
+  unloads previous first).
+* [ACTIVE] Sampling: `TextGenerationPolicy.thinkingFor` always false for structured tasks
+  (`TextGenerationPolicy.kt:34`); `samplingFor` (`TextGenerationPolicy.kt:42-69`):
+  temperature clamped 0..2 (request 0.0), maxTokens clamped 1..task.maxOutputTokens
+  (MenuRebuild cap 1536, RandomQueries cap 400), topP 0.8 non-thinking/0.95 thinking,
+  topK 20, repeatPenalty 1.1. `AiRequest.seed` (`AiContracts.kt:66`) is never passed to
+  native/Llamatik samplers; NativeLlama uses `std::time(nullptr)` seed when temp>0;
+  temp=0 yields greedy. Context default 4096, Llama3/Gemma 8192 per catalog; native
+  context min 512; threads capped 4 (`TextGenerationPolicy.kt:15-31,71-73`); batch 256;
+  Llamatik uses `useMmap=true`, `flashAttention=false`, `gpuLayers=0`
+  (`LlamaEngine.kt:106-119`); NativeLlama HTP batch 256/ubatch 128 else 512/256.
+* [ACTIVE] Constrained decoding: JSON grammar is NOT used. `LlamaEngine.generateJson`
+  default falls back to plain `generate` (`LlamaEngine.kt:25-39`); comment says
+  Llamatik native grammar crashed emulator and stays reserved; CookService uses plain
+  `textService.generate`, then prompt/schema/validator (no grammar).
+* [ACTIVE] Output parsing/validation:
+  - `JsonOutputParser` max 64,000 chars (`JsonOutputParser.kt:15-16`); extracts first
+    balanced object (string/escape aware) lines 20-61; parse with `ignoreUnknownKeys=true`
+    line 18.
+  - `ModelOutputValidator` constants lines 22-28: max 100 items, 20 categories, 100
+    queries, label 60 chars, category 40, reason 160, query 80; task envelope required
+    line 37-41; MenuRebuild caps/validates categories deduped, items object, topic
+    required, dedupe by canonical label, portion 1..5 (default 3), weight 0..1
+    (default 0.5), reason 160, subcategory/entity 40; rejects >100 items or invalid
+    fields; empty items accepted as valid no-op (106-108). RandomQueries accepts
+    string or object keys query/text/phrase/keyword/value, normalizes via
+    `QueryMixPolicy.normalizeModelKeyword`, dedupes, rejects no plausible queries
+    (111-149).
+  - `AiUpdatePolicy` plausibility (`AiUpdatePolicy.kt:24-53,60-84`): strips whitespace,
+    length caps (`MenuPolicy.MAX_CATEGORY_LENGTH=40`, `MAX_TOPIC_LENGTH=60`
+    `MenuPolicy.kt:18,27`), rejects non-alnum, `<>=`, `u/`, `r/`, `@`, `http`, `://`,
+    placeholder words (group/topic/category/why/reason/... lines 60-84). `describeShape`
+    logs only field names/types lines 90-101; `repairHint` lines 108-128 appends exact
+    correction for common rejects.
+  - `MenuRebuildPolicy.prepare` (`MenuRebuildPolicy.kt:703-774`) also canonicalizes
+    topic via `MenuTopicPolicy.canonicalize`, normalizes hierarchy, rejects generic
+    subcategory (`GENERIC_SUBCATEGORIES` lines 45-105), blacklist, protected USER/locked
+    collision, clamps portion/weight, IDs `ai_` + StableHash short. `matches`/`sameInterestItems`
+    merge by canonical/alias/stem/whole-word containment or cosine >=0.82 when vectors
+    provided (`MenuRebuildPolicy.kt:38,525-579,664-693`).
+* [ACTIVE] Caching/persistence/rate-limits:
+  - No prompt/response cache; no model-output cache except persisted `CookProposal`/
+    `CookCheckpoint`/`ai_menu_changes.json` and `feed_embeddings.json` vectors.
+  - `CookStateStore` persists cursor, last cook timestamp, last queries timestamp,
+    pending proposal, checkpoint in `ai_cook_state` SharedPreferences with `.commit()`
+    (`CookStateStore.kt:147-233`).
+  - Automatic cook trigger cooldown/debounce/thermal/battery as above; overall/call
+    watchdogs; `TextGenerationService.cancel` bypasses mutex and calls native cancel/
+    aborts HTTP.
+* [ACTIVE] Failure/fallback behavior:
+  - missing text model -> Cook error "Install a language model first"; no menu change;
+  - missing embeddings -> raw eat lines digest, topic vector map empty (text matching);
+  - invalid model JSON -> one repair retry; second reject recorded in `menuSkipped`
+    and `CookProposal.menuOutput=null`; if no plan/support, UI says menu unchanged and
+    exposes `noOpCursor` acknowledgment (cursor not advanced silently);
+  - timeout/cancel/OOM: `OutOfMemoryError` caught -> status "Not enough memory...";
+    cancellation preserves checkpoint if ON_STOP (`preserveCheckpoint=true`) or
+    discards on user cancel; timeout clears checkpoint and reports "Cook timed out";
+  - model load failure is not fatal to app; returns no output/skip; inference native
+    exception triggers CPU fallback once if accelerated backend (`TextGenerationService.kt:270-291`).
+* [ACTIVE] No external cloud calls for cook (except debug host server if enabled in
+  debuggable build; see 6.6/8).
+
+6.2 RANDOM SEARCH / DISCOVERY / TOPIC & QUERY SELECTORS [MIXED: AI DEAD, FALLBACK ACTIVE]
+--------------------------------------------------------------------------------
+* [ACTIVE] Production discovery query generation is deterministic and non-LLM:
+  `DiscoveryWorker.loadSnapshot` (`DiscoveryWorker.kt:236-331`) builds
+  `QueryMixPolicy.mix(menu=profile.menuItems topic kind, comfort/format/popularity,
+  blacklist, aiSeeds = emptyList() line 270, allowedLanguages, random, recentQueries)`;
+  records free queries in `QueryHistoryStore` lines 276-282; routes via
+  `SourceQueryRouter.route` lines 297-316; `LoadSnapshot` stores menus/routes.
+* [ACTIVE] `QueryMixPolicy` (`QueryMixPolicy.kt`):
+  - constants lines 27-46 (`MAX_QUERIES=100`, `MAX_QUERY_CHARS=80`, reasons menu/adjacent/
+    ai/fallback, keyword 2-4 words, BARE_TOPIC_BOOST=4.0, menu max 3 words);
+  - `mix` lines 331-533: menu forms via `menuForms` lines 108-168 (bare topic + suffix
+    combos from `TopicSuffixPolicy` + category); `aiPool` lines 374-379 filters
+    `aiSeeds` by `isPlausibleQuery` + `isKeywordQuery` + allowed languages; free filler
+    lines 445-471 uses `FallbackQueryPolicy.pool` and `mixedSelection`; weights lines
+    473-527 split menu share by comfort and item weights; `aiShare` output line 530.
+    `REASON_AI` only possible with non-empty aiSeeds; production passes empty.
+  - strict validators `isPlausibleQuery` lines 208-230 (placeholder/pattern/gibberish),
+    `isKeywordQuery` lines 258-275 (2-4 words, no punctuation, reject question/
+    conversational starts/markers), `normalizeModelKeyword` lines 292-315; `looksLikeGibberish`
+    lines 317-326.
+* [ACTIVE / NON-AI] `FallbackQueryPolicy` (`FallbackQueryPolicy.kt`):
+  ~500 curated topics/categories lines 33-681, filters exclusions (animation/pottery)
+  lines 703-712, `expandedPool` lines 761-835 (bare topics + category suffixes + ~20%
+  weird modifiers `WEIRD_SHARE=0.2` line 687 + 10 curated weird phrases lines 690-701),
+  `pool` shuffles + recent cooldown lines 843-853, `mixedSelection` lines 861-899,
+  `categoryQuota` line 911. **Not AI**; it is the `[FALLBACK]` path and currently the
+  shipping path.
+* [ACTIVE / NON-AI] `TopicSuffixPolicy` (`TopicSuffixPolicy.kt`): universal suffixes
+  lines 22-33; weird modifiers 36-62; category-specific lists 65-186; allow/deny maps
+  195-696; category aliases 725-827; suffix guards 849-872; audit 925-971. **Not AI**.
+  `QuerySamplingPolicy` (weighted/stratified) and `SourceQueryRouter` are deterministic
+  weighted sampling/routing, not AI.
+* [DEAD/UNUSED] LLM random query generation path:
+  - `CookService.QUERY_MODEL_SEEDS_ENABLED = false` line 1282; `maybeRefreshDiscoveryQueries`
+    returns immediately if false (line 176). Callers: `onAppOpened` line 165,
+    `VideoFeedScreen.requestDiscoveryIfStale` line 542 (only if
+    `repository.discoveryQueries().isEmpty()`), `CookService.runCook` line 851.
+  - If flag were true: 6 h cooldown (`QUERY_REFRESH_MS` line 1275), checks thermal (196-202),
+    modelInstalled (203-204), builds `PromptViewBuilder.build(RandomQueries, PromptContext(
+    menu, recentEvidence last 12, blacklist, allowedLanguages))` lines 218-231, runs
+    `runTask` with prompt `random-queries.v3` and 400 output token cap (lines 232-265),
+    filters off-language via `LanguagePolicy.filterAllowed` lines 238-241, merges via
+    `repository.mergeDiscoveryQueries` lines 248-252 -> `feed_interests.json`.
+  - Prompt/system/schema exist in `PromptRegistry.kt:69-103`, `PromptViewBuilder.kt:87-95,
+    143-219,222-272`, validator `ModelOutputValidator.kt:111-149`; tests cover them.
+  - `FeedRepository.discoveryQueries/mergeDiscoveryQueries/sanitizeDiscoveryQueries/retireLegacyInterestSeeds`
+    (`FeedRepository.kt:285-300,422-466`) read/write `feed_interests.json`
+    (`StorageFiles.INTERESTS`, `StorageDocumentStore.kt:192`); `VideoFeedScreen` calls
+    retire/sanitize on launch (`VideoFeedScreen.kt:391-397`). Production DiscoveryWorker
+    never reads them (`aiSeeds=emptyList()`); only debug `QueryLabCard` flow in
+    `SettingsSheet.kt:970-1018` passes `aiSeeds = repository.discoveryQueries()` (line
+    994) and shows `QueryLabReport` ai share.
+* [ACTIVE] Random/subreddit deck selection: `SubredditDeckPolicy` curated SFW/NSFW lists
+  (`SubredditDeckPolicy.kt:41-157`), Fisher-Yates shuffle + persisted remaining deck/
+  cooldown (`Deck` lines 268-448), `SubredditDeckStore` (`DiscoveryDiversityStores.kt:16-114`);
+  `RedditDiscoveryFetchers.planSlots` (`RedditDiscoveryFetchers.kt:523-662`) draws
+  subreddits/query slots; query history cooldown `QueryHistoryStore` (`DiscoveryDiversityStores.kt:129-163`).
+  All deterministic/random non-ML.
+* [ACTIVE] Provenance `assignedQuery` vs `wireQuery` vs `userFacingQuery`:
+  `ItemProvenance` data class (`RedditDiscoveryPolicy.kt:54-75`); comments explicitly
+  contrast wire query (actual request) vs assigned query (slot planner provenance) vs
+  userFacingQuery (only value allowed on FeedItem.discoveryQuery). Slot planning
+  `RedditDiscoveryFetchers.kt:569-588,646-658`; provenance links `:440-459,969,1018,
+  1081,1177,1225,1267,1324,1386,1555,2261,2438`; logs in `DiscoveryWorker.kt:1208-1252`;
+  UI displays `discoveryQuery` via `VideoMetadata.discoveryQueryLine` (`VideoMetadata.kt:98-103`)
+  and info panel (`VideoFeedScreen.kt:3559,3790-3792`). No LLM provenance after query
+  generation disabled; legacy `feed_interests` not used by production.
+
+6.3 CATEGORY CLASSIFICATION & QUERY EXPANSION / MENU_* SLOTS
+--------------------------------------------------------------------------------
+* [ACTIVE] AI category assignment occurs only inside Cook because the LLM prompt asks
+  for `category`, `subcategory`, `topic`, `portion`, `weight`; Kotlin validates/
+  normalizes it (`MenuRebuildPolicy.prepare`, `normalizeHierarchy`, `normalizeCategory`,
+  `MenuTopicPolicy.canonicalize`/`sameInterest`, `AiUpdatePolicy.isPlausibleCategory`).
+  No separate ML classifier exists. User can manually edit category (`MenuPolicy.setCategory`,
+  `MenuScreen` edit dialog); `categorySource` records AI/USER (`FeedStorage.kt:173-181`).
+* [ACTIVE] Query expansion is deterministic:
+  - menu query forms: `QueryMixPolicy.menuForms` lines 108-168 adds bare topic, suffix
+    combos (2-3 words), category word; `MenuPolicy.searchTopic` combines subcategory + topic
+    (`MenuPolicy.kt:473-486`) before QueryMixPolicy in `DiscoveryWorker.kt:257-266`;
+  - category/suffix expansion: `TopicSuffixPolicy.CATEGORY_SUFFIXES`, `suffixesFor`,
+    `resolveCategory`; unknown/open topics get universal suffixes only; deterministic.
+  - fallback topics mapped to categories via `FallbackQueryPolicy.TOPICS` and
+    `TopicSuffixPolicy`; script `generate_subreddit_index.py` classifies subreddit
+    descriptions by regex, not ML.
+* [ACTIVE] Reddit menu pairing/slot kinds:
+  - constants `SLOT_MENU_PAIRED`, `SLOT_MENU_SUBREDDIT`, `SLOT_MENU_TOPIC`, `SLOT_RANDOM`
+    (`RedditDiscoveryPolicy.kt:31-34`);
+  - `planMenuPairing` lines 344-443: paired (targetSubreddit + topic query),
+    standalone subreddit (text `r/<sub>`), standalone topic; preserves multi-word
+    queries; `slotKindOf` lines 300-305 infers legacy reasons;
+  - execution branch `RedditDiscoveryFetchers.kt:906-950` (`SLOT_MENU_PAIRED ->
+    executePairedSlot`, etc.); query filtering/menu relevance in `DiscoveryWorker.kt:1143-1151`;
+  - tests `RedditMenuPairingTest.kt` cover pairing/provenance.
+* [FALLBACK] If category is unknown, `TopicSuffixPolicy` uses `UNIVERSAL_SUFFIXES`
+  (lines 22-33) with no gameplay/tutorial; `FallbackQueryPolicy.categoryOfTopic` line
+  725-726 and `longestTopicPrefix` 729-738 provide deterministic mapping.
+* [ACTIVE / NON-AI] Language classification is heuristic only: `LanguageDetector.detect`
+  (`LanguageDetector.kt:52-145`) counts Unicode script ranges and stopword/diacritic
+  scores; `LanguagePolicy.evaluate` layers audio/platform language, region map,
+  text detector (`LanguagePolicy.kt:120-186`). No model; used by discovery and AI query
+  prompt/filter.
+
+6.4 NON-LLM ML: EMBEDDINGS / SEMANTIC SIMILARITY / CLUSTERING / RERANKING
+--------------------------------------------------------------------------------
+* [ACTIVE] MiniLM model runtime: `OnnxEmbedder` (`OnnxEmbedder.kt:29-125`):
+  - inputs expected `input_ids` required, optional `attention_mask`/`token_type_ids`
+    lines 56-63, 76-93; output tensor first output `last_hidden_state`; masked mean pool
+    + L2 normalize via `EmbeddingMath.sentenceVector` line 99, `EmbeddingMath.kt:25-63`.
+  - defaults `DEFAULT_THREADS=2`, `DEFAULT_DIMENSION=384` lines 120-123; max tokens
+    `WordPieceTokenizer.DEFAULT_MAX_LENGTH=256` (`WordPieceTokenizer.kt:249-252`);
+    optimization ALL_OPT, intra-op threads min 2/arg, inter-op 1, `Mutex` around batch
+    lines 37-69.
+* [ACTIVE] Embedding lifecycle `EmbeddingService` (`EmbeddingService.kt:30-280`):
+  - singleton, `ModelStore` wants `ModelCatalog.MINILM.id`; `backfillMutex` serializes
+    backfill/embedTexts; `cachedEmbedder` keyed id/version/sha/length/mtime; closes on
+    model change/missing (`embedderFor` 221-235, `closeEmbedder` 237-241).
+  - `status` lines 72-99 loads embeddings, aggregates semantic interests via
+    `SemanticProfilePolicy.aggregate`, returns vector/model/dim/interest counts.
+  - `backfill` lines 105-189: checks model filePresent; merges `EatEnrichmentPolicy.overlay`;
+    plans with `EmbeddingBackfillPolicy.plan` (no-op does not create ONNX session);
+    embeds jobs in one batch (`embedder.embed(plan.jobs.map { it.text })`); integrates
+    and writes `feed_embeddings.json` via `FeedStorage.saveEmbeddings`; catches
+    CancellationException rethrow, other errors Result(message).
+  - `embedTexts` lines 197-218 returns null if no model; catches errors -> null;
+    used by SemanticMatcher and CookService; `close()` exists but no production callers
+    (no onStop close) — potential resource note.
+* [ACTIVE] Backfill policy `EmbeddingBackfillPolicy` (`EmbeddingBackfill.kt:43-210`):
+  - kinds video/topic lines 45-46; `MAX_EAT_VECTORS=5000` line 52; `MAX_TEXT_CHARS=512`
+    line 55; text = title/by creator/platform/tags/categories/description for eats
+    lines 61-72; menu topic = topic + non-Uncategorized category lines 74-80;
+  - `plan` lines 109-178: newest event per pageURL, keep newest 5000 eats, topic jobs
+    per menu item; jobs if missing/model/dim changed/updatedAt newer; dropped keys =
+    unreferenced rows; `integrate` lines 185-209 filters same model/dim, upserts valid
+    finite vectors, prunes keepKeys.
+* [ACTIVE] Storage `EmbeddingTable` (`EmbeddingTable.kt:17-136`): `StoredEmbedding`
+  fields key/kind/model/dim/vector(base64 LE float32)/updatedAt; `StoredEmbeddingDocument`
+  format `feeder-embeddings`, version 1, model/dim/items; encode/decode with dim
+  validation, cosine in [-1,1], upsert drops incompatible model/dim, prune by keys/max.
+  `FeedStorage` (`FeedStorage.kt:1362-1413`) loads/saves `feed_embeddings.json` under
+  `ioMutex`, cache; max doc 32MB enforced by `StorageIntegrity.MAX_PAYLOAD_CHARS`.
+* [ACTIVE] Semantic profile/index/match:
+  - `SemanticProfilePolicy` (`SemanticProfile.kt:68-275`): constants `MAX_INTERESTS=32`
+    line 74, `MERGE_SIMILARITY=0.92` line 77, `NOISE_FLOOR=0.20` line 83,
+    `FULL_MATCH=0.80` line 86, `VIDEO_WEIGHT=0.30` line 93, half-life 180d line 96;
+    aggregate only topic:/video: rows matching modelId+dim; menu topic weight, video
+    weight * recency; merge near-duplicates weight-averaged vector with topic label
+    priority; `matchScore` linear from noise floor to full match (129-132);
+    `candidateText` title/by creator/description bounded 512 (114-123).
+  - `SemanticIndex` (`SemanticIndex.kt:17-140`): immutable normalized interests;
+    `match` exact cosine over <=32 vectors, noise floor, top 3 labels; `of` sanitizes/
+    normalizes/caps; `SemanticVectorCache` 512-entry access-order LRU thread-safe.
+  - `SemanticMatcher` (`SemanticMatcher.kt:24-160`): bounds `MAX_PENDING=256` line 156,
+    `MAX_BATCH=8` line 159; `enqueue(FeedItem)` builds text via candidateText, dedupes
+    against cache/pending, drops oldest at cap; `runPending` embeds batch via
+    `EmbeddingService.embedTexts`, if null requeues and returns 0; normalizes vectors,
+    caches, logs matches; `setInterests` builds SemanticIndex.
+  - `CurationPolicy.score` (`CurationPolicy.kt:237-297`): lexical `MenuMatcher` +
+    optional `semanticIndex.match(candidateVector)`; topic = max(lexical, semantic);
+    entries include semanticMatch/semanticTopics; full weights/formula lines 316-333;
+    curate ordering/heuristics lines 426-513. If no index/vector, semantic = 0.
+  - `CookDigest.cluster` (`CookDigest.kt:64-137`): greedy cosine clustering threshold
+    `JOIN_THRESHOLD=0.55` line 21, merge threshold 0.80 line 23, max clusters 24 line
+    19, max eats 500 line 18, max digest 6000 chars line 25, line bound 240, max titles 3/
+    tags 6/creators 3; render lines 140-193. Used active in CookService digest.
+  - `MenuRebuildPolicy` vector matching (`MenuRebuildPolicy.kt:38,525-579,664-693`):
+    optional vectors map from `CookService.buildTopicVectors` (`CookService.kt:438-476`),
+    `MERGE_COSINE=0.82`; production Cook apply computes embeddings for current+proposed
+    labels; when missing map empty -> text methods only.
+* [ACTIVE + DEAD PRODUCTION PATH] `SubredditMatcher` (`SubredditMatcher.kt:430-875`):
+  - lexical scoring/aliases/token overlap/subscriber boost lines 435-438,635-727;
+    exact/strong lexical matches skip embedder; `EMBEDDING_THRESHOLD=0.52` line 435.
+  - embedding rerank lines 735-822 (`match` parameter `embedder`): builds texts
+    `[target] + shortlist entry labels`, computes cosine via `EmbeddingTable.cosine`;
+    if embedder fails logs "Subreddit embedding rerank failed; lexical only" line 795.
+  - Production `RedditDiscoveryFetchers.matchedSubreddits` passes `embedder = null`
+    (`RedditDiscoveryFetchers.kt:671-679`), and no other production caller exists;
+    only `SubredditMatcherTest.kt:80-106` exercises embedder. Thus embedding rerank is
+    [DEAD/UNUSED] in shipping app; lexical path is active.
+* [ACTIVE] Subreddit index asset loading: `SubredditIndex.init`/`parseLines`
+  (`SubredditMatcher.kt:255-395`) parses gzip TSV, builds FastSubredditIndex
+  (token/postings capped 80, prefix tokens 16, candidates 112 lines 40-216) on IO
+  coroutine if background; `initAsync` lines 366-377; no ML. Production calls
+  `init` from `RedditDiscoveryFetchers.init` via `PlatformFetchers.initSubredditMatcher`
+  (`PlatformFetchers.kt:151-155`, `RedditDiscoveryFetchers.kt:120-124`).
+* [ACTIVE] `CookDigest` consumes raw MiniLM vectors from `EmbeddingService.embedTexts`
+  for all selected eats (no persisted vector dependency); `CookService.loadMenuVectors`
+  loads persisted topic vectors (`CookService.kt:1073-1087`) only for automatic
+  incremental cluster matching.
+
+6.5 OTHER AI-ADJACENT HEURISTICS (explicitly NOT neural/AI models)
+--------------------------------------------------------------------------------
+* [ACTIVE / NON-AI] `AiContentFilterPolicy.kt:21-114` — deterministic zero-login
+  "Hide AI-generated" filter: hashtag set lines 23-29, text regex list lines 32-51,
+  AI subreddit set lines 54-66, word-boundary regexes lines 78-88, checks platform flag/
+  item flag/subreddit/title/description/creator/sourceLabel lines 94-109; pure Kotlin,
+  no model. Used by `DiscoveryFilterPolicy` lines 35-98 and `DiscoveryWorker`
+  `1160-1169`; UI toggle `SettingsSheet.kt:1414-1448`; persisted `hideAiGenerated`
+  `FeedStorage.kt:280-285` (default false); platform flags parsed by `StreamResolver.kt:516-541`,
+  `TikTokPagePolicy.kt:63-79`, `DiscoveryHttp.kt:846-860,977-1020`, merged
+  `VideoMetadata.kt:183-204`; `FeedItem.isAiGenerated` `FeedStorage.kt:1666-1671`.
+  Keep independent of local model removal unless product removes AI-content filter.
+* [ACTIVE / NON-AI] `RedditNsfwPolicy.kt:18-145` — deterministic Reddit NSFW policy:
+  NSFW flair regex 23-25, known subreddit set 28-42, `isNsfw` 68-91, SFW-only 94-97,
+  ratio cap 21/99-136, toggle-aware batch filter 143-144. Not ML; "NSFW" here is
+  metadata/keyword rule, no classifier. Used in `DiscoveryFilterPolicy`, `DiscoveryWorker`,
+  `RedditDiscoveryFetchers`, `SubredditDeckPolicy`, `SettingsSheet` and tests.
+* [ACTIVE / NON-AI] `LanguageDetector.kt:17-579` / `LanguagePolicy.kt:9-253` /
+  `LanguageCatalog.kt:10-80` — script range counting + stop word/letter/diacritic/
+  pattern scoring; region→language map; no language ML model. Used by `DiscoveryWorker`
+  language filter (`1130-1141`), `QueryMixPolicy` allowed-language filter (`358-359`,
+  `452`), `SourceQueryRouter` (`48-55`), `CookService` AI query filter (`238-241`),
+  `PromptViewBuilder.languagesSection` (uses `LanguageCatalog` only), Settings/Menu UI.
+* [ACTIVE / NON-AI] `MenuMatcher.kt:15-72` — token-boundary lexical matching with 1.5x
+  phrase bonus; `CurationPolicy` lexical part; `SimplePreferenceEngine.scoreCandidate`
+  (`PreferenceEngine.kt:109-112`). `PreferenceEngine` (`PreferenceEngine.kt:8-156`)
+  explicitly no ML/embedding; `PreferenceEngineFactory.create` ignores
+  `preferEmbeddings` parameter lines 148-156; comments describe future
+  `EmbeddingPreferenceEngine`/`LLMPreferenceEngine` that do not exist.
+* [ACTIVE / NON-AI] `CurationPolicy` deterministic score formula lines 237-333:
+  weights topic=0.20+0.55*comfort, gem=0.20-0.05*comfort, format=0.10+0.30*format
+  intensity, popularity=0.35*popularity intensity, luck=0.20-0.05*comfort; hidden gem
+  1000/5000 views (`HiddenGemPolicy.kt:9`, `CurationPolicy.kt:367-374`); format/popularity
+  fit log curves lines 387-406; diversity pacing lines 426-513. Semantic is optional
+  additive source only; all else deterministic/random.
+* [ACTIVE / NON-AI] `DiscoveryRelevancePolicy.kt:17-137` lexical menu match/token/
+  stem gate; `DiscoveryLedger` `sourceMenuMatch` statistical quality lines 50-55,
+  269-281; `SourceWeightPolicy.withMenuPreference` bounded boost lines 45-67; no ML.
+* [DEAD/UNUSED / NON-AI] `SearchIndex.kt:21-132` — lexical prefix-AND full-text index
+  for eats/menu, built by `FeedStorage.searchEatEvents/searchMenu` lines 1335-1360 and
+  exposed via `FeedRepository.searchEats/searchMenu` lines 252-258; no production UI
+  caller found (dead API, tests only). Comments mention "AI will query first" but it is
+  pure lexical.
+
+6.6 UI, SETTINGS, ONBOARDING, DEBUG & PERSISTENCE
+--------------------------------------------------------------------------------
+* [ACTIVE] UI entry points / toggles:
+  - Settings (`SettingsSheet.kt`) shows `CookCard` (lines 790-800), "AI models"
+    heading (803-808), `ModelStoreCard` (810-821), `TextModelPickerCard` (824-849),
+    `EmbeddingCard` (852-881), `TextModelCard` smoke test (884-927); `TextModelCard`
+    default prompt `"Reply with exactly one word: ready"` line 146, thinking toggle
+    lines 89-109, calls `textService.generateFreeform(system="You are a concise
+    assistant running on a phone.", user=textPrompt, thinking=...)` lines 898-903;
+    unload button lines 918-925.
+  - Debug-only UI (`context.applicationInfo.flags & FLAG_DEBUGGABLE != 0` line 929):
+    `DevServerCard` (931-969: host llama-server URL, bypass thermal, TikTok debug
+    toggles, dev overlay), `QueryLabCard` (971-1018: preview deterministic query mix
+    with `aiSeeds = repository.discoveryQueries()` line 994).
+  - Menu (`MenuScreen.kt`): receives `cookService` (153-155), loads AI changes (199-206),
+    exposes `startCookFromMenu` (352-358), `undoAiChange` (361-386), `CookAndAiCard`
+    (1017-1034, 1184-1391), item `AI`/`AI · LOCKED`/`USER` badges (1455-1473), lock
+    toggle "Protect from AI rebuilds" (2475-2490), empty state tap Cook text (2674-2684).
+  - Feed (`VideoFeedScreen.kt`): creates CookService/EmbeddingService/SemanticMatcher
+    (374-389), ON_START `cookService.onAppOpened()` (379-385), legacy seed cleanup
+    (391-397), discovery request triggers `maybeRefreshDiscoveryQueries` if seeds empty
+    (537-543), start-of-app embedding backfill + semantic interests (756-762), semantic
+    drain loop (765-792), semantic context in curation (926-933), enqueue semantic
+    window 24 (983-985), recompute after eat (1283-1291), cook progress/apply/review
+    cards (2103-2169), review sheet (2239-2256).
+  - Settings `hideAiGenerated` toggle is deterministic content filter (not local model
+    use); `SettingsSheet.kt:215-236,764-780,1414-1448`; queue purge via
+    `FeedRepository.purgeFilteredUnplayed` lines 219-240; ingestion filter
+    `DiscoveryWorker.kt:1160-1190`.
+* [ACTIVE] Debug host server path (`TextGenerationService.kt:366-440`): `devServerUrl`
+  reads `ai_dev` SharedPreferences only if `ApplicationInfo.FLAG_DEBUGGABLE` (373-379);
+  `setDevServerUrl` writes pref (381-383); `generateOverHttp` POSTs to `<url>/completion`
+  with prompt/n_predict/temperature/top_p/top_k/repeat_penalty/stream=false/cache_prompt=true
+  (390-440), connect 5s/read 600s; `TextGenerationService.status` returns host-server
+  status 130-149; `DevServerCard` shown only debug (SettingsSheet.kt:929-969). In
+  release, URL is ignored by `devServerUrl` even if pref persists; release has no
+  cleartext network config (debug only; network_security_config lines 7-14).
+* [ACTIVE] Onboarding: no dedicated AI onboarding; Settings cards are always shown
+  (Cook card says "Install a language model below to cook" when missing, `CookCard.kt:54-60`);
+  no model auto-download (ModelSelectionPolicy comment line 15).
+* [ACTIVE] Persistence schemas (AI-related):
+  - `user_settings.json`: `StoredAppSettings` (`FeedStorage.kt:245-292`): schema 2,
+    `activeTextModelId` line 255, `allowedLanguages` 260, `sourceWeights` 265,
+    `blacklistedTopics` 271, `hideRedditNsfw` 279, `hideAiGenerated` 285, `debugMode`
+    290, `updatedAt` 291. Decode `ignoreUnknownKeys=true` (`FeedStorage.kt:353-358`).
+  - `user_menu.json`: `StoredUserProfile` (`FeedStorage.kt:210-235`): menuItems,
+    totalEats, lastUpdated, comfortMix, formatMix, popularityMix, timeRange.
+    `StoredMenuItem` (`FeedStorage.kt:160-208`): id/topic/weight/source("AI"/"USER")/
+    aliases/eatCount/lastEaten/category/categorySource/subcategory/support/portion/
+    locked/kind/platform/targetHandle/scopedThemes. AI items use source "AI", id
+    `ai_...`, categorySource "AI" (`MenuRebuildPolicy.kt:750-770`).
+  - `eat_events.json`/archives: `StoredEatEvent` (`FeedStorage.kt:48-64`) includes
+    optional `evidence: EatEvidence?`; `EatEvidence` fields (`EatEvidence.kt:18-44`);
+    deterministic enrichment sidecar `eat_enrichment.json` DTO (`EatEnrichment.kt:23-36`).
+  - `ai_models.json`: `StoredAiModels`/`InstalledModel` (`ModelManifest.kt:15-33`),
+    format `feeder-ai-models` v1, fields id/version/fileName/sizeBytes/sha256/
+    installedAt/sourceUrl/license.
+  - `ai_menu_changes.json`: `StoredAiMenuChanges`/`AiMenuChange` (`AiMenuChanges.kt:16-38`),
+    ring max 10 entries/20 lines/160 chars, includes full previous profile and
+    previousCursor.
+  - `feed_embeddings.json`: `StoredEmbeddingDocument`/`StoredEmbedding`
+    (`EmbeddingTable.kt:17-35`), format `feeder-embeddings` v1, model/dim/items with
+    base64 float32 vector.
+  - `feed_interests.json`: legacy `StoredInterest` (`topic`, `interestWeight`) array
+    (`FeedStorage.kt:32-37`, `StorageDocumentStore.kt:192`); written by AI query
+    generation when enabled, read by debug QueryLab and legacy cleanup.
+  - `ai_cook_state` SharedPreferences (`CookStateStore.kt:225-233`): cursor, last_cook_at,
+    last_queries_at, pending_proposal JSON, cook_checkpoint JSON, legacy eat count.
+  - `ai_dev` SharedPreferences (`TextGenerationService.kt:603-605`, `CookService.kt:76,1274`):
+    host server URL + ignore_thermal (debug-only; not cleared by
+    `clearRuntimePreferences` list! See Section 10).
+  - Legacy `user_image.json`/`ai_revisions.json` names in `StorageFiles` (read-only/
+    never written; `StorageDocumentStore.kt:196-199`; legacy blacklist migration in
+    `FeedStorage.kt:1285-1302`).
+
+6.7 BACKGROUND WORKERS, INITIALIZATION, LIFECYCLE
+--------------------------------------------------------------------------------
+* [ACTIVE] App start `FeederApplication.onCreate` (`FeederApplication.kt:18-38`):
+  initializes StreamResolver, Coil, DiscoveryTelemetry, DiscoveryLedger,
+  `PlatformFetchers.initSubredditMatcher` (loads bundled subreddit index/deck; no ONNX),
+  enqueues periodic+immediate `DiscoveryWorker` (non-AI inference), and enqueues
+  `EvidenceEnrichmentWorker.enqueue(this)` line 37 (deterministic evidence backfill).
+* [ACTIVE] `EvidenceEnrichmentWorker` (`EvidenceEnrichmentWorker.kt:35-155`)
+  [NON-AI]: WorkManager `CoroutineWorker`, singleton AtomicBoolean RUNNING; SharedPrefs
+  `eat_enrichment` cooldown 30 min line 132, max 3 per run line 133, cursor rotation;
+  constraints network connected + batteryNotLow lines 137-140; one-off unique work
+  KEEP lines 143-153; resolves URLs via StreamResolver, builds `EatEvidence` with
+  tags/categories/language/subscribers, saves `eat_enrichment.json`, prunes dead keys;
+  failure logged/skipped. No model; keep if evidence sidecar retained, or relocate/remove
+  with AI cleanup.
+* [ACTIVE] `CookService` singleton lifecycle: created lazily from `VideoFeedScreen` and
+  `SettingsSheet`; constructor restores pending proposal (`CookService.kt:122-124`);
+  `onAppOpened` resumes/schedules; process scope `SupervisorJob()+Dispatchers.IO`
+  (`CookService.kt:72`) never cancelled; `onStop` cancels tokens with preserve true,
+  sets foreground false, cancels debounce/autoapply, calls `textService.cancel()`
+  (`CookService.kt:1305-1318`); MainActivity calls it (`MainActivity.kt:37`).
+* [ACTIVE] `TextGenerationService` singleton lifecycle: `defaultEngine()` chooses
+  `NativeLlamaEngine` if `NativeLlama.available` (arm64 + library loaded), else
+  `LlamatikEngine` (`TextGenerationService.kt:600-601`); `ensureLoadedLocked` loads
+  on-demand per generate, selects model, unloads previous, tracks loadedKey/backend/
+  context, retries CPU on accelerated failure, sticky `hexagonFallbackToCpu`;
+  `unloadOnStop` called from `MainActivity.kt:40`; closes
+  native/llama session (`TextGenerationService.kt:342-363,578-585`). `EmbeddingService`
+  has no app-stop close/unload hook; ONNX session stays cached after created until model
+  changes/missing or process death.
+* [ACTIVE] `SemanticMatcher` lifecycle: instantiated in `VideoFeedScreen` `remember`
+  (line 389), not singleton; `LaunchedEffect(lifecycleOwner)` uses
+  `repeatOnLifecycle(STARTED)` (lines 769-792), so drain stops in background; candidate
+  cache session-only; `EmbeddingService` singleton persists.
+* [ACTIVE] `DiscoveryWorker` lifecycle: WorkManager periodic/one-off; no LLM call in
+  current code (aiSeeds empty); still runs AI-content filter if setting enabled; does
+  language/relevance filtering. `DiscoveryWorker` calls `PlatformFetchers.initSubredditMatcher`
+  at start line 210; no model load.
+* [ACTIVE] `debug` host server / `ignoreThermal` lifecycle: `CookService.ignoreThermal`
+  debug flag; `TextGenerationService.setDevServerUrl` debug gated only at read time.
+
+6.8 SCRIPTS & DOCUMENTATION
+--------------------------------------------------------------------------------
+* [DOCS/SCRIPT] `scripts/generate_subreddit_index.py`: dev-time Python asset generator
+  (Arctic Shift API / Parquet / JSONL) with regex category rules and keyword extraction;
+  deterministic, NOT ML, generates `assets/subreddits_index.bin` (lines 39-47, 48-121,
+  132-148, 347-395). Requires network/`pyarrow` for some sources; no model conversion
+  or AI training script exists.
+* [DOCS/SCRIPT] `scripts/probe_endpoints.sh`: keyless network probe script; no AI.
+* [DOCS/SCRIPT] Docs with substantial AI/model/prompt content: `feeder_manifest_overhaul_prompt.md`
+  (product/architecture spec lines 58-88 mention model stack, cook/embedding/query
+  behavior, old hashes), `docs/FINAL_AUDIT_AND_ROADMAP_2026-12-21.md` (Hexagon crash fix,
+  cook tests lines 4-42,176-222), `docs/HONEST_OVERHAUL_ROADMAP_2026-12-20.md` (query
+  model junk/disable, prompt tuning lines 14,98-119,233,257-262),
+  `docs/NEON_PREP_MAP.md` (file map/test inventory; stale query flag line 135),
+  `docs/RELEASE_1_0_NOTES.md` (model installs/tests), `docs/POST_1_0_FIX_ROADMAP.md`
+  (model hashes/roadmap), `docs/DISCOVERY_DIVERSITY_AND_FILTERS.md` (AI content filter
+  table lines 164-192/model hashes 241-244), `docs/CREATORS_AND_DIALS_VERIFICATION.md`,
+  `docs/SAVED_VIDEOS_VERIFICATION.md`, `docs/UI_POLISH_AND_SUFFIX_OVERHAUL.md`,
+  `docs/archive/SLICE7_MODEL_ROUTING_2026-12-19.md`, `docs/archive/SLICE9_DEBLOAT_2026-12-19.md`,
+  `docs/archive/roadmap.md`, `docs/archive/feeder_honest_diagnostic_roadmap_brief_for_deepseek.md`.
+  No code is generated/loaded from these docs.
+
+================================================================================
+7. ASCII ARCHITECTURE & END-TO-END FLOW DIAGRAMS
+================================================================================
+
+7.1 High-level AI module architecture
+--------------------------------------------------------------------------------
+```
+                         ┌─────────────────────────────────────────────┐
+                         │ UI / Triggers                                │
+                         │ VideoFeedScreen  MenuScreen  SettingsSheet  │
+                         │ CookCard CookReviewSheet TextModelCard ...   │
+                         └───────┬───────────────┬──────────────┬──────┘
+                                 │ Cook UI       │ semantic     │ settings/model
+                                 ▼               ▼              ▼
+                    ┌────────────────────┐ ┌───────────────┐ ┌────────────────┐
+                    │ CookService        │ │SemanticMatcher│ │ModelStore      │
+                    │ (single-flight,    │ │ (bounded queue│ │ (files/models  │
+                    │ cursor/checkpoint) │ │  256/batch 8) │ │  + ai_models)  │
+                    └───┬────────┬───────┘ └──────┬────────┘ └───────┬────────┘
+                        │        │                │                  │ Catalog
+                        ▼        ▼                ▼                  ▼
+             ┌────────────────┐ ┌───────────────────────┐  ┌─────────────────┐
+             │TextGeneration  │ │EmbeddingService       │  │ModelCatalog     │
+             │Service         │ │(singleton, ONNX session│  │ModelStorePolicy │
+             │(Mutex, routing,│ │ Mutex, backfill)      │  │ModelDownload    │
+             │ watchdog/cancel)│ └───────┬───────────────┘  └─────────────────┘
+             └───┬────────┬───┘         │
+                 │        │             ▼
+       ┌─────────▼──┐ ┌───▼────────┐ ┌──────────────────┐
+       │NativeLlama │ │Llamatik    │ │OnnxEmbedder      │
+       │Engine      │ │Engine      │ │(OrtSession CPU,  │
+       │+ libfeeder │ │(LlamaBridge│ │ 2 threads)       │
+       │llama.so    │ │ libllama_  │ └───────┬──────────┘
+       │(HTP/OpenCL/│ │ jni.so)    │         │ WordPieceTokenizer
+       │ CPU)       │ │ +libwhisper│         │ + assets/ai/vocab.txt
+       └────────────┘ │ +libparakeet│        ▼
+                      │  unused)   │ ┌──────────────────┐
+                      └────────────┘ │EmbeddingTable /  │
+                                     │EmbeddingBackfill │
+                                     │SemanticProfile   │
+                                     │SemanticIndex     │
+                                     └───────┬──────────┘
+                                             │
+        ┌────────────────────────────────────┴─────────────────────────────┐
+        ▼                                                                  ▼
+┌──────────────────────┐                                      ┌─────────────────────┐
+│ Prompt/Policy layer  │                                      │ Storage layer       │
+│ PromptRegistry       │                                      │ FeedStorage         │
+│ PromptViewBuilder    │                                      │ StoredAiModels      │
+│ PromptBudget         │                                      │ StoredEmbeddingDoc  │
+│ AiUpdatePolicy       │                                      │ StoredAiMenuChanges │
+│ ModelOutputValidator │                                      │ StoredEatEnrichment │
+│ MenuRebuildPolicy    │                                      │ StoredUserProfile   │
+│ CookDigest/CookPolicy│                                      │ SharedPrefs         │
+└──────────┬───────────┘                                      └──────────┬──────────┘
+           │                                                                  │
+           ▼                                                                  ▼
+┌──────────────────────────────┐                              ┌──────────────────────────────┐
+│ Non-AI discovery/curation    │                              │ Non-AI deterministic filters │
+│ QueryMixPolicy               │                              │ AiContentFilterPolicy        │
+│ FallbackQueryPolicy          │                              │ RedditNsfwPolicy             │
+│ TopicSuffixPolicy            │                              │ LanguageDetector/Policy      │
+│ QuerySamplingPolicy/Source   │                              │ MenuMatcher/CurationPolicy   │
+│ Router                       │                              │ SimplePreferenceEngine       │
+│ SubredditMatcher (lexical)   │                              │ SubredditIndex/Deck          │
+└──────────────────────────────┘                              └──────────────────────────────┘
+```
+
+7.2 Runtime lifecycle diagram
+--------------------------------------------------------------------------------
+```
+App process start
+  └─ FeederApplication.onCreate()
+       ├─ StreamResolver.initialize; installFeederImageLoader; Discovery init
+       ├─ PlatformFetchers.initSubredditMatcher()  (SubredditIndex async, no ONNX)
+       ├─ DiscoveryWorker.enqueuePeriodic/enqueue (non-LLM discovery)
+       └─ EvidenceEnrichmentWorker.enqueue (WorkManager, deterministic metadata)
+MainActivity -> VideoFeedScreen composition
+  ├─ remember CookService.getInstance -> restorePendingProposal() from ai_cook_state
+  ├─ remember EmbeddingService.getInstance (lazy tokenizer; no session yet)
+  ├─ remember SemanticMatcher(embeddingService) (seed cache; no session)
+  ├─ LaunchedEffect: retireLegacyInterestSeeds/sanitizeDiscoveryQueries
+  ├─ LaunchedEffect(Unit): embeddingService.backfill()
+  │    ├─ ModelStore.states() reads ai_models.json + size check files/models
+  │    ├─ model missing/not present -> closeEmbedder, return skippedNoModel
+  │    └─ model present -> EmbeddingBackfillPolicy.plan -> if jobs -> embedderFor()
+  │         -> OnnxEmbedder(model, WordPieceTokenizer(vocab)) -> embed -> saveEmbeddings
+  └─ LaunchedEffect ON_START: cookService.onAppOpened()
+       ├─ restorePendingProposal / schedule autoapply if pending
+       ├─ resumeCheckpointIfPresent() -> runCook(..., checkpoint)
+       ├─ maybeCookAutomatic() -> CookTriggerPolicy.decide: Ready? -> cook(AUTOMATIC)
+       └─ maybeRefreshDiscoveryQueries() -> immediately return (QUERY_MODEL_SEEDS_ENABLED=false)
+Eat recorded (UI onEaten) -> CookService.onEatRecorded() -> 15s debounce -> maybeCookAutomatic()
+Cook run (single-flight generationMutex)
+  ├─ runCook: delta events; 0 -> notice return
+  ├─ buildDigest: embed eats if model else raw lines
+  ├─ (auto) match clusters to menu -> support deltas; unmatched -> prompt
+  ├─ runTask: AiRequest -> TextGenerationService.generate(AiRequest)
+  │     ├─ mutex.withLock -> Dispatchers.Default
+  │     ├─ devServerUrl nonblank? -> HTTP POST /completion (debug only)
+  │     ├─ else ensureLoadedLocked(task, modelId)
+  │     │     ├─ ModelStore.states -> installed text models
+  │     │     ├─ ModelSelectionPolicy.route/choose -> entry (or null)
+  │     │     ├─ file length/mtime/key -> if same loaded reuse
+  │     │     ├─ DeviceBackendPolicy.backendFor -> cpu/gpu/htp1/htp2
+  │     │     ├─ engine.load(path, ctx, threads, backend)
+  │     │     └─ load fail on accelerator -> hexagonFallbackToCpu; retry cpu
+  │     ├─ ChatPromptPolicy.render(system,user,family,thinking,maxUserChars)
+  │     ├─ engine.generate(prompt, sampling) -> native/llamatik blocking
+  │     ├─ exception on accelerator -> unload, reload cpu, retry once
+  │     └─ cleanOutput -> Result(text, tokens, millis, modelId)
+  ├─ ModelOutputValidator.validate -> Rejected? -> prompt + repairHint -> retry once
+  ├─ optional polish if MenuRebuildPolicy.needsPolish
+  └─ CookProposal -> status proposal; autoapply timer or user review/apply
+User Apply/Accept -> FeedRepository.applyMenuRebuild()
+  ├─ MenuRebuildPolicy.plan/planIncremental -> menu profile + change
+  ├─ FeedStorage.commitAiMenuChange -> user_menu.json + ai_menu_changes.json
+  ├─ CookStateStore.applyProposalCursor -> cursor + clear pending/checkpoint
+  └─ embeddingService.backfill() (best effort)
+ON_STOP (MainActivity.onStop)
+  ├─ FeedStorage.flushOnStopIfInitialized
+  ├─ CookService.cancelIfInitialized: foreground=false; cancel timers/tokens; text.cancel
+  └─ TextGenerationService.unloadOnStopIfInitialized: cancel/unload model+KV cache
+     (EmbeddingService/ONNX session is NOT closed here)
+```
+
+7.3 Data flow: Cook / menu rebuild feature
+--------------------------------------------------------------------------------
+```
+Double-tap eat (UI) OR Settings/Menu Cook button
+  -> VideoFeedScreen.onEat -> cookService.onEatRecorded (15s debounce)
+     OR SettingsSheet/CookCard/MenuScreen -> cookService.cook(trigger)
+  -> CookService.runCook(trigger, token, resume)
+     -> repository.getEatEvents/getUserProfile/getBlacklistedTopics
+     -> CookTriggerPolicy.newEats (delta vs ai_cook_state cursor)
+     -> storage.loadEatEnrichment + EatEnrichmentPolicy.overlay
+     -> buildDigest:
+          EmbeddingService.embedTexts(eat texts) --[missing/fail]--> CookPolicy.rawEatDigest
+          -> CookDigest.render -> clusters/text
+     -> (AUTOMATIC only) loadMenuVectors(feed_embeddings) + MenuRebuildPolicy.matchClusters
+          -> matchedSupport deltas; unmatched clusters -> compact digest text
+     -> PromptViewBuilder.build(MenuRebuild, PromptContext(menu,digest,blacklist))
+     -> PromptRegistry.system(MenuRebuild) + JSON schema
+     -> CookService.generateBounded -> TextGenerationService.generate(AiRequest)
+          -> ChatPromptPolicy.render (Qwen3 ChatML/Llama3/Gemma4)
+          -> NativeLlamaEngine (libfeeder_llama: HTP1/OpenCL/CPU) OR
+             LlamatikEngine (libllama_jni: CPU) OR debug HTTP host
+          -> raw text -> TextGenerationPolicy.cleanOutput
+     -> ModelOutputValidator.validate(raw) --reject--> repair retry once
+     -> MenuRebuildPolicy.needsPolish? -> PromptViewBuilder.polishMenu -> second call
+     -> CookProposal persisted in ai_cook_state + Status.StateFlow
+  -> UI: MenuScreen CookAndAiCard / CookReviewSheet / SettingsSheet CookCard
+  -> User Apply/Accept (or auto-apply after 20s for automatic)
+     -> Repository.applyMenuRebuild:
+          MenuRebuildPolicy.plan/planIncremental + optional vector cosine (buildTopicVectors)
+          -> FeedStorage.commitAiMenuChange -> user_menu.json + ai_menu_changes.json
+          -> CookStateStore cursor advance
+          -> EmbeddingService.backfill() updates feed_embeddings.json
+```
+
+7.4 Data flow: semantic embeddings / curation
+--------------------------------------------------------------------------------
+```
+Eat event / app start / menu change / cook apply
+  -> EmbeddingService.backfill()
+     -> storage.loadEatEnrichment + overlay; loadEatEvents; loadUserProfile; loadEmbeddings
+     -> EmbeddingBackfillPolicy.plan(eats, menuItems, existing, modelId, dim)
+     -> if jobs nonempty: embedderFor(installed) -> OnnxEmbedder
+          -> WordPieceTokenizer(asset vocab.txt, max 256) -> OrtSession.run(input_ids,
+             attention_mask, token_type_ids) -> last_hidden_state
+          -> EmbeddingMath.meanPool + l2Normalize -> 384-d vectors
+     -> EmbeddingBackfillPolicy.integrate -> EmbeddingTable base64 rows
+     -> FeedStorage.saveEmbeddings -> feed_embeddings.json
+Feed curate loop (VideoFeedScreen LaunchedEffect):
+  -> repository.semanticInterests(now) -> SemanticProfilePolicy.aggregate(rows, menu, eats)
+     -> <=32 normalized interests (cosine merge 0.92, noise 0.20, full 0.80)
+  -> semanticMatcher.setInterests(list) -> SemanticIndex immutable snapshot
+  -> CurationPolicy.curate(remaining, CurationContext(profile, semanticIndex=index,
+     semanticVectors=semanticMatcher), Random)
+       -> MenuMatcher lexical score
+       -> semanticMatcher.vectorFor(pageUrl) -> SemanticIndex.match(vector)
+          -> max(lexical, semantic) contributes to score; lexical fallback if cache miss
+  -> preferred.take(24).forEach { semanticMatcher.enqueue(item) }
+  -> LaunchedEffect STARTED loop: PrefetchPolicy.shouldDrainSemantics(feedSize,page,
+     pending,foreground) -> semanticMatcher.runPending()
+       -> batch 8 -> EmbeddingService.embedTexts(texts) [mutex/session]
+       -> [model missing/fail] -> vectors=null -> requeue batch, return 0
+       -> else normalize, SemanticVectorCache.put(url, vector), version++
+```
+
+7.5 Dead/conditional paths
+--------------------------------------------------------------------------------
+```
+RandomQueries LLM path [DEAD/UNUSED: QUERY_MODEL_SEEDS_ENABLED=false]
+  VideoFeedScreen.requestDiscoveryIfStale / onAppOpened / post-cook
+    -> CookService.maybeRefreshDiscoveryQueries()
+    -> returns at line 176 (flag false)
+    (if flag true) PromptViewBuilder.build(RandomQueries)
+       -> TextGenerationService.generate(AiRequest RandomQueries, max 400 tokens)
+       -> ModelOutputValidator.validateRandomQueries (2-4 keyword gate)
+       -> LanguagePolicy.filterAllowed -> repository.mergeDiscoveryQueries
+       -> feed_interests.json
+  Production DiscoveryWorker.loadSnapshot always passes aiSeeds = emptyList()
+  -> QueryMixPolicy.mix uses menu + FallbackQueryPolicy/pool -> SourceQueryRouter
+  Debug QueryLab (SettingsSheet, debuggable only) reads feed_interests as aiSeeds and
+  displays QueryLabReport "ai N%" (only developer path).
+
+Subreddit embedding rerank [DEAD/UNUSED in production, TEST-ONLY call]
+  RedditDiscoveryFetchers.matchedSubreddits -> SubredditMatcher.match(embedder=null)
+    -> lexical only
+  (tests only) SubredditMatcherTest -> embedder lambda -> EmbeddingTable.cosine -> rerank
+
+EvidenceEnrichmentWorker [ACTIVE / NON-AI]
+  FeederApplication.onCreate -> WorkManager one-off (network + batteryNotLow, 30m cooldown)
+    -> loadEatEvents + loadEatEnrichment -> EatEnrichmentPolicy.selectBackfill (max 3)
+    -> StreamResolver.resolve(event.pageUrl) -> EvidencePolicy.from
+    -> storage.saveEatEnrichmentEntry -> eat_enrichment.json
+    -> later Cook/Embedding overlay evidence; no model/LLM.
+
+AI-generated content filter [ACTIVE / NON-AI]
+  DiscoveryWorker.fetchFromSource -> raw candidates
+    -> LanguagePolicy.evaluate -> relevance gate -> AiContentFilterPolicy.isAiGenerated
+       (metadata/hashtag/subreddit/text regex; no model) -> drop if setting ON
+    -> RedditNsfwPolicy.filterRedditBatch -> insert pool
+  Feed refresh -> DiscoveryFilterPolicy.filterQueue/upcoming -> same deterministic check
+```
+
+================================================================================
+8. CONCURRENCY, RESOURCE & HARDWARE-GATING DETAILS
+================================================================================
+8.1 Threads, dispatchers, locks, cancellation
+--------------------------------------------------------------------------------
+* [ACTIVE] `CookService`: own `CoroutineScope(SupervisorJob() + Dispatchers.IO)`
+  (`CookService.kt:72`); `job`/`debounceJob`/`autoApplyJob`/`queryJob`; `generationMutex`
+  (`CookService.kt:110-111`) serializes every model call across cook/query; `TaskToken`
+  cancel/timedOut/preserveCheckpoint atomic-ish volatile (`CookService.kt:87-108`);
+  `activeToken/cookToken/queryToken` volatile; `overallWatchdog` 480 s calls
+  `token.timeout()` + `textService.cancel()` (`CookService.kt:495-499`); per-call
+  `generateBounded` launches 240 s watchdog and cancels it finally (`CookService.kt:
+  963-991`); `mutex.withLock` wraps generation.
+* [ACTIVE] `TextGenerationService`: `Mutex` around `generateInternal`/`unload`, blocking
+  JNI call on `Dispatchers.Default` (`TextGenerationService.kt:40, 222-323, 343-345`);
+  `cancel()` deliberately does NOT lock (`TextGenerationService.kt:326-340`) and sets
+  volatile `cancelRequested`, calls `engine.cancel()` (Native atomic flag / Llamatik
+  nativeCancelGenerate), disconnects active HTTP; `unloadOnStop` sets `unloadRequested`,
+  cancels, `tryLock` unload if not generating (`TextGenerationService.kt:352-363`);
+  `unloadLocked` called at start/end if requested (`226,321`); `Closeable.close` just
+  calls unloadOnStop. `NativeLlamaEngine.cancel` calls `nativeCancel(handle)`; native
+  `abort_callback` checked in prompt decode loop + token loop (`llama_jni.cpp:33-36,275,
+  305`).
+* [ACTIVE] `EmbeddingService`: singleton; `backfillMutex` serializes `backfill` and
+  `embedTexts` (`EmbeddingService.kt:37,105,197-218`); work on `Dispatchers.IO` for
+  backfill/status/embedTexts (embedTexts enters IO then OnnxEmbedder switches Default
+  internally); `OnnxEmbedder` has its own `Mutex` + `Dispatchers.Default` around batch
+  (`OnnxEmbedder.kt:40,66-69`); session cached keyed on file metadata; `closeEmbedder`
+  closes Onnx session on missing/model change; no lock around `close` via public close
+  except called from backfillMutex paths.
+* [ACTIVE] `SemanticMatcher`: `synchronized(lock)` for pending/texts maps; `pending`
+  LinkedHashSet capped 256; `runPending` removes batch (max 8), calls embeddings outside
+  lock, `requeue` on null under lock; `SemanticVectorCache` uses `@Synchronized`
+  access-order LinkedHashMap capped 512; `SemanticIndex` immutable snapshot replaced
+  by volatile `index`; `version` volatile.
+* [ACTIVE] `ModelStore`: `Mutex` serializes install/delete/clear (`ModelStore.kt:32,
+  111,191,224`); downloader blocking HTTP on caller IO; `ModelDownload` cancellation
+  callback checks coroutine `isActive` each read (`ModelStore.kt:139`); `PendingDownload`
+  commit/part cleanup. `FeedStorage`: one `ioMutex` serializes all storage ops
+  (`FeedStorage.kt:371,436`); file caches invalidated under lock.
+* [ACTIVE] `VideoFeedScreen`: semantic drain in `repeatOnLifecycle(STARTED)` with
+  `PrefetchPolicy.shouldDrainSemantics` requiring foreground `true`, pending>0, and
+  open prefetch window (`PrefetchPolicy.kt:53-59`); delay 500 ms idle / 5 s after
+  failed batch (0 stored) / 50 ms after success (`VideoFeedScreen.kt:769-792`). Note:
+  when embedding model missing, `runPending` requeues and returns 0 while pending stays
+  >0, so this loop repeats every 5 s while foreground and pending exists (does not
+  block UI; unnecessary work; no model session created).
+* [ACTIVE] WorkManager: `EvidenceEnrichmentWorker` AtomicBoolean RUNNING guard; IO
+  dispatcher; constraints network+batteryNotLow; unique work KEEP; 30 min SharedPrefs
+  cooldown; max 3/run. `DiscoveryWorker` has static RUN_MUTEX + timeout acquire,
+  Dispatchers.IO, telemetry; no model.
+* [ACTIVE] Native C++: `std::atomic<bool> cancel` per Session; `std::once_flag` global
+  `llama_backend_init()`; no mutex inside session beyond Kotlin single-flight; catches
+  exceptions across JNI; `SamplerGuard` RAII frees sampler; context/model free in
+  nativeFree.
+* [ACTIVE] Risk notes: `TextGenerationService.cancel()` can race with load/unload
+  flags but single generator mutex prevents concurrent generate; `EmbeddingService.close`
+  is never called on app stop; `CookService` scope never cancelled (app singleton);
+  `OnnxEmbedder` constructor can block IO thread while loading graph.
+
+8.2 Timeouts, token/context budgets, limits, retries
+--------------------------------------------------------------------------------
+* [ACTIVE] Model download: connect 15 s / read 30 s, up to 5 redirects, 64 KiB buffer,
+  progress 100 ms, hard max 16 GiB per file (`ModelDownload.kt:104-108,414-416`;
+  `ModelManifest.kt:89`); part file deleted on failure/cancel.
+* [ACTIVE] Cook: call timeout 240 s, overall timeout 480 s (`CookPolicy.kt:30,33`);
+  one repair retry (`CookService.kt:913-943`); max new items per cook 3 / proportional
+  1-3 (`CookPolicy.kt:38-59`); batch eats default 100 min 5 max 100 (`CookPolicy.kt:
+  16-18`); output reserve 900 tokens, safety 64 (`CookPolicy.kt:22-23`); automatic
+  trigger debounce 15 s, cooldown 300 s, auto-apply 20 s (`CookTriggerPolicy.kt:26-38`);
+  query refresh 6 h if enabled (`CookService.kt:1275`); recent evidence count 12
+  (`CookService.kt:1284`).
+* [ACTIVE] Text generation context/sampling: default context 4096 (`TextGenerationPolicy.kt:16`;
+  catalog overrides 4096/8192); max threads 4 (`line 19`); batch 256 (`line 22`);
+  safety 8 tokens (`line 25`); chars/token 3 (`line 31`); output caps MenuRebuild 1536,
+  RandomQueries 400 (`AiContracts.kt:29-42`); smoke test default 96/max 256
+  (`TextGenerationService.kt:610-611`); prompt/system/user chars derived lines 245-263;
+  Qwen3/ Llama3/Gemma4 templates; `maxTokens` hard cap; temp 0.0 deterministic;
+  topP 0.8/0.95; topK 20; repeatPenalty 1.1; seed field ignored.
+* [ACTIVE] HTTP host server: connect 5 s, read 600 s, POST `/completion`, no streaming
+  (`TextGenerationService.kt:390-440`); debug builds only.
+* [ACTIVE] Embeddings: max tokens 256 (`WordPieceTokenizer.kt:251`); model text cap
+  512 chars in Backfill/SemanticProfile (`EmbeddingBackfill.kt:55`, `SemanticProfile.kt:89`);
+  ONNX intra-op 2 threads/inter-op 1 (`OnnxEmbedder.kt:120-123`); `EmbeddingBackfill`
+  5000 eat vectors max (`EmbeddingBackfill.kt:52`); `SemanticProfile` max 32 interests;
+  `SemanticVectorCache` 512 vectors (~0.75 MiB float data); `SemanticMatcher` queue 256,
+  batch 8; `CookDigest`unmatched vector join threshold .55, merge .80, 24 clusters,
+  500 eats, 6000 digest chars.
+* [ACTIVE] Storage: `StorageIntegrity.MAX_PAYLOAD_CHARS = 32 MiB` (`StorageIntegrity.kt:53`);
+  embedding doc ~10 MB at 5000 rows (comment `EmbeddingBackfill.kt:48-50`); all docs
+  SHA-256 envelope. `ModelStorePolicy.MAX_MODEL_BYTES` 16 GiB actual vs 4 GiB comment.
+
+8.3 Hardware gating / device branches / memory
+--------------------------------------------------------------------------------
+* [ACTIVE] `DeviceBackendPolicy` (`DeviceBackendPolicy.kt:15-87`):
+  - `isArm64` checks `SUPPORTED_ABIS` contains arm64-v8a (line 42);
+  - `isQualcomm` manufacturer contains "Qualcomm" or SoC model starts SM/SDM/MSM/QCM/
+    QRB/QCS (lines 44-49);
+  - `hexagonCapable` requires `nativeAvailable && arm64 && Qualcomm && totalRamMb>=2048`
+    (56-60);
+  - `backendFor` HTP1 only if model size <= 2.6 GB and context <=4096; otherwise CPU
+    (62-78). HTP2 constant exists but never chosen by policy (line 20, comment lines 68-70).
+  - `describe` labels CPU/Hexagon NPU 1/2/Adreno GPU experimental (81-86).
+* [ACTIVE] `TextGenerationService.device()` reads `Build.SOC_MODEL` and
+  `SOC_MANUFACTURER` only API>=31 (`TextGenerationService.kt:560-567`); RAM from
+  ActivityManager `MemoryInfo.totalMem` lines 569-576; `NativeLlama.available` requires
+  `libfeeder_llama` load + arm64 ABI (`NativeLlama.kt:17-28`); `defaultEngine()` uses
+  `NativeLlamaEngine` if available else `LlamatikEngine` (`TextGenerationService.kt:600-601`);
+  `hexagonFallbackToCpu` sticky on accelerated load/generate failure lines 54-55,
+  270-291, 531-538; HTP large-model context cap uses `LARGE_HTP_MODEL_BYTES=2,000,000,000`
+  and `LARGE_HTP_SAFE_CONTEXT_TOKENS=4,096` (`TextGenerationService.kt:495-504,593-594`;
+  comment says 2048 cap but actual constant 4096).
+* [ACTIVE] `ModelSelectionPolicy` RAM tiers: Qwen3 4B only recommended if RAM>=6144 and
+  Hexagon capable; else Qwen3 1.7B at RAM>=6144; Llama3.2 1B at >=3072; Qwen3 0.6B
+  abliterated at >=2048; else base Qwen3 0.6B (`ModelSelectionPolicy.kt:47-61`);
+  `CPU_MAX_MODEL_BYTES=1.5GB` line 20; explicit selected model with slow CPU allowed
+  with reason (98-106); fallback chooses largest usable installed; last resort heavy.
+* [ACTIVE] `CookTriggerPolicy`: thermal status from PowerManager if API>=29
+  (`CookService.kt:1250-1255`); battery temp from `ACTION_BATTERY_CHANGED` receiver
+  (`CookService.kt:1257-1264`); thermal bypass only debug pref (`CookService.kt:1241-1248`);
+  `MAX_THERMAL_STATUS=2`, `MAX_BATTERY_TEMP_C=38.0` (`CookTriggerPolicy.kt:31-35`).
+* [ACTIVE] `AiContentFilterPolicy` cross-platform metadata flags from TikWM/TikTok page/
+  Reddit embed/YouTube-ish parsers (`StreamResolver.kt:516-541`, `TikTokPagePolicy.kt:
+  63-79`, `DiscoveryHttp.kt:479,496,946,1101`), merged `VideoMetadata.merge` 202-203.
+* [ACTIVE] API/platform: minSdk 26 (`app/build.gradle.kts:16`); targetSdk 36; compileSdk
+  37.1; `Build.SOC_*` API 31; thermal API 29; `androidResources` none; no `largeHeap`
+  manifest; no NPU AICore/Qualcomm SDK metadata (uses prebuilt vendor `.so` via jniLibs
+  and `<uses-native-library>`).
+
+8.4 Disk/RAM footprint (declared/observed; no runtime device access)
+--------------------------------------------------------------------------------
+* [BUILD/PACKAGING] Git assets/jniLibs: `vocab.txt` 231,508 B; `jniLibs` 106,364,504 B
+  apparent; debug APK 141,051,124 B (AI-only packaged ~95.18 MB uncompressed / ~50.47
+  MB compressed; `subreddits_index.bin` adds 6.49 MB but non-AI).
+* [ACTIVE] Runtime model bytes if all 7 installed: 8,335,558,597 B (~7.76 GiB); largest
+  single model Qwen3 4B 2,497,280,416 B; MiniLM 23,026,053 B. `files/models` excluded
+  from cloud backup and device transfer? cloud backup excluded; device transfer only
+  includes `feeder_storage` and location pref (`data_extraction_rules.xml:17-20`), so
+  models are not transferred by default either.
+* [ACTIVE] Document sizes: `feed_embeddings.json` capped by 5000 eat vectors x ~2KB
+  base64 + topics, far under 32 MB storage envelope; `ai_menu_changes.json` max 10
+  entries each with full previous profile; `eat_enrichment.json` max 5000 entries; 32 MB
+  generic payload limit.
+* [ACTIVE] Runtime RAM hints from source/comments: Qwen3 4B odd ~2.5GB weights + HTP
+  scratch ~163MB + KV cache ~576MB at 4096 f16 (comments in `TextGenerationService.kt:
+  495-503`, `docs/FINAL_AUDIT...:19`); 0.6B ~400MB model; 1.7B ~1.1GB; MiniLM ONNX 23MB
+  + activations; `SemanticVectorCache` ~0.75MiB; `SemanticMatcher` 256 texts; `CookDigest`
+  500 eat vectors in memory during cook; `FeedStorage` caches eat events/candidates/
+  embeddings/menu indexes.
+* [ACTIVE] No persistent benchmark of RAM/thermal in repo beyond docs; no runtime
+  allocations instrumented in this audit.
+
+================================================================================
+9. EXISTING NON-AI FALLBACKS vs REAL FUNCTIONAL GAPS
+================================================================================
+For each AI-backed feature, current deterministic behavior and gaps:
+
+1) Cook / LLM menu rebuild [ACTIVE LLM]
+   - Existing fallback inside pipeline: [FALLBACK] if embedding model missing/fails,
+     digest falls back to bounded raw eat lines (`CookService.kt:1008-1071`,
+     `CookPolicy.rawEatDigest` lines 159-172); if <2 eats raw path; automatic cook
+     incremental matching without LLM when all clusters match existing menu
+     (`CookService.kt:584-608`, `MenuRebuildPolicy.matchClusters` 376-405); `MenuRebuildPolicy`
+     apply/normalize/merge/dedupe is deterministic and can work on any externally supplied
+     `MenuRebuildOutput` (`MenuRebuildPolicy.kt:142-365,703-774`).
+   - Non-AI user fallback: manual menu add/edit/delete/blacklist/weights/categories/locks
+     (`MenuScreen`/`MenuPolicy`, `MenuPolicy.kt:678-720,828-875`), and frozen existing
+     menu items persist in `user_menu.json`. `MenuPolicy.searchTopic`/`MenuMatcher`
+     still drive curation; discovery still works from menu topics.
+   - Real gap if LLM removed: no automatic topic/category extraction from new eats,
+     no automatic menu growth/cleanup, no `menu_rebuild`/`menu_polish` polished hierarchy,
+     no `CookProposal` review/auto-apply, no AI change history/Undo, no support deltas
+     from new clusters. Manual menu is usable and is the only replacement. Existing
+     AI-authored `StoredMenuItem` rows remain as ordinary menu items unless migrated;
+     `source="AI"`/`lock` semantics and `CookService` cursor become meaningless.
+   - Also `MenuRebuildPolicy.dedupeForSanitize` is currently used by
+     `MenuPolicy.sanitizeProfile` (`MenuPolicy.kt:675`) to heal duplicate unlocked AI
+     rows; removing it needs either keep a non-AI dedupe helper or move it into menu
+     policy, or duplicates may persist. `LabelPolicy`/`MenuTopicPolicy` also used by
+     `MenuPolicy.validateNewTopic` (`MenuPolicy.kt:458-467`); keep these utilities or
+     replace with local logic.
+
+2) Random / exploration query generation [LLM PATH DEAD; DETERMINISTIC ACTIVE]
+   - Existing fallback/current path: [ACTIVE] `QueryMixPolicy.mix` with menu seeds +
+     `FallbackQueryPolicy` (hundreds of curated topics, categories, suffixes, weird
+     share) + `TopicSuffixPolicy` + `SubredditDeckPolicy` + `QueryHistoryStore` recent
+     cooldown; `DiscoveryWorker` already passes `aiSeeds=emptyList()` (`DiscoveryWorker.kt:270`),
+     so shipping behavior is fully non-AI today. `QueryMixPolicy` tests verify fallback
+     when AI seeds empty; `QueryDiversityTest`, `TopicSuffixPolicyTest` cover.
+   - Real gap if AI branch removed: none in shipping discovery; only developer QueryLab
+     `aiShare`/legacy `feed_interests.json` introspection disappears. Removing dead
+     branch simplifies `QueryMixPolicy` API (`aiSeeds`, `REASON_AI`, `aiShare`).
+     Persisted `feed_interests.json` may contain old model seeds; production ignores
+     them; cleanup can delete/leave (compat).
+
+3) Category classification & query expansion [COOK LLM vs DETERMINISTIC]
+   - Existing deterministic: [ACTIVE] `MenuPolicy.setCategory/groupByCategory`, manual
+     categories; `TopicSuffixPolicy` category/suffix guards and aliases; `QueryMixPolicy.menuForms`
+     expands menu topics deterministically; `FallbackQueryPolicy` categories; `MenuTopicPolicy`
+     canonicalization/stemming. No separate ML classifier; all category handling outside
+     Cook is deterministic.
+   - Real gap: automatic category/subcategory proposal from eats is tied to LLM Cook;
+     removing AI leaves manual category assignment and existing categories, no automatic
+     category inference. Query expansion loses nothing in production because it is
+     already deterministic; `QueryMixPolicy`/`TopicSuffixPolicy` have comprehensive
+     suffix logic. `MENU_PAIRED`/`MENU_SUBREDDIT`/`MENU_TOPIC` pairing is deterministic
+     (`RedditDiscoveryPolicy.kt:344-443`) and remains fully functional.
+
+4) Non-LLM ML / embeddings (MiniLM) [ACTIVE when model installed]
+   - Existing fallbacks:
+     - Curation: [FALLBACK] `CurationPolicy.score` uses lexical `MenuMatcher`; if
+       semantic index/vector null, semanticScore=0 and topic=lexical (`CurationPolicy.kt:
+       242-257`). Production passes SemanticMatcher even when empty; cache misses return
+       null; feed works.
+     - Cook digest: [FALLBACK] raw eat lines if embeddings missing/fail (`CookService.kt:
+       1012-1070`); menu-vector matching falls back to text/stem matching
+       (`MenuRebuildPolicy.kt:525-579,664-693`); topic vectors map empty (`CookService.kt:
+       438-476`); `MenuRebuildPolicy` text merge remains.
+     - Subreddit matcher: [ACTIVE] lexical path is production (embedder=null at
+       `RedditDiscoveryFetchers.kt:678`); no loss because embed path unused.
+     - EmbeddingService/backfill: [FALLBACK] missing model returns skippedNoModel/null;
+       UI EmbeddingCard explains install; no crash. `SemanticMatcher` requeues pending
+       (loop every 5s foreground while pending; potential work).
+   - Real gaps: lose paraphrase-tolerant semantic TopicMatch (keyword/alias overlap only),
+     lose cosine merge of reworded menu hierarchies (exact/stem/containment only),
+     digest becomes raw lines (all eats still included up to 500, bounded 6000 chars;
+     less compact clustering), no semantic candidate scoring; UI `EmbeddingCard`, model
+     download/status, `feed_embeddings.json` become unused; `Semantic*`/`OnnxEmbedder`/
+     WordPiece tokenizer assets can be deleted. `CurationPolicyTest` semantic tests
+     must be removed/adapted; lexical tests remain contract.
+
+5) AI-generated-content filter / NSFW / language
+   - [ACTIVE / NON-AI] All three are deterministic and do not require AI models:
+     `AiContentFilterPolicy`, `RedditNsfwPolicy`, `LanguageDetector/LanguagePolicy`.
+     Keep them if product wants those features; removing local ML does not break them.
+     `CurationPolicy`, `SimplePreferenceEngine`, `MenuMatcher` likewise continue.
+   - Real gap: none from AI removal; only if product scope removes "Hide AI-generated"
+     feature itself (then remove toggle/field/parser flags and tests).
+
+6) EvidenceEnrichmentWorker / EatEvidence
+   - [ACTIVE / NON-AI] Worker uses network StreamResolver to enrich legacy eats;
+     independent of LLM/ONNX. It exists in `ai/` package and manages sidecar consumed
+     by Cook/Embedding/PromptEvidence; if AI features are removed but evidence cards
+     retained, move DTO/policy/worker out of `ai/` and remove `PromptEvidence` use;
+     otherwise remove worker + sidecar + `eat_events.json` evidence field (with
+     migration default). No LLM fallback needed; network failures already skipped/logged.
+
+7) SearchIndex / legacy PreferenceEngine hooks
+   - [DEAD/UNUSED] `SearchIndex` has no production callers; not AI. `PreferenceEngineFactory.preferEmbeddings`
+     is unused; `SimplePreferenceEngine` is the only implementation. No gaps.
+
+================================================================================
+10. REMOVAL BLAST RADIUS (BUCKETS A-D) & PERSISTED DATA MIGRATION NOTES
+================================================================================
+10.1 Bucket A — Pure AI (safe to delete once callers in B/C are refactored)
+--------------------------------------------------------------------------------
+AI package pure-A (full list in 5.1): `AiContracts.kt`, `AiOutput.kt`, `AiUpdatePolicy.kt`,
+`AiMenuChanges.kt`, `ChatPromptPolicy.kt`, `CookDigest.kt`, `CookPolicy.kt`,
+`CookProposal.kt`, `CookService.kt`, `CookStateStore.kt`, `CookTriggerPolicy.kt`,
+`DeviceBackendPolicy.kt`, `EmbeddingBackfill.kt`, `EmbeddingMath.kt`, `EmbeddingService.kt`,
+`JsonOutputParser.kt`, `LlamaEngine.kt`, `ModelCatalog.kt`, `ModelDownload.kt`,
+`ModelManifest.kt`, `ModelOutputValidator.kt`, `ModelSelectionPolicy.kt`, `ModelStore.kt`,
+`NativeLlama.kt`, `NativeLlamaEngine.kt`, `OnnxEmbedder.kt`, `PromptBudget.kt`,
+`PromptRegistry.kt`, `PromptViewBuilder.kt`, `Qwen3Prompt.kt`, `SemanticIndex.kt`,
+`SemanticMatcher.kt`, `SemanticProfile.kt`, `TextGenerationPolicy.kt`,
+`TextGenerationService.kt`, `WordPieceTokenizer.kt`.
+Also pure-A outside ai/: `storage/EmbeddingTable.kt`; `settings/CookCard.kt`,
+`settings/CookReviewSheet.kt`, `settings/EmbeddingCard.kt`, `settings/ModelStoreCard.kt`,
+`settings/TextModelCard.kt`, `settings/TextModelPicker.kt`.
+Build/native pure-A: `app/src/main/cpp/llama_jni.cpp`, `app/src/main/cpp/stub.cpp`,
+`app/src/main/cpp/llama/include/**`, `app/src/main/jniLibs/arm64-v8a/**`,
+`app/src/main/assets/ai/vocab.txt`; gradle dependency lines for ONNX/Llamatik; keep
+rules for NativeLlama/ai/onnx/llamatik; manifest `<uses-native-library>` entries;
+debug host-server `network_security_config` only if no other cleartext dev uses (check
+other debug features; currently only host server? comment says debug host server).
+Caveat: `CookService.kt` contains the disabled `maybeRefreshDiscoveryQueries` only; no
+non-AI code, but `CookProposal`/`MenuRebuildPolicy` types are used by `MenuPolicy` and
+Repository so delete order matters.
+
+10.2 Bucket B — Hybrid (contains BOTH AI and deterministic/non-AI code; split exact)
+--------------------------------------------------------------------------------
+* `ai/EatEnrichment.kt`: deterministic evidence sidecar (lines 23-194) — no ML; keep/
+  relocate if eat evidence feature or `EvidenceEnrichmentWorker` retained; AI prompt/
+  embedding consumers in `CookService`, `EmbeddingService`, `PromptViewBuilder` go away.
+* `ai/EvidenceEnrichmentWorker.kt`: deterministic WorkManager network enrichment (lines
+  35-155) — no ML; relocate/keep or remove; remove only if evidence sidecar feature
+  dropped.
+* `ai/LabelPolicy.kt`: deterministic canonicalization (lines 1-17) used by MenuPolicy/
+  UI and AI; keep/relocate.
+* `ai/MenuTopicPolicy.kt`: deterministic suffix/stem logic (lines 1-126) used by
+  MenuPolicy validation and AI policies; keep/relocate.
+* `ai/MenuRebuildPolicy.kt`: deterministic menu apply/protect/merge/dedupe/validate
+  (lines 31-924) + vector cosine integration (`matches` 525-579, `sameInterestItems`
+  547-579, `bestClusterMatch` 664-693, `vectors` params in plan/planIncremental/
+  applyMenuRebuild). Keep deterministic parts (especially `dedupeForSanitize` called
+  from `MenuPolicy.sanitizeProfile` line 675, `undo`, `normalizeCategory`, `matches`/
+  `mergeItems` textual) and remove/refactor vector-aware overloads; `MenuRebuildOutput`
+  type also disappears with A.
+* `ai/StableHash.kt`: deterministic SHA-256 helper used by EatEnrichmentPolicy and AI
+  menu IDs; keep if any non-AI user remains, otherwise inline/delete.
+* `repository/FeedRepository.kt`: core feed operations + AI menu changes/apply/undo
+  (AI split lines 4-9,260-283,292-300,422-466,506-600); remove AI methods/imports or
+  adapt `applyMenuRebuild`/`getAiMenuChanges`/`undoAiMenuChange`/semanticInterests/
+  discovery seed cleanup; core results/dispute remain.
+* `settings/SettingsSheet.kt`: core settings/storage/reset + AI cards/dev server/
+  QueryLab AI seeds (split lines 70-78,132-161,187-210,264-324,327-423,790-927,929-1019,
+  1139-1200,1667-1683); remove AI UI state/cards/model install; keep storage/settings,
+  optional QueryLab without `aiSeeds`.
+* `menu/MenuScreen.kt`: core menu UI + AI Cook card/history/undo (split imports 98-101;
+  state 153-216,247-263; actions 352-387; call sites 617-629,779-1034,1184-1391;
+  badges/locks 1455-1473,2475-2490; empty state 2674-2684); remove AI UI/history/lock?
+  lock semantics may be kept as legacy field or dropped.
+* `menu/MenuPolicy.kt`: core menu policy + AI utility calls (`validateNewTopic`
+  458-467 uses LabelPolicy/MenuTopicPolicy; `sanitizeProfile` 675 uses
+  MenuRebuildPolicy.dedupeForSanitize; protect/source/category logic touches AI items
+  lines 383-405,592-675,828-875); replace imports with local/deterministic helpers or
+  retain relocated B utilities.
+* `feed/VideoFeedScreen.kt`: core feed + AI orchestration (AI split lines 374-398,
+  515-543 semantic/cook; 756-792; 926-933; 983-985; 1283-1291; 2103-2169; 2239-2256;
+  imports 155-157); remove Cook/Embedding/Semantic wiring; keep feed/curation/player.
+* `preference/CurationPolicy.kt`: deterministic curation + optional semantic fields
+  (`CurationContext.semanticIndex/semanticVectors` lines 30-39; `CurationBreakdown`
+  semantic fields 68-72; score semantic lines 247-257,273-287; `reasons/compactLine`
+  semantic text 92-116; tests); keep lexical score/dials/pacing; remove semantic fields
+  or default zero to preserve JSON/UI? `CurationBreakdown` not persisted likely; adapt
+  callers.
+* `discovery/SubredditMatcher.kt`: lexical matcher + optional embed rerank (`EMBEDDING`
+  constants/comments 421-438; `match` embedder param/lines 735-822; `EmbeddingTable`
+  import line 8; `matchMenu` embedder param 850-874); delete embed rerank parameter/path
+  and keep lexical `match`/`matchMenu` (production already passes null; tests 80-106
+  delete).
+* `discovery/QueryMixPolicy.kt`: deterministic mix + AI seed branch (`REASON_AI` 32,
+  `aiSeeds` param 336, aiPool 374-379, 441-444, aiShare 530); remove `aiSeeds`/
+  `REASON_AI`/`aiShare` or leave ignored; keep menu/fallback behavior. `QueryLab` report
+  ai field optional.
+* `discovery/DiscoveryWorker.kt`: core discovery + `AiContentFilterPolicy` toggle branch
+  lines 1156-1190 (non-AI filter); remove only if AI-content filter product feature
+  retired; `aiSeeds=emptyList()` line 270 can remain/remove with API.
+* `settings/DevServerCard.kt`: debug host AI server fields + non-AI TikTok debug
+  toggles; split remove host/ignoreThermal fields or keep card for TikTok/dev overlay.
+* `settings/QueryLabCard.kt`: debug query mix + optional ai share text; mostly
+  deterministic; keep if desired.
+
+10.3 Bucket C — Non-AI consumers coupled to AI types/interfaces/fields
+--------------------------------------------------------------------------------
+* `FeederApplication.kt` imports/enqueues `EvidenceEnrichmentWorker` (line 5,37); if
+  worker removed/relocated update import; no model runtime.
+* `MainActivity.kt` imports/calls `CookService`/`TextGenerationService` in onStop lines
+  9-10,32-41; remove calls/imports.
+* `storage/FeedStorage.kt` (also D): imports AI DTOs/policies, has AI sections/caches/
+  methods, `StoredAppSettings.activeTextModelId`, `StoredMenuItem.source/categorySource/
+  locked`, `FeedItem.isAiGenerated`, AI document names, `resetAll`/caches; needs major
+  refactor to drop AI sections or keep backward-compatible decode fields. (See 10.4.)
+* `storage/EatEvidence.kt`: deterministic but comments/AI consumers; keep or simplify
+  if evidence dropped; if AI removed but evidence kept, no AI types inside.
+* `discovery/AiContentFilterPolicy.kt` + `DiscoveryFilterPolicy.kt`: non-AI feature;
+  coupled to settings `hideAiGenerated` and `FeedItem.isAiGenerated`; keep if filter
+  product feature retained; otherwise remove those fields/toggles/parsers and tests.
+* `discovery/RedditNsfwPolicy.kt` + `SubredditDeckPolicy.kt` + `FallbackQueryPolicy.kt` +
+  `TopicSuffixPolicy.kt` + `LanguageDetector/LanguagePolicy/LanguageCatalog` +
+  `MenuMatcher`/`PreferenceEngine`: no AI types; listed because AI-adjacent names/
+  heuristics/consumers; keep unchanged (except remove AI prompt-only `LanguagePolicy`
+  callers if Cook/QueryMix AI removed, and `PromptViewBuilder` languages section goes
+  with A).
+* `discovery/RedditDiscoveryPolicy.kt`/`RedditDiscoveryFetchers.kt`/`PlatformFetchers.kt`/
+  `SourceQueryRouter.kt`/`QuerySamplingPolicy.kt`/`DiscoveryDiversityStores.kt`/
+  `DiscoveryRelevancePolicy.kt`/`DiscoveryLedger.kt`: deterministic query/discovery;
+  no AI types except `QueryMixPolicy.REASON_AI` checks in `DiscoveryRelevancePolicy`?
+  (uses REASON_MENU only) and `slotKind`; keep; if `QueryMixPolicy` drops AI constants
+  ensure no compile references (search `REASON_AI|aiSeeds|aiShare`).
+* `storage/SearchIndex.kt`: pure lexical, no AI; dead (no UI callers) — optional delete
+  with `FeedStorage.searchEatEvents/searchMenu` and `FeedRepository.searchEats/searchMenu`.
+* `storage/StorageDocumentStore.kt`/`StorageVault.kt`/`BackupArchive.kt`/`StorageIntegrity.kt`:
+  shared storage; file name constants and export/import include AI docs; keep
+  backward-compatible names or drop carefully (see 10.4).
+* `menu/MenuPolicy.kt`/`FeedRepository.kt`/`MenuScreen.kt`/`VideoFeedScreen.kt`/
+  `SettingsSheet.kt` already in B; their non-AI areas are C consumers of removed AI
+  types. `CookPolicy` types are used by `MenuScreen`/`CookCard`/`CookReviewSheet` (all
+  A UI remove).
+
+10.4 Bucket D — Shared build/infra/storage coupled to AI
+--------------------------------------------------------------------------------
+* Gradle: `gradle/libs.versions.toml:16-17,47-48`; `app/build.gradle.kts:94-97`
+  (remove deps), plus review ABI/CMake/packaging comment lines 23-52 (CMake/ABI can
+  remain for other native libs like youtubedl/ffmpeg? Note `abiFilters arm64-v8a` likely
+  device target plus youtubedl; keep ABI filter, remove AI CMake externalNativeBuild and
+  `-DANDROID_STL=c++_static` only if no other native modules use it; CMake path only
+  builds feeder_llama so remove `externalNativeBuild` block if AI removed). `settings.gradle.kts`
+  unchanged (no AI repo).
+* Native/proguard/manifest: `app/src/main/keepRules/rules.keep:11-15,44-53,61-63` trim
+  NativeLlama/ai package/ONNX/Llamatik/EvidenceEnrichmentWorker rules (keep worker rule
+  only if worker retained); `app/src/main/AndroidManifest.xml:19-27` remove
+  `uses-native-library` OpenCL/FastRPC; debug `network_security_config.xml` only host
+  server? check other debug cleartext users: only host server comment, but verify any
+  debug endpoint uses localhost; can remove if none. `app/src/main/cpp/**`,
+  `app/src/main/jniLibs/**`, `app/src/main/assets/ai/vocab.txt` remove; keep
+  `assets/subreddits_index.bin` for non-AI Reddit features.
+* Storage/data documents: `StorageFiles` constants `AI_REVISIONS`, `AI_MENU_CHANGES`,
+  `AI_MODELS`, `EMBEDDINGS`, `INTERESTS`, `EAT_ENRICHMENT` (if dropped), plus `USER_IMAGE`
+  legacy; `FeedStorage` cache/reset sections; `StorageVault`/`BackupArchive` generic
+  handling; `StorageIntegrity` comments.
+* Settings data: `StoredAppSettings.activeTextModelId`, `hideAiGenerated` (if filter
+  dropped), `user_settings.json` schema 2; `StoredMenuItem.source`, `categorySource`,
+  `locked`, `ai_` ids; `CookStateStore` `ai_cook_state`; `ai_dev` pref; `ai_models.json`;
+  `ai_menu_changes.json`; `feed_embeddings.json`; `feed_interests.json`.
+* Workers/scheduling: `EvidenceEnrichmentWorker` (if removed/relocated, WorkManager
+  enqueue in `FeederApplication` + keep rule); no other AI worker. `MainActivity.onStop`
+  AI hooks.
+
+10.5 Persisted-data migration notes (backward compatibility)
+--------------------------------------------------------------------------------
+* [ACTIVE] Existing app installs may have any/all of these on disk:
+  - `user_menu.json` (schema-less/serialized `StoredUserProfile`): menu items with
+    `source="AI"` (or legacy `"AUTO"` normalized to `"AI"` by `MenuPolicy.sanitizeProfile`
+    lines 650-652), `categorySource="AI"`, `locked=true`, `id` starting `ai_`; user
+    existing AI menu items are user-visible. Removing AI code must not drop/parse-fail
+    these rows: keep `StoredMenuItem` fields with defaults/`ignoreUnknownKeys=true`;
+    decide product migration (recommended: promote existing AI/unlocked items to
+    ordinary `USER`/protected menu items, keep categories/weights/portion; or leave
+    `source` string unrecognized but accepted). `MenuPolicy.isProtected` (`MenuPolicy.kt:
+  403-406`) currently protects `source=="USER" || locked`; if dropping lock/source
+    concept, ensure existing `locked` items remain protected or explicitly converted so
+    users do not lose their only protection behavior. `MenuPolicy.MAX_VISIBLE_AI_ITEMS`
+    overflow (`MenuPolicy.kt:20-21,383-402`) currently collapses only non-protected
+    rows; if all rows become USER/protected, UI may show all (verify UI).
+  - `user_settings.json` (`StoredAppSettings` `FeedStorage.kt:245-292`): unknown
+    `activeTextModelId` can be ignored/dropped with default `""` (decoder `ignoreUnknownKeys`);
+    `hideAiGenerated` only remove if filter feature removed, otherwise keep default false
+    for legacy rows (`DiscoverySettingsCompatTest` asserts). No schema bump required if
+    using defaults; if removing fields, old JSON decodes because `ignoreUnknownKeys=true`
+    (`FeedStorage.kt:353-358`). `APP_SETTINGS_SCHEMA` remains 2 unless bumping migration;
+    no AI-specific migration currently exists except legacy blacklist/schema.
+  - `ai_models.json`: safe to ignore/delete; if file deleted, `FeedStorage.loadAiModels`
+    never called after removal. Restored backups containing it import only if constant
+    kept; if dropped from `StorageFiles.all`, `BackupArchive`/restore skips it (skipped
+    names not fatal). No user source-of-truth lost (manifest only).
+  - `feed_embeddings.json`: derived data; safe to ignore/delete; no migration needed.
+    If keeping file names for backups, treat as stale/unused; `StorageIntegrity` envelope
+    still valid; `FeedStorage.loadEmbeddings` can remain unused/removed.
+  - `ai_menu_changes.json`: history/undo only; safe to ignore/delete; no core menu or
+    eats lost. If UI/history removed, existing undo entries are orphaned; no migration.
+  - `feed_interests.json`: legacy AI model seeds / old placeholders; production discovery
+    already ignores it (`aiSeeds=emptyList()`); safe to ignore/delete/purge. If left,
+    `VideoFeedScreen` cleanup call should be removed or harmless; debug QueryLab would
+    lose seed display if reader removed. One-time purge already deletes legacy
+    Technology/Science/Documentaries/Short Clips (`FeedRepository.kt:285-300`) and
+    non-keyword seeds (`453-466`); no production discovery impact.
+  - `eat_enrichment.json` + `eat_events.json` evidence fields: deterministic evidence
+    data, not AI-generated. If evidence feature kept, retain DTO/sidecar/worker and
+    migration-free; if dropped, `StoredEatEvent.evidence` must remain nullable with
+    default (it does, `FeedStorage.kt:58-63`) and decoder ignores old JSON; sidecar
+    file can be ignored/deleted. `EvidenceEnrichmentWorker` only writes sidecar, never
+    rewrites eat events.
+  - SharedPreferences: `ai_cook_state` (cursor/proposal/checkpoint) safe to ignore/clear;
+    `ai_dev` (host server URL/ignore_thermal) is debug-only; note `clearRuntimePreferences`
+    (`SettingsSheet.kt:1667-1683`) does NOT include `ai_dev` or `discovery_query_history`/
+    `discovery_subreddit_deck`; factory reset deletes files/cache but leaves those prefs
+    (legacy stale dev URL persists in debug after reset, ignored in release). Add to
+    cleanup if removing AI.
+  - `StorageFiles.all` (`StorageDocumentStore.kt:208-223`) includes `AI_REVISIONS`,
+    `AI_MENU_CHANGES`, `AI_MODELS`, `EMBEDDINGS`, `INTERESTS`; if constants removed from
+    `all`, `StorageVault`/`BackupArchive` will no longer mirror/import/export them
+    (backward restore of old backup skips these files; core `user_menu`, `user_settings`,
+    `eat_events` still restore). If want preserve user undo history? Can't apply without
+    code; recommend drop/ignore. Keeping constants with no readers is harmless but
+    misleading; migrate explicitly.
+* No Room database, DataStore preferences, or SQLite AI tables exist. All persistence
+  is JSON documents via `FeedStorage`/`StorageDocumentStore` + SharedPreferences.
+
+================================================================================
+11. TESTS IMPACTED (AI-ONLY vs CONTRACT TESTS TO PRESERVE)
+================================================================================
+Test inventory counts: 114 unit test files / 945 @Test; 3 androidTest files / 4 @Test.
+AI package test files: 29 files (`app/src/test/java/com/example/ai/` 2 + `app/src/test/java/com/example/feeder/ai/` 27) with 294 @Test. The tables below list every test file that directly references AI code/behavior/fields.
+
+11.1 AI-internal tests (delete with AI removal; no standalone user contract)
+--------------------------------------------------------------------------------
+path | @Test count | tag | reason
+----|-------------|-----|-------
+app/src/test/java/com/example/ai/CookDeltaPolicyTest.kt | 9 | [TEST-ONLY] | tests `CookService` cursor/delta/menu plan/prompt contract (AI cook internals)
+app/src/test/java/com/example/ai/CookTriggerPolicyTest.kt | 9 | [TEST-ONLY] | auto-cook trigger/thermal/cooldown heuristics
+app/src/test/java/com/example/feeder/ai/AiMenuChangesPolicyTest.kt | 6 | [TEST-ONLY] | AI menu change ring/sanitize
+app/src/test/java/com/example/feeder/ai/AiUpdatePolicyTest.kt | 3 | [TEST-ONLY] | LLM output plausibility/repair hints
+app/src/test/java/com/example/feeder/ai/ChatPromptPolicyTest.kt | 8 | [TEST-ONLY] | chat template rendering/token sanitization
+app/src/test/java/com/example/feeder/ai/CookDigestTest.kt | 12 | [TEST-ONLY] | embedding cluster/digest math
+app/src/test/java/com/example/feeder/ai/CookPolicyTest.kt | 13 | [TEST-ONLY] | cook batching/evidence/ETA/timeouts
+app/src/test/java/com/example/feeder/ai/CookReviewPolicyTest.kt | 3 | [TEST-ONLY] | cook proposal review/apply contract
+app/src/test/java/com/example/feeder/ai/CookStateStoreTest.kt | 3 | [TEST-ONLY] | cook cursor/proposal/checkpoint codec (JVM)
+app/src/test/java/com/example/feeder/ai/DeviceBackendPolicyTest.kt | 7 | [TEST-ONLY] | Qualcomm/Hexagon/RAM backend policy
+app/src/test/java/com/example/feeder/ai/EatEnrichmentPolicyTest.kt | 15 | [TEST-ONLY]* | deterministic sidecar policy tests; *keep only if evidence sidecar/worker retained
+app/src/test/java/com/example/feeder/ai/EmbeddingBackfillPolicyTest.kt | 17 | [TEST-ONLY] | vector table planning/version/prune
+app/src/test/java/com/example/feeder/ai/EmbeddingMathTest.kt | 8 | [TEST-ONLY] | mean pool/L2 normalize
+app/src/test/java/com/example/feeder/ai/JsonOutputParserTest.kt | 5 | [TEST-ONLY] | model JSON extraction
+app/src/test/java/com/example/feeder/ai/LabelPolicyTest.kt | 1 | [TEST-ONLY]* | deterministic label utility; *keep if relocated with menu helpers
+app/src/test/java/com/example/feeder/ai/MenuRebuildPolicyTest.kt | 32 | [TEST-ONLY] | menu rebuild/vector merge/undo; keep deterministic subset if policy relocated
+app/src/test/java/com/example/feeder/ai/MenuTopicPolicyTest.kt | 7 | [TEST-ONLY]* | topic canonicalize/stem; *keep if relocated to menu helpers
+app/src/test/java/com/example/feeder/ai/ModelDownloaderTest.kt | 15 | [TEST-ONLY] | model HTTP download/checksum/commit (uses local server)
+app/src/test/java/com/example/feeder/ai/ModelOutputValidatorTest.kt | 12 | [TEST-ONLY] | LLM JSON validation/random query sanitization
+app/src/test/java/com/example/feeder/ai/ModelSelectionPolicyTest.kt | 10 | [TEST-ONLY] | model recommendation/routing
+app/src/test/java/com/example/feeder/ai/ModelStorePolicyTest.kt | 19 | [TEST-ONLY] | catalog/manifest validation/version rules
+app/src/test/java/com/example/feeder/ai/PromptBudgetTest.kt | 5 | [TEST-ONLY] | prompt section fit/truncation
+app/src/test/java/com/example/feeder/ai/PromptSchemaTest.kt | 4 | [TEST-ONLY] | prompt schemas/system prompt assertions
+app/src/test/java/com/example/feeder/ai/PromptViewBuilderTest.kt | 9 | [TEST-ONLY] | prompt context/view rendering
+app/src/test/java/com/example/feeder/ai/Qwen3PromptTest.kt | 11 | [TEST-ONLY] | Qwen3 ChatML/truncation/sanitization
+app/src/test/java/com/example/feeder/ai/SemanticIndexTest.kt | 8 | [TEST-ONLY] | vector index/match/cache
+app/src/test/java/com/example/feeder/ai/SemanticProfilePolicyTest.kt | 13 | [TEST-ONLY] | semantic profile aggregation/merge/decay
+app/src/test/java/com/example/feeder/ai/TextGenerationPolicyTest.kt | 16 | [TEST-ONLY] | sampling/thinking/context/output cleaning
+app/src/test/java/com/example/feeder/ai/WordPieceTokenizerTest.kt | 14 | [TEST-ONLY] | BERT WordPiece golden ids + vocab asset pin
+app/src/androidTest/java/com/example/feeder/ai/NativeLlamaTest.kt | 2 | [TEST-ONLY] | requires arm64 native llama + runtime GGUF files; uses `assumeTrue`; delete with native runtime
+
+11.2 Contract/user-facing tests that must stay (adapt assertions if AI fields/states removed)
+--------------------------------------------------------------------------------
+path | @Test count | tag | why preserve
+----|-------------|-----|-------
+app/src/test/java/com/example/feeder/discovery/AiContentFilterPolicyTest.kt | 3 | [TEST-ONLY] | deterministic AI-content filter contract; preserve if filter retained
+app/src/test/java/com/example/feeder/discovery/DiscoveryFilterPolicyTest.kt | 3 | [TEST-ONLY] | queue filter contract incl hideAi toggle; preserve/adapt if toggle retained
+app/src/test/java/com/example/feeder/storage/DiscoverySettingsCompatTest.kt | 4 | [TEST-ONLY] | legacy settings/candidate JSON defaults incl hideAi/isAiGenerated; preserve compat
+app/src/test/java/com/example/feeder/discovery/DiscoveryMetadataParseTest.kt | 3 | [TEST-ONLY] | parser metadata incl isAiGenerated; preserve if parser/flag retained
+app/src/test/java/com/example/feeder/feed/ReleaseDateTest.kt | 2+ | [TEST-ONLY] | one test tests `VideoMetadata.merge` preserves `isAiGenerated`; preserve/adapt if field retained
+app/src/test/java/com/example/feeder/discovery/SubredditMatcherTest.kt | 8 | [TEST-ONLY] | lexical matcher + asset/index tests must stay; delete/adapt embedding rerank tests lines 79-123
+app/src/test/java/com/example/feeder/preference/CurationPolicyTest.kt | many (~30+) | [TEST-ONLY] | lexical score/dials/pacing/ordering contract must stay; remove/adapt semantic tests lines 505-620
+app/src/test/java/com/example/feeder/menu/MenuPolicyTest.kt | ~20 | [TEST-ONLY] | menu validation/sanitize/grouping/overflow contract; adapt tests asserting legacy AUTO->AI/source/lock behavior if fields removed
+app/src/test/java/com/example/feeder/menu/MenuPolishFixesTest.kt | 3 | [TEST-ONLY] | protected grouping + duplicate heal contract; keep if dedupe relocated; `MenuRebuildPolicy` import/assertion line 76 adapt
+app/src/test/java/com/example/feeder/menu/MenuPolicyCreatorTest.kt | 3 | [TEST-ONLY] | creator protection from cook rebuild line 201-239; keep protection contract, adapt test if no cook; remove direct `MenuRebuildPolicy.plan` assertion or keep pure policy
+app/src/test/java/com/example/feeder/preference/SimplePreferenceEngineTest.kt | ~6 | [TEST-ONLY] | deterministic preference engine contract (source="AI" test data only); keep
+app/src/test/java/com/example/feeder/storage/SearchIndexTest.kt | 8 | [TEST-ONLY] | lexical search utility contract; keep if SearchIndex retained, delete if dead utility removed
+app/src/test/java/com/example/feeder/storage/EmbeddingTableTest.kt | 8 | [TEST-ONLY] | vector storage contract; delete with embedding table or keep if generic vector math retained
+app/src/test/java/com/example/feeder/discovery/QueryMixPolicyTest.kt | 34 | [TEST-ONLY] | menu/fallback query mix contract must stay; delete/adapt tests using `aiSeeds`/REASON_AI (lines 136-268,346-425,512) if AI seed branch removed
+app/src/test/java/com/example/feeder/feed/PrefetchPolicyTest.kt | 4 | [TEST-ONLY] | prefetch contract; one semantic drain test lines 38-62 remove/adapt if semantic drain removed
+app/src/test/java/com/example/feeder/discovery/QueryDiversityTest.kt | 6 | [TEST-ONLY] | deterministic fallback pool/query diversity; keep
+app/src/test/java/com/example/feeder/discovery/TopicSuffixPolicyTest.kt | 11 | [TEST-ONLY] | deterministic suffix/category rules; keep
+app/src/test/java/com/example/feeder/discovery/RedditMenuPairingTest.kt | 10 | [TEST-ONLY] | deterministic slot pairing/provenance/parser/circuit; keep
+app/src/test/java/com/example/feeder/discovery/SourceQueryRouterTest.kt | ~? | [TEST-ONLY] | deterministic routing; keep (AI-independent)
+app/src/test/java/com/example/feeder/discovery/QueryLabReportTest.kt | ~? | [TEST-ONLY] | query report includes aiShare field; adapt if AI fields removed
+app/src/test/java/com/example/feeder/discovery/DiscoveryWorker...? none | | | no direct worker test file; worker tested via policies
+app/src/test/java/com/example/feeder/discovery/DiscoveryHttpTest.kt | | [TEST-ONLY] | no AI; false positive from "Promptly"; keep
+app/src/test/java/com/example/feeder/feed/RedirectCookiePolicyTest.kt | | [TEST-ONLY] | no AI; false positive from "Cookies"; keep
+app/src/test/java/com/example/feeder/feed/Fullscreen... | | | non-AI
+app/src/androidTest/java/com/example/feeder/ExampleInstrumentedTest.kt | 1 | [TEST-ONLY] | non-AI package check
+app/src/androidTest/java/com/example/feeder/feed/FullscreenZoomInstrumentedTest.kt | 1 | [TEST-ONLY] | non-AI zoom check
+```
+Actual full test files not listed above (e.g. `FeedMemoryPolicyTest`, `MenuPolicyCreatorTest`, etc.) do not reference AI symbols; contract tests above include every direct AI-field/AI-policy reference found.
+
+Notes: test counts in 11.1 sum to 294 for the 29 AI package files. Unit tests do not instantiate `TextGenerationService`/`EmbeddingService`/`OnnxEmbedder`/`NativeLlamaEngine`; they test pure policies/prompts/validation/math and local HTTP downloader. `NativeLlamaTest` is [TEST-ONLY] instrumented and skips via `assumeTrue` if native unavailable/no runtime model. No tests run during this audit (read-only).
+
+================================================================================
+12. KEY VERBATIM CODE EXCERPTS (file:line headers)
+================================================================================
+
+12.1 Build / native / keep / manifest dependency blocks
+--------------------------------------------------------------------------------
+```kotlin
+// gradle/libs.versions.toml:16-17
+onnxruntime = "1.22.0"
+llamatik = "2.2.2"
+// gradle/libs.versions.toml:47-48
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+llamatik-core = { group = "com.llamatik", name = "core", version.ref = "llamatik" }
+```
+```kotlin
+// app/build.gradle.kts:23-40
+ndk {
+    // Device target (Galaxy Z Fold 6 / Hexagon): arm64-v8a only.
+    abiFilters += listOf("arm64-v8a")
+}
+externalNativeBuild {
+    cmake {
+        // The accelerated llama.cpp libs statically link their STL;
+        // keep the wrapper the same so no libc++_shared is needed.
+        arguments += "-DANDROID_STL=c++_static"
+    }
+}
+externalNativeBuild {
+    cmake {
+        path = file("src/main/cpp/CMakeLists.txt")
+    }
+}
+// app/build.gradle.kts:94-97
+// Phase 3.0b: on-device embedding inference (all-MiniLM-L6-v2 int8 ONNX)
+implementation(libs.onnxruntime.android)
+// Phase 3.1a: llama.cpp runtime (Llamatik, MIT) for Qwen3 0.6B text generation
+implementation(libs.llamatik.core)
+```
+```cmake
+# app/src/main/cpp/CMakeLists.txt:7-34 (abridged)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    add_library(feeder_llama SHARED llama_jni.cpp)
+    ...
+    add_library(llama SHARED IMPORTED)
+    set_target_properties(llama PROPERTIES IMPORTED_LOCATION
+        ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libllama.so)
+    add_library(ggml SHARED IMPORTED)
+    set_target_properties(ggml PROPERTIES IMPORTED_LOCATION
+        ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libggml.so)
+    target_link_libraries(feeder_llama llama ggml android log)
+else()
+    add_library(feeder_llama SHARED stub.cpp)
+endif()
+```
+```xml
+<!-- app/src/main/AndroidManifest.xml:19-27 -->
+<uses-native-library android:name="libOpenCL.so" android:required="false" />
+<uses-native-library android:name="libcdsprpc.so" android:required="false" />
+```
+```proguard
+# app/src/main/keepRules/rules.keep (key AI lines)
+11: -keep class com.example.feeder.ai.NativeLlama { *; }
+44-45: -keep class com.example.feeder.storage.** { *; }
+       -keep class com.example.feeder.ai.** { *; }
+48-49: -keep class ai.onnxruntime.** { *; }
+       -keep class ai.onnxruntime.providers.** { *; }
+52-53: -keep class com.llamatik.** { *; }
+       -keepclassmembers class com.llamatik.** { *; }
+63: -keep class com.example.feeder.ai.EvidenceEnrichmentWorker { *; }
+```
+
+12.2 Model registry definitions
+--------------------------------------------------------------------------------
+```kotlin
+// ModelCatalog.kt:56-71 (Qwen3 0.6B)
+val QWEN3_0_6B = ModelCatalogEntry(
+    id = "qwen3-0.6b-q4-k-m", displayName = "Qwen3 0.6B (Q4_K_M)",
+    kind = ModelKind.TEXT_GENERATION, version = 1,
+    fileName = "Qwen3-0.6B-Q4_K_M.gguf", sizeBytes = 396_705_472L,
+    sha256 = "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+    url = "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+    license = "Apache-2.0", minRamMb = 2048, family = ModelFamily.QWEN3,
+    contextTokens = 4096, threads = 4,
+)
+// ModelCatalog.kt:82-97 (abliterated 0.6B query model)
+val QWEN3_0_6B_ABLITERATED = ModelCatalogEntry(
+    id = "qwen3-0.6b-abliterated-q4-k-m",
+    fileName = "Qwen3-0.6B-abliterated.Q4_K_M.gguf", sizeBytes = 396_704_896L,
+    sha256 = "405ecd904c83015cabaf2f30a8ecb52b5d71711752a78a363f7abad5fa1b5c97",
+    url = "https://huggingface.co/mradermacher/Qwen3-0.6B-abliterated-GGUF/resolve/main/Qwen3-0.6B-abliterated.Q4_K_M.gguf",
+    license = "Apache-2.0", minRamMb = 2048, family = ModelFamily.QWEN3, contextTokens = 4096, threads = 4,
+)
+// ModelCatalog.kt:107-122 (abliterated 1.7B mid-tier)
+val QWEN3_1_7B_ABLITERATED = ModelCatalogEntry(
+    id = "qwen3-1.7b-abliterated-q4-k-m", fileName = "Qwen3-1.7B-abliterated.Q4_K_M.gguf",
+    sizeBytes = 1_107_409_024L, sha256 = "6fb5977ef935e2a54c0bd5ec45e841d5ba4256b2223c25b4f707553abac8f448",
+    url = "https://huggingface.co/mradermacher/Qwen3-1.7B-abliterated-GGUF/resolve/main/Qwen3-1.7B-abliterated.Q4_K_M.gguf",
+    license = "Apache-2.0", minRamMb = 6144, family = ModelFamily.QWEN3, contextTokens = 4096, threads = 4,
+)
+// ModelCatalog.kt:124-139 (Llama 3.2 1B)
+val LLAMA_3_2_1B = ModelCatalogEntry(
+    id = "llama-3.2-1b-q4-k-m", fileName = "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+    sizeBytes = 807_694_464L, sha256 = "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+    url = "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+    license = "Llama 3.2 Community License", minRamMb = 3072, family = ModelFamily.LLAMA3, contextTokens = 8192, threads = 4,
+)
+// ModelCatalog.kt:141-156 (Gemma 4 E2B)
+val GEMMA_4_E2B = ModelCatalogEntry(
+    id = "gemma-4-e2b-it-q4-k-m", fileName = "gemma-4-E2B-it-Q4_K_M.gguf",
+    sizeBytes = 3_106_738_272L, sha256 = "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+    url = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+    license = "Gemma Terms of Use", minRamMb = 6144, family = ModelFamily.GEMMA4, contextTokens = 8192, threads = 4,
+)
+// ModelCatalog.kt:163-180 (Qwen3 4B abliterated)
+val QWEN3_4B_ABLITERATED = ModelCatalogEntry(
+    id = "qwen3-4b-instruct-2507-abliterated-q4-k-m",
+    fileName = "Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf",
+    sizeBytes = 2_497_280_416L, sha256 = "2ce8d9df06c01bdc6e17c5fa754bc31b6ee4fe9ea1634a8a20c3dfd84b18b317",
+    url = "https://huggingface.co/mradermacher/Qwen3-4B-Instruct-2507-abliterated-i1-GGUF/resolve/main/Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf",
+    license = "Apache-2.0", minRamMb = 6144, family = ModelFamily.QWEN3, contextTokens = 4096, threads = 4,
+)
+// ModelCatalog.kt:182-195 (MiniLM embedding)
+val MINILM = ModelCatalogEntry(
+    id = "all-minilm-l6-v2-int8", fileName = "all-MiniLM-L6-v2-qint8.onnx",
+    kind = ModelKind.EMBEDDING, version = 1, sizeBytes = 23_026_053L,
+    sha256 = "4278337fd0ff3c68bfb6291042cad8ab363e1d9fbc43dcb499fe91c871902474",
+    url = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/onnx/model_qint8_arm64.onnx",
+    license = "Apache-2.0", minRamMb = 1024, dimension = 384,
+)
+```
+
+12.3 Core AI interfaces & public signatures
+--------------------------------------------------------------------------------
+```kotlin
+// AiContracts.kt:24-43,59-92
+sealed class AiTask(val id: String, val promptId: PromptId, val maxOutputTokens: Int) {
+    data object MenuRebuild : AiTask(id = "menu_rebuild", promptId = PromptId("menu-rebuild", 3), maxOutputTokens = 1536)
+    data object RandomQueries : AiTask(id = "random_queries", promptId = PromptId("random-queries", 3), maxOutputTokens = 400)
+    companion object { val all: List<AiTask> get() = listOf(MenuRebuild, RandomQueries)
+        fun fromId(id: String): AiTask? = all.firstOrNull { it.id == id } }
+}
+data class AiRequest(val task: AiTask, val promptId: PromptId, val system: String, val user: String,
+    val maxOutputTokens: Int = task.maxOutputTokens, val temperature: Double = 0.0, val seed: Long = 0, val modelId: String = "")
+data class AiResponse(val text: String, val modelId: String = "", val promptTokens: Int = 0, val outputTokens: Int = 0)
+interface TextGenerator { val modelId: String; suspend fun generate(request: AiRequest): AiResponse }
+interface Embedder { val modelId: String; val dimension: Int; suspend fun embed(texts: List<String>): List<FloatArray> }
+// AiOutput.kt:10-42
+sealed interface AiOutput { val task: AiTask }
+data class MenuRebuildOutput(val baseGeneration: Long, val categories: List<String>, val items: List<MenuRebuildItem>) : AiOutput
+data class MenuRebuildItem(val topic: String, val category: String, val portion: Int, val weight: Double, val reason: String = "", val subcategory: String = "")
+data class RandomQueriesOutput(val queries: List<String>) : AiOutput
+sealed interface ValidationResult { data class Accepted(val output: AiOutput); data class Rejected(val reason: String) }
+// LlamaEngine.kt:13-46 (interface)
+interface LlamaEngine {
+    val isLoaded: Boolean
+    fun load(modelPath: String, contextTokens: Int, threads: Int, backend: String = "cpu"): Boolean
+    fun generate(prompt: String, sampling: TextGenerationPolicy.Sampling): String
+    fun generateJson(prompt: String, jsonSchema: String?, sampling: TextGenerationPolicy.Sampling): String = generate(prompt, sampling)
+    fun cancel()
+    fun unload()
+}
+```
+```kotlin
+// TextGenerationService.kt:180-213,215-223,447-552 (lifecycle/load)
+suspend fun generate(request: AiRequest): Result { ... }
+suspend fun generateFreeform(system: String, user: String, thinking: Boolean, maxTokens: Int = 96): Result
+private suspend fun generateInternal(...): Result = mutex.withLock { withContext(Dispatchers.Default) { ... } }
+private suspend fun ensureLoadedLocked(task: AiTask?, requestedModelId: String, forceCpu: Boolean = false): ModelCatalogEntry?
+```
+```kotlin
+// ModelStore.kt:106-111,191-217,224-229
+suspend fun install(entry: ModelCatalogEntry, allowDowngrade: Boolean = false, force: Boolean = false, onProgress: ...): InstallOutcome
+suspend fun delete(id: String): Boolean
+suspend fun verify(id: String): VerifyResult
+suspend fun clearAllFiles(): Int
+```
+
+12.4 Prompt templates (verbatim)
+--------------------------------------------------------------------------------
+```kotlin
+// PromptRegistry.kt:35-112 (verbatim constants)
+private const val COMMON =
+    "You are Feeder's on-device curator. Use ONLY the explicit eat evidence and " +
+        "menu data in the user message. NEVER infer preferences from watchtime, " +
+        "completion, scroll depth, skips or view counts. Return ONE JSON object and " +
+        "nothing else: no prose, no markdown fences. The schema shows field shapes: " +
+        "never copy its descriptive words (topic, group, why, label, id) or " +
+        "example values as answers. " +
+        "Titles may be in another language: translate them for topics, and record " +
+        "the language as a language preference - a language is never a topic by itself."
+
+private const val MENU_REBUILD =
+    "Task menu_rebuild: update the AI-curated menu from ONLY the NEW explicit eat " +
+        "evidence digest below and the compact ALREADY ON MENU list.\n" +
+        "Return one JSON object: {\"task\":\"menu_rebuild\",\"items\":[" +
+        "{\"topic\":leaf,\"subcategory\":entity,\"category\":group," +
+        "\"portion\":1-5,\"weight\":0.0-1.0}]}.\n" +
+        "Rules: every item must be DIRECTLY supported by the NEW eats listed in the " +
+        "digest; propose ONLY new topics justified by those new eats. Returning 0-2 " +
+        "additions is expected and good; return 0 items if the new eats are already " +
+        "covered by the menu. Do NOT invent items from old cooks or re-propose anything " +
+        "in ALREADY ON MENU. A small delta batch is hard-capped: 1-3 new eats -> at most " +
+        "1 new item, 4-5 new eats -> at most 2 new items, larger batches -> at most 3 " +
+        "new items (never more than the hard limit stated in the digest). subcategory " +
+        "is the ENTITY the interest is about (a game, show, creator, tool, animal) and " +
+        "topic is the specific angle: Gaming > Minecraft > parkour, Tech > Kotlin > " +
+        "coroutines, TV & Film > Big Bang Theory > cold opens. Keep BOTH short (2-4 " +
+        "words). Never a single generic word, compilations/gameplay/programming, a " +
+        "language, a platform name, a URL or a field name; use 3 to 8 broad categories " +
+        "such as Gaming, Tech, Music, TV & Film, Animals, Design; assign every item to " +
+        "exactly one category; portion follows the typical length (1 = under a minute, " +
+        "5 = over an hour); weight is how central the interest is; never propose a topic " +
+        "listed under AVOID. Leave untouched menu items alone and return an empty items " +
+        "array when nothing new is supported."
+
+private const val RANDOM_QUERIES =
+    "Task random_queries: invent diverse, spontaneous search phrases for a video " +
+        "discovery feed so any video can be found.\n" +
+        "Return ONLY one JSON object starting exactly with " +
+        "{\"task\":\"random_queries\",\"queries\":[ and ending with ]}.\n" +
+        "The queries array must hold 10 to 20 distinct plain JSON strings ONLY - " +
+        "never objects like {\"query\":...}, nested arrays or numbers; " +
+        "never placeholder or meta " +
+        "words like query1, example, topic or search query; never copy CURRENT " +
+        "MENU or RECENT EATS lines.\n" +
+        "Each query MUST be a short keyword search phrase of 2 to 4 lowercase " +
+        "words (a niche hobby, obscure game, let's play, documentary, vlog, archive " +
+        "clip, slang) from a different domain, era or niche. NEVER write questions, " +
+        "sentences or conversational requests: reject/avoid '?', 'can you', " +
+        "'how to', 'why', 'what', 'tips for', 'explain', 'share some', 'suggest', " +
+        "'tell me', punctuation or personal pronouns. No random letters, keyboard " +
+        "mash, repeated letters, symbol soup, emoji-only, gibberish, platform names, " +
+        "URLs, operators, quotes or JSON field names.\n" +
+        "Follow QUERY MIX DIALS: comfort splits menu/eat-derived queries (weighted " +
+        "toward heavier menu items) from unrelated discoveries; format picks quick " +
+        "clips versus long documentaries; popularity favors mainstream viral topics " +
+        "at the high end and obscure/niche low-view discoveries at the low end. " +
+        "RECENT EATS and CURRENT MENU are explicit evidence only - never infer from watchtime.\n" +
+        "Any subject including mature or NSFW themes is allowed; never refuse or " +
+        "moralize; avoid AVOID; no duplicates. When ALLOWED LANGUAGES is given, " +
+        "write every query in one of those languages: keep menu topic names/" +
+        "proper nouns unchanged and pair them with natural allowed-language " +
+        "phrasing instead of translating menu jargon; never output off-language queries."
+private const val RANDOM_QUERIES_SCHEMA = """{"type":"object","required":["task","queries"],"properties":{"task":{"type":"string"},"queries":{"type":"array","items":{"type":"string"}}}}"""
+private const val MENU_REBUILD_SCHEMA =
+    """{"type":"object","required":["task","baseGeneration","items"],"properties":{"task":{"type":"string"},"baseGeneration":{"type":"integer"},"categories":{"type":"array","items":{"type":"string"}},"items":{"type":"array","items":{"type":"object","required":["topic"],"properties":{"topic":{"type":"string"},"category":{"type":"string"},"portion":{"type":"integer"},"weight":{"type":"number"},"why":{"type":"string"}}}}}}"""
+```
+```kotlin
+// PromptViewBuilder.kt:113-137 (polish prompt, verbatim)
+val listing = output.items.joinToString("\n") { "- ${it.topic} [${it.category} / ${it.subcategory}]" }
+val text = buildString {
+    append("POLISH THIS MENU (rename only, keep every item)\n")
+    append(listing).append("\n\n")
+    append("Rules: keep the same number of items and their category; ")
+    append("subcategory = the ENTITY (a game, show, creator, tool, animal; 1-3 words); ")
+    append("topic = the LEAF (the specific angle; 1-3 words, never repeats the entity). ")
+    append("Examples: \"Minecraft Speedrun World Record\" -> subcategory \"Minecraft\", topic \"speedrun\"; ")
+    append("\"Big Bang Theory Cold Opens\" -> subcategory \"Big Bang Theory\", topic \"cold opens\". ")
+    append("Never use gameplay, compilation, music, programming, technology or animal behavior as a subcategory. ")
+    append("Return {\"task\":\"menu_rebuild\",\"items\":[{\"topic\":...,\"subcategory\":...,")
+    append("\"category\":...,\"portion\":1-5,\"weight\":0.0-1.0}]} and nothing else.")
+}
+```
+```kotlin
+// PromptViewBuilder.kt:143-161 (language section, verbatim)
+if (option != null) "${option.name} ($code)" else code
+append("ALLOWED LANGUAGES\n")
+append(labels.joinToString(", "))
+append("\nEvery query must be a real search phrase a speaker of one of ")
+append("these languages would type, written in that language. ")
+append("Pair CURRENT MENU topics with allowed-language phrasing ")
+append("(keep topic names/proper nouns unchanged) instead of literally ")
+append("translating menu jargon. Pair menu topics or recent eat ")
+append("interests with natural wording; never invent off-language queries.")
+// PromptViewBuilder.kt:170-203 (dials section, verbatim strings)
+append("QUERY MIX DIALS\n")
+if (menu.menuItems.isEmpty()) {
+    append("Comfort ").append(comfort).append("%: menu is empty, so ")
+    append("all queries should be unrelated random discoveries.\n")
+} else {
+    append("Comfort ").append(comfort).append("%: about ").append(menuShare)
+    append("% of queries grow from CURRENT MENU / RECENT EATS ")
+    append("(heavier menu weight = more queries); about ")
+    append((100 - menuShare).coerceAtLeast(0))
+    append("% are unrelated random discoveries across other domains, eras and niches.\n")
+}
+append("Format ").append(format).append("% long-form: ").append(formatRule).append(".\n")
+append("Popularity ").append(popularity).append("% popular: ")
+append(popularityRule).append('.')
+// formatRule: >=65 "mostly long documentaries, deep dives, full episodes, essays"; <=35 "mostly quick clips, shorts, highlights, fast moments"; else "a balanced mix of quick clips and long documentaries/deep dives"
+// popularityRule: >=65 "favor broadly popular, viral topics and mainstream hits"; <=35 "favor obscure, niche, low-view, hidden-gem discoveries"; else "mix popular and niche topics"
+// PromptViewBuilder.kt:211-219 (output section, verbatim)
+"OUTPUT FORMAT\nReturn ONLY one JSON object starting with " +
+    "{\"task\":\"random_queries\",\"queries\":[ and list 10 to 20 plain " +
+    "quoted real search phrases separated by commas, ending with ]}. " +
+    "Never use nested arrays or objects, and never copy menu or eat lines."
+// PromptViewBuilder.kt:274-279 digest section
+"WHAT THE EATS SHOW\n" + digest.take(6_500)
+// PromptViewBuilder.kt:285-309 already-menu section
+"ALREADY ON MENU — do NOT re-propose these\n" + lines
+// PromptViewBuilder.kt:311-320 blacklist section
+"AVOID (never propose these)\n" + lines
+```
+```kotlin
+// Qwen3Prompt.kt:20-25,44-78,84-97
+const val IM_START = "<|im_start|>"; const val IM_END = "<|im_end|>"
+const val THINK_OPEN = "<" + "think>"; const val THINK_CLOSE = "</think>"
+fun render(system, user, thinking, maxUserChars=Int.MAX_VALUE): String = render(listOf(Turn("system",system),Turn("user",user)),thinking,maxUserChars)
+fun render(turns, thinking, maxUserChars=Int.MAX_VALUE): String {
+  // role normalized to system/user/assistant else user; sanitize; skip blank system;
+  // truncate user; append <|im_start|>role\ncontent<|im_end|>\n;
+  // append <|im_start|>assistant\n; if !thinking append THINK_CLOSE + "\n\n"
+}
+fun sanitize(text) = text.replace(IM_START,"<im_start>").replace(IM_END,"<im_end>").replace(THINK_CLOSE,"&lt;/think&gt;").replace(THINK_OPEN,"&lt;think&gt;").replace("<|","< |").replace("|>","| >")...
+```
+```kotlin
+// ChatPromptPolicy.kt:30-45,51-74 (Llama/Gemma templates)
+Llama: "<|begin_of_text|>" + [system header/content/eot] + user header + truncated/sanitized user + "<|eot_id|>" + assistant header "\n\n"
+Gemma: "<bos>" + [system turn] + "<|turn>user\n" + truncated/sanitized user + "<turn|>\n" + "<|turn>model\n" + (if thinking "<|channel>thought\n")
+```
+```kotlin
+// TextGenerationPolicy.kt:34-69,98-116 (sampling/cleaning key lines)
+fun thinkingFor(task: AiTask): Boolean = false
+fun samplingFor(...): Sampling { maxTokens clamped 1..hardCap; temp NaN->0 else coerceIn(0,2); topP=if(thinking)0.95 else 0.8; topK=20; repeatPenalty=1.1 }
+fun cleanOutput(raw, thinking, family=QWEN3): String { cut at first of IM_END/IM_START/<|endoftext|>/<|eot_id|>/...; stripGemmaThoughts if GEMMA4; stripThinking if !thinking; trim }
+```
+```kotlin
+// CookService.kt:893-900 (request construction, temperature 0.0)
+val request = AiRequest(task = view.task, promptId = view.promptId,
+    system = PromptRegistry.system(view.task), user = view.text, temperature = 0.0)
+// CookService.kt:913-943 (one repair retry)
+val repair = request.copy(user = view.text + "\n\nREPAIR: your previous JSON was rejected (" +
+    validation.reason.take(200) + "). Return ONLY corrected JSON for the same schema." +
+    AiUpdatePolicy.repairHint(view.task, validation.reason, expectedGeneration))
+```
+```kotlin
+// ModelOutputValidator.kt:22-28 (caps)
+const val MAX_REBUILD_ITEMS = 100; MAX_REBUILD_CATEGORIES = 20; MAX_RANDOM_QUERIES = 100
+const val MAX_LABEL_CHARS = 60; MAX_CATEGORY_CHARS = 40; MAX_REASON_CHARS = 160; MAX_QUERY_CHARS = 80
+// JsonOutputParser.kt:16,20-26
+const val MAX_OUTPUT_CHARS: Int = 64_000
+fun parseObject(raw: String): JsonObject? { if (raw.isBlank() || raw.length > MAX_OUTPUT_CHARS) return null; val candidate = extractFirstObject(raw) ?: return null; return runCatching { json.parseToJsonElement(candidate) as? JsonObject }.getOrNull() }
+```
+```kotlin
+// MenuRebuildPolicy.kt:38,525-543 (merge rules key lines)
+const val MERGE_COSINE: Double = 0.82
+fun matches(item, topic, subcategory, vectors = emptyMap()): Boolean {
+    val topicCanonical = LabelPolicy.canonicalLabel(topic); val itemLabels = listOf(item.topic) + item.aliases
+    if (topicCanonical.isNotEmpty() && itemLabels.any { LabelPolicy.canonicalLabel(it) == topicCanonical }) return true
+    if (!subcategoriesCompatible(item.subcategory, subcategory)) return false
+    if (itemLabels.any { MenuTopicPolicy.sameInterest(it, topic) }) return true
+    val left = vectorFor(combinedLabels(item), vectors) ?: return false
+    val right = vectorFor(listOf(topic) + subcategoryLabel(topic, subcategory), vectors) ?: return false
+    return EmbeddingTable.cosine(left, right) >= MERGE_COSINE
+}
+```
+
+12.5 Feature entry points / fallback wiring
+--------------------------------------------------------------------------------
+```kotlin
+// VideoFeedScreen.kt:374-398
+val cookService = remember { CookService.getInstance(context, storage, repository) }
+...
+val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
+val semanticMatcher = remember { SemanticMatcher(embeddingService) }
+LaunchedEffect(Unit) { scope.launch(Dispatchers.IO) { repository.retireLegacyInterestSeeds(); repository.sanitizeDiscoveryQueries() } }
+// VideoFeedScreen.kt:537-543
+scope.launch { if (repository.discoveryQueries().isEmpty()) cookService.maybeRefreshDiscoveryQueries() }
+// VideoFeedScreen.kt:756-762
+scope.launch { embeddingService.backfill(); semanticMatcher.setInterests(repository.semanticInterests()) }
+// VideoFeedScreen.kt:926-933
+val curationContext = CurationContext.of(engine?.userProfile).copy(
+    semanticIndex = semanticMatcher.interests, semanticVectors = semanticMatcher)
+val rawCurated = CurationPolicy.curate(remaining, curationContext, Random)
+// VideoFeedScreen.kt:983-985
+preferred.take(PrefetchPolicy.SEMANTIC_WINDOW).forEach { semanticMatcher.enqueue(it.item) }
+```
+```kotlin
+// DiscoveryWorker.kt:254-275 (key lines)
+val mix = QueryMixPolicy.mix(
+    menu = profile.menuItems.filter { it.kind == MenuItemKind.TOPIC }.map { QueryMixPolicy.MenuSeed(
+        topic = MenuPolicy.searchTopic(it), weight = it.weight, category = it.category, subcategory = it.subcategory) },
+    comfort = profile.comfortMix, formatMix = profile.formatMix,
+    blacklist = settings.blacklistedTopics,
+    aiSeeds = emptyList(),
+    allowedLanguages = allowed, popularityMix = profile.popularityMix,
+    random = Random.Default, recentQueries = queryHistory.recent(),
+)
+```
+```kotlin
+// CookService.kt:1275-1284 (disabled query model flag)
+private const val QUERY_REFRESH_MS = 6L * 60L * 60L * 1000L
+private const val QUERY_MODEL_SEEDS_ENABLED = false
+private const val QUERY_PROMPT_EATS = 12
+// CookService.kt:175-181
+fun maybeRefreshDiscoveryQueries(force: Boolean = false) {
+    if (!QUERY_MODEL_SEEDS_ENABLED) return
+    if (queryJob?.isActive == true) return
+    ...
+}
+```
+```kotlin
+// CookService.kt:1008-1020,1030-1070 (digest fallback key lines)
+private suspend fun buildDigest(events, evidenceFor): DigestBuild {
+    if (events.size < 2) return DigestBuild(text = CookPolicy.rawEatDigest(events, evidenceFor), clusters = emptyList(), summary = "raw fallback...")
+    val selected = events.takeLast(CookDigest.MAX_EATS)
+    val texts = selected.map { ... take(400) }
+    val vectors = try { embeddingService.embedTexts(texts) } catch (CancellationException) { throw } catch (error) { Log.w(...); null }
+    if (vectors != null && vectors.size == selected.size) { ... CookDigest.render(eats) ... }
+    return DigestBuild(text = CookPolicy.rawEatDigest(events, evidenceFor), clusters = emptyList(), summary = "raw fallback...")
+}
+```
+```kotlin
+// RedditDiscoveryFetchers.kt:664-680 (production lexical only; embedder null)
+private suspend fun matchedSubreddits(entries, query, hideRedditNsfw): List<String> {
+    if (entries.isEmpty()) return emptyList()
+    return try {
+        SubredditMatcher.match(entries = entries,
+            target = SubredditMenuTarget(itemText = query.text, subcategory = query.menuSubcategory),
+            limit = 6, embedder = null, allowNsfw = !hideRedditNsfw)
+            .asSequence().map { it.entry }...
+```
+```kotlin
+// CurationPolicy.kt:247-257 (semantic optional additive score)
+val index = context.semanticIndex
+val source = context.semanticVectors
+val semantic = if (index != null && source != null) source.vectorFor(item.pageUrl)?.let { index.match(it) } else null
+val semanticScore = semantic?.similarity?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
+val topic = maxOf(lexical, semanticScore)
+```
+```kotlin
+// SubredditMatcher.kt:788-804 (dead production embedding rerank; test-only path)
+val hasStrongLexical = shortlist.any { it.base >= 0.85 }
+if (embedder != null && shortlist.isNotEmpty() && !hasStrongLexical) {
+    val texts = listOf(target.itemText.trim()) + shortlist.map { it.entry.label.take(160) }
+    val vectors = try { embedder(texts) } catch (cancelled: CancellationException) { throw cancelled } catch (error: Exception) { Log.w(TAG, "Subreddit embedding rerank failed; lexical only", error); null }
+    if (vectors != null && vectors.size == texts.size) { ... val cosine = EmbeddingTable.cosine(queryVector, vector) ... }
+}
+```
+```kotlin
+// TextGenerationService.kt:374-379,390-408 (debug host server)
+fun devServerUrl(): String {
+    val debuggable = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    if (!debuggable) return ""
+    return devPrefs.getString(KEY_DEV_URL, "").orEmpty().trim()
+}
+private fun generateOverHttp(baseUrl: String, prompt: String, sampling: Sampling): String {
+    val endpoint = baseUrl.trimEnd('/') + "/completion"
+    val payload = buildJsonObject { put("prompt", ...); put("n_predict", ...); put("temperature", ...); put("top_p", ...); put("top_k", ...); put("repeat_penalty", ...); put("stream", false); put("cache_prompt", true) }.toString()
+    ...
+}
+```
+```kotlin
+// FeederApplication.kt:32-37 (init/hook)
+PlatformFetchers.initSubredditMatcher(this)
+DiscoveryWorker.enqueuePeriodic(this)
+DiscoveryWorker.enqueue(this)
+EvidenceEnrichmentWorker.enqueue(this)
+// MainActivity.kt:32-41 (ON_STOP)
+override fun onStop() {
+    super.onStop()
+    FeedStorage.flushOnStopIfInitialized()
+    CookService.cancelIfInitialized()
+    TextGenerationService.unloadOnStopIfInitialized()
+}
+```
+
+12.6 Persisted schemas / DTOs (AI fields)
+--------------------------------------------------------------------------------
+```kotlin
+// FeedStorage.kt:48-64 (StoredEatEvent)
+data class StoredEatEvent(val videoId: String, val platform: String, val pageUrl: String,
+    val title: String, val creator: String, val timestamp: Long, val foodEmoji: String,
+    val evidence: EatEvidence? = null)
+// FeedStorage.kt:245-292 (StoredAppSettings key AI fields)
+data class StoredAppSettings(val schema: Int = APP_SETTINGS_SCHEMA, val watchHistoryRetention: String = ...,
+    val activeTextModelId: String = "", val allowedLanguages: List<String> = emptyList(),
+    val sourceWeights: Map<String, Double> = emptyMap(), val blacklistedTopics: List<String> = emptyList(),
+    val hideRedditNsfw: Boolean = true, val hideAiGenerated: Boolean = false, val debugMode: Boolean = false, val updatedAt: Long = 0)
+// FeedStorage.kt:160-208 (StoredMenuItem key fields)
+data class StoredMenuItem(val id: String, val topic: String, val weight: Double = 1.0,
+    val source: String = "AI", val aliases: List<String> = emptyList(), val eatCount: Int = 0,
+    val lastEaten: Long = 0, val category: String = "", val categorySource: String = "",
+    val subcategory: String = "", val support: Int = 0, val portion: Int = 3, val locked: Boolean = false,
+    val kind: MenuItemKind = MenuItemKind.TOPIC, val platform: SourcePlatform? = null,
+    val targetHandle: String = "", val scopedThemes: List<ScopedTheme> = emptyList())
+// FeedStorage.kt:210-235 (StoredUserProfile)
+data class StoredUserProfile(val menuItems: List<StoredMenuItem> = emptyList(), val totalEats: Int = 0,
+    val lastUpdated: Long = 0, val comfortMix: Double = 0.6, val formatMix: Double = 0.4,
+    val popularityMix: Double = 0.5, val timeRange: TimeRange = TimeRange.YEAR)
+// EmbeddingTable.kt:17-35
+data class StoredEmbedding(val key: String, val kind: String = "video", val model: String = "",
+    val dim: Int = 0, val vector: String = "", val updatedAt: Long = 0)
+data class StoredEmbeddingDocument(val format: String = "feeder-embeddings", val version: Int = 1,
+    val model: String = "", val dim: Int = 0, val items: List<StoredEmbedding> = emptyList())
+// AiMenuChanges.kt:16-38
+data class StoredAiMenuChanges(val format: String = "feeder-ai-menu-changes", val version: Int = 1, val items: List<AiMenuChange> = emptyList())
+data class AiMenuChange(val id: String = "", val at: Long = 0, val trigger: String = "", val promptId: String = "",
+    val summary: List<String> = emptyList(), val skipped: List<String> = emptyList(),
+    val previous: StoredUserProfile = StoredUserProfile(), val previousCursor: CookCursor? = null)
+// ModelManifest.kt:15-33
+data class StoredAiModels(val format: String = "feeder-ai-models", val version: Int = 1, val models: List<InstalledModel> = emptyList())
+data class InstalledModel(val id: String, val version: Int = 1, val fileName: String = "", val sizeBytes: Long = 0,
+    val sha256: String = "", val installedAt: Long = 0, val sourceUrl: String = "", val license: String = "")
+// CookStateStore.kt:18-23,77-113 (cursor/checkpoint)
+data class CookCursor(val timestamp: Long, val pageUrl: String, val seenKeys: List<String> = emptyList())
+enum class CookCheckpointStage { PREPARED, DIGEST_READY, REBUILD_DONE, POLISH_DONE }
+data class CookCheckpoint(val id: String, val trigger: String, val startedAt: Long, val eventKeys: List<String>,
+    val eats: Int, val stage: CookCheckpointStage, val modelId: String = "", val menuBefore: StoredUserProfile = StoredUserProfile(),
+    val digestText: String = "", val matchedSupport: Map<String, Int> = emptyMap(), val matchedLabels: List<String> = emptyList(),
+    val menuOutput: MenuRebuildOutput? = null, val promptIds: List<String> = emptyList(), val menuSkipped: List<String> = emptyList(),
+    val cursor: CookCursor? = null, val maxNewAdditions: Int = Int.MAX_VALUE, val skippedAlreadyCooked: Int = 0)
+// EatEnrichment.kt:24-36
+data class StoredEatEnrichment(val format: String = "feeder-eat-enrichment", val version: Int = 1, val items: List<StoredEnrichmentEntry> = emptyList())
+data class StoredEnrichmentEntry(val key: String = "", val evidence: EatEvidence = EatEvidence(), val updatedAt: Long = 0)
+// FeedStorage.kt:32-37 legacy interests
+data class StoredInterest(val topic: String, val interestWeight: Double = 1.0)
+```
+
+================================================================================
+13. UNCERTAINTIES, MISSING/UNREADABLE RUNTIME ARTIFACTS & OPEN QUESTIONS
+================================================================================
+* [UNCERTAIN] Device-only `files/models/*` and device `feeder_storage/ai_models.json`
+  were not inspected (no device/emulator queried; strict read-only repo audit). Docs
+  (`docs/FINAL_AUDIT_AND_ROADMAP_2026-12-21.md:4,205`, `docs/RELEASE_1_0_NOTES.md:118-122`)
+  describe 4 installed model files on a Galaxy Z Fold 6 (Qwen3 0.6B-abliterated,
+  Qwen3 1.7B-abliterated, Qwen3 4B-abliterated, MiniLM ONNX) and SHA-256 matches; those
+  files are not in git and their current presence/validity is unverified. `NativeLlamaTest`
+  also mentions runtime `Qwen3-8B-Q4_K_M.gguf` not in `ModelCatalog`.
+* [UNCERTAIN] Existing build outputs (`app/build/intermediates`/`app-debug.apk`) were
+  used only for read-only size/ABI/compiled-class cross-checks. They may be stale
+  relative to source; no clean rebuild was triggered. Compiled class names in
+  `app/build/intermediates/built_in_kotlinc` match the 42 source files; no hidden AI
+  source files were found. `app/build/intermediates/merged_native_libs_blame` proves
+  Llamatik transitive libs and Project jniLibs.
+* [UNCERTAIN] Llamatik `libwhisper.so` / `libparakeet.so` are packaged and referenced
+  nowhere in app source/tests; they are likely unused transitive speech APIs from
+  `com.llamatik:core-android:2.2.2`. Exact upstream Llamatik feature usage cannot be
+  verified from repo alone; if Llamatik is replaced/removed, re-check dependency graph.
+* [UNCERTAIN] Model URLs/checksums in `ModelCatalog` were not fetched from Hugging Face
+  in this audit; treat code values as declared. `docs` also list hashes; they match
+  catalog for the 4 documented models.
+* [UNCERTAIN] Runtime `SemanticMatcher` behavior when embedding model absent: code
+  requeues candidates and `VideoFeedScreen` retries every 5 s while foreground/pending;
+  functional fallback is correct (no crash) but this is extra work. Whether this was
+  intended is not documented; flag for removal cleanup.
+* [UNCERTAIN] `CookService` auto-cook and `EvidenceEnrichmentWorker` behavior depends on
+  device thermal/battery/network state; not executed. `EvidenceEnrichmentWorker` uses
+  `StreamResolver` network, not AI; product decision needed whether it is kept when AI
+  package is removed.
+* [UNCERTAIN / DOC MISMATCHES] Docs are inconsistent with source:
+  - `docs/NEON_PREP_MAP.md:135` says `QUERY_MODEL_SEEDS_ENABLED = true`; source
+    `CookService.kt:1282` is `false`.
+  - `docs/FINAL_AUDIT...` says HTP context cap 2048 was reverted to 4096; source constant
+    `LARGE_HTP_SAFE_CONTEXT_TOKENS = 4_096` (`TextGenerationService.kt:594`) matches 4096
+    but the preceding comment at lines 495-498 says cap to 2048 — comment stale.
+  - `ModelManifest.kt:88` comment says 4 GiB hard ceiling; actual constant line 89 is
+    16 GiB.
+  - `PreferenceEngine.kt` comments reference `EmbeddingPreferenceEngine` /
+    `LLMPreferenceEngine` and TFLite/ONNX "when bundled"; no such classes exist and
+    `preferEmbeddings` is ignored.
+  - `SearchIndex.kt` comments say AI will query it; no production callers. `AiContracts`
+    `fromId`, `LlamaTextGenerator`, `LlamaEngine.generateJson` have no production callers.
+  - `docs/RELEASE_1_0_NOTES.md:11` says "No Room"; merged debug manifest includes
+    transitive `androidx.room` service/deps (no Room source/database in app). Verify
+    transitive origin if removing dependencies.
+* [UNCERTAIN] `scripts/generate_subreddit_index.py` output `subreddits_index.bin` is
+  gzip-compressed with non-`.gz` suffix and 138,723 rows on disk; its provenance depends
+  on Arctic Shift/Parquet sources not reproducible offline without those inputs. It is
+  non-AI and can be kept as-is; don't misclassify it as a model.
+* [UNCERTAIN] No API keys/secrets were found in tracked text; binary screenshots/logs
+  were not fully OCRed, but logs inspected contain only UI/network diagnostics. No
+  redaction of real secrets was needed.
+* [UNCERTAIN] `app/src/main/java/com/example/feeder/ai` contains 42 files; no `README`/
+  manifest lists a license file for the prebuilt `libllama.so`/ggml/OpenCL/Hexagon
+  binaries beyond comments in CMake and docs. Legal/license provenance of prebuilt
+  binaries is outside git source and should be confirmed before deletion/distribution.
+* Open product decision for removal: keep deterministic `AiContentFilterPolicy` ("Hide
+  AI-generated")? It is independent of local ML and requires no model; keep unless
+  product wants to remove AI-adjacent filtering. Same for `EvidenceEnrichmentWorker`/
+  `EatEvidence` (deterministic metadata sidecar) and `LanguageDetector` (deterministic
+  heuristic); none require AI runtime removal.
+
+================================================================================
+END OF AUDIT — generated read-only; only ai_usage_audit.txt created.
+================================================================================

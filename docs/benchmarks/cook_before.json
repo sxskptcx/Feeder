@@ -1,0 +1,940 @@
+{
+    "schema": "feeder-cook-benchmark-v1",
+    "captured_at_utc": "2026-12-28T12:45:00Z",
+    "source_commit": "19544efd3b5d3866274fe4f75955d463e74e86d2",
+    "fixture": {
+        "description": "Fixed 30-eat Cook benchmark fixture: games, indie games, underground artists, duplicate/reworded pairs, tutorials, blacklist hits.",
+        "blacklist": [
+            "fortnite",
+            "gacha"
+        ],
+        "expected_entities": [
+            {
+                "entity": "Minecraft",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Elden Ring",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Hades II",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Stardew Valley",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Baldur's Gate 3",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Signalis",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Outer Wilds",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Disco Elysium",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Tunic",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Hollow Knight",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Celeste",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Balatro",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Animal Well",
+                "category": "Gaming"
+            },
+            {
+                "entity": "Aphex Twin",
+                "category": "Music"
+            },
+            {
+                "entity": "Nala Sinephro",
+                "category": "Music"
+            },
+            {
+                "entity": "Midori Takada",
+                "category": "Music"
+            },
+            {
+                "entity": "King Gizzard",
+                "category": "Music"
+            },
+            {
+                "entity": "Brian Eno",
+                "category": "Music"
+            },
+            {
+                "entity": "Low Roar",
+                "category": "Music"
+            }
+        ],
+        "duplicate_groups": [
+            [
+                "Minecraft Hardcore Survival Episode 1",
+                "Minecraft Hardcore Survival — Episode 1 (Full)"
+            ],
+            [
+                "Hades II Early Access Gameplay",
+                "Hades II — Surprise New Update"
+            ],
+            [
+                "Signalis Full Story Explained",
+                "Signalis - The Story You Missed"
+            ],
+            [
+                "Outer Wilds Supernova Ending Explained",
+                "Outer Wilds: The Supernova Ending"
+            ],
+            [
+                "Aphex Twin - Selected Ambient Works 85-92 Review",
+                "Aphex Twin Selected Ambient Works Full Album"
+            ]
+        ],
+        "tutorial_titles": [
+            "How to build a Minecraft castle tutorial",
+            "Elden Ring Malenia Guide: How To Beat Her Easily"
+        ],
+        "blacklist_hit_titles": [
+            "Fortnite Chapter 6 Gameplay",
+            "Fortnite Victory Royale Highlights",
+            "Gacha Life 2 Storytime"
+        ],
+        "eats": [
+            {
+                "videoId": "eat_01",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_01",
+                "title": "Minecraft Hardcore Survival Episode 1",
+                "creator": "Ph1LzA",
+                "timestamp": 1760000000000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Hardcore Minecraft survival episode one in a new world.",
+                    "tags": [
+                        "minecraft",
+                        "hardcore",
+                        "survival"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1820,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_02",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_02",
+                "title": "Minecraft Hardcore Survival — Episode 1 (Full)",
+                "creator": "Ph1LzA",
+                "timestamp": 1760003600000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Full episode one of the Minecraft hardcore survival series.",
+                    "tags": [
+                        "minecraft",
+                        "hardcore",
+                        "survival"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1820,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_03",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_03",
+                "title": "Minecraft Castle Build Timelapse",
+                "creator": "Grian",
+                "timestamp": 1760007200000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Building a giant medieval castle in Minecraft creative mode.",
+                    "tags": [
+                        "minecraft",
+                        "build",
+                        "timelapse"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 940,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_04",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_04",
+                "title": "How to build a Minecraft castle tutorial",
+                "creator": "Mumbo Jumbo",
+                "timestamp": 1760010800000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Step by step tutorial for building a Minecraft castle.",
+                    "tags": [
+                        "minecraft",
+                        "tutorial",
+                        "castle"
+                    ],
+                    "categories": [
+                        "Gaming",
+                        "Howto & Style"
+                    ],
+                    "durationSec": 1260,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_05",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_05",
+                "title": "Elden Ring Malenia Boss Fight No Hit",
+                "creator": "Let Me Solo Her",
+                "timestamp": 1760014400000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Malenia, Blade of Miquella defeated without taking damage.",
+                    "tags": [
+                        "elden ring",
+                        "malenia",
+                        "boss"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 310,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_06",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_06",
+                "title": "Elden Ring Malenia Guide: How To Beat Her Easily",
+                "creator": "Fextralife",
+                "timestamp": 1760018000000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Guide explaining how to beat Malenia in Elden Ring.",
+                    "tags": [
+                        "elden ring",
+                        "guide",
+                        "malenia"
+                    ],
+                    "categories": [
+                        "Gaming",
+                        "Howto & Style"
+                    ],
+                    "durationSec": 780,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_07",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_07",
+                "title": "Hades II Early Access Gameplay",
+                "creator": "Supergiant Games",
+                "timestamp": 1760021600000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Early access gameplay from Hades II playing as Melinoe.",
+                    "tags": [
+                        "hades ii",
+                        "roguelike",
+                        "gameplay"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1500,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_08",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_08",
+                "title": "Hades II — Surprise New Update",
+                "creator": "Supergiant Games",
+                "timestamp": 1760025200000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "New Hades II update adds a hidden region and weapons.",
+                    "tags": [
+                        "hades ii",
+                        "update",
+                        "roguelike"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 620,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_09",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_09",
+                "title": "Stardew Valley 1.6 Perfection Farm Tour",
+                "creator": "Wanderlust",
+                "timestamp": 1760028800000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Touring a 100 percent perfection farm in Stardew Valley.",
+                    "tags": [
+                        "stardew valley",
+                        "farm",
+                        "perfection"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1100,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_10",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_10",
+                "title": "Baldur's Gate 3 Honour Mode Full Run",
+                "creator": "Luality",
+                "timestamp": 1760032400000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Complete Honour Mode playthrough of Baldur's Gate 3.",
+                    "tags": [
+                        "baldur's gate 3",
+                        "honour mode",
+                        "rpg"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 4200,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_11",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_11",
+                "title": "Signalis Full Story Explained",
+                "creator": "Fulci",
+                "timestamp": 1760036000000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Explaining the full story and endings of Signalis.",
+                    "tags": [
+                        "signalis",
+                        "story",
+                        "horror"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1900,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_12",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_12",
+                "title": "Signalis - The Story You Missed",
+                "creator": "Ink Ribbon",
+                "timestamp": 1760039600000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "A deep dive into the hidden lore of Signalis.",
+                    "tags": [
+                        "signalis",
+                        "lore",
+                        "analysis"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1400,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_13",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_13",
+                "title": "Outer Wilds Supernova Ending Explained",
+                "creator": "The Lore Explorer",
+                "timestamp": 1760043200000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Explaining the supernova and endings of Outer Wilds.",
+                    "tags": [
+                        "outer wilds",
+                        "supernova",
+                        "ending"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1300,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_14",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_14",
+                "title": "Outer Wilds: The Supernova Ending",
+                "creator": "The Lore Explorer",
+                "timestamp": 1760046800000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "What really happens in the Outer Wilds supernova ending.",
+                    "tags": [
+                        "outer wilds",
+                        "ending",
+                        "space"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1100,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_15",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_15",
+                "title": "Disco Elysium: A Deep Dive Into Revachol",
+                "creator": "Jacob Geller",
+                "timestamp": 1760050400000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "An essay on Disco Elysium and the city of Revachol.",
+                    "tags": [
+                        "disco elysium",
+                        "revachol",
+                        "essay"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1650,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_16",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_16",
+                "title": "Tunic Secrets and Manual Explained",
+                "creator": "Eurogamer",
+                "timestamp": 1760054000000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "How the Tunic instruction manual and secrets work.",
+                    "tags": [
+                        "tunic",
+                        "secrets",
+                        "manual"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 880,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_17",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_17",
+                "title": "Hollow Knight Silksong Release Date Speculation",
+                "creator": "Team Cherry",
+                "timestamp": 1760057600000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Everything known about Hollow Knight: Silksong.",
+                    "tags": [
+                        "hollow knight",
+                        "silksong",
+                        "news"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 540,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_18",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_18",
+                "title": "Celeste Speedrun Any% World Record",
+                "creator": "TASBot",
+                "timestamp": 1760061200000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Celeste Any percent speedrun in world record time.",
+                    "tags": [
+                        "celeste",
+                        "speedrun",
+                        "world record"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 1200,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_19",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_19",
+                "title": "Balatro Gameplay: Endless Synergy Run",
+                "creator": "Northernlion",
+                "timestamp": 1760064800000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Endless mode Balatro run with a high card synergy build.",
+                    "tags": [
+                        "balatro",
+                        "roguelike",
+                        "deckbuilder"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 2100,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_20",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_20",
+                "title": "Animal Well: Hidden Secrets You Missed",
+                "creator": "Dunkey",
+                "timestamp": 1760068400000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Hidden rooms and secrets in Animal Well.",
+                    "tags": [
+                        "animal well",
+                        "secrets",
+                        "metroidvania"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 720,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_21",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_21",
+                "title": "Aphex Twin - Selected Ambient Works 85-92 Review",
+                "creator": "Fantano",
+                "timestamp": 1760072000000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Reviewing the classic Aphex Twin album Selected Ambient Works 85-92.",
+                    "tags": [
+                        "aphex twin",
+                        "ambient",
+                        "review"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 630,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_22",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_22",
+                "title": "Aphex Twin Selected Ambient Works Full Album",
+                "creator": "Aphex Twin",
+                "timestamp": 1760075600000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Full album stream of Selected Ambient Works 85-92 by Aphex Twin.",
+                    "tags": [
+                        "aphex twin",
+                        "ambient",
+                        "album"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 4200,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_23",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_23",
+                "title": "Nala Sinephro - Space 1.8 (Full Album)",
+                "creator": "Nala Sinephro",
+                "timestamp": 1760079200000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Full album Space 1.8 by Nala Sinephro.",
+                    "tags": [
+                        "nala sinephro",
+                        "ambient jazz",
+                        "album"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 2700,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_24",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_24",
+                "title": "Midori Takada - Through The Looking Glass",
+                "creator": "Midori Takada",
+                "timestamp": 1760082800000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Through The Looking Glass by Midori Takada full album.",
+                    "tags": [
+                        "midori takada",
+                        "ambient",
+                        "percussion"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 2500,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_25",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_25",
+                "title": "King Gizzard & The Lizard Wizard - Live in Sydney",
+                "creator": "King Gizzard",
+                "timestamp": 1760086400000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Live concert footage of King Gizzard in Sydney.",
+                    "tags": [
+                        "king gizzard",
+                        "live",
+                        "psych rock"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 3600,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_26",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_26",
+                "title": "Brian Eno Ambient 1 Music for Airports",
+                "creator": "Brian Eno",
+                "timestamp": 1760090000000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Ambient 1: Music for Airports by Brian Eno.",
+                    "tags": [
+                        "brian eno",
+                        "ambient",
+                        "album"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 2400,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_27",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_27",
+                "title": "Low Roar - Once in a Long, Long While...",
+                "creator": "Low Roar",
+                "timestamp": 1760093600000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Full album Once in a Long, Long While by Low Roar.",
+                    "tags": [
+                        "low roar",
+                        "indie",
+                        "post rock"
+                    ],
+                    "categories": [
+                        "Music"
+                    ],
+                    "durationSec": 2900,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_28",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_28",
+                "title": "Fortnite Chapter 6 Gameplay",
+                "creator": "Ninja",
+                "timestamp": 1760097200000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Fortnite Chapter 6 gameplay and new map.",
+                    "tags": [
+                        "fortnite",
+                        "gameplay",
+                        "battle royale"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 800,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_29",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_29",
+                "title": "Fortnite Victory Royale Highlights",
+                "creator": "SypherPK",
+                "timestamp": 1760100800000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Best Fortnite victory royale highlights.",
+                    "tags": [
+                        "fortnite",
+                        "highlights",
+                        "victory royale"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 450,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            },
+            {
+                "videoId": "eat_30",
+                "platform": "YOUTUBE",
+                "pageUrl": "https://www.youtube.com/watch?v=bencheat_30",
+                "title": "Gacha Life 2 Storytime",
+                "creator": "Gacha Creator",
+                "timestamp": 1760104400000,
+                "foodEmoji": "🍕",
+                "evidence": {
+                    "description": "Gacha Life 2 storytime episode.",
+                    "tags": [
+                        "gacha",
+                        "storytime"
+                    ],
+                    "categories": [
+                        "Gaming"
+                    ],
+                    "durationSec": 360,
+                    "language": "en",
+                    "enrichmentSource": "feed-metadata"
+                }
+            }
+        ]
+    },
+    "baseline_pre_llm_deterministic": {
+        "eat_count": 30,
+        "batch_count_4096_context": 2,
+        "batch_sizes": [
+            18,
+            12
+        ],
+        "evidence_lines": [
+            "\"Minecraft Hardcore Survival Episode 1\" by Ph1LzA [YOUTUBE, 30m, en] tags=minecraft,hardcore,survival categories=Gaming desc=Hardcore Minecraft survival episode one in a new world.",
+            "\"Minecraft Hardcore Survival — Episode 1 (Full)\" by Ph1LzA [YOUTUBE, 30m, en] tags=minecraft,hardcore,survival categories=Gaming desc=Full episode one of the Minecraft hardcore survival series.",
+            "\"Minecraft Castle Build Timelapse\" by Grian [YOUTUBE, 15m, en] tags=minecraft,build,timelapse categories=Gaming desc=Building a giant medieval castle in Minecraft creative mode.",
+            "\"How to build a Minecraft castle tutorial\" by Mumbo Jumbo [YOUTUBE, 21m, en] tags=minecraft,tutorial,castle categories=Gaming,Howto & Style desc=Step by step tutorial for building a Minecraft castle.",
+            "\"Elden Ring Malenia Boss Fight No Hit\" by Let Me Solo Her [YOUTUBE, 5m, en] tags=elden ring,malenia,boss categories=Gaming desc=Malenia, Blade of Miquella defeated without taking damage.",
+            "\"Elden Ring Malenia Guide: How To Beat Her Easily\" by Fextralife [YOUTUBE, 13m, en] tags=elden ring,guide,malenia categories=Gaming,Howto & Style desc=Guide explaining how to beat Malenia in Elden Ring.",
+            "\"Hades II Early Access Gameplay\" by Supergiant Games [YOUTUBE, 25m, en] tags=hades ii,roguelike,gameplay categories=Gaming desc=Early access gameplay from Hades II playing as Melinoe.",
+            "\"Hades II — Surprise New Update\" by Supergiant Games [YOUTUBE, 10m, en] tags=hades ii,update,roguelike categories=Gaming desc=New Hades II update adds a hidden region and weapons.",
+            "\"Stardew Valley 1.6 Perfection Farm Tour\" by Wanderlust [YOUTUBE, 18m, en] tags=stardew valley,farm,perfection categories=Gaming desc=Touring a 100 percent perfection farm in Stardew Valley.",
+            "\"Baldur's Gate 3 Honour Mode Full Run\" by Luality [YOUTUBE, 1h 10m, en] tags=baldur's gate 3,honour mode,rpg categories=Gaming desc=Complete Honour Mode playthrough of Baldur's Gate 3.",
+            "\"Signalis Full Story Explained\" by Fulci [YOUTUBE, 31m, en] tags=signalis,story,horror categories=Gaming desc=Explaining the full story and endings of Signalis.",
+            "\"Signalis - The Story You Missed\" by Ink Ribbon [YOUTUBE, 23m, en] tags=signalis,lore,analysis categories=Gaming desc=A deep dive into the hidden lore of Signalis.",
+            "\"Outer Wilds Supernova Ending Explained\" by The Lore Explorer [YOUTUBE, 21m, en] tags=outer wilds,supernova,ending categories=Gaming desc=Explaining the supernova and endings of Outer Wilds.",
+            "\"Outer Wilds: The Supernova Ending\" by The Lore Explorer [YOUTUBE, 18m, en] tags=outer wilds,ending,space categories=Gaming desc=What really happens in the Outer Wilds supernova ending.",
+            "\"Disco Elysium: A Deep Dive Into Revachol\" by Jacob Geller [YOUTUBE, 27m, en] tags=disco elysium,revachol,essay categories=Gaming desc=An essay on Disco Elysium and the city of Revachol.",
+            "\"Tunic Secrets and Manual Explained\" by Eurogamer [YOUTUBE, 14m, en] tags=tunic,secrets,manual categories=Gaming desc=How the Tunic instruction manual and secrets work.",
+            "\"Hollow Knight Silksong Release Date Speculation\" by Team Cherry [YOUTUBE, 9m, en] tags=hollow knight,silksong,news categories=Gaming desc=Everything known about Hollow Knight: Silksong.",
+            "\"Celeste Speedrun Any% World Record\" by TASBot [YOUTUBE, 20m, en] tags=celeste,speedrun,world record categories=Gaming desc=Celeste Any percent speedrun in world record time.",
+            "\"Balatro Gameplay: Endless Synergy Run\" by Northernlion [YOUTUBE, 35m, en] tags=balatro,roguelike,deckbuilder categories=Gaming desc=Endless mode Balatro run with a high card synergy build.",
+            "\"Animal Well: Hidden Secrets You Missed\" by Dunkey [YOUTUBE, 12m, en] tags=animal well,secrets,metroidvania categories=Gaming desc=Hidden rooms and secrets in Animal Well.",
+            "\"Aphex Twin - Selected Ambient Works 85-92 Review\" by Fantano [YOUTUBE, 10m, en] tags=aphex twin,ambient,review categories=Music desc=Reviewing the classic Aphex Twin album Selected Ambient Works 85-92.",
+            "\"Aphex Twin Selected Ambient Works Full Album\" by Aphex Twin [YOUTUBE, 1h 10m, en] tags=aphex twin,ambient,album categories=Music desc=Full album stream of Selected Ambient Works 85-92 by Aphex Twin.",
+            "\"Nala Sinephro - Space 1.8 (Full Album)\" by Nala Sinephro [YOUTUBE, 45m, en] tags=nala sinephro,ambient jazz,album categories=Music desc=Full album Space 1.8 by Nala Sinephro.",
+            "\"Midori Takada - Through The Looking Glass\" by Midori Takada [YOUTUBE, 41m, en] tags=midori takada,ambient,percussion categories=Music desc=Through The Looking Glass by Midori Takada full album.",
+            "\"King Gizzard & The Lizard Wizard - Live in Sydney\" by King Gizzard [YOUTUBE, 1h 0m, en] tags=king gizzard,live,psych rock categories=Music desc=Live concert footage of King Gizzard in Sydney.",
+            "\"Brian Eno Ambient 1 Music for Airports\" by Brian Eno [YOUTUBE, 40m, en] tags=brian eno,ambient,album categories=Music desc=Ambient 1: Music for Airports by Brian Eno.",
+            "\"Low Roar - Once in a Long, Long While...\" by Low Roar [YOUTUBE, 48m, en] tags=low roar,indie,post rock categories=Music desc=Full album Once in a Long, Long While by Low Roar.",
+            "\"Fortnite Chapter 6 Gameplay\" by Ninja [YOUTUBE, 13m, en] tags=fortnite,gameplay,battle royale categories=Gaming desc=Fortnite Chapter 6 gameplay and new map.",
+            "\"Fortnite Victory Royale Highlights\" by SypherPK [YOUTUBE, 7m, en] tags=fortnite,highlights,victory royale categories=Gaming desc=Best Fortnite victory royale highlights.",
+            "\"Gacha Life 2 Storytime\" by Gacha Creator [YOUTUBE, 6m, en] tags=gacha,storytime categories=Gaming desc=Gacha Life 2 storytime episode."
+        ],
+        "raw_eat_digest": "Raw eaten videos (30)\n- \"Minecraft Hardcore Survival Episode 1\" by Ph1LzA [YOUTUBE, 30m, en] tags=minecraft,hardcore,survival categories=Gaming desc=Hardcore Minecraft survival episode one in a new world.\n- \"Minecraft Hardcore Survival — Episode 1 (Full)\" by Ph1LzA [YOUTUBE, 30m, en] tags=minecraft,hardcore,survival categories=Gaming desc=Full episode one of the Minecraft hardcore survival series.\n- \"Minecraft Castle Build Timelapse\" by Grian [YOUTUBE, 15m, en] tags=minecraft,build,timelapse categories=Gaming desc=Building a giant medieval castle in Minecraft creative mode.\n- \"How to build a Minecraft castle tutorial\" by Mumbo Jumbo [YOUTUBE, 21m, en] tags=minecraft,tutorial,castle categories=Gaming,Howto & Style desc=Step by step tutorial for building a Minecraft castle.\n- \"Elden Ring Malenia Boss Fight No Hit\" by Let Me Solo Her [YOUTUBE, 5m, en] tags=elden ring,malenia,boss categories=Gaming desc=Malenia, Blade of Miquella defeated without taking damage.\n- \"Elden Ring Malenia Guide: How To Beat Her Easily\" by Fextralife [YOUTUBE, 13m, en] tags=elden ring,guide,malenia categories=Gaming,Howto & Style desc=Guide explaining how to beat Malenia in Elden Ring.\n- \"Hades II Early Access Gameplay\" by Supergiant Games [YOUTUBE, 25m, en] tags=hades ii,roguelike,gameplay categories=Gaming desc=Early access gameplay from Hades II playing as Melinoe.\n- \"Hades II — Surprise New Update\" by Supergiant Games [YOUTUBE, 10m, en] tags=hades ii,update,roguelike categories=Gaming desc=New Hades II update adds a hidden region and weapons.\n- \"Stardew Valley 1.6 Perfection Farm Tour\" by Wanderlust [YOUTUBE, 18m, en] tags=stardew valley,farm,perfection categories=Gaming desc=Touring a 100 percent perfection farm in Stardew Valley.\n- \"Baldur's Gate 3 Honour Mode Full Run\" by Luality [YOUTUBE, 1h 10m, en] tags=baldur's gate 3,honour mode,rpg categories=Gaming desc=Complete Honour Mode playthrough of Baldur's Gate 3.\n- \"Signalis Full Story Explained\" by Fulci [YOUTUBE, 31m, en] tags=signalis,story,horror categories=Gaming desc=Explaining the full story and endings of Signalis.\n- \"Signalis - The Story You Missed\" by Ink Ribbon [YOUTUBE, 23m, en] tags=signalis,lore,analysis categories=Gaming desc=A deep dive into the hidden lore of Signalis.\n- \"Outer Wilds Supernova Ending Explained\" by The Lore Explorer [YOUTUBE, 21m, en] tags=outer wilds,supernova,ending categories=Gaming desc=Explaining the supernova and endings of Outer Wilds.\n- \"Outer Wilds: The Supernova Ending\" by The Lore Explorer [YOUTUBE, 18m, en] tags=outer wilds,ending,space categories=Gaming desc=What really happens in the Outer Wilds supernova ending.\n- \"Disco Elysium: A Deep Dive Into Revachol\" by Jacob Geller [YOUTUBE, 27m, en] tags=disco elysium,revachol,essay categories=Gaming desc=An essay on Disco Elysium and the city of Revachol.\n- \"Tunic Secrets and Manual Explained\" by Eurogamer [YOUTUBE, 14m, en] tags=tunic,secrets,manual categories=Gaming desc=How the Tunic instruction manual and secrets work.\n- \"Hollow Knight Silksong Release Date Speculation\" by Team Cherry [YOUTUBE, 9m, en] tags=hollow knight,silksong,news categories=Gaming desc=Everything known about Hollow Knight: Silksong.\n- \"Celeste Speedrun Any% World Record\" by TASBot [YOUTUBE, 20m, en] tags=celeste,speedrun,world record categories=Gaming desc=Celeste Any percent speedrun in world record time.\n- \"Balatro Gameplay: Endless Synergy Run\" by Northernlion [YOUTUBE, 35m, en] tags=balatro,roguelike,deckbuilder categories=Gaming desc=Endless mode Balatro run with a high card synergy build.\n- \"Animal Well: Hidden Secrets You Missed\" by Dunkey [YOUTUBE, 12m, en] tags=animal well,secrets,metroidvania categories=Gaming desc=Hidden rooms and secrets in Animal Well.\n- \"Aphex Twin - Selected Ambient Works 85-92 Review\" by Fantano [YOUTUBE, 10m, en] tags=aphex twin,ambient,review categories=Music desc=Reviewing the classic Aphex Twin album Selected Ambient Works 85-92.\n- \"Aphex Twin Selected Ambient Works Full Album\" by Aphex Twin [YOUTUBE, 1h 10m, en] tags=aphex twin,ambient,album categories=Music desc=Full album stream of Selected Ambient Works 85-92 by Aphex Twin.\n- \"Nala Sinephro - Space 1.8 (Full Album)\" by Nala Sinephro [YOUTUBE, 45m, en] tags=nala sinephro,ambient jazz,album categories=Music desc=Full album Space 1.8 by Nala Sinephro.\n- \"Midori Takada - Through The Looking Glass\" by Midori Takada [YOUTUBE, 41m, en] tags=midori takada,ambient,percussion categories=Music desc=Through The Looking Glass by Midori Takada full album.\n- \"King Gizzard & The Lizard Wizard - Live in Sydney\" by King Gizzard [YOUTUBE, 1h 0m, en] tags=king gizzard,live,psych rock categories=Music desc=Live concert footage of King Gizzard in Sydney.\n- \"Brian Eno Ambient 1 Music for Airports\" by Brian Eno [YOUTUBE, 40m, en] tags=brian eno,ambient,album categories=Music desc=Ambient 1: Music for Airports by Brian Eno.\n- \"Low Roar - Once in a Long, Long While...\" by Low Roar [YOUTUBE, 48m, en] tags=low roar,indie,post rock categories=Music desc=Full album Once in a Long, Long While by Low Roar.\n- \"Fortnite Chapter 6 Gameplay\" by Ninja [YOUTUBE, 13m, en] tags=fortnite,gameplay,battle royale categories=Gaming desc=Fortnite Chapter 6 gameplay and new map.\n- \"Fortnite Victory Royale Highlights\" by SypherPK [YOUTUBE, 7m, en] tags=fortnite,highlights,victory royale categories=Gaming desc=Best Fortnite victory royale highlights.\n- \"Gacha Life 2 Storytime\" by Gacha Creator [YOUTUBE, 6m, en] tags=gacha,storytime categories=Gaming desc=Gacha Life 2 storytime episode.",
+        "menu_before_device": [
+            {
+                "id": "ai_71c036a5832f",
+                "topic": "parkour",
+                "weight": 0.8,
+                "category": "Gaming",
+                "categorySource": "AI",
+                "subcategory": "Fortnite",
+                "support": 1,
+                "source": "AI"
+            },
+            {
+                "id": "ai_89959375fbf3",
+                "topic": "routines",
+                "weight": 0.6,
+                "category": "TV & Film",
+                "categorySource": "AI",
+                "subcategory": "Matt Mathews",
+                "support": 1,
+                "portion": 2,
+                "source": "AI"
+            },
+            {
+                "id": "ai_e2f0f8178cd4",
+                "topic": "urban art",
+                "weight": 0.7,
+                "category": "Design",
+                "categorySource": "AI",
+                "subcategory": "GTA 6",
+                "support": 1,
+                "portion": 4,
+                "source": "AI"
+            }
+        ]
+    },
+    "device_cook_snapshot": {
+        "runtime_models_installed": true,
+        "runtime_model_files": [
+            "Qwen3-0.6B-abliterated.Q4_K_M.gguf",
+            "Qwen3-1.7B-abliterated.Q4_K_M.gguf",
+            "Qwen3-4B-Instruct-2507-abliterated.i1-Q4_K_M.gguf",
+            "all-MiniLM-L6-v2-qint8.onnx"
+        ],
+        "device_total_eats_before": 30,
+        "last_cook_at": 1798406006311,
+        "last_cook_change": {
+            "id": "48911d7aa6cf",
+            "at": 1798406011295,
+            "trigger": "cook",
+            "promptId": "menu-polish.v2",
+            "summary": [
+                "Added \"parkour\" (Gaming / Fortnite)",
+                "Added \"routines\" (TV & Film / Matt Mathews)",
+                "Added \"urban art\" (Design / GTA 6)"
+            ]
+        },
+        "menu_after_cook": [
+            {
+                "topic": "parkour",
+                "category": "Gaming",
+                "subcategory": "Fortnite"
+            },
+            {
+                "topic": "routines",
+                "category": "TV & Film",
+                "subcategory": "Matt Mathews"
+            },
+            {
+                "topic": "urban art",
+                "category": "Design",
+                "subcategory": "GTA 6"
+            }
+        ],
+        "note": "Runtime model files are installed on the connected device and the existing on-device Cook result is captured above. The fixture was NOT run through the LLM in Phase 0 to avoid mutating the connected device's user menu; deterministic pre-LLM artifacts are captured instead and Phase 4 AutoCook is scored on the same fixture/labels."
+    },
+    "baseline_metrics": {
+        "source": "device_cook_snapshot (last AI cook on device)",
+        "menu_items": 3,
+        "real_entity_precision": 1.0,
+        "duplicate_merge_accuracy": null,
+        "hierarchy_quality": 1.0,
+        "blacklist_compliance": 1.0,
+        "execution_latency_ms": null,
+        "hallucinations": 0,
+        "note": "Fixture-level metrics for the old LLM pipeline were not executed in Phase 0; the Phase 4 report evaluates deterministic AutoCook on the fixture against the expected entities/duplicates/tutorials/blacklist and compares with this device snapshot."
+    }
+}
