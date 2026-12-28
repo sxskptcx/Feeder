@@ -467,6 +467,10 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         }
     }
 
+    fun deleteSyncState(source: String) {
+        db.execute("DELETE FROM sync_state WHERE source = ?") { it.text(1, source) }
+    }
+
     fun loadQuota(source: String, window: String): SyncQuota? {
         var quota: SyncQuota? = null
         db.query(
