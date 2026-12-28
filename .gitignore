@@ -10,6 +10,7 @@
 .DS_Store
 /build
 /captures
+scripts/.seed_cache/
 .externalNativeBuild
 .cxx
 local.properties
