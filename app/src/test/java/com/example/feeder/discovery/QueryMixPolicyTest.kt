@@ -20,7 +20,6 @@ class QueryMixPolicyTest {
         format: Double = 0.5,
         menuItems: List<QueryMixPolicy.MenuSeed> = menu,
         blacklist: List<String> = emptyList(),
-        ai: List<String> = emptyList(),
         seed: Int = 1,
         count: Int = QueryMixPolicy.MAX_QUERIES,
         allowedLanguages: List<String> = emptyList(),
@@ -30,7 +29,6 @@ class QueryMixPolicyTest {
         comfort = comfort,
         formatMix = format,
         blacklist = blacklist,
-        aiSeeds = ai,
         count = count,
         random = Random(seed),
         allowedLanguages = allowedLanguages,
@@ -71,7 +69,6 @@ class QueryMixPolicyTest {
         val result = mix(
             comfort = 0.5,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            ai = listOf("deep sea gigantism", "medieval bread baking", "rain world lets play"),
         )
         assertEquals(0.5, result.menuShare, 0.01)
         assertEquals("Minecraft", result.queries.first().text)
@@ -85,7 +82,6 @@ class QueryMixPolicyTest {
         val result = mix(
             comfort = 1.0,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            ai = listOf("deep sea gigantism"),
         )
         assertEquals(1.0, result.menuShare, 1e-6)
         assertTrue(result.queries.isNotEmpty())
@@ -101,7 +97,6 @@ class QueryMixPolicyTest {
         val result = mix(
             comfort = 0.0,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            ai = listOf("deep sea gigantism", "medieval bread baking"),
         )
         assertEquals(0, result.queries.count { it.reason == QueryMixPolicy.REASON_MENU })
         assertTrue(result.queries.none { it.text.contains("Minecraft", ignoreCase = true) })
@@ -133,29 +128,11 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun comfortFavoursTheMenuAndRandomnessFavoursAi() {
-        val comfort = mix(comfort = 1.0, ai = listOf("deep sea gigantism", "medieval bread baking"))
-        val random = mix(comfort = 0.0, ai = listOf("deep sea gigantism", "medieval bread baking"))
-        assertTrue(comfort.menuShare > 0.5)
-        assertTrue(random.menuShare < comfort.menuShare)
-        assertTrue(random.aiShare > comfort.aiShare)
-    }
-
-    @Test
-    fun anEmptyMenuStillFillsTheMixFromAiSeeds() {
-        val result = mix(menuItems = emptyList(), ai = listOf("deep sea gigantism", "old tape"))
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
-        assertEquals(0.0, result.menuShare, 1e-9)
-        assertTrue(result.byReason(QueryMixPolicy.REASON_AI).isNotEmpty())
-        assertTrue(result.queries.all { QueryMixPolicy.isRealQuery(it.text) })
-    }
-
-    @Test
-    fun anEmptyMenuAndNoAiSeedsFillFromCleanFallback() {
+    fun anEmptyMenuFillsFromCleanFallback() {
         // No menu, no AI seeds: discovery must still get a full, non-junk
         // mix from the curated fallback instead of deadlocking.
         for (comfort in listOf(0.0, 0.5, 1.0)) {
-            val result = mix(menuItems = emptyList(), ai = emptyList(), comfort = comfort)
+            val result = mix(menuItems = emptyList(), comfort = comfort)
             assertEquals("comfort=$comfort", QueryMixPolicy.MAX_QUERIES, result.queries.size)
             assertTrue(result.queries.all { it.reason == QueryMixPolicy.REASON_FALLBACK })
             assertTrue(result.queries.all { QueryMixPolicy.isRealQuery(it.text) })
@@ -165,11 +142,10 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun noAiSeedsWithMenuFillsTheFreeShareFromCleanFallback() {
+    fun menuWithFallbackFillsTheFreeShare() {
         val result = mix(
             comfort = 0.5,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            ai = emptyList(),
         )
         assertEquals(0.5, result.menuShare, 0.01)
         assertTrue(result.byReason(QueryMixPolicy.REASON_MENU).isNotEmpty())
@@ -178,8 +154,8 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun comfortZeroWithoutAiSeedsStillFillsFromFallback() {
-        val result = mix(comfort = 0.0, ai = emptyList())
+    fun comfortZeroStillFillsFromFallback() {
+        val result = mix(comfort = 0.0)
         assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
         assertEquals(0, result.queries.count { it.reason == QueryMixPolicy.REASON_MENU })
         assertTrue(result.queries.none { it.text.contains("Minecraft", ignoreCase = true) })
@@ -187,38 +163,15 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun aiSeedsTakePriorityOverFallbackWithoutRepeatingOneSeedDozensOfTimes() {
-        val result = mix(
-            menuItems = emptyList(),
-            ai = listOf("deep sea gigantism", "medieval bread baking"),
-            comfort = 0.5,
-        )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
-        val ai = result.byReason(QueryMixPolicy.REASON_AI)
-        assertTrue(ai.any { it.text == "deep sea gigantism" })
-        assertTrue(ai.any { it.text == "medieval bread baking" })
-        // A tiny seed batch yields a bounded number of unique variants and is
-        // merged with the fallback pool - never the same seed 50 times.
-        assertTrue("ai=${ai.size}", ai.size <= 2 * 4)
-        assertTrue(result.byReason(QueryMixPolicy.REASON_FALLBACK).isNotEmpty())
-        assertEquals(
-            result.queries.size,
-            result.queries.distinctBy { it.text.lowercase() }.size,
-        )
-    }
-
-    @Test
     fun fallbackRespectsBlacklistAndIsDeterministic() {
         val first = mix(
             menuItems = emptyList(),
-            ai = emptyList(),
             comfort = 0.0,
             blacklist = listOf("cooking", "history"),
             seed = 42,
         )
         val second = mix(
             menuItems = emptyList(),
-            ai = emptyList(),
             comfort = 0.0,
             blacklist = listOf("cooking", "history"),
             seed = 42,
@@ -231,46 +184,10 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun anEmptyMenuWithAiSeedsUsesUniqueAiVariantsThenFallback() {
-        val result = mix(
-            menuItems = emptyList(),
-            ai = listOf("deep sea gigantism", "medieval bread baking"),
-            comfort = 0.0,
-        )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
-        assertTrue(result.byReason(QueryMixPolicy.REASON_AI).isNotEmpty())
-        assertTrue(result.byReason(QueryMixPolicy.REASON_FALLBACK).isNotEmpty())
-        assertTrue(result.queries.all { QueryMixPolicy.isRealQuery(it.text) })
-        assertTrue(result.queries.all { it.reason != QueryMixPolicy.REASON_MENU })
-        assertEquals(
-            result.queries.size,
-            result.queries.distinctBy { it.text.lowercase() }.size,
-        )
-    }
-
-    @Test
     fun blacklistIsNeverQueried() {
         val result = mix(blacklist = listOf("simpsons", "octopus"))
         assertFalse(result.queries.any { it.text.lowercase().contains("simpsons") })
         assertFalse(result.queries.any { it.text.lowercase().contains("octopus") })
-    }
-
-    @Test
-    fun aiSeedsJoinTheMix() {
-        val result = mix(
-            ai = listOf("deep sea gigantism", "medieval bread baking", "a"),
-        )
-        assertTrue(result.byReason(QueryMixPolicy.REASON_AI).isNotEmpty())
-        assertTrue(result.queries.any { it.text == "deep sea gigantism" })
-    }
-
-    @Test
-    fun nonsensicalAiSeedsAreFilteredOut() {
-        val result = mix(ai = listOf("a", "7", "??", "🔥", "123 !", "real niche lets play"))
-        assertTrue(result.queries.none { it.text == "a" })
-        assertTrue(result.queries.none { it.text == "7" })
-        assertTrue(result.queries.none { it.text == "??" })
-        assertTrue(result.queries.any { it.text == "real niche lets play" })
     }
 
     @Test
@@ -282,7 +199,6 @@ class QueryMixPolicyTest {
             ),
             comfort = Double.NaN,
             formatMix = Double.NaN,
-            aiSeeds = emptyList(),
             random = Random(0),
         )
         assertTrue(result.queries.isNotEmpty())
@@ -343,29 +259,10 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun aiSeedsAreFilteredByAllowedLanguagesWithoutStarvingUnknownText() {
-        val result = mix(
-            comfort = 0.0,
-            menuItems = emptyList(),
-            ai = listOf(
-                "The best minecraft castle tutorial",
-                "Nejlepší české recepty",
-                "Minecraft hrad",
-            ),
-            allowedLanguages = listOf("cs"),
-        )
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
-        assertTrue(result.queries.none { it.text.contains("The best", ignoreCase = true) })
-        assertTrue(result.queries.any { it.text.contains("Nejlepší") })
-        assertTrue(result.queries.any { it.text == "Minecraft hrad" })
-    }
-
-    @Test
     fun languageFilterNeverStarvesFallbackToAnEmptyMix() {
         val result = mix(
             comfort = 0.5,
             menuItems = emptyList(),
-            ai = emptyList(),
             allowedLanguages = listOf("hi"),
         )
         assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
@@ -375,25 +272,6 @@ class QueryMixPolicyTest {
                 com.example.feeder.language.LanguagePolicy.allowsText(it.text, listOf("hi"))
             },
         )
-    }
-
-    @Test
-    fun placeholderAndGibberishAiSeedsNeverEnterTheMix() {
-        val result = mix(
-            comfort = 0.0,
-            menuItems = emptyList(),
-            ai = listOf(
-                "query1", "query 2", "example query", "topic", "lorem ipsum",
-                "qwerty", "asdfgh", "zzzzzz", "{\"task\":\"random_queries\"}",
-                "deep sea gigantism", "medieval bread baking",
-            ),
-        )
-        val ai = result.byReason(QueryMixPolicy.REASON_AI)
-        assertTrue(ai.any { it.text == "deep sea gigantism" })
-        assertTrue(ai.any { it.text == "medieval bread baking" })
-        assertTrue(ai.none { it.text == "query1" || it.text == "example query" })
-        assertTrue(ai.none { it.text == "lorem ipsum" || it.text == "qwerty" })
-        assertEquals(QueryMixPolicy.MAX_QUERIES, result.queries.size)
     }
 
     @Test
@@ -409,30 +287,6 @@ class QueryMixPolicyTest {
         assertFalse(QueryMixPolicy.isKeywordQuery("tips for making a sandwich from fresh ingredients"))
         assertFalse(QueryMixPolicy.isKeywordQuery("what is the difference between a blog and a magazine"))
         assertFalse(QueryMixPolicy.isKeywordQuery("Minecraft"))
-    }
-
-    @Test
-    fun chatbotSeedsNeverEnterTheMix() {
-        val result = mix(
-            comfort = 0.0,
-            menuItems = emptyList(),
-            ai = listOf(
-                "Can you share some tips for surviving in Minecraft?",
-                "How to improve your Minecraft skills over time?",
-                "deep sea gigantism",
-            ),
-        )
-        val ai = result.byReason(QueryMixPolicy.REASON_AI)
-        assertTrue(ai.any { it.text == "deep sea gigantism" })
-        assertTrue(ai.none { it.text.contains("?", ignoreCase = false) })
-        assertTrue(ai.none { it.text.lowercase().startsWith("can ") })
-        assertTrue(ai.none { it.text.lowercase().startsWith("how ") })
-        assertTrue(
-            ai.all {
-                it.text.split(Regex("\\s+")).size in
-                    QueryMixPolicy.MIN_KEYWORD_WORDS..QueryMixPolicy.MAX_KEYWORD_WORDS
-            },
-        )
     }
 
     @Test
@@ -481,7 +335,6 @@ class QueryMixPolicyTest {
         val result = mix(
             comfort = 0.5,
             menuItems = listOf(QueryMixPolicy.MenuSeed("Minecraft", 1.0, "Gaming")),
-            ai = listOf("deep sea gigantism", "medieval bread baking"),
             seed = 5,
         )
         assertEquals(0.5, result.menuShare, 1e-6)
@@ -506,21 +359,6 @@ class QueryMixPolicyTest {
         assertTrue(result.queries.all { it.menuItem == "Minecraft" })
         assertTrue(result.queries.any { it.text.equals("Minecraft speedrun", ignoreCase = true) })
         assertTrue(result.queries.any { it.text.equals("Minecraft shorts", ignoreCase = true) })
-    }
-
-    @Test
-    fun tinyAiSeedBatchNeverRepeatsAndMergesWithFallback() {
-        val result = mix(
-            comfort = 0.0,
-            menuItems = emptyList(),
-            ai = listOf("deep sea gigantism"),
-            count = 100,
-        )
-        assertEquals(100, result.queries.size)
-        assertEquals(100, result.queries.distinctBy { it.text.lowercase() }.size)
-        assertEquals(1, result.queries.count { it.text == "deep sea gigantism" })
-        assertTrue(result.byReason(QueryMixPolicy.REASON_FALLBACK).isNotEmpty())
-        assertTrue(result.queries.all { QueryMixPolicy.isRealQuery(it.text) })
     }
 
     @Test

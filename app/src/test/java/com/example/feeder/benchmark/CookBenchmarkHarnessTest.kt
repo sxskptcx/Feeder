@@ -1,6 +1,5 @@
 package com.example.feeder.benchmark
 
-import com.example.feeder.ai.CookPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,7 +17,7 @@ class CookBenchmarkHarnessTest {
             group.all { title -> eats.any { it.title == title } }
         })
         assertTrue(CookBenchmarkHarness.TUTORIAL_TITLES.all { title -> eats.any { it.title == title } })
-        val digest = CookPolicy.rawEatDigest(eats, evidenceFor = { it.evidence })
+        val digest = CookBenchmarkHarness.rawEatDigest(eats)
         assertTrue(digest.startsWith("Raw eaten videos (30)"))
         assertTrue(digest.length <= 6000)
     }

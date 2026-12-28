@@ -121,9 +121,9 @@ class SourceQueryRouterTest {
             QueryMixPolicy.Query(
                 "The best castle tutorial you will ever see",
                 0.5,
-                QueryMixPolicy.REASON_AI,
+                QueryMixPolicy.REASON_FALLBACK,
             ),
-            QueryMixPolicy.Query("Nejlepší hrad v Minecraftu", 0.3, QueryMixPolicy.REASON_AI),
+            QueryMixPolicy.Query("Nejlepší hrad v Minecraftu", 0.3, QueryMixPolicy.REASON_FALLBACK),
             QueryMixPolicy.Query("Minecraft", 0.2, QueryMixPolicy.REASON_MENU),
         )
         val weights = SourceWeightPolicy.SOURCES.associateWith {
@@ -149,8 +149,7 @@ class SourceQueryRouterTest {
             ),
             comfort = 0.5,
             formatMix = 0.5,
-            aiSeeds = listOf("deep sea gigantism", "medieval bread baking"),
-            count = 100,
+                count = 100,
             random = Random(4),
         ).queries
         val plan = SourceQueryRouter.route(input, SourceWeightPolicy.EQUAL)

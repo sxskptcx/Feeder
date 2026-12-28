@@ -1,6 +1,5 @@
 package com.example.feeder.benchmark
 
-import com.example.feeder.ai.CookPolicy
 import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.StoredEatEvent
 import kotlinx.serialization.json.Json
@@ -320,11 +319,75 @@ object CookBenchmarkHarness {
         }
     }
 
+    private fun clean(text: String, max: Int): String =
+        text.replace(Regex("https?://\\S+|www\\.\\S+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(max)
+
+    private fun durationLabel(sec: Int): String =
+        if (sec >= 3600) "${sec / 3600}h ${(sec % 3600) / 60}m" else "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
+
+    /** Same bounded line shape as the old CookPolicy.evidenceLine (baseline fixture). */
+    fun evidenceLine(event: StoredEatEvent): String {
+        val title = clean(event.title, 120).ifBlank { "(untitled)" }
+        val creator = clean(event.creator, 60)
+        val parts = StringBuilder()
+        parts.append('"').append(title).append('"')
+        if (creator.isNotEmpty()) parts.append(" by ").append(creator)
+        parts.append(" [").append(clean(event.platform, 20))
+        val ev = event.evidence
+        if (ev != null && ev.durationSec > 0) parts.append(", ").append(durationLabel(ev.durationSec))
+        val language = clean(ev?.language.orEmpty(), 16)
+        if (language.isNotEmpty()) parts.append(", ").append(language)
+        parts.append(']')
+        val tags = ev?.tags.orEmpty().map { clean(it, 30) }.filter { it.isNotEmpty() }.distinct().take(8)
+        if (tags.isNotEmpty()) parts.append(" tags=").append(tags.joinToString(","))
+        val categories = ev?.categories.orEmpty().map { clean(it, 30) }.filter { it.isNotEmpty() }.distinct().take(5)
+        if (categories.isNotEmpty()) parts.append(" categories=").append(categories.joinToString(","))
+        val description = clean(ev?.description.orEmpty(), 120)
+        if (description.isNotEmpty()) parts.append(" desc=").append(description)
+        val line = parts.toString()
+        return if (line.length <= 220) line else line.take(217) + "..."
+    }
+
+    fun rawEatDigest(eats: List<StoredEatEvent>, lines: List<String> = eats.map(::evidenceLine)): String {
+        val header = "Raw eaten videos (${eats.size})"
+        val body = (listOf(header) + lines.map { "- $it" }).joinToString("\n")
+        return if (body.length <= 6000) body else body.take(5997) + "..."
+    }
+
+    private data class Batch(val eats: List<StoredEatEvent>, val chars: Int)
+
+    private fun batches(
+        eats: List<StoredEatEvent>,
+        lines: List<String>,
+        contextTokens: Int,
+    ): List<Batch> {
+        val tokenBudget = (contextTokens.coerceAtLeast(512) - 900 - 64).coerceAtLeast(128)
+        val charBudget = (tokenBudget * 3 - 6_000).coerceAtLeast(1)
+        val result = ArrayList<Batch>()
+        var current = ArrayList<StoredEatEvent>()
+        var chars = 0
+        for ((index, event) in eats.withIndex()) {
+            val lineChars = lines[index].length + 1
+            if (current.isNotEmpty() && (current.size >= 100 || chars + lineChars > charBudget)) {
+                result += Batch(current, chars)
+                current = ArrayList()
+                chars = 0
+            }
+            current += event
+            chars += lineChars
+        }
+        if (current.isNotEmpty()) result += Batch(current, chars)
+        return result
+    }
+
     fun toJson(): String {
         val eats = fixtureEats()
-        val evidenceLines = eats.map { CookPolicy.evidenceLine(it, it.evidence) }
-        val rawDigest = CookPolicy.rawEatDigest(eats, evidenceFor = { it.evidence })
-        val batches = CookPolicy.batches(eats, contextTokens = 4096, evidenceFor = { it.evidence })
+        val evidenceLines = eats.map { evidenceLine(it) }
+        val rawDigest = rawEatDigest(eats, evidenceLines)
+        val batches = batches(eats, evidenceLines, contextTokens = 4096)
         val root = buildJsonObject {
             put("schema", SCHEMA)
             put("captured_at_utc", "2026-12-28T12:45:00Z")

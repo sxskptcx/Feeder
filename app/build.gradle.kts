@@ -21,21 +21,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Device target (Galaxy Z Fold 6 / Hexagon): arm64-v8a only.
+            // Connected device target: arm64-v8a.
             abiFilters += listOf("arm64-v8a")
-        }
-        externalNativeBuild {
-            cmake {
-                // The accelerated llama.cpp libs statically link their STL;
-                // keep the wrapper the same so no libc++_shared is needed.
-                arguments += "-DANDROID_STL=c++_static"
-            }
-        }
-    }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
         }
     }
 
@@ -97,10 +84,6 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
     // Phase 2: Media3 datasource for cache-aware data sources
     implementation(libs.androidx.media3.datasource)
-    // Phase 3.0b: on-device embedding inference (all-MiniLM-L6-v2 int8 ONNX)
-    implementation(libs.onnxruntime.android)
-    // Phase 3.1a: llama.cpp runtime (Llamatik, MIT) for Qwen3 0.6B text generation
-    implementation(libs.llamatik.core)
     // Saved Videos: Coil 3 image loading (shared OkHttp network stack)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)

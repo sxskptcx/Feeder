@@ -77,52 +77,6 @@ class SubredditMatcherTest {
     }
 
     @Test
-    fun `embedding rerank lifts semantic match and rejects low cosine`() = runBlocking {
-        val target = SubredditMenuTarget("Grand Prix racing")
-        val embedder: suspend (List<String>) -> List<FloatArray>? = { texts ->
-            texts.map { text ->
-                if (text.contains("Grand Prix", ignoreCase = true) ||
-                    text.contains("motorsport", ignoreCase = true)
-                ) {
-                    floatArrayOf(1f, 0f)
-                } else {
-                    floatArrayOf(0f, 1f)
-                }
-            }
-        }
-        val matched = SubredditMatcher.match(entries, target, limit = 2, embedder = embedder)
-        assertTrue(matched.isNotEmpty())
-        assertTrue(matched.any { it.entry.name == "motorsport" && it.semantic })
-        assertTrue(matched.all { m -> entries.any { it.name == m.entry.name } })
-
-        val orthogonal: suspend (List<String>) -> List<FloatArray>? = { texts ->
-            texts.mapIndexed { index, _ ->
-                if (index == 0) floatArrayOf(1f, 0f) else floatArrayOf(0f, 1f)
-            }
-        }
-        val rejected = SubredditMatcher.match(entries, target, limit = 2, embedder = orthogonal)
-        assertFalse(rejected.any { it.semantic })
-        assertTrue(rejected.all { m -> entries.any { it.name == m.entry.name } })
-    }
-
-    @Test
-    fun `strong lexical match stays fast and does not load the embedder`() = runBlocking {
-        var embedderCalled = false
-        val embedder: suspend (List<String>) -> List<FloatArray>? = {
-            embedderCalled = true
-            null
-        }
-        val matched = SubredditMatcher.match(
-            entries,
-            SubredditMenuTarget("Minecraft"),
-            limit = 2,
-            embedder = embedder,
-        )
-        assertEquals("Minecraft", matched.first().entry.name)
-        assertFalse("exact lexical match must not load MiniLM", embedderCalled)
-    }
-
-    @Test
     fun `multi item menu splits unique subreddits fairly across all items`() = runBlocking {
         val groups = SubredditMatcher.matchMenu(
             entries,

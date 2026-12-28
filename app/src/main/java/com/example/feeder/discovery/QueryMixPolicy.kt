@@ -13,8 +13,7 @@ import kotlin.random.Random
  *    the exact term;
  *  - a clean 2-3 word keyword combo (e.g. `"minecraft speedrun"`,
  *    `"minecraft shorts"`, `"minecraft build"`); or
- *  - a concrete 1-3 word exploration keyword from [FallbackQueryPolicy] (or
- *    strictly validated AI seeds when explicitly supplied).
+ *  - a concrete 1-3 word exploration keyword from [FallbackQueryPolicy].
  *
  * Never produces sentences, questions, vague prefixes ("similar to", "best",
  * "obscure", "millions of views"), or era/decade filler ("vintage 1970s").
@@ -29,13 +28,12 @@ object QueryMixPolicy {
 
     const val REASON_MENU: String = "menu"
     const val REASON_ADJACENT: String = "adjacent"
-    const val REASON_AI: String = "ai"
     const val REASON_FALLBACK: String = "fallback"
 
     /** A query must contain at least this many letters to be searched. */
     const val MIN_QUERY_LETTERS: Int = 2
 
-    /** Model/AI seeds must be short keyword search phrases, never sentences. */
+    /** Keyword-search phrases are short, never sentences or questions. */
     const val MIN_KEYWORD_WORDS: Int = 2
     const val MAX_KEYWORD_WORDS: Int = 4
 
@@ -75,7 +73,6 @@ object QueryMixPolicy {
     data class Mix(
         val queries: List<Query>,
         val menuShare: Double,
-        val aiShare: Double,
         val fallbackShare: Double = 0.0,
     ) {
         fun byReason(reason: String): List<Query> = queries.filter { it.reason == reason }
@@ -252,7 +249,7 @@ object QueryMixPolicy {
     )
 
     /**
-     * Strict keyword-search rule for AI/model seeds and cached query seeds:
+     * Strict keyword-search rule used by the query benchmark and menus:
      * 2-4 word keyword phrases only — no questions, sentences, or punctuation.
      */
     fun isKeywordQuery(text: String): Boolean {
@@ -274,46 +271,6 @@ object QueryMixPolicy {
         return true
     }
 
-    private val MODEL_KEYWORD_STOP_WORDS = setOf(
-        "a", "an", "the", "of", "on", "in", "for", "and", "or", "with",
-        "without", "using", "about", "from", "that", "this", "your", "you",
-        "my", "me", "we", "they", "is", "are", "was", "were", "be", "been",
-        "being", "can", "could", "should", "would", "will", "do", "does",
-        "did", "how", "why", "what", "when", "where", "who", "which", "to",
-        "into", "by", "at", "as", "it", "its", "their", "our", "quick",
-        "clip", "clips", "short", "shorts", "long", "long-form",
-        "documentary", "documentaries", "exploration", "explore", "vlog",
-        "vlogs", "post", "posts", "archive", "archival", "video", "videos",
-        "online", "platform", "content", "showcasing", "discussing",
-        "highlighting", "interview", "latest", "trends", "trending",
-        "popular", "viral", "modern", "new", "some", "any", "all",
-    )
-
-    fun normalizeModelKeyword(text: String): String? {
-        val cleaned = cleanQuery(text)
-        if (cleaned.isEmpty()) return null
-        if (isKeywordQuery(cleaned)) return cleaned
-        val lower = cleaned.lowercase()
-        if (cleaned.any { it in "{}[]<>\\|\"" } || cleaned.contains("://")) return null
-        if (lower.contains('?') || lower.contains('!')) return null
-        val firstWord = lower.substringBefore(' ')
-        if (firstWord in KEYWORD_FIRST_WORD_REJECT) return null
-        if (CONVERSATIONAL_MARKERS.any { marker ->
-                lower == marker || lower.startsWith("$marker ") || lower.contains(" $marker ")
-            }
-        ) {
-            return null
-        }
-        val words = lower
-            .split(Regex("[^\\p{L}\\p{N}'-]+"))
-            .map { it.trim('\'', '-') }
-            .filter { it.length >= 2 && it.any { ch -> ch.isLetter() } }
-            .filter { it !in MODEL_KEYWORD_STOP_WORDS }
-        if (words.size < MIN_KEYWORD_WORDS) return null
-        val candidate = words.take(MAX_KEYWORD_WORDS).joinToString(" ")
-        return candidate.takeIf { isKeywordQuery(it) }
-    }
-
     private fun looksLikeGibberish(word: String): Boolean {
         if (word in PLACEHOLDER_WORDS) return true
         if (KEYBOARD_RUNS.any { word.contains(it) }) return true
@@ -333,7 +290,6 @@ object QueryMixPolicy {
         comfort: Double,
         formatMix: Double,
         blacklist: Collection<String> = emptyList(),
-        aiSeeds: List<String> = emptyList(),
         count: Int = MAX_QUERIES,
         random: Random = Random(0),
         allowedLanguages: Collection<String> = emptyList(),
@@ -370,12 +326,6 @@ object QueryMixPolicy {
                 if (entry.bare) bareMenuPool += entry else comboMenuPool += entry
             }
         }
-
-        // --- Free keyword pool (strictly validated AI seeds + FallbackQueryPolicy) ---
-        val aiPool = aiSeeds
-            .map { cleanQuery(it) }
-            .filter { allowed(it) && allowedLanguage(it) && isKeywordQuery(it) }
-            .distinctBy { it.lowercase() }
 
         val targetMenuCount = (c * total).roundToInt().coerceIn(0, total)
         val targetFreeCount = (total - targetMenuCount).coerceAtLeast(0)
@@ -438,10 +388,6 @@ object QueryMixPolicy {
         //    with unrelated topics!). When menu is empty, fill up to total.
         val freeAllowance = if (menuDrawn > 0) targetFreeCount else total
         var freeDrawn = 0
-        for (text in aiPool.shuffled(random)) {
-            if (freeDrawn >= freeAllowance || picked.size >= total) break
-            if (addDraft(text, REASON_AI)) freeDrawn++
-        }
         if (freeDrawn < freeAllowance && picked.size < total) {
             val recent = recentQueries
                 .map { cleanQuery(it).lowercase() }
@@ -527,7 +473,6 @@ object QueryMixPolicy {
         return Mix(
             queries = queries,
             menuShare = queries.filter { it.reason == REASON_MENU }.sumOf { it.weight },
-            aiShare = queries.filter { it.reason == REASON_AI }.sumOf { it.weight },
             fallbackShare = queries.filter { it.reason == REASON_FALLBACK }.sumOf { it.weight },
         )
     }

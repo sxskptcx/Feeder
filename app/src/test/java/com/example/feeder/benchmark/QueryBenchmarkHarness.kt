@@ -167,7 +167,6 @@ object QueryBenchmarkHarness {
         val queries: List<GeneratedQuery>,
         val menuShare: Double,
         val fallbackShare: Double,
-        val aiShare: Double,
         val routingTotal: Int,
         val routingDropped: Int,
         val routingPerSource: Map<String, Int>,
@@ -188,7 +187,6 @@ object QueryBenchmarkHarness {
             comfort = profile.comfort,
             formatMix = profile.formatMix,
             blacklist = profile.blacklist,
-            aiSeeds = emptyList(),
             count = QUERIES_PER_PROFILE,
             random = Random(profile.seed),
             allowedLanguages = emptyList(),
@@ -227,7 +225,6 @@ object QueryBenchmarkHarness {
             queries = queries,
             menuShare = mix.menuShare,
             fallbackShare = mix.fallbackShare,
-            aiShare = mix.aiShare,
             routingTotal = routing.total,
             routingDropped = routing.dropped,
             routingPerSource = SourceWeightPolicy.SOURCES.associateWith { source ->
@@ -379,7 +376,6 @@ object QueryBenchmarkHarness {
         putJsonObject("mix") {
             put("menuShare", round6(result.menuShare))
             put("fallbackShare", round6(result.fallbackShare))
-            put("aiShare", round6(result.aiShare))
         }
         putJsonObject("routing") {
             put("total", result.routingTotal)

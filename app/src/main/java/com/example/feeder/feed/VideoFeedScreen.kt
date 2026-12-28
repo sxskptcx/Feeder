@@ -152,9 +152,6 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import com.example.feeder.R
-import com.example.feeder.ai.CookService
-import com.example.feeder.ai.EmbeddingService
-import com.example.feeder.ai.SemanticMatcher
 import com.example.feeder.discovery.DiscoveryDiagnosticsPolicy
 import com.example.feeder.discovery.DiscoveryFilterPolicy
 import com.example.feeder.discovery.DiscoveryFilterSettings
@@ -173,7 +170,6 @@ import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.language.LanguageDetector
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
-import com.example.feeder.settings.CookReviewSheet
 import com.example.feeder.saved.SavedBookmarkBadge
 import com.example.feeder.saved.SavedVideosScreen
 import com.example.feeder.settings.SettingsSheet
@@ -371,31 +367,7 @@ fun VideoFeedScreen(
     val scope = rememberCoroutineScope()
     val storage = remember { FeedStorage.getInstance(context, scope) }
     val repository = remember { FeedRepository(storage, scope) }
-    // Phase 3.2: automatic incremental cooking while the app is open.
-    val cookService = remember { CookService.getInstance(context, storage, repository) }
-    val cookStatus by cookService.state.collectAsState()
-    var cookReviewOpen by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_START) cookService.onAppOpened()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    // Phase 3.0b: shared ONNX embedding runtime (one session for feed + settings).
-    val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
-    // Phase 3.0c: bounded, asynchronous candidate matcher over that runtime.
-    val semanticMatcher = remember { SemanticMatcher(embeddingService) }
-
-    // One-time: purge the Phase-2 placeholder interests and any cached
-    // conversational/chatbot seeds left by the 0.6B query model.
-    LaunchedEffect(Unit) {
-        scope.launch(Dispatchers.IO) {
-            repository.retireLegacyInterestSeeds()
-            repository.sanitizeDiscoveryQueries()
-        }
-    }
 
     // Zero-error feed state:
     //  - feedItems contains ONLY candidates whose stream passed preflight
@@ -534,14 +506,6 @@ fun VideoFeedScreen(
         val last = discoveryGate.get()
         if (now - last < DISCOVERY_REQUEST_GATE_MS) return
         if (!discoveryGate.compareAndSet(last, now)) return
-        // When AI seeds are missing (fresh install / no batch yet), ask the
-        // model for a batch if a text model is installed; FallbackQueryPolicy
-        // still keeps discovery alive without one.
-        scope.launch {
-            if (repository.discoveryQueries().isEmpty()) {
-                cookService.maybeRefreshDiscoveryQueries()
-            }
-        }
         // Do not wake WorkManager while every active platform is still cooling
         // down; the 4s pool loop will call again once a cooldown expires.
         if (!DiscoveryWorker.hasReadySource(context, activeSources)) return
@@ -682,10 +646,9 @@ fun VideoFeedScreen(
         requireReadySource: Boolean = true,
         enqueueDiscovery: Boolean = true,
     ) {
-        // Reload the preference engine & semantic interests so Menu/dial edits
-        // immediately update curation scoring on the live feed.
+        // Reload the preference engine so Menu/dial edits immediately update
+        // curation scoring on the live feed.
         preferenceEngine = repository.getPreferenceEngine()
-        semanticMatcher.setInterests(repository.semanticInterests())
         val languages = repository.languageFilter()
         val weights = repository.sourceWeights()
         val sources = SourceWeightPolicy.activeSources(weights)
@@ -752,42 +715,6 @@ fun VideoFeedScreen(
         scope.launch {
             val engine = repository.getPreferenceEngine()
             preferenceEngine = engine
-        }
-        // Phase 3.0b/3.0c: keep feed_embeddings.json in step with eats + menu,
-        // then rebuild the in-memory interest index from it. No-op when the
-        // embedding model is not installed or nothing changed.
-        scope.launch {
-            embeddingService.backfill()
-            semanticMatcher.setInterests(repository.semanticInterests())
-        }
-    }
-
-    // Phase 3.0c + Slice 8: drains the bounded candidate queue only while the
-    // prefetch window is open and the app is foregrounded. The curation loop
-    // only reads the vector cache, so ONNX latency (or a missing model) can
-    // never stall scrolling; a failed batch is re-queued with backoff.
-    LaunchedEffect(lifecycleOwner) {
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                val drainAllowed = PrefetchPolicy.shouldDrainSemantics(
-                    feedSize = feedItems.size,
-                    currentPage = pagerState.currentPage,
-                    pending = semanticMatcher.pendingCount(),
-                    foreground = true,
-                )
-                if (!drainAllowed) {
-                    delay(500)
-                    continue
-                }
-                val stored = semanticMatcher.runPending()
-                delay(
-                    when {
-                        semanticMatcher.pendingCount() == 0 -> 500
-                        stored == 0 -> 5_000
-                        else -> 50
-                    },
-                )
-            }
         }
     }
 
@@ -924,12 +851,7 @@ fun VideoFeedScreen(
             }
 
             val engine = preferenceEngine
-            val curationContext = CurationContext.of(engine?.userProfile).copy(
-                // 3.0c: semantic TopicMatch when the profile index and a cached
-                // candidate vector exist; otherwise the lexical score is kept.
-                semanticIndex = semanticMatcher.interests,
-                semanticVectors = semanticMatcher,
-            )
+            val curationContext = CurationContext.of(engine?.userProfile)
             val rawCurated = CurationPolicy.curate(remaining, curationContext, Random)
             val igCapReached = igConsecutiveFailures.get() >= IG_MAX_CONSECUTIVE_FAILURES
             val curated = if (igCapReached && rawCurated.any {
@@ -980,9 +902,6 @@ fun VideoFeedScreen(
             } else {
                 mixed
             }
-            // 3.0c: embed only the window that could be served next. The
-            // matcher dedupes, caches per session and runs off this thread.
-            preferred.take(PrefetchPolicy.SEMANTIC_WINDOW).forEach { semanticMatcher.enqueue(it.item) }
             val need = targetSize - feedItems.size - inFlightJobs.size
             // Carry the weighted source schedule across batches so every
             // platform (including Instagram and TikTok) gets its fair turn
@@ -1032,9 +951,8 @@ fun VideoFeedScreen(
                 Log.d(
                     FEED_TAG,
                     "pick ${scored.item.source}: topic=${scored.breakdown.matchPercent()} " +
-                        "(lexical=${CurationPolicy.percent(scored.breakdown.lexicalMatch)} " +
-                        "semantic=${CurationPolicy.percent(scored.breakdown.semanticMatch)}) " +
-                        (scored.breakdown.semanticTopics.firstOrNull() ?: scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
+                        "(lexical=${CurationPolicy.percent(scored.breakdown.lexicalMatch)}) " +
+                        (scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
                 )
             }
             val baseIndex = feedItems.size + inFlightJobs.size
@@ -1051,9 +969,8 @@ fun VideoFeedScreen(
                 Log.d(
                     FEED_TAG,
                     "pick ${candidate.source}: topic=${scored.breakdown.matchPercent()} " +
-                        "(lexical=${CurationPolicy.percent(scored.breakdown.lexicalMatch)} " +
-                        "semantic=${CurationPolicy.percent(scored.breakdown.semanticMatch)}) " +
-                        (scored.breakdown.semanticTopics.firstOrNull() ?: scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
+                        "(lexical=${CurationPolicy.percent(scored.breakdown.lexicalMatch)}) " +
+                        (scored.breakdown.matchedTopics.firstOrNull() ?: "-"),
                 )
                 // Do NOT wait for the whole batch: each candidate resolves
                 // independently and appends as soon as READY. A 25s YouTube
@@ -1258,7 +1175,6 @@ fun VideoFeedScreen(
     // Lifecycle-bound so no pool reads/discovery requests run in background.
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var knownEatCount = -1
             while (isActive) {
                 val unplayedRaw = withContext(Dispatchers.IO) {
                     repository.refreshDiscoveryQuarantine()
@@ -1280,16 +1196,6 @@ fun VideoFeedScreen(
                 val needsRefill = eligibleUnplayed.size < PoolTargets.LOW_WATER_MARK ||
                     PoolQuotaPolicy.needsRefill(sourceCounts, sourceWeights)
                 if (needsRefill) requestDiscoveryIfStale()
-                // A new eat adds a source-of-truth signal: refresh its vector and
-                // the interest index in the background (never blocks the feed).
-                val eatCount = withContext(Dispatchers.IO) { repository.getEatEvents().size }
-                if (knownEatCount >= 0 && eatCount != knownEatCount) {
-                    scope.launch {
-                        embeddingService.backfill()
-                        semanticMatcher.setInterests(repository.semanticInterests())
-                    }
-                }
-                knownEatCount = eatCount
                 delay(4_000)
             }
         }
@@ -1676,7 +1582,7 @@ fun VideoFeedScreen(
     // full-screen player overlay. Fullscreen mode keeps the pager live and
     // scrollable across both layouts.
     val useSplitLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-    val sheetOpen = actionItem != null || cookReviewOpen
+    val sheetOpen = actionItem != null
     val overlayOpen = menuOpen || settingsOpen || savedOpen
     // Leaving the app (background/foreground switch) ends fullscreen instead
     // of surprising the user on return; explicit Back/overlay precedence is
@@ -1837,7 +1743,7 @@ fun VideoFeedScreen(
                 debugMode = debugMode,
                 eatenUrls = eatenUrls,
                 onLongPress = { actionItem = it },
-                onEaten = { cookService.onEatRecorded() },
+                onEaten = {},
                 onFullscreen = { item -> toggleFullscreen(item) },
                 onEmbedOutcome = { success, transient ->
                     embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
@@ -1875,7 +1781,7 @@ fun VideoFeedScreen(
                 debugMode = debugMode,
                 eatenUrls = eatenUrls,
                 onLongPress = { actionItem = it },
-                onEaten = { cookService.onEatRecorded() },
+                onEaten = {},
                 onFullscreen = { item -> toggleFullscreen(item) },
                 onEmbedOutcome = { success, transient ->
                     embedBudget.recordStandalone(embedBudgetEndpoint(), success, transient)
@@ -2077,7 +1983,7 @@ fun VideoFeedScreen(
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = if (cookStatus.running) 92.dp else 44.dp),
+                    .padding(top = 44.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2100,74 +2006,6 @@ fun VideoFeedScreen(
             }
         }
 
-        // Automatic cook: a non-blocking chip while it runs, then a short
-        // apply/review card. Playback is never interrupted.
-        if (!fullscreenActive && cookStatus.running) {
-            Surface(
-                color = Color.Black.copy(alpha = 0.75f),
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 44.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(start = 14.dp, end = 4.dp),
-                ) {
-                    FredLoadingMascot(
-                        size = 20.dp,
-                        color = Color.White,
-                    )
-                    Text(
-                        cookStatus.message.ifBlank { "Cooking…" },
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                    TextButton(onClick = { cookService.cancel() }) {
-                        Text("Cancel", color = Color.White)
-                    }
-                }
-            }
-        } else if (!fullscreenActive && cookStatus.proposal != null &&
-            cookStatus.trigger == "automatic" &&
-            cookStatus.autoApplyAt > 0
-        ) {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 44.dp, start = 12.dp, end = 12.dp),
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text(
-                        "Cook finished - Apply, Review, or Cancel",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Text(
-                        "The menu update applies automatically in a few seconds unless you act.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(
-                            onClick = { cookService.applyPending() },
-                        ) { Text("Apply") }
-                        TextButton(
-                            onClick = {
-                                cookService.reviewPending()
-                                cookReviewOpen = true
-                            },
-                        ) { Text("Review") }
-                        TextButton(
-                            onClick = { cookService.discardProposal() },
-                        ) { Text("Cancel") }
-                    }
-                }
-            }
-        }
-
         AnimatedVisibility(
             visible = menuOpen,
             enter = slideInHorizontally(initialOffsetX = { fullWidth -> fullWidth }),
@@ -2176,11 +2014,6 @@ fun VideoFeedScreen(
         ) {
             MenuScreen(
                 repository = repository,
-                cookService = cookService,
-                onOpenCookReview = {
-                    cookService.reviewPending()
-                    cookReviewOpen = true
-                },
                 onClose = { menuOpen = false },
                 onRefeed = {
                     scope.launch {
@@ -2234,25 +2067,6 @@ fun VideoFeedScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-        }
-
-        // Review sheet for a pending cook (opened from the overlay chip).
-        if (cookReviewOpen) {
-            cookStatus.proposal?.let { proposal ->
-                CookReviewSheet(
-                    proposal = proposal,
-                    busy = false,
-                    onAccept = { review ->
-                        cookReviewOpen = false
-                        scope.launch { cookService.accept(proposal, review) }
-                    },
-                    onReject = {
-                        cookReviewOpen = false
-                        cookService.discardProposal()
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
         }
 
         // Long-press (or the ⋮ button) action sheet for the current video.

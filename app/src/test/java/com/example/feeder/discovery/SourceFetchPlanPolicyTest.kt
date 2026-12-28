@@ -16,7 +16,6 @@ class SourceFetchPlanPolicyTest {
         ),
         comfort = comfort,
         formatMix = 0.5,
-        aiSeeds = listOf("deep sea gigantism", "medieval bread baking"),
         count = count,
         random = Random(3),
     ).queries

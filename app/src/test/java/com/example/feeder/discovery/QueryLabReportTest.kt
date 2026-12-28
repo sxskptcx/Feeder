@@ -15,7 +15,6 @@ class QueryLabReportTest {
         ),
         comfort = comfort,
         formatMix = 0.6,
-        aiSeeds = listOf("deep sea gigantism"),
         count = 30,
         random = Random(5),
     )
@@ -26,7 +25,7 @@ class QueryLabReportTest {
         assertEquals(30, report.total)
         assertEquals(30, report.byReason.values.sum())
         assertTrue(report.lines.first().contains("menu "))
-        assertTrue(report.lines.first().contains("ai "))
+        assertTrue(report.lines.first().contains("total "))
     }
 
     @Test
@@ -59,7 +58,7 @@ class QueryLabReportTest {
         val report = QueryLabReport.of(empty)
         assertEquals(0, report.total)
         assertEquals(1, report.lines.size)
-        assertEquals("menu 0% · ai 0% · total 0 · ", report.lines.first())
+        assertEquals("menu 0% · total 0 · ", report.lines.first())
     }
 
     @Test
@@ -106,7 +105,6 @@ class QueryLabReportTest {
                 QueryMixPolicy.Query("quiet cooking clips", 0.4, "fallback"),
             ),
             menuShare = 0.6,
-            aiShare = 0.0,
         )
         val plan = SourceQueryRouter.route(
             sourceMix.queries,

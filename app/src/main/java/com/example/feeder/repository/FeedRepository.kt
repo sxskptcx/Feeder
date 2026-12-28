@@ -1,12 +1,6 @@
 package com.example.feeder.repository
 
 import android.util.Log
-import com.example.feeder.ai.AiMenuChange
-import com.example.feeder.ai.MenuRebuildOutput
-import com.example.feeder.ai.MenuRebuildPolicy
-import com.example.feeder.ai.SemanticInterest
-import com.example.feeder.ai.SemanticProfilePolicy
-import com.example.feeder.util.StableHash
 import com.example.feeder.discovery.DiscoveryFilterPolicy
 import com.example.feeder.discovery.DiscoveryFilterSettings
 import com.example.feeder.discovery.DiscoveryTelemetry
@@ -24,7 +18,6 @@ import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.SearchIndex
 import com.example.feeder.storage.StoredAppSettings
 import com.example.feeder.storage.StoredEatEvent
-import com.example.feeder.storage.StoredInterest
 import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.storage.StoredUserProfile
 import com.example.feeder.storage.StoredWatchHistory
@@ -64,8 +57,6 @@ private val LEGACY_TEST_VIDEO_URLS: Set<String> = setOf(
  * disk, revoked folder grant or corrupt document can never crash the feed -
  * it is logged and the caller gets a safe fallback.
  */
-private const val MAX_DISCOVERY_QUERIES = 100
-
 class FeedRepository(
     private val storage: FeedStorage,
     private val scope: CoroutineScope,
@@ -257,49 +248,6 @@ class FeedRepository(
     suspend fun searchMenu(query: String, limit: Int = 50): List<SearchIndex.SearchHit> =
         StorageBoundary.run(emptyList(), ::logStorageError) { storage.searchMenu(query, limit) }
 
-    /**
-     * Aggregates the derived vector table into the multi-interest semantic
-     * profile (Phase 3.0c). Inputs are only explicit signals (menu topics and
-     * eaten videos); returns an empty list when no vectors exist yet, so
-     * curation simply stays lexical.
-     */
-    suspend fun semanticInterests(nowMs: Long = System.currentTimeMillis()): List<SemanticInterest> =
-        withContext(Dispatchers.IO) {
-            StorageBoundary.run(emptyList(), ::logStorageError) {
-                val rows = storage.loadEmbeddings()
-                val anchor = rows.firstOrNull { it.model.isNotBlank() && it.dim > 0 }
-                    ?: return@run emptyList()
-                val profile = storage.loadUserProfile()
-                val eatLabels = storage.loadEatEvents().associate { it.pageUrl to it.title }
-                SemanticProfilePolicy.aggregate(
-                    rows = rows,
-                    menuItems = profile.menuItems,
-                    eatLabels = eatLabels,
-                    modelId = anchor.model,
-                    dim = anchor.dim,
-                    nowMs = nowMs,
-                )
-            }
-        }
-
-    /**
-     * One-time purge of the Phase-2 placeholder interests ("Technology",
-     * "Science", "Documentaries", "Short Clips"). Those were seeded as
-     * defaults and were then consumed as 0.9-weight "AI seeds" by discovery,
-     * so every fresh install searched the same four generic topics instead of
-     * model-generated queries. Real AI/user queries are never touched.
-     */
-    suspend fun retireLegacyInterestSeeds() {
-        StorageBoundary.run(Unit, ::logStorageError) {
-            val existing = storage.loadInterests()
-            val legacy = setOf("technology", "science", "documentaries", "short clips")
-            val kept = existing.filter { it.topic.trim().lowercase() !in legacy }
-            if (kept.size != existing.size) {
-                storage.saveInterests(kept)
-            }
-        }
-    }
-
     // ------------------------------------------------------------------
     // Eat Events (Phase 2.5a - Eating Interaction Foundation)
     // ------------------------------------------------------------------
@@ -419,52 +367,6 @@ class FeedRepository(
         }
     }
 
-    /**
-     * Merges new AI queries into the stored seeds (a cancelled generation must
-     * never lose an earlier one). Returns the total stored.
-     */
-    suspend fun mergeDiscoveryQueries(queries: List<String>): Int =
-        StorageBoundary.run(0, ::logStorageError) {
-            val existing = storage.loadInterests().map { it.topic }
-            val merged = toInterests(existing + queries)
-            storage.saveInterests(merged)
-            merged.size
-        }
-
-    private fun toInterests(queries: List<String>): List<StoredInterest> =
-        queries
-            .map { it.trim().take(80) }
-            .filter { it.isNotEmpty() }
-            .distinctBy { it.lowercase() }
-            .take(MAX_DISCOVERY_QUERIES)
-            .map { StoredInterest(it, 1.0) }
-
-    /** The AI-invented exploration queries currently in use. */
-    suspend fun discoveryQueries(): List<String> =
-        StorageBoundary.run(emptyList(), ::logStorageError) {
-            storage.loadInterests().map { it.topic }
-        }
-
-    /**
-     * Purges cached discovery seeds that are not short keyword phrases
-     * (chatbot questions, sentences, placeholders from the 0.6B model).
-     * Returns how many poisoned seeds were removed.
-     */
-    suspend fun sanitizeDiscoveryQueries(): Int = StorageBoundary.run(0, ::logStorageError) {
-        val existing = storage.loadInterests()
-        val kept = existing.filter {
-            com.example.feeder.discovery.QueryMixPolicy.isKeywordQuery(it.topic)
-        }
-        if (kept.size != existing.size) {
-            storage.saveInterests(kept)
-            android.util.Log.i(
-                REPO_TAG,
-                "Purged ${existing.size - kept.size} non-keyword discovery seeds; kept ${kept.size}",
-            )
-        }
-        existing.size - kept.size
-    }
-
     /** Load the user profile (menu + stats). */
     suspend fun getUserProfile(): StoredUserProfile =
         StorageBoundary.run(StoredUserProfile(), ::logStorageError) { storage.loadUserProfile() }
@@ -503,103 +405,7 @@ class FeedRepository(
             storage.loadUserProfile()
         }
 
-    /** Recent AI menu changes, newest first. */
-    suspend fun getAiMenuChanges(): List<AiMenuChange> =
-        StorageBoundary.run(emptyList(), ::logStorageError) { storage.loadAiMenuChanges() }
-
-    /**
-     * Applies a reviewed menu rebuild under [menuEditMutex], re-planning against
-     * the CURRENT menu so user edits made during the cook are kept. Records one
-     * undoable AI menu change.
-     */
-    suspend fun applyMenuRebuild(
-        output: MenuRebuildOutput?,
-        blacklist: Collection<String>,
-        promptId: String,
-        incremental: Boolean = false,
-        vectors: Map<String, FloatArray> = emptyMap(),
-        supportDeltas: Map<String, Int> = emptyMap(),
-        maxNewAdditions: Int = Int.MAX_VALUE,
-        undoCursor: com.example.feeder.ai.CookCursor? = null,
-    ): MenuRebuildPolicy.Result? = menuEditMutex.withLock {
-        StorageBoundary.run(null, ::logStorageError) {
-            val current = storage.loadUserProfile()
-            val now = System.currentTimeMillis()
-            val totalEats = storage.loadEatEvents().size
-            val base = when {
-                output != null -> {
-                    if (incremental) {
-                        MenuRebuildPolicy.planIncremental(
-                            current,
-                            output,
-                            blacklist,
-                            now,
-                            totalEats = totalEats,
-                            vectors = vectors,
-                            maxNewAdditions = maxNewAdditions,
-                        )
-                    } else {
-                        MenuRebuildPolicy.plan(
-                            current,
-                            output,
-                            blacklist,
-                            now,
-                            totalEats = totalEats,
-                            vectors = vectors,
-                            maxNewAdditions = maxNewAdditions,
-                        )
-                    }
-                }
-                supportDeltas.isNotEmpty() -> MenuRebuildPolicy.planSupportUpdates(
-                    current,
-                    supportDeltas,
-                    now,
-                    totalEats = totalEats,
-                )
-                else -> return@run null
-            }
-            val plan = if (output != null && supportDeltas.isNotEmpty()) {
-                MenuRebuildPolicy.withSupportDeltas(base, supportDeltas, now, totalEats)
-            } else {
-                base
-            }
-            if (!plan.changed) return@run plan
-            val at = System.currentTimeMillis()
-            val change = AiMenuChange(
-                id = StableHash.short(
-                    "ai-menu|$at|$promptId|${plan.added}|${plan.removed}",
-                    12,
-                ),
-                at = at,
-                trigger = "cook",
-                promptId = promptId,
-                summary = plan.changes,
-                skipped = plan.skipped,
-                previous = plan.previous,
-                previousCursor = undoCursor,
-            )
-            storage.commitAiMenuChange(plan.profile, change)
-            syncPreferenceEngine(plan.profile)
-            plan
-        }
-    }
-
-    /**
-     * Undoes the NEWEST AI menu change only. Undoing an older one after newer
-     * edits would silently revert them, so the stack is strict.
-     */
-    suspend fun undoAiMenuChange(id: String): Boolean = menuEditMutex.withLock {
-        StorageBoundary.run(false, ::logStorageError) {
-            val newest = storage.loadAiMenuChanges().firstOrNull() ?: return@run false
-            if (newest.id != id) return@run false
-            val current = storage.loadUserProfile()
-            saveMenu(MenuRebuildPolicy.undo(current, newest.previous))
-            storage.removeAiMenuChange(id)
-            true
-        }
-    }
-
-    /** A manual category edit from the Menu; the AI will never overwrite it. */
+    /** A manual category edit from the Menu. */
     suspend fun updateMenuItemCategory(
         itemId: String,
         category: String,
@@ -616,7 +422,7 @@ class FeedRepository(
         updated
     }
 
-    /** Locks/unlocks one item so AI rebuilds keep it exactly as it is. */
+    /** Legacy locked flag toggle (all menu rows are protected USER rows). */
     suspend fun setMenuItemLocked(itemId: String, locked: Boolean) {
         menuEditMutex.withLock {
             val current = loadMenuOrNull() ?: return@withLock
@@ -630,10 +436,7 @@ class FeedRepository(
             storage.loadAppSettings().blacklistedTopics
         }
 
-    /**
-     * Vetoes a topic so no future cook or discovery query can propose it.
-     * User-owned storage: AI tasks read this list but never write it.
-     */
+    /** Vetoes a topic so future menu/discovery suggestions never include it. */
     suspend fun blacklistMenuTopic(topic: String) {
         settingsMutex.withLock {
             StorageBoundary.run(Unit, ::logStorageError) {
@@ -646,7 +449,7 @@ class FeedRepository(
         }
     }
 
-    /** Removes one topic from the user-owned blacklist so cooks may propose it again. */
+    /** Removes one topic from the user-owned blacklist. */
     suspend fun unblacklistMenuTopic(topic: String) {
         settingsMutex.withLock {
             StorageBoundary.run(Unit, ::logStorageError) {

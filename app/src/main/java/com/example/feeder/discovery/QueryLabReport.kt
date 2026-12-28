@@ -16,7 +16,6 @@ object QueryLabReport {
     data class Report(
         val total: Int,
         val menuShare: Double,
-        val aiShare: Double,
         val byReason: Map<String, Int>,
         val languageDropped: Int = 0,
         val lines: List<String>,
@@ -40,7 +39,7 @@ object QueryLabReport {
             mix.queries.count { !LanguagePolicy.allowsText(it.text, allowedLanguages) }
         }
         val lines = ArrayList<String>()
-        lines += "menu ${percent(mix.menuShare)} · ai ${percent(mix.aiShare)} · " +
+        lines += "menu ${percent(mix.menuShare)} · " +
             "total ${mix.queries.size} · " +
             byReason.entries.sortedBy { it.key }.joinToString(" ") { "${it.key} ${it.value}" }
         if (routing != null || allowedLanguages.isNotEmpty()) {
@@ -71,7 +70,6 @@ object QueryLabReport {
         return Report(
             total = mix.queries.size,
             menuShare = mix.menuShare,
-            aiShare = mix.aiShare,
             byReason = byReason,
             languageDropped = languageDropped,
             lines = lines,

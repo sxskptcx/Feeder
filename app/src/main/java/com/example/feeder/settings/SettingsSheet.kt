@@ -54,7 +54,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,15 +66,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.feeder.ai.CookService
-import com.example.feeder.ai.EmbeddingService
-import com.example.feeder.ai.TextGenerationService
-import com.example.feeder.ai.InstallAction
-import com.example.feeder.ai.InstallPlan
-import com.example.feeder.ai.ModelCatalogEntry
-import com.example.feeder.ai.ModelStore
-import com.example.feeder.ai.ModelStorePolicy
-import com.example.feeder.ai.VerifyResult
 import com.example.feeder.feed.FeedDebug
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedStorage
@@ -128,29 +118,6 @@ fun SettingsSheet(
     var busy by remember { mutableStateOf<String?>(null) }
     var resetMode by remember { mutableStateOf<ResetMode?>(null) }
     var restoreRequest by remember { mutableStateOf<RestoreRequest?>(null) }
-    // Phase 3.0a: model store (catalog, download progress, delete/verify).
-    var modelStates by remember { mutableStateOf<List<ModelStore.State>?>(null) }
-    var downloadingModelId by remember { mutableStateOf<String?>(null) }
-    var modelProgress by remember { mutableStateOf(0f) }
-    var modelProgressLabel by remember { mutableStateOf("") }
-    var pendingModelInstall by remember { mutableStateOf<PendingModelInstall?>(null) }
-    var pendingModelDelete by remember { mutableStateOf<ModelStore.State?>(null) }
-    val modelStore = remember { ModelStore(context, storage) }
-    // Phase 3.0b: embedding vectors of eats + menu topics.
-    var embeddingStatus by remember { mutableStateOf<EmbeddingService.Status?>(null) }
-    var embeddingRunning by remember { mutableStateOf(false) }
-    val embeddingService = remember { EmbeddingService.getInstance(context, storage) }
-    // Phase 3.1a: llama.cpp / Qwen3 smoke test.
-    var textStatus by remember { mutableStateOf<TextGenerationService.Status?>(null) }
-    var textRunning by remember { mutableStateOf(false) }
-    var textPrompt by remember { mutableStateOf("Reply with exactly one word: ready") }
-    var textThinking by remember { mutableStateOf(false) }
-    var textResult by remember { mutableStateOf<TextGenerationService.Result?>(null) }
-    val textService = remember { TextGenerationService.getInstance(context, storage) }
-    // Phase 3.1c: the cook (manual, reviewed) replaces the old AI update.
-    val cookService = remember { CookService.getInstance(context, storage, repository) }
-    val cookStatus by cookService.state.collectAsState()
-    var ignoreThermal by remember { mutableStateOf(cookService.ignoreThermal()) }
     var forceTikTokEmbed by remember { mutableStateOf(FeedDebug.forceTikTokEmbed(context)) }
     var forceTikTokPage by remember { mutableStateOf(FeedDebug.forceTikTokPage(context)) }
     var devOverlay by remember { mutableStateOf(FeedDebug.devOverlay(context)) }
@@ -158,7 +125,6 @@ fun SettingsSheet(
     var queryLabText by remember { mutableStateOf("") }
     var queryLabSeed by remember { mutableStateOf("1") }
     var queryLabBusy by remember { mutableStateOf(false) }
-    var cookReviewOpen by remember { mutableStateOf(false) }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -181,30 +147,6 @@ fun SettingsSheet(
                 storage.loadAppSettings()
             } catch (error: Exception) {
                 Log.w(SETTINGS_TAG, "Settings failed", error)
-                null
-            }
-        }
-        modelStates = withContext(Dispatchers.IO) {
-            try {
-                modelStore.states()
-            } catch (error: Exception) {
-                Log.w(SETTINGS_TAG, "Model store failed", error)
-                null
-            }
-        }
-        embeddingStatus = withContext(Dispatchers.IO) {
-            try {
-                embeddingService.status()
-            } catch (error: Exception) {
-                Log.w(SETTINGS_TAG, "Embedding status failed", error)
-                null
-            }
-        }
-        textStatus = withContext(Dispatchers.IO) {
-            try {
-                textService.status()
-            } catch (error: Exception) {
-                Log.w(SETTINGS_TAG, "Text model status failed", error)
                 null
             }
         }
@@ -261,22 +203,12 @@ fun SettingsSheet(
 
     LaunchedEffect(Unit) { refresh() }
 
-    // A finished cook changes the menu: reload the cards.
-    LaunchedEffect(cookStatus.proposal?.id, cookStatus.lastResult) {
-        if (cookStatus.proposal != null || cookStatus.lastResult != null) refresh()
-    }
-
     fun recreateActivity() {
         (context as? Activity)?.recreate()
     }
 
-    /**
-     * 3.1c data reset: every Feeder document, AI history and runtime pref is
-     * cleared, but downloaded model bytes stay. The model manifest is restored
-     * afterwards so the kept files remain visible/deletable in Settings.
-     */
-    suspend fun resetDataKeepingModels() {
-        val models = withContext(Dispatchers.IO) { storage.loadAiModels() }
+    /** Data reset: clears every Feeder document and runtime pref, keeps the folder. */
+    suspend fun resetData() {
         withContext(Dispatchers.IO) { storage.resetAll() }
         val uri = vault.currentUri()
         if (uri != null) {
@@ -285,21 +217,15 @@ fun SettingsSheet(
             withContext(Dispatchers.IO) { vault.discardPending() }
             withContext(Dispatchers.IO) { vault.deleteFeederFiles(uri) }
         }
-        val kept = models.copy(
-            models = models.models.filter {
-                java.io.File(modelStore.directory(), it.fileName).exists()
-            },
-        )
-        withContext(Dispatchers.IO) { storage.saveAiModels(kept) }
         clearRuntimePreferences(context)
-        notify("Data reset - AI models kept")
+        notify("Data reset")
         delayForSnackbar()
         recreateActivity()
     }
 
     /**
-     * 3.1c factory reset: also removes models, the folder connection and every
-     * remaining file/pref, then ends the process so the next launch is fresh.
+     * Factory reset: removes the folder connection and every remaining
+     * file/pref, then ends the process so the next launch is fresh.
      */
     suspend fun factoryReset() {
         withContext(Dispatchers.IO) {
@@ -309,7 +235,6 @@ fun SettingsSheet(
                 vault.discardPending()
                 vault.deleteFeederFiles(uri)
             }
-            modelStore.clearAllFiles()
             clearRuntimePreferences(context)
             // The folder connection is user state too: a factory reset forgets it.
             context.getSharedPreferences("feeder_storage_location", Context.MODE_PRIVATE)
@@ -321,105 +246,6 @@ fun SettingsSheet(
                 ?.forEach { it.deleteRecursively() }
         }
         exitProcess(0)
-    }
-
-    /**
-     * Downloads one model. The version rules live in ModelStorePolicy: a
-     * downgrade or a changed same-version file comes back as
-     * NeedsConfirmation and is only retried after the dialog below.
-     */
-    fun startModelInstall(
-        entry: ModelCatalogEntry,
-        allowDowngrade: Boolean = false,
-        force: Boolean = false,
-    ) {
-        if (downloadingModelId != null) return
-        downloadingModelId = entry.id
-        modelProgress = 0f
-        modelProgressLabel = "Starting…"
-        scope.launch {
-            try {
-                val outcome = modelStore.install(
-                    entry = entry,
-                    allowDowngrade = allowDowngrade,
-                    force = force,
-                ) { read, total ->
-                    modelProgress = if (total > 0) {
-                        (read.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
-                    } else {
-                        0f
-                    }
-                    modelProgressLabel = buildString {
-                        append(ModelStorePolicy.formatBytes(read))
-                        if (total > 0) append(" / ").append(ModelStorePolicy.formatBytes(total))
-                    }
-                }
-                when (outcome) {
-                    is ModelStore.InstallOutcome.Installed -> notify(
-                        if (outcome.previousVersion != null) {
-                            "${entry.displayName} updated from v${outcome.previousVersion}"
-                        } else {
-                            "${entry.displayName} installed"
-                        },
-                    )
-
-                    ModelStore.InstallOutcome.UpToDate ->
-                        notify("${entry.displayName} is already installed")
-
-                    is ModelStore.InstallOutcome.NeedsConfirmation ->
-                        pendingModelInstall = PendingModelInstall(entry, outcome.plan)
-
-                    is ModelStore.InstallOutcome.Failed ->
-                        notify("Model download failed: ${outcome.message}")
-                }
-            } finally {
-                downloadingModelId = null
-                modelProgress = 0f
-                modelProgressLabel = ""
-                try {
-                    refresh()
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Settings closed while downloading; nothing left to refresh.
-                }
-            }
-        }
-    }
-
-    fun deleteModel(state: ModelStore.State) {
-        scope.launch {
-            busy = "Deleting model…"
-            try {
-                val id = state.installed?.id ?: state.id
-                val removed = withContext(Dispatchers.IO) { modelStore.delete(id) }
-                notify(if (removed) "Model deleted" else "Nothing to delete")
-            } finally {
-                busy = null
-                refresh()
-            }
-        }
-    }
-
-    fun verifyModel(state: ModelStore.State) {
-        scope.launch {
-            busy = "Verifying model…"
-            try {
-                val result = withContext(Dispatchers.IO) { modelStore.verify(state.id) }
-                notify(
-                    when (result) {
-                        VerifyResult.Ok -> "Checksum OK"
-                        VerifyResult.Missing -> "The model file is missing"
-                        is VerifyResult.SizeMismatch ->
-                            "Wrong size: ${ModelStorePolicy.formatBytes(result.actual)}"
-                        is VerifyResult.ChecksumMismatch ->
-                            "Checksum mismatch - delete and download it again"
-                        is VerifyResult.Failed -> "Could not verify: ${result.message}"
-                    },
-                )
-            } finally {
-                busy = null
-                refresh()
-            }
-        }
     }
 
     suspend fun adoptFolder(uri: Uri) {
@@ -591,14 +417,7 @@ fun SettingsSheet(
         folderPicker.launch(null)
     }
 
-    BackHandler {
-        if (cookReviewOpen) {
-            // Keep the finished cook; the card can reopen the review.
-            cookReviewOpen = false
-        } else {
-            onClose()
-        }
-    }
+    BackHandler { onClose() }
 
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Scaffold(
@@ -786,157 +605,10 @@ fun SettingsSheet(
                         onDebugModeChange = { enabled -> saveDebugMode(enabled) },
                     )
                 }
-                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
-                item {
-                    CookCard(
-                        status = cookStatus,
-                        modelInstalled = textStatus?.modelInstalled == true,
-                        enabled = busy == null && !cookStatus.running,
-                        onCook = { cookService.cook() },
-                        onCancel = { cookService.cancel() },
-                        onReview = { cookReviewOpen = true },
-                        onAcknowledge = { cookService.acknowledgeNoOp() },
-                    )
-                }
-                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
-                item {
-                    Text(
-                        "AI models",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                item {
-                    ModelStoreCard(
-                        states = modelStates,
-                        downloadingId = downloadingModelId,
-                        progress = modelProgress,
-                        progressLabel = modelProgressLabel,
-                        enabled = busy == null,
-                        onDownload = { state ->
-                            state.entry?.let { startModelInstall(it) }
-                        },
-                        onDelete = { state -> pendingModelDelete = state },
-                        onVerify = { state -> verifyModel(state) },
-                    )
-                }
-                item {
-                    TextModelPickerCard(
-                        status = textStatus,
-                        busy = busy,
-                        onSelect = { id ->
-                            scope.launch {
-                                busy = "Saving…"
-                                try {
-                                    val updated = (appSettings ?: StoredAppSettings())
-                                        .copy(activeTextModelId = id)
-                                    withContext(Dispatchers.IO) {
-                                        storage.saveAppSettings(updated)
-                                    }
-                                    notify(
-                                        if (id.isEmpty()) {
-                                            "The app will choose a model"
-                                        } else {
-                                            "Language model selected"
-                                        },
-                                    )
-                                } finally {
-                                    busy = null
-                                    refresh()
-                                }
-                            }
-                        },
-                    )
-                }
-                item {
-                    EmbeddingCard(
-                        status = embeddingStatus,
-                        busy = embeddingRunning,
-                        enabled = busy == null && downloadingModelId == null,
-                        onUpdate = {
-                            scope.launch {
-                                embeddingRunning = true
-                                busy = "Embedding…"
-                                try {
-                                    val result = withContext(Dispatchers.IO) {
-                                        embeddingService.backfill()
-                                    }
-                                    notify(
-                                        when {
-                                            result.skippedNoModel ->
-                                                "Install the embedding model first"
-                                            result.message.isNotBlank() -> result.message
-                                            result.changed -> "Embedded ${result.embedded} · " +
-                                                "removed ${result.removed} · ${result.total} total"
-                                            else -> "Vectors are up to date (${result.total})"
-                                        },
-                                    )
-                                } finally {
-                                    embeddingRunning = false
-                                    busy = null
-                                    refresh()
-                                }
-                            }
-                        },
-                    )
-                }
-                item {
-                    TextModelCard(
-                        status = textStatus,
-                        enabled = busy == null && downloadingModelId == null,
-                        running = textRunning,
-                        prompt = textPrompt,
-                        thinking = textThinking,
-                        result = textResult,
-                        onPromptChange = { textPrompt = it },
-                        onThinkingChange = { textThinking = it },
-                        onRun = {
-                            scope.launch {
-                                textRunning = true
-                                textResult = null
-                                try {
-                                    textResult = withContext(Dispatchers.IO) {
-                                        textService.generateFreeform(
-                                            system = "You are a concise assistant running on a phone.",
-                                            user = textPrompt,
-                                            thinking = textThinking,
-                                        )
-                                    }
-                                } finally {
-                                    textRunning = false
-                                    textStatus = withContext(Dispatchers.IO) {
-                                        runCatching { textService.status() }.getOrNull()
-                                    }
-                                }
-                            }
-                        },
-                        onCancel = {
-                            scope.launch {
-                                withContext(Dispatchers.Default) { textService.cancel() }
-                            }
-                        },
-                        onUnload = {
-                            scope.launch {
-                                withContext(Dispatchers.Default) { textService.unload() }
-                                textStatus = withContext(Dispatchers.IO) {
-                                    runCatching { textService.status() }.getOrNull()
-                                }
-                                notify("Language model unloaded")
-                            }
-                        },
-                    )
-                }
                 if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                     item {
                         DevServerCard(
-                            currentUrl = textStatus?.devServerUrl.orEmpty(),
-                            busy = busy != null,
-                            ignoreThermal = ignoreThermal,
                             forceTikTokEmbed = forceTikTokEmbed,
-                            onIgnoreThermal = {
-                                ignoreThermal = it
-                                cookService.setIgnoreThermal(it)
-                            },
                             onForceTikTokEmbed = {
                                 forceTikTokEmbed = it
                                 FeedDebug.setForceTikTokEmbed(context, it)
@@ -950,20 +622,6 @@ fun SettingsSheet(
                             onDevOverlay = {
                                 devOverlay = it
                                 FeedDebug.setDevOverlay(context, it)
-                            },
-                            onApply = { url ->
-                                textService.setDevServerUrl(url)
-                                scope.launch {
-                                    refresh()
-                                    notify("Host server: $url")
-                                }
-                            },
-                            onClear = {
-                                textService.setDevServerUrl("")
-                                scope.launch {
-                                    refresh()
-                                    notify("Using the on-device model")
-                                }
                             },
                         )
                     }
@@ -991,7 +649,6 @@ fun SettingsSheet(
                                             formatMix = menu.formatMix,
                                             blacklist = repository.getBlacklistedTopics(),
                                             popularityMix = menu.popularityMix,
-                                            aiSeeds = repository.discoveryQueries(),
                                             random = kotlin.random.Random(
                                                 queryLabSeed.toIntOrNull() ?: 1,
                                             ),
@@ -1021,35 +678,6 @@ fun SettingsSheet(
         }
     }
 
-    // Phase 3.1c: review a finished cook before anything is written.
-    if (cookReviewOpen) {
-        val proposal = cookStatus.proposal
-        if (proposal != null) {
-            CookReviewSheet(
-                proposal = proposal,
-                busy = busy != null,
-                onAccept = { review ->
-                    scope.launch {
-                        busy = "Applying your cook…"
-                        try {
-                            val result = cookService.accept(proposal, review)
-                            cookReviewOpen = false
-                            notify(result.message)
-                        } finally {
-                            busy = null
-                            refresh()
-                        }
-                    }
-                },
-                onReject = {
-                    cookService.discardProposal()
-                    cookReviewOpen = false
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-    }
-
     resetMode?.let { mode ->
         AlertDialog(
             onDismissRequest = { resetMode = null },
@@ -1060,18 +688,16 @@ fun SettingsSheet(
                 Text(
                     if (mode == ResetMode.DATA) {
                         "This permanently deletes your eats, menu, saved links, video " +
-                            "pool, AI history and settings" +
+                            "pool and settings" +
                             (if (vault.isConfigured()) {
                                 " and the Feeder copy in ${vault.currentLabel()}"
                             } else {
                                 ""
                             }) +
-                            ". Downloaded AI models are kept - delete one in AI models. " +
-                            "The storage folder stays connected. This cannot be undone."
+                            ". The storage folder stays connected. This cannot be undone."
                     } else {
                         "This deletes EVERYTHING: eats, menu, saved links, video pool, " +
-                            "downloaded AI models, settings and the storage-folder " +
-                            "connection" +
+                            "settings and the storage-folder connection" +
                             (if (vault.isConfigured()) {
                                 ", plus the Feeder files in ${vault.currentLabel()}"
                             } else {
@@ -1090,7 +716,7 @@ fun SettingsSheet(
                             busy = "Resetting…"
                             try {
                                 if (chosen == ResetMode.DATA) {
-                                    resetDataKeepingModels()
+                                    resetData()
                                 } else {
                                     factoryReset()
                                 }
@@ -1136,69 +762,6 @@ fun SettingsSheet(
         )
     }
 
-    // Phase 3.0a: a downgrade or a changed same-version file needs an explicit yes.
-    pendingModelInstall?.let { request ->
-        val plan = request.plan
-        AlertDialog(
-            onDismissRequest = { pendingModelInstall = null },
-            title = {
-                Text(
-                    when (plan.action) {
-                        InstallAction.BLOCKED -> "Install an older model?"
-                        InstallAction.CONFLICT -> "Replace the model file?"
-                        else -> "Install model?"
-                    },
-                )
-            },
-            text = {
-                Text(
-                    plan.reason + "\n\n" +
-                        "The download is checked against the checksum pinned in the app " +
-                        "before it replaces anything.",
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingModelInstall = null
-                        startModelInstall(
-                            entry = request.entry,
-                            allowDowngrade = plan.action == InstallAction.BLOCKED,
-                            force = plan.action == InstallAction.CONFLICT,
-                        )
-                    },
-                ) { Text("Continue") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingModelInstall = null }) { Text("Cancel") }
-            },
-        )
-    }
-
-    pendingModelDelete?.let { state ->
-        AlertDialog(
-            onDismissRequest = { pendingModelDelete = null },
-            title = { Text("Delete ${state.displayName}?") },
-            text = {
-                Text(
-                    "The model file and its entry are removed from this device. " +
-                        "You can download it again later.",
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingModelDelete = null
-                        deleteModel(state)
-                    },
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingModelDelete = null }) { Text("Cancel") }
-            },
-        )
-    }
-
     if (busy != null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Surface(
@@ -1228,12 +791,6 @@ private data class RestoreRequest(
     val payloads: Map<String, String>?,
     val preview: StorageVault.FolderPreview,
     val mode: FolderMode,
-)
-
-/** A model install the version rules asked the user to confirm. */
-private data class PendingModelInstall(
-    val entry: ModelCatalogEntry,
-    val plan: InstallPlan,
 )
 
 @Composable
@@ -1675,6 +1232,9 @@ private fun clearRuntimePreferences(context: Context) {
         "stream_resolver",
         "ai_update_state",
         "ai_cook_state",
+        "ai_dev",
+        "discovery_query_history",
+        "discovery_subreddit_deck",
     ).forEach { name ->
         context.getSharedPreferences(name, Context.MODE_PRIVATE)
             .edit()

@@ -5,11 +5,9 @@
 #   https://d.android.com/r/tools/r8/keep-rules
 
 # ----------------------------------------------------------------------
-# Feeder 1.0.0 keep rules (JNI, serialization, ONNX, Llamatik, yt-dlp)
+# Feeder keep rules (JNI, serialization, yt-dlp)
 # ----------------------------------------------------------------------
 
-# app.cpp JNI bridge: libfeeder_llama.so looks up com.example.feeder.ai.NativeLlama
--keep class com.example.feeder.ai.NativeLlama { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
@@ -42,15 +40,6 @@
 }
 -keep,allowobfuscation @interface kotlinx.serialization.Serializable
 -keep class com.example.feeder.storage.** { *; }
--keep class com.example.feeder.ai.** { *; }
-
-# ONNX Runtime (all-MiniLM-L6-v2 embeddings) JNI + reflective tensor APIs
--keep class ai.onnxruntime.** { *; }
--keep class ai.onnxruntime.providers.** { *; }
-
-# Llamatik 2.2.2 (Qwen3 via llama.cpp JNI)
--keep class com.llamatik.** { *; }
--keepclassmembers class com.llamatik.** { *; }
 
 # youtubedl-android / FFmpeg: Python assets and NIO/JNI bridges
 -keep class com.yausername.** { *; }

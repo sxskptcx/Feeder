@@ -1,7 +1,5 @@
 package com.example.feeder.preference
 
-import com.example.feeder.ai.CandidateVectorSource
-import com.example.feeder.ai.SemanticIndex
 import com.example.feeder.feed.VideoMetadata
 import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.storage.FeedItem
@@ -27,17 +25,7 @@ data class CurationContext(
     val formatMix: Double = MenuPolicy.DEFAULT_FORMAT_MIX,
     /** 0 = niche/low-view videos, 1 = very popular videos; 0.5 = neutral. */
     val popularityMix: Double = MenuPolicy.DEFAULT_POPULARITY_MIX,
-    /**
-     * Aggregated interest vectors (Phase 3.0c). Null = the semantic layer is
-     * unavailable (no model, no vectors yet) and scoring stays purely lexical.
-     */
-    val semanticIndex: SemanticIndex? = null,
-    /** Already-computed candidate vectors for this session (never blocks). */
-    val semanticVectors: CandidateVectorSource? = null,
 ) {
-    /** True when a candidate can be matched semantically on this pass. */
-    fun hasSemantic(): Boolean = semanticIndex != null && semanticVectors != null
-
     companion object {
         /** Builds a safe context; hostile persisted values fall back to defaults. */
         fun of(profile: StoredUserProfile?): CurationContext {
@@ -61,14 +49,10 @@ data class CurationContext(
  * video without ever exposing a hidden engagement metric.
  */
 data class CurationBreakdown(
-    /** max(lexical menu match, semantic match): the TopicMatch the score uses. */
+    /** Exact menu-topic match (token-boundary aware): the TopicMatch the score uses. */
     val topicMatch: Double = 0.0,
-    /** Exact menu-topic match (token-boundary aware). */
+    /** Same as [topicMatch]; kept for readable logs/overlays. */
     val lexicalMatch: Double = 0.0,
-    /** Cosine-based match against the aggregated interest vectors. */
-    val semanticMatch: Double = 0.0,
-    /** Interest labels behind [semanticMatch], strongest first. */
-    val semanticTopics: List<String> = emptyList(),
     val matchedTopics: List<String> = emptyList(),
     /** 0..1 closeness to a low-view "hidden gem" (0 = unknown or popular). */
     val hiddenGem: Double = 0.0,
@@ -93,11 +77,7 @@ data class CurationBreakdown(
     fun compactLine(): String {
         val parts = ArrayList<String>(3)
         if (topicMatch > 0.0) {
-            parts += if (semanticMatch > lexicalMatch) {
-                "${matchPercent()}% semantic match"
-            } else {
-                "${matchPercent()}% match"
-            }
+            parts += "${matchPercent()}% match"
         }
         if (hiddenGem > 0.0) parts += "hidden gem"
         if (durationSec > 0) parts += "format fit ${CurationPolicy.percent(formatFit)}%"
@@ -110,11 +90,7 @@ data class CurationBreakdown(
         if (matchedTopics.isNotEmpty()) {
             add("${CurationPolicy.percent(lexicalMatch)}% match: ${matchedTopics.joinToString(" · ")}")
         }
-        if (semanticMatch > 0.0) {
-            val label = semanticTopics.joinToString(" · ").ifBlank { "interest vectors" }
-            add("${CurationPolicy.percent(semanticMatch)}% semantic match: $label")
-        }
-        if (matchedTopics.isEmpty() && semanticMatch <= 0.0) {
+        if (matchedTopics.isEmpty()) {
             add("No menu match yet: discovery pick")
         }
         if (hiddenGem > 0.0) {
@@ -241,20 +217,7 @@ object CurationPolicy {
     ): CurationBreakdown {
         val matches = MenuMatcher.matches("${item.title} ${item.creator}", context.menuItems)
         val lexical = matches.sumOf { it.contribution }.coerceIn(0.0, 1.0)
-        // Phase 3.0c: the semantic profile is a second, paraphrase-tolerant
-        // source for TopicMatch. It can only raise the lexical score, never
-        // lower it, and a missing/corrupt vector simply falls back to lexical.
-        val index = context.semanticIndex
-        val source = context.semanticVectors
-        val semantic = if (index != null && source != null) {
-            source.vectorFor(item.pageUrl)?.let { index.match(it) }
-        } else {
-            null
-        }
-        val semanticScore = semantic?.similarity
-            ?.takeIf { it.isFinite() }
-            ?.coerceIn(0.0, 1.0) ?: 0.0
-        val topic = maxOf(lexical, semanticScore)
+        val topic = lexical
         val gem = gemCloseness(item.viewCount)
         val format = formatFit(item.durationSec, context.formatMix)
         val popularity = popularityFit(item.viewCount, context.popularityMix)
@@ -273,8 +236,6 @@ object CurationPolicy {
         return CurationBreakdown(
             topicMatch = topic,
             lexicalMatch = lexical,
-            semanticMatch = semanticScore,
-            semanticTopics = semantic?.labels.orEmpty().take(MAX_REASON_TOPICS),
             matchedTopics = matches
                 .sortedByDescending { it.contribution }
                 .map { it.menuItem.topic }

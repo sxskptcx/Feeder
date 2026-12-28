@@ -198,7 +198,7 @@ class MenuPolicyCreatorTest {
     }
 
     @Test
-    fun `creator items are always protected from cook rebuilds`() {
+    fun `creator items stay protected and survive legacy menu migration`() {
         val creator = StoredMenuItem(
             id = "c1",
             topic = "@FiFqoYT",
@@ -209,33 +209,16 @@ class MenuPolicyCreatorTest {
             scopedThemes = listOf(ScopedTheme("Clash Royale", false)),
         )
         assertTrue(MenuPolicy.isProtected(creator))
-        val rebuilt = com.example.feeder.ai.MenuRebuildPolicy.plan(
-            current = StoredUserProfile(menuItems = listOf(creator)),
-            output = com.example.feeder.ai.MenuRebuildOutput(
-                baseGeneration = 0L,
-                categories = listOf("Food"),
-                items = listOf(
-                    com.example.feeder.ai.MenuRebuildItem(
-                        topic = "Cooking",
-                        category = "Food",
-                        portion = 3,
-                        weight = 0.5,
-                        subcategory = "Cooking",
-                    ),
-                ),
-            ),
-            blacklist = emptyList(),
-            nowMs = 1_000L,
-            totalEats = 1,
+        val migrated = MenuPolicy.migrateLegacyMenu(
+            MenuPolicy.sanitizeProfile(StoredUserProfile(menuItems = listOf(creator))),
         )
-        val kept = rebuilt.profile.menuItems.firstOrNull { it.id == "c1" }
-        assertNotNull(kept)
-        assertEquals("@FiFqoYT", kept!!.targetHandle)
+        val kept = migrated.menuItems.single()
+        assertEquals("@FiFqoYT", kept.targetHandle)
         assertEquals(MenuItemKind.CREATOR, kept.kind)
         assertEquals(SourcePlatform.YOUTUBE, kept.platform)
         assertEquals(listOf(ScopedTheme("Clash Royale", false)), kept.scopedThemes)
-        assertEquals(1, rebuilt.profile.menuItems.count { it.kind == MenuItemKind.CREATOR })
-        assertEquals(1, kept.scopedThemes.size)
+        assertEquals("USER", kept.source)
+        assertTrue(MenuPolicy.isProtected(kept))
         assertFalse(MenuPolicy.isProtected(topic("a", "Cooking")))
     }
 

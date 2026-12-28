@@ -62,11 +62,11 @@ class StorageDocumentStoreTest {
 
     @Test
     fun `legacy file is read then upgraded on next write`() = runBlocking {
-        file(StorageFiles.INTERESTS).writeText("""[{"topic":"Vulkan"}]""")
+        file(StorageFiles.EAT_ENRICHMENT).writeText("""[{"topic":"Vulkan"}]""")
         val store = store()
-        assertEquals("""[{"topic":"Vulkan"}]""", store.read(StorageFiles.INTERESTS)!!.payload)
-        store.write(StorageFiles.INTERESTS, """[{"topic":"Vulkan"},{"topic":"Compose"}]""")
-        val text = file(StorageFiles.INTERESTS).readText()
+        assertEquals("""[{"topic":"Vulkan"}]""", store.read(StorageFiles.EAT_ENRICHMENT)!!.payload)
+        store.write(StorageFiles.EAT_ENRICHMENT, """[{"topic":"Vulkan"},{"topic":"Compose"}]""")
+        val text = file(StorageFiles.EAT_ENRICHMENT).readText()
         assertTrue(text.contains(StorageIntegrity.FORMAT))
         assertEquals(2, StorageIntegrity.payloadOrNull(text)!!.split("topic").size - 1)
     }

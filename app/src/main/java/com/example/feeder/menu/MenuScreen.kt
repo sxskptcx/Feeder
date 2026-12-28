@@ -95,10 +95,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.feeder.ai.AiMenuChange
-import com.example.feeder.ai.CookPolicy
-import com.example.feeder.ai.CookReviewPolicy
-import com.example.feeder.ai.CookService
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.SourceWeightPolicy
@@ -131,10 +127,9 @@ private const val MENU_TAG = "FeederMenu"
  * User Menu & Feed Control Sheet.
  *
  * Four focused tabs:
- *  - Menu: instant inline topic add, Cook & AI Changes card (with live state,
- *    Review/Apply/Dismiss and 1-tap Undo), and clean, scannable item cards with
+ *  - Menu: instant inline topic add and clean, scannable item cards with
  *    accurate normalized share badges, frequency slider, explicit portion chips,
- *    Edit dialog, Lock toggle, and Delete (+ optional Blacklist).
+ *    Edit dialog, and Delete (+ optional Blacklist).
  *  - Dials: Comfort (Random ↔ Menu), Format (Short ↔ Long), Popularity (Niche ↔ Viral).
  *  - Languages: searchable user-owned language filter.
  *  - Sources: per-platform weights with live deficit/health hints and Refeed.
@@ -150,17 +145,13 @@ fun MenuScreen(
     onRefeed: () -> Unit = {},
     onConfigChanged: () -> Unit = {},
     onLanguagesChanged: () -> Unit = {},
-    cookService: CookService? = null,
-    onOpenCookReview: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var profile by remember { mutableStateOf<StoredUserProfile?>(null) }
-    var aiChanges by remember { mutableStateOf<List<AiMenuChange>>(emptyList()) }
     var eatCount by remember { mutableIntStateOf(0) }
-    var newEatCount by remember { mutableIntStateOf(0) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var allowedLanguages by remember { mutableStateOf(emptyList<String>()) }
     var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.BALANCED) }
@@ -169,9 +160,6 @@ fun MenuScreen(
     var removeTarget by remember { mutableStateOf<StoredMenuItem?>(null) }
     var dirty by remember { mutableStateOf(false) }
 
-    val cookStatus by (cookService?.state?.collectAsState() ?: remember {
-        mutableStateOf(CookService.Status())
-    })
     val telemetryState by DiscoveryTelemetry.state.collectAsState()
     val ledgerState by DiscoveryLedger.state.collectAsState()
 
@@ -196,14 +184,6 @@ fun MenuScreen(
             profile = safe
             latestProfile.set(safe)
         }
-        aiChanges = withContext(Dispatchers.IO) {
-            try {
-                repository.getAiMenuChanges()
-            } catch (error: Exception) {
-                Log.w(MENU_TAG, "Failed to load AI changes", error)
-                emptyList()
-            }
-        }
         val events = withContext(Dispatchers.IO) {
             try {
                 repository.getEatEvents()
@@ -212,11 +192,6 @@ fun MenuScreen(
             }
         }
         eatCount = if (events.isNotEmpty()) events.size else safe.totalEats
-        newEatCount = try {
-            cookService?.newEatCount(events) ?: events.size
-        } catch (_: Exception) {
-            events.size
-        }
     }
 
     LaunchedEffect(Unit) {
@@ -241,24 +216,6 @@ fun MenuScreen(
         } catch (error: Exception) {
             Log.w(MENU_TAG, "Failed to load blacklisted topics", error)
             emptyList()
-        }
-    }
-
-    // Keep Menu in sync if Cook applies a result while the sheet is open.
-    LaunchedEffect(
-        cookStatus.running,
-        cookStatus.lastResult,
-        cookStatus.proposal?.id,
-        cookStatus.noOpCursor,
-        cookStatus.message,
-        cookStatus.error,
-    ) {
-        if (profile != null && !cookStatus.running) {
-            reloadMenuAndHistory()
-            if (cookStatus.lastResult?.menu?.changed == true) {
-                dirty = true
-                onConfigChanged()
-            }
         }
     }
 
@@ -347,43 +304,6 @@ fun MenuScreen(
             snackbarHostState.showSnackbar("Added \"${result.item?.topic.orEmpty()}\"")
         }
         return null
-    }
-
-    fun startCookFromMenu() {
-        val service = cookService ?: return
-        scope.launch {
-            // Persist any pending Menu edits FIRST so Cook snapshots the exact current Menu.
-            persistAllPending()
-            service.cook(CookService.Trigger.MANUAL)
-        }
-    }
-
-    fun undoAiChange(change: AiMenuChange) {
-        scope.launch {
-            persistAllPending()
-            val undone = withContext(Dispatchers.IO) {
-                try {
-                    repository.undoAiMenuChange(change.id)
-                } catch (error: Exception) {
-                    Log.w(MENU_TAG, "Undo failed", error)
-                    false
-                }
-            }
-            if (undone) {
-                // Restore the pre-cook cursor BEFORE reloading so the Cook
-                // card immediately shows the re-cookable delta count.
-                cookService?.restoreCursor(change.previousCursor)
-            }
-            reloadMenuAndHistory()
-            if (undone) {
-                dirty = true
-                onConfigChanged()
-            }
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar(
-                if (undone) "AI change undone" else "Could not undo that change",
-            )
-        }
     }
 
     fun deleteItem(item: StoredMenuItem, blacklist: Boolean) {
@@ -612,21 +532,9 @@ fun MenuScreen(
                         when (tab) {
                             0 -> MenuItemsTab(
                                 profile = current,
-                                eatCount = maxOf(eatCount, current.totalEats),
-                                newEatCount = newEatCount,
-                                cookAvailable = cookService != null,
-                                cookStatus = cookStatus,
-                                aiChanges = aiChanges,
                                 blacklistedTopics = blacklistedTopics,
                                 onAddTopic = ::addTopic,
                                 onAddCreator = ::addCreator,
-                                onStartCook = ::startCookFromMenu,
-                                onCancelCook = { cookService?.cancel() },
-                                onReviewCook = onOpenCookReview,
-                                onApplyCook = { cookService?.applyPending() },
-                                onDismissCook = { cookService?.discardProposal() },
-                                onAcknowledgeCook = { cookService?.acknowledgeNoOp() },
-                                onUndoAiChange = ::undoAiChange,
                                 onRestoreBlacklisted = ::restoreBlacklisted,
                                 onEditItem = { editTarget = it },
                                 onSetPortion = { item, portion ->
@@ -636,9 +544,6 @@ fun MenuScreen(
                                     updateLocal { MenuPolicy.setWeight(it, item.id, value.toDouble()) }
                                 },
                                 onWeightCommit = { scheduleSave() },
-                                onToggleLock = { item ->
-                                    applyAndSave { MenuPolicy.setLocked(it, item.id, !item.locked) }
-                                },
                                 onRemove = { removeTarget = it },
                                 onAddScopedTheme = { item, query, only ->
                                     applyAndSave { MenuPolicy.addScopedTheme(it, item.id, query, only) }
@@ -746,7 +651,7 @@ fun MenuScreen(
             title = { Text("Remove \"${item.topic}\"?") },
             text = {
                 Text(
-                    "Remove it from your menu, or also blacklist it so Cook and discovery " +
+                    "Remove it from your menu, or also blacklist it so the menu and discovery " +
                         "never suggest it again.",
                 )
             },
@@ -776,33 +681,20 @@ fun MenuScreen(
 }
 
 // =========================================================================
-// Tab 0 — Menu Items + Quick Add + Cook & AI Changes
+// Tab 0 — Menu Items + Quick Add + Blacklist
 // =========================================================================
 
 @Composable
 private fun MenuItemsTab(
     profile: StoredUserProfile,
-    eatCount: Int,
-    newEatCount: Int,
-    cookAvailable: Boolean,
-    cookStatus: CookService.Status,
-    aiChanges: List<AiMenuChange>,
     blacklistedTopics: List<String>,
     onAddTopic: (String) -> String?,
     onAddCreator: (SourcePlatform, String) -> String?,
-    onStartCook: () -> Unit,
-    onCancelCook: () -> Unit,
-    onReviewCook: () -> Unit,
-    onApplyCook: () -> Unit,
-    onDismissCook: () -> Unit,
-    onAcknowledgeCook: () -> Unit,
-    onUndoAiChange: (AiMenuChange) -> Unit,
     onRestoreBlacklisted: (String) -> Unit,
     onEditItem: (StoredMenuItem) -> Unit,
     onSetPortion: (StoredMenuItem, Int) -> Unit,
     onWeightChange: (StoredMenuItem, Float) -> Unit,
     onWeightCommit: () -> Unit,
-    onToggleLock: (StoredMenuItem) -> Unit,
     onRemove: (StoredMenuItem) -> Unit,
     onAddScopedTheme: (StoredMenuItem, String, Boolean) -> Unit,
     onRemoveScopedTheme: (StoredMenuItem, String) -> Unit,
@@ -1014,26 +906,6 @@ private fun MenuItemsTab(
             }
         }
 
-        // 2. Integrated Cook & AI Changes card.
-        if (cookAvailable || aiChanges.isNotEmpty()) {
-            item(key = "cook-panel") {
-                CookAndAiCard(
-                    eatCount = eatCount,
-                    newEatCount = newEatCount,
-                    cookAvailable = cookAvailable,
-                    status = cookStatus,
-                    latestAiChange = aiChanges.firstOrNull(),
-                    onCook = onStartCook,
-                    onCancel = onCancelCook,
-                    onReview = onReviewCook,
-                    onApply = onApplyCook,
-                    onDismiss = onDismissCook,
-                    onAcknowledge = onAcknowledgeCook,
-                    onUndo = onUndoAiChange,
-                )
-            }
-        }
-
         // 3. Filter bar (shown only when useful: 4+ items).
         if (profile.menuItems.size >= 4) {
             item(key = "menu-search") {
@@ -1092,7 +964,6 @@ private fun MenuItemsTab(
                     onSetPortion = { portion -> onSetPortion(item, portion) },
                     onWeightChange = { value -> onWeightChange(item, value) },
                     onWeightCommit = onWeightCommit,
-                    onToggleLock = { onToggleLock(item) },
                     onRemove = { onRemove(item) },
                     onAddScopedTheme = onAddScopedTheme,
                     onRemoveScopedTheme = onRemoveScopedTheme,
@@ -1123,8 +994,7 @@ private fun MenuItemsTab(
                             onSetPortion = { portion -> onSetPortion(item, portion) },
                             onWeightChange = { value -> onWeightChange(item, value) },
                             onWeightCommit = onWeightCommit,
-                            onToggleLock = { onToggleLock(item) },
-                            onRemove = { onRemove(item) },
+                                    onRemove = { onRemove(item) },
                     onAddScopedTheme = onAddScopedTheme,
                     onRemoveScopedTheme = onRemoveScopedTheme,
                     onToggleScopedThemeOnly = onToggleScopedThemeOnly,
@@ -1155,8 +1025,7 @@ private fun MenuItemsTab(
                         onSetPortion = { portion -> onSetPortion(item, portion) },
                         onWeightChange = { value -> onWeightChange(item, value) },
                         onWeightCommit = onWeightCommit,
-                        onToggleLock = { onToggleLock(item) },
-                        onRemove = { onRemove(item) },
+                            onRemove = { onRemove(item) },
                     onAddScopedTheme = onAddScopedTheme,
                     onRemoveScopedTheme = onRemoveScopedTheme,
                     onToggleScopedThemeOnly = onToggleScopedThemeOnly,
@@ -1181,219 +1050,6 @@ private fun MenuItemsTab(
 }
 
 @Composable
-private fun CookAndAiCard(
-    eatCount: Int,
-    newEatCount: Int,
-    cookAvailable: Boolean,
-    status: CookService.Status,
-    latestAiChange: AiMenuChange?,
-    onCook: () -> Unit,
-    onCancel: () -> Unit,
-    onReview: () -> Unit,
-    onApply: () -> Unit,
-    onDismiss: () -> Unit,
-    onAcknowledge: () -> Unit,
-    onUndo: (AiMenuChange) -> Unit,
-) {
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "AI Cook",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = when {
-                            status.running -> status.message.ifBlank { "Cooking…" }
-                            status.proposal != null -> CookReviewPolicy.summaryText(status.proposal)
-                            eatCount == 0 -> "Double-tap videos you like to build eat signals"
-                            newEatCount == 0 -> "No new eats since last cook"
-                            else -> "$newEatCount new eat${if (newEatCount == 1) "" else "s"} ready to cook · keeps USER & locked items"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (cookAvailable) {
-                    if (status.running) {
-                        OutlinedButton(
-                            onClick = onCancel,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Text("Cancel")
-                        }
-                    } else {
-                        Button(
-                            onClick = onCook,
-                            enabled = newEatCount > 0,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Text("Cook")
-                        }
-                    }
-                }
-            }
-
-            if (status.running) {
-                val progress = status.progress
-                if (progress != null) {
-                    LinearProgressIndicator(
-                        progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "${progress.stage} (${progress.step}/${progress.totalSteps})",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = CookPolicy.formatEta(progress.etaMs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    FredLoadingMascot(
-                        size = 24.dp,
-                        color = LocalContentColor.current,
-                    )
-                }
-            }
-
-            if (status.error.isNotBlank()) {
-                Text(
-                    text = status.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            } else if (!status.running && status.proposal == null && status.message.isNotBlank()) {
-                Text(
-                    text = status.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-
-            if (!status.running && status.noOpCursor != null) {
-                FilledTonalButton(
-                    onClick = onAcknowledge,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Mark these eats as seen (0 menu changes)")
-                }
-            }
-
-            status.proposal?.let { proposal ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "Proposal ready (${proposal.eats} eats · ${proposal.millis / 1000}s)",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        val plan = proposal.menuPlan
-                        if (plan != null) {
-                            val notes = (plan.changes + plan.skipped).take(3)
-                            for (line in notes) {
-                                Text(
-                                    text = "• $line",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilledTonalButton(
-                                onClick = onReview,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.weight(1f),
-                            ) { Text("Review") }
-                            Button(
-                                onClick = onApply,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.weight(1f),
-                            ) { Text("Apply") }
-                            TextButton(
-                                onClick = onDismiss,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            ) { Text("Dismiss") }
-                        }
-                    }
-                }
-            }
-
-            if (latestAiChange != null) {
-                HorizontalDivider()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Last AI update · ${formatMenuTime(latestAiChange.at)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        latestAiChange.summary.firstOrNull()?.let { line ->
-                            Text(
-                                text = line,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    TextButton(
-                        onClick = { onUndo(latestAiChange) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) { Text("Undo") }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun MenuItemCard(
     item: StoredMenuItem,
     sharePercent: Int,
@@ -1402,7 +1058,6 @@ private fun MenuItemCard(
     onSetPortion: (Int) -> Unit,
     onWeightChange: (Float) -> Unit,
     onWeightCommit: () -> Unit,
-    onToggleLock: () -> Unit,
     onRemove: () -> Unit,
     onAddScopedTheme: (StoredMenuItem, String, Boolean) -> Unit,
     onRemoveScopedTheme: (StoredMenuItem, String) -> Unit,
@@ -1456,20 +1111,10 @@ private fun MenuItemCard(
                                 isCreatorItem ->
                                     if (item.kind == MenuItemKind.SUBREDDIT) "SUBREDDIT · Reddit"
                                     else "CREATOR · ${item.platform.displayName}"
-                                isUserItem -> "USER"
-                                item.locked -> "AI · LOCKED"
-                                else -> "AI"
+                                else -> "USER"
                             },
-                            container = when {
-                                isUserItem -> MaterialTheme.colorScheme.tertiaryContainer
-                                item.locked -> MaterialTheme.colorScheme.primaryContainer
-                                else -> MaterialTheme.colorScheme.secondaryContainer
-                            },
-                            content = when {
-                                isUserItem -> MaterialTheme.colorScheme.onTertiaryContainer
-                                item.locked -> MaterialTheme.colorScheme.onPrimaryContainer
-                                else -> MaterialTheme.colorScheme.onSecondaryContainer
-                            },
+                            container = MaterialTheme.colorScheme.tertiaryContainer,
+                            content = MaterialTheme.colorScheme.onTertiaryContainer,
                         )
                         if (showShare) {
                             StatusPill(
@@ -1520,27 +1165,6 @@ private fun MenuItemCard(
                         modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                }
-                if (!isUserItem) {
-                    IconButton(
-                        onClick = onToggleLock,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = if (item.locked) {
-                                "Unlock ${item.topic}"
-                            } else {
-                                "Lock ${item.topic}"
-                            },
-                            modifier = Modifier.size(18.dp),
-                            tint = if (item.locked) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
                 }
                 IconButton(
                     onClick = onRemove,
@@ -2258,7 +1882,6 @@ private fun EditItemDialog(
     var portion by remember(item.id) {
         mutableIntStateOf(item.portion.coerceIn(MenuPolicy.MIN_PORTION, MenuPolicy.MAX_PORTION))
     }
-    var locked by remember(item.id) { mutableStateOf(item.locked) }
     var error by remember(item.id) { mutableStateOf<String?>(null) }
     var scopedThemes by remember(item.id) { mutableStateOf(item.scopedThemes) }
     var newThemeQuery by remember(item.id) { mutableStateOf("") }
@@ -2273,7 +1896,7 @@ private fun EditItemDialog(
             when (val v = MenuPolicy.validateCreator(platform, topic, existingItems, excludeId = item.id)) {
                 is MenuPolicy.CreatorValidation.Invalid -> error = v.message
                 is MenuPolicy.CreatorValidation.Valid -> {
-                    if (!onSave(v.handle, category.trim(), portion, locked, scopedThemes)) {
+                    if (!onSave(v.handle, category.trim(), portion, item.locked, scopedThemes)) {
                         error = "Could not save changes"
                     }
                 }
@@ -2288,7 +1911,7 @@ private fun EditItemDialog(
             MenuPolicy.TopicValidation.Duplicate -> error = "Another menu item already has that name"
             is MenuPolicy.TopicValidation.Valid -> {
                 if (catTooLong) return
-                if (!onSave(v.topic, category.trim(), portion, locked, scopedThemes)) {
+                if (!onSave(v.topic, category.trim(), portion, item.locked, scopedThemes)) {
                     error = "Could not save changes"
                 }
             }
@@ -2472,23 +2095,6 @@ private fun EditItemDialog(
                         }
                     }
                 }
-                if (!isUserItem) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Protect from AI rebuilds", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "Locked AI items are never overwritten by Cook",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(checked = locked, onCheckedChange = { locked = it })
-                    }
-                }
             }
         },
         confirmButton = {
@@ -2574,7 +2180,7 @@ private fun MoreHeader(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (expanded) "Show fewer AI items" else "Show $count more AI item${if (count == 1) "" else "s"}",
+                    text = if (expanded) "Show fewer items" else "Show $count more item${if (count == 1) "" else "s"}",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -2620,7 +2226,7 @@ private fun BlacklistCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Hidden from cooks and discovery",
+                        text = "Hidden from menu and discovery",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -2678,7 +2284,7 @@ private fun EmptyMenuState(modifier: Modifier = Modifier) {
             )
             Text(
                 text = "Type a topic above to guide your feed immediately, or double-tap " +
-                    "videos you enjoy and tap Cook.",
+                    "videos you enjoy to build your menu.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

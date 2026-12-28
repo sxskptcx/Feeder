@@ -267,7 +267,6 @@ class DiscoveryWorker(
             comfort = profile.comfortMix,
             formatMix = profile.formatMix,
             blacklist = settings.blacklistedTopics,
-            aiSeeds = emptyList(),
             allowedLanguages = allowed,
             popularityMix = profile.popularityMix,
             random = Random.Default,

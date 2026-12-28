@@ -34,34 +34,4 @@ class PrefetchPolicyTest {
         assertEquals(3, PrefetchPolicy.placeholderSlots(feedSize = 3, currentPage = 1, availableCandidates = 50))
         assertEquals(0, PrefetchPolicy.placeholderSlots(feedSize = 1, currentPage = 0, availableCandidates = 50, ahead = 0))
     }
-
-    @Test
-    fun `semantic drain requires foreground open window and pending work`() {
-        assertTrue(
-            PrefetchPolicy.shouldDrainSemantics(
-                feedSize = 2, currentPage = 0, pending = 4, foreground = true,
-            ),
-        )
-        assertFalse(
-            PrefetchPolicy.shouldDrainSemantics(
-                feedSize = 2, currentPage = 0, pending = 4, foreground = false,
-            ),
-        )
-        assertFalse(
-            PrefetchPolicy.shouldDrainSemantics(
-                feedSize = 2, currentPage = 0, pending = 0, foreground = true,
-            ),
-        )
-        assertFalse(
-            PrefetchPolicy.shouldDrainSemantics(
-                feedSize = 5, currentPage = 0, pending = 4, foreground = true,
-            ),
-        )
-        // Swiping one page reopens the window.
-        assertTrue(
-            PrefetchPolicy.shouldDrainSemantics(
-                feedSize = 5, currentPage = 1, pending = 4, foreground = true,
-            ),
-        )
-    }
 }

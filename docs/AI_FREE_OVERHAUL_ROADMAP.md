@@ -2,18 +2,18 @@
 
 ## SESSION HANDOFF
 
-- **Current phase / last completed checkbox:** Phase 1.2 complete (legacy menu migration). Next: `1.3` decouple non-AI consumers.
-- **Git branch / HEAD:** `master` / `19544efd3b5d3866274fe4f75955d463e74e86d2` (+ Phase 0 commit)
+- **Current phase / last completed checkbox:** Phase 1 complete (`1.1`–`1.8`). Next: Phase 2, checkbox `2.1` SQLite bundled + FTS5 schema/tests.
+- **Git branch / HEAD:** `master` / see `git log -1` (Phase 1 commit on top of `b604f42`)
 - **Latest metrics:**
-  - APK bytes: `141,051,124` (sha256 `1150b431...5eaa2560`)
-  - Unit tests: 114 result files / 945 tests / 0 failures / 0 errors / 0 skipped
+  - APK bytes: `89,132,612` (down from `141,051,124`; sha256 `53995c84...5b3f8f677`) — AI native/ML bloat removed (~52 MB compressed)
+  - Unit tests: 90 result files / **654 tests / 0 failures / 0 errors / 0 skipped**
   - Entity DB row count: 0 (Phase 2 not started)
-  - Baseline query quality (`docs/benchmarks/queries_before.json`, 5×100): distinctness 97.6% (488/500), plausible 100%, junk 0%, 2–4 keyword-valid 95.0%, 2–4 words 93.0%, category spread 31, entity specificity 79.8%, known-topic grounded 88.0%
-  - Baseline Cook (`docs/benchmarks/cook_before.json`): 30-eat fixed fixture + device AI-cook snapshot (3/3 items with category/subcategory); runtime model files present on connected device
-  - Device cold start: 463 ms; PSS 555,698 KB; RSS 692,060 KB
+  - Query quality (`docs/benchmarks/queries_phase1.json` vs `queries_before.json`): 100% identical query texts for all 5×100 profiles; distinctness 97.6%, plausible 100%, junk 0%, 2–4 keyword-valid 95.0%, 2–4 words 93.0%, category spread 31, entity specificity 79.8%, known-topic grounded 88.0% (Phase 1 gate >= Phase 0 passed)
+  - Cook baseline: `docs/benchmarks/cook_before.json` (30-eat fixture + device AI-cook snapshot)
+  - Device smoke after install: cold start 769 ms; feed resolved/played live; `FeederStorage: Migrated legacy menu rows to protected user rows`; device menu now all `source=USER`, `locked=true`, `categorySource=USER` (3 legacy AI rows preserved); no crashes/ANRs in logcat
 - **Active blockers / endpoint failures / warnings:**
-  - Phase 0 backend health (`docs/benchmarks/backend_health_phase0.json`): Arctic Shift (`arctic-shift.photon-reddit.com`) returned HTTP 301 redirect loop (curl max 50 redirects); Invidious `invidious.f5.si` returned HTTP 400; Piped/Invidious primary, Release/other feeds OK. Upstream issue, not query quality.
-  - Connected Android device is online (`RFCX71FZAFB`, arm64-v8a API 37) with existing model files and user menu (3 AI-authored items + 30 eats) — preserve data on install (`adb install -r`).
+  - Existing upstream issue from Phase 0: Arctic Shift redirect loop (HTTP 301), Invidious `invidious.f5.si` HTTP 400 (documented in `docs/benchmarks/backend_health_phase0.json`).
+  - Connected Android device is online (`RFCX71FZAFB`, arm64-v8a API 37). Stale AI model files (~3.9 GB) still remain in app-private `files/models` on device (not bundled in APK, ignored by app); do not clear user data without need.
   - No specific device model names in code/docs.
   - Never use deprecated endpoints (`ISteamApps/GetAppList/v2`, `IStoreService`, `api.wikimedia.org`, TheSportsDB key `3`, Google Play HTML scraping, live keyless OpenAlex).
   - Respect per-host rate limits; use contactable `User-Agent` for Wikimedia/MusicBrainz/Open Library.
@@ -21,7 +21,7 @@
   ```bash
   cd /home/sick/AndroidStudioProjects/Feeder && ./gradlew testDebugUnitTest && ./gradlew assembleDebug
   ```
-  Then open this file, start at first unchecked box `1.1`.
+  Then open this file, start at first unchecked box `2.1` (add `androidx.sqlite:sqlite-bundled:2.7.1`).
 
 ---
 
@@ -50,12 +50,12 @@
 
 - [x] `1.1` Relocate Bucket B deterministic code out of `ai/`: `EatEnrichment.kt`, `EvidenceEnrichmentWorker.kt`, `LabelPolicy.kt`, `MenuTopicPolicy.kt`, `StableHash.kt` and deterministic `MenuRebuildPolicy` parts → new packages (`store/`, `menu/`); update `FeederApplication.kt`, keep rules, imports, tests.
 - [x] `1.2` Add backward-compatible migration: existing `source="AI"`/`locked=true` menu rows promoted to protected user rows; keep `ignoreUnknownKeys`; keep `StoredEatEvent.evidence` nullable; purge/ignore stale AI docs safely.
-- [ ] `1.3` Decouple non-AI consumers: `FeedStorage`, `FeedRepository`, `MenuPolicy`, `MenuScreen`, `VideoFeedScreen`, `SettingsSheet`, `CurationPolicy`, `SubredditMatcher`, `QueryMixPolicy`, `DiscoveryWorker`, `MainActivity`, `FeederApplication` — remove AI wiring while preserving non-AI heuristics & UX; ensure after-removal query generation >= Phase 0 quality.
-- [ ] `1.4` Delete pure AI Kotlin: `ai/` Bucket A files, AI-only settings cards (`CookCard`, `CookReviewSheet`, `EmbeddingCard`, `ModelStoreCard`, `TextModelCard`, `TextModelPicker`), `storage/EmbeddingTable.kt`, AI-only tests; split `DevServerCard` to non-AI TikTok/dev toggles; upgrade `QueryLabCard` as benchmark harness.
-- [ ] `1.5` Build/packaging cleanup: remove ONNX/Llamatik deps from `libs.versions.toml` + `app/build.gradle.kts`, remove CMake externalNativeBuild, `cpp/`, `jniLibs/`, `assets/ai/vocab.txt`; trim keep rules; remove `<uses-native-library>` OpenCL/FastRPC manifest entries; remove debug cleartext config if unused; keep `jniLibs` ABI and `subreddits_index.bin`.
-- [ ] `1.6` Build/test verification: `testDebugUnitTest` 0 failures, `assembleDebug` success, verify APK size drop (~95 MB uncompressed AI bloat gone), static scan for AI/model leftovers.
-- [ ] `1.7` Install on connected device, launch, live smoke test (feed/menu/settings/discovery), logcat scan for crashes/ANRs/exceptions, verify existing menu data migration.
-- [ ] `1.8` Re-run query benchmark after removal → `docs/benchmarks/queries_phase1.json`; verify >= Phase 0 (`queries_before.json`); commit Phase 1.
+- [x] `1.3` Decouple non-AI consumers: `FeedStorage`, `FeedRepository`, `MenuPolicy`, `MenuScreen`, `VideoFeedScreen`, `SettingsSheet`, `CurationPolicy`, `SubredditMatcher`, `QueryMixPolicy`, `DiscoveryWorker`, `MainActivity`, `FeederApplication` — remove AI wiring while preserving non-AI heuristics & UX; ensure after-removal query generation >= Phase 0 quality.
+- [x] `1.4` Delete pure AI Kotlin: `ai/` Bucket A files, AI-only settings cards (`CookCard`, `CookReviewSheet`, `EmbeddingCard`, `ModelStoreCard`, `TextModelCard`, `TextModelPicker`), `storage/EmbeddingTable.kt`, AI-only tests; split `DevServerCard` to non-AI TikTok/dev toggles; upgrade `QueryLabCard` as benchmark harness.
+- [x] `1.5` Build/packaging cleanup: remove ONNX/Llamatik deps from `libs.versions.toml` + `app/build.gradle.kts`, remove CMake externalNativeBuild, `cpp/`, `jniLibs/`, `assets/ai/vocab.txt`; trim keep rules; remove `<uses-native-library>` OpenCL/FastRPC manifest entries; remove debug cleartext config if unused; keep `jniLibs` ABI and `subreddits_index.bin`.
+- [x] `1.6` Build/test verification: `testDebugUnitTest` 0 failures, `assembleDebug` success, verify APK size drop (~95 MB uncompressed AI bloat gone), static scan for AI/model leftovers.
+- [x] `1.7` Install on connected device, launch, live smoke test (feed/menu/settings/discovery), logcat scan for crashes/ANRs/exceptions, verify existing menu data migration.
+- [x] `1.8` Re-run query benchmark after removal → `docs/benchmarks/queries_phase1.json`; verify >= Phase 0 (`queries_before.json`); commit Phase 1.
 
 ## Phase 2 — On-Device Entity & Topic Knowledge Graph (SQLite + FTS5)
 
@@ -103,4 +103,5 @@
 | 0.0 | pending | — | — | Roadmap + handoff created |
 | 0.1–0.5 | c7b9bb0 | 945 pass / 0 fail | 141,051,124 | Phase 0 baseline metrics, query harness + before JSON, cook fixture + before JSON, backend health, device sanity |
 | 1.1 | 1a7c476 | 945 pass / 0 fail | 141,051,124 | Relocated LabelPolicy/MenuTopicPolicy to menu, StableHash to util, EatEnrichment+EvidenceEnrichmentWorker to evidence, deterministic MenuRebuildPolicy to menu |
-| 1.2 | pending | 951 pass / 0 fail | 141,051,124 | `MenuPolicy.migrateLegacyMenu` promotes legacy AI/locked rows to protected USER rows; persisted on `FeedStorage.loadUserProfile`; nullable evidence preserved |
+| 1.2 | b604f42 | 951 pass / 0 fail | 141,051,124 | `MenuPolicy.migrateLegacyMenu` promotes legacy AI/locked rows to protected USER rows; persisted on load |
+| 1.3–1.8 | pending | 654 pass / 0 fail | 89,132,612 | Decoupled non-AI consumers; deleted AI runtime/tests/cards/native/deps; packaging cleanup; device smoke + migration verified; queries_phase1 identical to baseline |

@@ -28,7 +28,7 @@ class QuerySamplingPolicyTest {
     @Test
     fun sampleKeepsWeightReasonAndOrderWithinRequestedCount() {
         val queries = listOf(
-            query("a", 0.4, QueryMixPolicy.REASON_AI),
+            query("a", 0.4, QueryMixPolicy.REASON_FALLBACK),
             query("b", 0.5, QueryMixPolicy.REASON_MENU),
             query("c", 0.1, QueryMixPolicy.REASON_FALLBACK),
         )

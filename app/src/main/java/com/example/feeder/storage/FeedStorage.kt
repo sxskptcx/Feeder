@@ -2,12 +2,7 @@ package com.example.feeder.storage
 
 import android.content.Context
 import android.util.Log
-import com.example.feeder.ai.AiMenuChange
-import com.example.feeder.ai.AiMenuChangesPolicy
 import com.example.feeder.evidence.EatEnrichmentPolicy
-import com.example.feeder.ai.ModelStorePolicy
-import com.example.feeder.ai.StoredAiMenuChanges
-import com.example.feeder.ai.StoredAiModels
 import com.example.feeder.evidence.StoredEatEnrichment
 import com.example.feeder.evidence.StoredEnrichmentEntry
 import com.example.feeder.menu.MenuPolicy
@@ -29,13 +24,6 @@ import kotlinx.serialization.json.Json
 import java.io.File
 
 private const val STORAGE_TAG = "FeederStorage"
-
-/** User interest with weight, stored as JSON. */
-@Serializable
-data class StoredInterest(
-    val topic: String,
-    val interestWeight: Double = 1.0,
-)
 
 /** Watched video record, stored as JSON. */
 @Serializable
@@ -59,7 +47,7 @@ data class StoredEatEvent(
     /**
      * Bounded metadata snapshot captured at eat time (Phase 2.9a).
      * Null for legacy events and for events written before enrichment existed;
-     * the AI must treat it as optional evidence, never as a required field.
+     * optional evidence, never a required field.
      */
     val evidence: EatEvidence? = null,
 )
@@ -165,15 +153,15 @@ data class StoredMenuItem(
     val topic: String,
     /** 0.0–1.0 per-item content frequency, controlled by the item slider. */
     val weight: Double = 1.0,
-    /** "AI" (written by a cook) or "USER" (added by the user) only. */
-    val source: String = "AI",
+    /** "USER" (added/edited by the user) or legacy "AI" rows migrated on load. */
+    val source: String = "USER",
     /** Other names this same interest was previously known by. */
     val aliases: List<String> = emptyList(),
     val eatCount: Int = 0,
     val lastEaten: Long = 0,
     /**
-     * Category assigned by a cook (or edited by the user) for grouping the
-     * menu. Blank means "not categorized yet" (shown under Uncategorized).
+     * Category assigned by the user (or migrated from legacy rows) for
+     * grouping the menu. Blank means "not categorized yet" (Uncategorized).
      */
     val category: String = "",
     /**
@@ -190,9 +178,8 @@ data class StoredMenuItem(
      */
     val portion: Int = 3,
     /**
-     * Protects the item from AI menu rebuilds (3.1c). A locked item is kept
-     * exactly as-is; an unlocked AI item may be replaced on the next cook.
-     * USER items are always kept, locked or not.
+     * Legacy protection flag. All persisted rows are migrated to protected
+     * USER rows on load; kept for backward-compatible JSON decoding.
      */
     val locked: Boolean = false,
     /** TOPIC (default) or a direct CREATOR / SUBREDDIT item. */
@@ -237,8 +224,7 @@ data class StoredUserProfile(
 
 /**
  * App-wide preferences that are not part of the learned menu (Phase 2.8).
- * Kept as its own JSON document so the AI can read the user's retention choice
- * without touching user_menu.json, which is the only document the model writes.
+ * Kept as its own JSON document so settings edits never touch user_menu.json.
  */
 /** Current user_settings.json schema; 2 moved the blacklist out of user_image.json. */
 const val APP_SETTINGS_SCHEMA: Int = 2
@@ -249,25 +235,16 @@ data class StoredAppSettings(
     /** One of [WatchHistoryRetention.storageValue]. */
     val watchHistoryRetention: String = WatchHistoryRetention.MONTH.storageValue,
     /**
-     * The text model the user picked in Settings (3.1c). Empty means "let the
-     * app pick the best installed model for this device". User-owned: the AI
-     * never writes this document.
-     */
-    val activeTextModelId: String = "",
-    /**
      * Languages the user wants in the feed (ISO 639-1). Empty = all.
-     * User-owned: a cook never writes it.
      */
     val allowedLanguages: List<String> = emptyList(),
     /**
      * Per-platform discovery weights (0..1). Empty = equal.
-     * User-owned: a cook never writes it.
      */
     val sourceWeights: Map<String, Double> = emptyMap(),
     /**
-     * Topics the user vetoed ("Delete & blacklist"). User-owned: AI tasks read
-     * this list but never write it. Migrated once from legacy user_image
-     * suppression entries (see [APP_SETTINGS_SCHEMA]).
+     * Topics the user vetoed ("Delete & blacklist"). Migrated once from legacy
+     * user_image suppression entries (see [APP_SETTINGS_SCHEMA]).
      */
     val blacklistedTopics: List<String> = emptyList(),
     /**
@@ -404,7 +381,6 @@ class FeedStorage private constructor(
     private var candidatesCache: List<FeedItem>? = null
     private var watchHistoryCache: List<StoredWatchHistory>? = null
     private var appSettingsCache: StoredAppSettings? = null
-    private var embeddingsCache: List<StoredEmbedding>? = null
 
     /**
      * Merged eat log + eaten URL set, cached in memory (Phase 2.7.1).
@@ -415,9 +391,7 @@ class FeedStorage private constructor(
     private var eatEventsCache: List<StoredEatEvent>? = null
     private var eatenUrlsCache: Set<String>? = null
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
-    private var aiMenuChangesCache: List<AiMenuChange>? = null
     private var tiktokGraphCache: StoredTikTokGraph? = null
-    private var aiModelsCache: StoredAiModels? = null
     private var eatSearchIndex: SearchIndex? = null
     private var menuSearchIndex: SearchIndex? = null
 
@@ -768,26 +742,6 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
-    // User Interests
-    // ------------------------------------------------------------------
-
-    /** Save user interests to disk. */
-    suspend fun saveInterests(interests: List<StoredInterest>) = io {
-        writePayload(StorageFiles.INTERESTS, json.encodeToString(interests))
-    }
-
-    /** Load user interests from disk. */
-    suspend fun loadInterests(): List<StoredInterest> = io {
-        val text = readPayload(StorageFiles.INTERESTS) ?: return@io emptyList()
-        try {
-            json.decodeFromString(text)
-        } catch (error: Exception) {
-            Log.w(STORAGE_TAG, "Corrupt interests payload", error)
-            emptyList()
-        }
-    }
-
-    // ------------------------------------------------------------------
     // Watch History
     // ------------------------------------------------------------------
 
@@ -1035,68 +989,6 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
-    // AI menu change log (Phase 3.1b)
-    // ------------------------------------------------------------------
-
-    /** Recent AI menu changes with their Undo snapshots, newest first. */
-    suspend fun loadAiMenuChanges(): List<AiMenuChange> = io { loadAiMenuChangesUnlocked() }
-
-    private suspend fun loadAiMenuChangesUnlocked(): List<AiMenuChange> {
-        aiMenuChangesCache?.let { return it }
-        val text = readPayload(StorageFiles.AI_MENU_CHANGES)
-        val parsed = if (text == null) {
-            emptyList()
-        } else {
-            try {
-                AiMenuChangesPolicy.sanitizeAll(
-                    json.decodeFromString<StoredAiMenuChanges>(text).items,
-                )
-            } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Corrupt AI-menu-change payload; ignoring", error)
-                emptyList()
-            }
-        }
-        aiMenuChangesCache = parsed
-        return parsed
-    }
-
-    /** Appends one AI menu change, keeping the bounded newest-first ring. */
-    suspend fun appendAiMenuChange(change: AiMenuChange) = io {
-        val updated = AiMenuChangesPolicy.append(loadAiMenuChangesUnlocked(), change)
-        writePayload(
-            StorageFiles.AI_MENU_CHANGES,
-            fullJson.encodeToString(StoredAiMenuChanges(items = updated)),
-        )
-        aiMenuChangesCache = updated
-    }
-
-    /** Removes one change (after its Undo was applied). */
-    suspend fun removeAiMenuChange(id: String) = io {
-        val updated = AiMenuChangesPolicy.remove(loadAiMenuChangesUnlocked(), id)
-        writePayload(
-            StorageFiles.AI_MENU_CHANGES,
-            fullJson.encodeToString(StoredAiMenuChanges(items = updated)),
-        )
-        aiMenuChangesCache = updated
-    }
-
-    /**
-     * Persists an AI-applied menu and its undo entry under one I/O lock. A
-     * crash between the two writes keeps the new menu but can lose that undo
-     * entry - never the reverse (the entry is written after the menu).
-     */
-    suspend fun commitAiMenuChange(profile: StoredUserProfile, change: AiMenuChange) = io {
-        writePayload(StorageFiles.USER_MENU, json.encodeToString(profile))
-        menuSearchIndex = null
-        val updated = AiMenuChangesPolicy.append(loadAiMenuChangesUnlocked(), change)
-        writePayload(
-            StorageFiles.AI_MENU_CHANGES,
-            fullJson.encodeToString(StoredAiMenuChanges(items = updated)),
-        )
-        aiMenuChangesCache = updated
-    }
-
-    // ------------------------------------------------------------------
     // TikTok snowball graph (C5)
     // ------------------------------------------------------------------
 
@@ -1122,41 +1014,6 @@ class FeedStorage private constructor(
         val stored = StoredTikTokGraph.from(graph)
         writePayload(StorageFiles.TIKTOK_GRAPH, fullJson.encodeToString(stored))
         tiktokGraphCache = stored
-    }
-
-    // ------------------------------------------------------------------
-    // AI model manifest (Phase 3.0a)
-    // ------------------------------------------------------------------
-
-    /**
-     * Installed-model manifest. The bytes live in files/models and are NOT
-     * part of this document: it only records id, version, file name, size,
-     * checksum, license and when it was installed. Reads are sanitized, so a
-     * hand-edited or restored manifest can never point outside the folder.
-     */
-    suspend fun loadAiModels(): StoredAiModels = io { loadAiModelsUnlocked() }
-
-    private suspend fun loadAiModelsUnlocked(): StoredAiModels {
-        aiModelsCache?.let { return it }
-        val text = readPayload(StorageFiles.AI_MODELS)
-        val parsed = if (text == null) {
-            StoredAiModels()
-        } else {
-            try {
-                ModelStorePolicy.sanitizeManifest(json.decodeFromString<StoredAiModels>(text))
-            } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Corrupt AI-model manifest; using an empty list", error)
-                StoredAiModels()
-            }
-        }
-        aiModelsCache = parsed
-        return parsed
-    }
-
-    suspend fun saveAiModels(models: StoredAiModels) = io {
-        val sanitized = ModelStorePolicy.sanitizeManifest(models)
-        writePayload(StorageFiles.AI_MODELS, fullJson.encodeToString(sanitized))
-        aiModelsCache = sanitized
     }
 
     // ------------------------------------------------------------------
@@ -1337,7 +1194,7 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
-    // Full-text search (Phase 2.8) over the AI-facing documents
+    // Full-text search (Phase 2.8) over eats and menu
     // ------------------------------------------------------------------
 
     /** Prefix-AND search over the merged eat log (hot document + monthly shards). */
@@ -1366,59 +1223,6 @@ class FeedStorage private constructor(
             menuSearchIndex = idx
         }
         index.search(query, limit)
-    }
-
-    // ------------------------------------------------------------------
-    // Embedding table (Phase 2.8 groundwork for the local model)
-    // ------------------------------------------------------------------
-
-    suspend fun loadEmbeddings(): List<StoredEmbedding> = io { loadEmbeddingsUnlocked() }
-
-    private suspend fun loadEmbeddingsUnlocked(): List<StoredEmbedding> {
-        embeddingsCache?.let { return it }
-        val text = readPayload(StorageFiles.EMBEDDINGS)
-        val items = if (text == null) {
-            emptyList()
-        } else {
-            try {
-                fullJson.decodeFromString<StoredEmbeddingDocument>(text).items
-            } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Corrupt embedding payload; starting empty", error)
-                emptyList()
-            }
-        }
-        embeddingsCache = items
-        return items
-    }
-
-    /** Inserts or replaces one vector; returns the new table size. */
-    suspend fun saveEmbedding(embedding: StoredEmbedding): Int = io {
-        val updated = EmbeddingTable.upsert(loadEmbeddingsUnlocked(), embedding)
-        val document = StoredEmbeddingDocument(
-            model = embedding.model,
-            dim = embedding.dim,
-            items = updated,
-        )
-        writePayload(StorageFiles.EMBEDDINGS, fullJson.encodeToString(document))
-        embeddingsCache = updated
-        updated.size
-    }
-
-    /**
-     * Replaces the whole embedding table in one document generation
-     * (Phase 3.0b backfill: upserts + pruning are computed by
-     * [com.example.feeder.ai.EmbeddingBackfillPolicy]). Writing once keeps the
-     * cost of embedding N vectors at one envelope write instead of N.
-     */
-    suspend fun saveEmbeddings(
-        items: List<StoredEmbedding>,
-        model: String,
-        dim: Int,
-    ): Int = io {
-        val document = StoredEmbeddingDocument(model = model, dim = dim, items = items)
-        writePayload(StorageFiles.EMBEDDINGS, fullJson.encodeToString(document))
-        embeddingsCache = items
-        items.size
     }
 
     // ------------------------------------------------------------------
@@ -1572,13 +1376,10 @@ class FeedStorage private constructor(
         candidatesCache = null
         watchHistoryCache = null
         appSettingsCache = null
-        embeddingsCache = null
         eatEventsCache = null
         eatenUrlsCache = null
         eatEnrichmentCache = null
-        aiMenuChangesCache = null
         tiktokGraphCache = null
-        aiModelsCache = null
         eatSearchIndex = null
         menuSearchIndex = null
     }

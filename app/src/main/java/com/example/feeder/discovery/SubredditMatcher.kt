@@ -5,8 +5,6 @@ import android.content.SharedPreferences
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import com.example.feeder.storage.EmbeddingTable
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -394,11 +392,10 @@ object SubredditIndex {
     }
 }
 
-/** One matched subreddit with its combined lexical/semantic score. */
+/** One matched subreddit with its lexical score. */
 data class SubredditMatch(
     val entry: SubredditEntry,
     val score: Double,
-    val semantic: Boolean = false,
 )
 
 /** Target menu item passed to the matcher. */
@@ -424,15 +421,13 @@ data class SubredditMatchGroup(
  * (a few hundred hits, capped top ~25) is scored, so 100k+ rows stay instant.
  * Subscriber-count ranking (`0.03 * log10(1 + subscribers)`) is folded into
  * the score and tie-breaking so canonical communities (r/cars, r/Games,
- * r/Slovakia) outrank tiny clones. MiniLM rerank runs only for ambiguous weak
- * lexical matches (strict threshold).
+ * r/Slovakia) outrank tiny clones. Entirely deterministic and lexical.
  */
 object SubredditMatcher {
     private const val TAG = "SubredditMatcher"
     const val MAX_PER_ITEM: Int = 4
     const val DEFAULT_PER_ITEM: Int = 3
     const val MIN_LEXICAL_SCORE: Double = 0.45
-    const val EMBEDDING_THRESHOLD: Double = 0.52
     const val SUBSCRIBER_BOOST_SCALE: Double = 0.03
     const val SHORTLIST_SIZE: Int = 25
 
@@ -736,7 +731,6 @@ object SubredditMatcher {
         entries: List<SubredditEntry>,
         target: SubredditMenuTarget,
         limit: Int = DEFAULT_PER_ITEM,
-        embedder: (suspend (List<String>) -> List<FloatArray>?)? = null,
         allowNsfw: Boolean = true,
     ): List<SubredditMatch> {
         val cap = limit.coerceIn(1, MAX_PER_ITEM)
@@ -773,51 +767,13 @@ object SubredditMatcher {
                 .thenBy { it.entry.name.lowercase() },
         )
         val shortlist = scored.take(SHORTLIST_SIZE)
-        val baseByLower = shortlist.associate { it.entry.name.lowercase() to it.base }
         val byName = LinkedHashMap<String, SubredditMatch>()
         for (item in shortlist) {
             if (item.base >= MIN_LEXICAL_SCORE) {
                 byName[item.entry.name.lowercase()] = SubredditMatch(
                     entry = item.entry,
                     score = item.combined,
-                    semantic = false,
                 )
-            }
-        }
-        val hasStrongLexical = shortlist.any { it.base >= 0.85 }
-        if (embedder != null && shortlist.isNotEmpty() && !hasStrongLexical) {
-            val texts = listOf(target.itemText.trim()) + shortlist.map { it.entry.label.take(160) }
-            val vectors = try {
-                embedder(texts)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(TAG, "Subreddit embedding rerank failed; lexical only", error)
-                null
-            }
-            if (vectors != null && vectors.size == texts.size) {
-                val queryVector = vectors.firstOrNull()
-                if (queryVector != null && queryVector.isNotEmpty()) {
-                    for ((indexInList, item) in shortlist.withIndex()) {
-                        val vector = vectors.getOrNull(indexInList + 1) ?: continue
-                        if (vector.isEmpty()) continue
-                        val cosine = EmbeddingTable.cosine(queryVector, vector)
-                        val entry = item.entry
-                        val baseLexical = baseByLower[entry.name.lowercase()] ?: item.base
-                        if (cosine >= EMBEDDING_THRESHOLD || baseLexical >= MIN_LEXICAL_SCORE) {
-                            val key = entry.name.lowercase()
-                            val combined = maxOf(baseLexical, cosine) + subscriberBoost(entry)
-                            val existing = byName[key]
-                            if (existing == null || combined > existing.score) {
-                                byName[key] = SubredditMatch(
-                                    entry = entry,
-                                    score = combined,
-                                    semantic = existing?.semantic ?: (baseLexical < MIN_LEXICAL_SCORE),
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
         val result = byName.values
@@ -851,7 +807,6 @@ object SubredditMatcher {
         entries: List<SubredditEntry>,
         targets: List<SubredditMenuTarget>,
         perItem: Int = DEFAULT_PER_ITEM,
-        embedder: (suspend (List<String>) -> List<FloatArray>?)? = null,
         allowNsfw: Boolean = true,
     ): List<SubredditMatchGroup> {
         if (targets.isEmpty() || entries.isEmpty()) return emptyList()
@@ -862,7 +817,6 @@ object SubredditMatcher {
                 entries = entries,
                 target = target,
                 limit = MAX_PER_ITEM,
-                embedder = embedder,
                 allowNsfw = allowNsfw,
             )
             val unique = candidates.filter { used.add(it.entry.name.lowercase()) }.take(perItem)

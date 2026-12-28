@@ -675,7 +675,6 @@ internal object RedditDiscoveryFetchers {
                     subcategory = query.menuSubcategory,
                 ),
                 limit = 6,
-                embedder = null,
                 allowNsfw = !hideRedditNsfw,
             )
                 .asSequence()

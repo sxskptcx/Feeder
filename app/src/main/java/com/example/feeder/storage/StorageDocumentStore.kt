@@ -189,20 +189,14 @@ class StorageDocumentStore(val backend: StorageBackend) {
 object StorageFiles {
     const val CANDIDATES = "feed_candidates.json"
     const val WATCH_HISTORY = "feed_watch_history.json"
-    const val INTERESTS = "feed_interests.json"
     const val EAT_EVENTS = "eat_events.json"
     const val EAT_ENRICHMENT = "eat_enrichment.json"
     const val USER_MENU = "user_menu.json"
     /** Legacy retired profile document; read once for blacklist migration, never written. */
     const val USER_IMAGE = "user_image.json"
-    /** Legacy profile-revision log; never written. */
-    const val AI_REVISIONS = "ai_revisions.json"
-    const val AI_MENU_CHANGES = "ai_menu_changes.json"
     const val TIKTOK_GRAPH = "tiktok_graph.json"
-    const val AI_MODELS = "ai_models.json"
     const val SAVED_LINKS = "saved_links.json"
     const val APP_SETTINGS = "user_settings.json"
-    const val EMBEDDINGS = "feed_embeddings.json"
 
     /** Every logical document, in a stable display order. */
     val all: List<String> = listOf(
@@ -211,15 +205,10 @@ object StorageFiles {
         EAT_ENRICHMENT,
         USER_MENU,
         USER_IMAGE,
-        AI_REVISIONS,
-        AI_MENU_CHANGES,
         TIKTOK_GRAPH,
-        AI_MODELS,
         SAVED_LINKS,
         WATCH_HISTORY,
         APP_SETTINGS,
-        EMBEDDINGS,
-        INTERESTS,
     )
 
     /**
