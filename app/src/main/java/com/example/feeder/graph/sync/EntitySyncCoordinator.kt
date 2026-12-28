@@ -150,9 +150,10 @@ class EntitySyncCoordinator(
     }
 
     /**
-     * Destructive reset helper (not wired to UI yet): clears graph rows, seed
-     * metadata and sync/quota state, then re-imports the bundled seed and runs
-     * a normal delta sync. Serialized with every other coordinator entry point.
+     * Destructive reset helper: clears graph rows, seed metadata and
+     * sync/quota state, then re-imports the bundled seed only (no network
+     * sync, so "Last synced" returns to Never until "Update now"/periodic
+     * sync runs). Serialized with every other coordinator entry point.
      */
     suspend fun resetAndRebuild(): SyncRunSummary = runMutex.withLock {
         val graph = try {
@@ -182,7 +183,7 @@ class EntitySyncCoordinator(
                 error = error,
             )
         }
-        runSyncLocked(mode = SyncMode.DELTA, sourceIds = null, existingGraph = graph)
+        runSyncLocked(mode = null, sourceIds = null, existingGraph = graph)
     }
 
     private suspend fun runSyncLocked(

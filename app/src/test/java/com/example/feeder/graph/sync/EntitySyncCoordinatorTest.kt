@@ -539,16 +539,67 @@ class EntitySyncCoordinatorTest {
         val adapter = FakeAdapter("alpha") { _, _ -> EntitySyncResult.Batch(entities = emptyList()) }
         val coordinator = fixture.coordinator(adapters = listOf(adapter))
         coordinator.runSync(mode = SyncMode.DELTA)
+        assertEquals(1, adapter.fetches)
+        assertNotNull(fixture.core.loadSyncState("alpha"))
+        fixture.core.saveQuota(
+            com.example.feeder.graph.SyncQuota(
+                source = "alpha",
+                window = "test",
+                used = 1,
+                limit = 1,
+                resetAt = fixture.now,
+            ),
+        )
         val liveId = fixture.core.upsertEntity(
             EntityRecord(source = "live", sourceId = "x", name = "Live Row", kind = EntityKinds.GAME),
         )
         assertEquals(3L, fixture.core.countEntities())
         val rebuilt = coordinator.resetAndRebuild()
         assertTrue(rebuilt.seedResult is SeedImportResult.Imported)
+        assertEquals(null, rebuilt.mode)
+        assertTrue(rebuilt.outcomes.isEmpty())
+        assertEquals("reset must not contact live adapters", 1, adapter.fetches)
         assertEquals(2L, fixture.core.countEntities())
         assertEquals(1L, fixture.core.countRelations())
-        assertNotNull(coordinator.status.value as? EntityHydrationStatus.Complete)
+        assertEquals(null, fixture.core.loadSyncState("alpha"))
+        assertEquals(null, fixture.core.loadQuota("alpha", "test"))
+        assertNotNull(fixture.core.meta(EntitySeedImporter.META_SEED_IMPORTED_AT))
+        val complete = coordinator.status.value as? EntityHydrationStatus.Complete
+        assertNotNull(complete)
+        assertEquals(null, complete!!.summary.mode)
         // Old live row id is gone after the clear.
         assertEquals(null, fixture.core.entityById(liveId))
+    }
+
+    @Test
+    fun `reset and rebuild is seed only and leaves live sync state cleared`() = withFixture { fixture ->
+        val adapter = FakeAdapter("alpha") { _, _ ->
+            fail("resetAndRebuild must not contact live adapters")
+            EntitySyncResult.Batch(entities = emptyList())
+        }
+        val coordinator = fixture.coordinator(adapters = listOf(adapter))
+        SyncCursorStore(fixture.core, fixture.clock)
+            .markSuccess("alpha", nowMs = fixture.now, cursor = "stale-cursor")
+        fixture.core.saveQuota(
+            com.example.feeder.graph.SyncQuota(
+                source = "alpha",
+                window = HostRateLimiter.WINDOW_BACKOFF,
+                used = 0,
+                limit = 0,
+                resetAt = fixture.now + 60_000L,
+            ),
+        )
+        val summary = coordinator.resetAndRebuild()
+        assertTrue(summary.seedResult is SeedImportResult.Imported)
+        assertEquals(null, summary.mode)
+        assertTrue(summary.outcomes.isEmpty())
+        assertEquals(0, adapter.fetches)
+        assertEquals(2L, fixture.core.countEntities())
+        assertEquals(1L, fixture.core.countRelations())
+        assertEquals(null, fixture.core.loadSyncState("alpha"))
+        assertEquals(null, fixture.core.loadQuota("alpha", HostRateLimiter.WINDOW_BACKOFF))
+        val complete = coordinator.status.value as? EntityHydrationStatus.Complete
+        assertNotNull(complete)
+        assertEquals(null, complete!!.summary.mode)
     }
 }
