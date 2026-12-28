@@ -96,6 +96,7 @@ internal suspend fun fetchParsedSource(
     httpClient: EntityHttpClient,
     request: EntityHttpRequest,
     bucketKey: String,
+    notFoundResult: (() -> EntitySyncResult)? = null,
     parse: (String) -> AdapterPage,
 ): EntitySyncResult {
     val result = try {
@@ -109,7 +110,9 @@ internal suspend fun fetchParsedSource(
             lastModified = result.lastModified,
         )
         is EntityHttpResult.Failure -> {
-            if (result.status == 429 || result.status == 503) {
+            if (result.status == 404 && notFoundResult != null) {
+                notFoundResult()
+            } else if (result.status == 429 || result.status == 503) {
                 val persistedCooldown = httpClient.cooldownRemainingMs(bucketKey)
                 EntitySyncResult.RateLimited(maxOf(result.retryAfterMs, persistedCooldown))
             } else {

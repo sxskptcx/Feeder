@@ -1,0 +1,40 @@
+
+
+{
+  "resultCount": 2,
+  "results": [
+    {
+      "wrapperType": "collection",
+      "collectionType": "Album",
+      "artistId": 657515,
+      "collectionId": 1097861387,
+      "amgArtistId": 4812,
+      "artistName": "Radiohead",
+      "collectionName": "OK Computer",
+      "collectionCensoredName": "OK Computer",
+      "artistViewUrl": "https://music.apple.com/us/artist/radiohead/657515?uo=4",
+      "collectionViewUrl": "https://music.apple.com/us/album/ok-computer/1097861387?uo=4",
+      "collectionPrice": 10.99,
+      "trackCount": 12,
+      "copyright": "1997 Parlophone Records Ltd",
+      "country": "USA",
+      "currency": "USD",
+      "releaseDate": "1997-06-17T07:00:00Z",
+      "primaryGenreName": "Alternative"
+    },
+    {
+      "wrapperType": "collection",
+      "collectionType": "Album",
+      "artistId": 657515,
+      "collectionId": 1097861390,
+      "artistName": "Radiohead",
+      "collectionName": "In Rainbows",
+      "collectionPrice": 9.99,
+      "trackCount": 10,
+      "country": "USA",
+      "currency": "USD",
+      "releaseDate": "2007-12-28T08:00:00Z",
+      "primaryGenreName": "Alternative"
+    }
+  ]
+}

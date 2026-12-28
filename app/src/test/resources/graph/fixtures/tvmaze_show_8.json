@@ -1,0 +1,40 @@
+{
+  "id": 8,
+  "url": "https://www.tvmaze.com/shows/8/glee",
+  "name": "Glee",
+  "type": "Scripted",
+  "language": "English",
+  "genres": [
+    "Drama",
+    "Music",
+    "Romance"
+  ],
+  "status": "Ended",
+  "runtime": null,
+  "averageRuntime": 60,
+  "premiered": "2009-05-19",
+  "ended": "2015-03-20",
+  "officialSite": "http://www.fox.com/glee",
+  "rating": {
+    "average": 6.6
+  },
+  "weight": 97,
+  "network": null,
+  "webChannel": {
+    "id": 287,
+    "name": "Disney+",
+    "country": null,
+    "officialSite": "https://www.disneyplus.com/"
+  },
+  "externals": {
+    "tvrage": 21704,
+    "thetvdb": 83610,
+    "imdb": "tt1327801"
+  },
+  "image": {
+    "medium": "https://static.tvmaze.com/uploads/images/medium_portrait/0/73.jpg",
+    "original": "https://static.tvmaze.com/uploads/images/original_untouched/0/73.jpg"
+  },
+  "summary": "<p><b>Glee </b>is a musical comedy about a group of ambitious and talented young adults in search of strength, acceptance and, ultimately, their voice.</p>",
+  "updated": 1794144826
+}

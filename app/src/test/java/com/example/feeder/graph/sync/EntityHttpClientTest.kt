@@ -199,6 +199,50 @@ class EntityHttpClientTest {
     }
 
     @Test
+    fun `postJson sends json body content type and parses response`() = runBlocking {
+        withEnv { env ->
+            val requestBody = "{\"query\":\"query { Page { media { id } } }\",\"variables\":{\"page\":1}}"
+            val responseBody = "{\"data\":{\"Page\":{\"media\":[]}}}"
+            TestHttpServer { request, socket ->
+                if (request.method == "POST" &&
+                    request.path == "/graphql" &&
+                    request.headers["content-type"]?.startsWith("application/json") == true &&
+                    request.body == requestBody
+                ) {
+                    socket.respond(
+                        200,
+                        "OK",
+                        headers = mapOf("Content-Type" to "application/json"),
+                        body = responseBody,
+                    )
+                } else {
+                    socket.respond(400, "Bad Request", body = "unexpected request")
+                }
+            }.use { server ->
+                val url = "${server.baseUrl}/graphql"
+                val result = env.client().postJson(
+                    url = url,
+                    jsonBody = requestBody,
+                    bucket = EntityRatePolicies.ANILIST,
+                )
+                assertTrue("expected POST success, got $result", result is EntityHttpResult.Success)
+                val success = result as EntityHttpResult.Success
+                assertEquals(200, success.status)
+                assertEquals(responseBody, success.body)
+                assertEquals(url, success.finalUrl)
+
+                val request = server.requests.single()
+                assertEquals("POST", request.method)
+                assertEquals("/graphql", request.path)
+                assertEquals("application/json; charset=UTF-8", request.headers["content-type"])
+                assertEquals(requestBody, request.body)
+                val accept = request.headers["accept"].orEmpty()
+                assertTrue("Accept must include application/json: $accept", accept.contains("application/json"))
+            }
+        }
+    }
+
+    @Test
     fun `conditional get sends validators and returns NotModified on 304`() = runBlocking {
         withEnv { env ->
             TestHttpServer { request, socket ->

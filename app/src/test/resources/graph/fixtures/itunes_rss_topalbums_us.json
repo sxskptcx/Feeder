@@ -1,0 +1,91 @@
+{
+  "feed": {
+    "author": {
+      "name": {
+        "label": "iTunes Store"
+      },
+      "uri": {
+        "label": "http://www.apple.com/itunes/"
+      }
+    },
+    "entry": [
+      {
+        "im:name": {
+          "label": "A Charlie Brown Christmas (Remastered 2026)"
+        },
+        "id": {
+          "label": "https://music.apple.com/us/album/a-charlie-brown-christmas-remastered-2026/6788115676?uo=2",
+          "attributes": {
+            "im:id": "6788115676"
+          }
+        },
+        "im:artist": {
+          "label": "Vince Guaraldi Trio",
+          "attributes": {
+            "href": "https://music.apple.com/us/artist/vince-guaraldi-trio/2084011?uo=2"
+          }
+        },
+        "category": {
+          "attributes": {
+            "label": "Jazz"
+          }
+        },
+        "im:releaseDate": {
+          "label": "2026-10-09T00:00:00-07:00"
+        }
+      },
+      {
+        "im:name": {
+          "label": "Dandelion"
+        },
+        "id": {
+          "label": "https://music.apple.com/us/album/dandelion/1895159736?uo=2",
+          "attributes": {
+            "im:id": "1895159736"
+          }
+        },
+        "im:artist": {
+          "label": "Ella Langley",
+          "attributes": {
+            "href": "https://music.apple.com/us/artist/ella-langley/1384373733?uo=2"
+          }
+        },
+        "category": {
+          "attributes": {
+            "label": "Country"
+          }
+        },
+        "im:releaseDate": {
+          "label": "2026-04-10T00:00:00-07:00"
+        }
+      }
+    ],
+    "updated": {
+      "label": "2026-12-28T05:52:50-07:00"
+    },
+    "rights": {
+      "label": "Copyright 2008 Apple Inc."
+    },
+    "title": {
+      "label": "iTunes Store: Top Albums"
+    },
+    "link": [
+      {
+        "attributes": {
+          "rel": "alternate",
+          "type": "text/html",
+          "href": "https://itunes.apple.com/WebObjects/MZStore.woa/wa/viewTop?cc=us&id=1&popId=11"
+        }
+      },
+      {
+        "attributes": {
+          "rel": "self",
+          "href": "https://itunes.apple.com/us/rss/topalbums/limit=100/json"
+        }
+      }
+    ],
+    "id": {
+      "label": "https://itunes.apple.com/us/rss/topalbums/limit=100/json"
+    }
+  }
+}

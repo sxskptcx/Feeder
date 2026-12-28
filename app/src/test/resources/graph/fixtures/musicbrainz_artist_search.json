@@ -1,0 +1,461 @@
+{
+  "created": "2026-12-28T10:00:00.000Z",
+  "count": 3,
+  "offset": 0,
+  "artists": [
+    {
+      "id": "70248960-cb53-4ea4-943a-edb18f7d336f",
+      "type": "Person",
+      "score": 95,
+      "name": "Bruce Springsteen",
+      "sort-name": "Springsteen, Bruce",
+      "disambiguation": null,
+      "country": "US",
+      "area": {
+        "id": "489ce91b-6658-3307-9877-795b68554c98",
+        "type": "Country",
+        "type-id": "06dd0ae4-8c74-30bb-b43d-95dcedf961de",
+        "name": "United States",
+        "sort-name": "United States",
+        "life-span": {
+          "ended": null
+        }
+      },
+      "begin-area": {
+        "id": "bb0af2e9-6ae0-4c4f-b729-c8d6444d6380",
+        "type": "City",
+        "type-id": "6fd8f29a-3d0a-32fc-980d-ea697b69da78",
+        "name": "Long Branch",
+        "sort-name": "Long Branch",
+        "life-span": {
+          "ended": null
+        }
+      },
+      "life-span": {
+        "begin": "1949-09-23",
+        "ended": null
+      },
+      "isnis": [
+        "0000000121418834"
+      ],
+      "aliases": [
+        {
+          "sort-name": "ブルース・スプリングスティーン",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "ブルース・スプリングスティーン",
+          "locale": "ja",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Boss, The",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "The Boss",
+          "locale": "en",
+          "type": "Artist name",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Springsteen, Bruce",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "Bruce Springsteen",
+          "locale": "en",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Bruce Springteen",
+          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+          "name": "Bruce Springteen",
+          "locale": null,
+          "type": "Search hint",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Springsteen, Bruce Frederick Joseph",
+          "type-id": "d4dcd0c0-b341-3612-a332-c0ce797b25cf",
+          "name": "Bruce Frederick Joseph Springsteen",
+          "locale": null,
+          "type": "Legal name",
+          "primary": null,
+          "begin-date": "1949-09-23",
+          "end-date": null
+        }
+      ],
+      "tags": [
+        {
+          "count": 19,
+          "name": "rock"
+        },
+        {
+          "count": 4,
+          "name": "folk"
+        },
+        {
+          "count": 1,
+          "name": "cotm"
+        },
+        {
+          "count": 4,
+          "name": "american"
+        },
+        {
+          "count": 8,
+          "name": "singer-songwriter"
+        },
+        {
+          "count": 3,
+          "name": "usa"
+        },
+        {
+          "count": 1,
+          "name": "folk rock"
+        },
+        {
+          "count": 9,
+          "name": "americana"
+        },
+        {
+          "count": 1,
+          "name": "américain"
+        },
+        {
+          "count": 1,
+          "name": "classic rock"
+        },
+        {
+          "count": 1,
+          "name": "soft rock"
+        },
+        {
+          "count": 5,
+          "name": "pop rock"
+        }
+      ]
+    },
+    {
+      "id": "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d",
+      "type": "Group",
+      "score": 90,
+      "name": "The Beatles",
+      "sort-name": "Beatles, The",
+      "disambiguation": "UK rock band, “The Fab Four”",
+      "country": "GB",
+      "area": {
+        "id": "8a754a16-0027-3a29-b6d7-2b40ea0481ed",
+        "type": "Country",
+        "type-id": "06dd0ae4-8c74-30bb-b43d-95dcedf961de",
+        "name": "United Kingdom",
+        "sort-name": "United Kingdom",
+        "life-span": {
+          "ended": null
+        }
+      },
+      "begin-area": {
+        "id": "c249c30e-88ab-4b2f-a745-96a25bd7afee",
+        "type": "City",
+        "type-id": "6fd8f29a-3d0a-32fc-980d-ea697b69da78",
+        "name": "Liverpool",
+        "sort-name": "Liverpool",
+        "life-span": {
+          "ended": null
+        }
+      },
+      "life-span": {
+        "begin": "1960-03-27",
+        "end": "1970-04-10",
+        "ended": true
+      },
+      "isnis": [
+        "0000000121707484"
+      ],
+      "aliases": [
+        {
+          "sort-name": "ビートルズ",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "ビートルズ",
+          "locale": "ja",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "ビートルズ（ザ）",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "ザ・ビートルズ",
+          "locale": "ja",
+          "type": "Artist name",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "비틀스",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "비틀스",
+          "locale": "ko",
+          "type": "Artist name",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "披头士乐队",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "披头士乐队",
+          "locale": "zh_Hans_CN",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "披头士乐队",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "披头士乐队",
+          "locale": "zh_Hans",
+          "type": "Artist name",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "披頭四樂團",
+          "name": "披頭四樂團",
+          "locale": "zh_Hant",
+          "type": null,
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Beatles",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "Beatles",
+          "locale": "en",
+          "type": "Artist name",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Beetles",
+          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+          "name": "Beetles",
+          "locale": null,
+          "type": "Search hint",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        }
+      ],
+      "tags": [
+        {
+          "count": 51,
+          "name": "rock"
+        },
+        {
+          "count": 32,
+          "name": "pop"
+        },
+        {
+          "count": -2,
+          "name": "progressive rock"
+        },
+        {
+          "count": -2,
+          "name": "80s"
+        },
+        {
+          "count": -5,
+          "name": "heavy metal"
+        },
+        {
+          "count": -2,
+          "name": "pop-rock"
+        },
+        {
+          "count": -4,
+          "name": "orchestral"
+        },
+        {
+          "count": -2,
+          "name": "experimental"
+        },
+        {
+          "count": 24,
+          "name": "british"
+        },
+        {
+          "count": 1,
+          "name": "uk"
+        },
+        {
+          "count": 7,
+          "name": "60s"
+        },
+        {
+          "count": 0,
+          "name": "hard rock"
+        }
+      ]
+    },
+    {
+      "id": "a74b1b7f-71a5-4011-9441-d0b5e4122711",
+      "type": "Group",
+      "score": 84,
+      "name": "Radiohead",
+      "sort-name": "Radiohead",
+      "disambiguation": null,
+      "country": "GB",
+      "area": {
+        "id": "8a754a16-0027-3a29-b6d7-2b40ea0481ed",
+        "type": "Country",
+        "type-id": "06dd0ae4-8c74-30bb-b43d-95dcedf961de",
+        "name": "United Kingdom",
+        "sort-name": "United Kingdom",
+        "life-span": {
+          "ended": null
+        }
+      },
+      "begin-area": {
+        "id": "d840d4b3-8987-4626-928b-398de760cc24",
+        "type": "City",
+        "type-id": "6fd8f29a-3d0a-32fc-980d-ea697b69da78",
+        "name": "Abingdon-on-Thames",
+        "sort-name": "Abingdon-on-Thames",
+        "life-span": {
+          "ended": null
+        }
+      },
+      "life-span": {
+        "begin": "1991",
+        "ended": null
+      },
+      "isnis": [
+        "0000000115475162"
+      ],
+      "aliases": [
+        {
+          "sort-name": "Radiohead",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "Radiohead",
+          "locale": "en",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "r/head",
+          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+          "name": "r/head",
+          "locale": null,
+          "type": "Search hint",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "电台司令",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "电台司令",
+          "locale": "zh",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "れでぃおへっど",
+          "type-id": "894afba6-2816-3c24-8072-eadb66bd04bc",
+          "name": "レディオヘッド",
+          "locale": "ja",
+          "type": "Artist name",
+          "primary": true,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Radiohead & Thom Yorke",
+          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+          "name": "Radiohead & Thom Yorke",
+          "locale": null,
+          "type": "Search hint",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        },
+        {
+          "sort-name": "Radio Head",
+          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+          "name": "Radio Head",
+          "locale": null,
+          "type": "Search hint",
+          "primary": null,
+          "begin-date": null,
+          "end-date": null
+        }
+      ],
+      "tags": [
+        {
+          "count": 19,
+          "name": "rock"
+        },
+        {
+          "count": 14,
+          "name": "electronic"
+        },
+        {
+          "count": 0,
+          "name": "post-rock"
+        },
+        {
+          "count": 44,
+          "name": "alternative rock"
+        },
+        {
+          "count": 3,
+          "name": "experimental"
+        },
+        {
+          "count": 14,
+          "name": "british"
+        },
+        {
+          "count": 0,
+          "name": "grunge"
+        },
+        {
+          "count": 1,
+          "name": "idm"
+        },
+        {
+          "count": 1,
+          "name": "uk"
+        },
+        {
+          "count": 0,
+          "name": "britannique"
+        },
+        {
+          "count": 5,
+          "name": "indie rock"
+        },
+        {
+          "count": 2,
+          "name": "electronica"
+        }
+      ]
+    }
+  ]
+}

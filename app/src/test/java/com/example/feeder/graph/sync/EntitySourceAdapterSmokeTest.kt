@@ -163,4 +163,230 @@ class EntitySourceAdapterSmokeTest {
             assertFalse(cheapSharkGame.name.contains("$"))
         }
     }
+
+    @Test
+    fun `music tv anime and itunes batches enrich seed rows with fts and relation queries intact`() {
+        JdbcSqlDriver.inMemory().use { driver ->
+            val core = EntityGraphCore(driver)
+            core.initialize()
+
+            val musicSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Q1299",
+                    name = "The Beatles",
+                    kind = EntityKinds.MUSIC_ARTIST,
+                    categories = listOf("Music", "Artist"),
+                    tags = listOf("rock"),
+                    popularity = 0.9,
+                    startYear = 1960,
+                ),
+                nowMs = 100L,
+            )
+            val tvSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qtv1",
+                    name = "Under the Dome",
+                    kind = EntityKinds.TV_SHOW,
+                    categories = listOf("TV", "Shows"),
+                    tags = listOf("Drama"),
+                    popularity = 0.4,
+                    releaseYear = 2009,
+                ),
+                nowMs = 100L,
+            )
+            val animeSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qanime1",
+                    name = "Attack on Titan",
+                    kind = EntityKinds.ANIME,
+                    categories = listOf("Anime", "Media"),
+                    tags = listOf("Action"),
+                    popularity = 0.8,
+                    releaseYear = 2013,
+                ),
+                nowMs = 100L,
+            )
+            val albumSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qalbum1",
+                    name = "A Charlie Brown Christmas (Remastered 2026)",
+                    kind = EntityKinds.ALBUM,
+                    categories = listOf("Music", "Album"),
+                    tags = listOf("Jazz"),
+                    popularity = 0.5,
+                    releaseYear = 2026,
+                ),
+                nowMs = 100L,
+            )
+            val okComputerSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qok1",
+                    name = "OK Computer",
+                    kind = EntityKinds.ALBUM,
+                    categories = listOf("Music", "Album"),
+                    tags = listOf("Alternative"),
+                    popularity = 0.7,
+                    releaseYear = 1997,
+                ),
+                nowMs = 100L,
+            )
+            assertEquals(5L, core.countEntities())
+            assertEquals(0L, core.countRelations())
+
+            val parsedBatches = listOf(
+                MusicBrainzParser.parseArtists(
+                    fixture("musicbrainz_artist_search.json"),
+                    tagSlice = "post-rock",
+                    today = today,
+                ),
+                MusicBrainzParser.parseReleases(
+                    fixture("musicbrainz_release_search.json"),
+                    today = today,
+                ),
+                TvmazeParser.parseShows(fixture("tvmaze_shows_page_0.json"), today),
+                AnilistParser.parsePage(fixture("anilist_popular_page_1.json"), today).batch,
+                AnilistParser.parsePage(fixture("anilist_popular_page_2.json"), today).batch,
+                ItunesRssParser.parseTopAlbums(
+                    fixture("itunes_rss_topalbums_us.json"),
+                    country = "us",
+                    today = today,
+                ),
+                ItunesSearchParser.parseResults(
+                    fixture("itunes_search_album.json"),
+                    today = today,
+                ),
+            )
+            val batches = parsedBatches.map { batch(it) }
+            for ((index, parsedBatch) in batches.withIndex()) {
+                val applied = EntityBatchApplier.apply(core, parsedBatch, nowMs = 1_000L + index)
+                assertEquals(0, applied.skippedRelations)
+                assertEquals(parsedBatch.relations.size, applied.relationCount)
+            }
+
+            // Existing seed rows are enriched in place via (kind, normalized_name), never duplicated.
+            assertEquals(
+                musicSeedId,
+                core.upsertEntity(
+                    parsedBatches[0].entities.first {
+                        it.kind == EntityKinds.MUSIC_ARTIST &&
+                            it.sourceId == "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d"
+                    },
+                    nowMs = 5_000L,
+                ),
+            )
+            val beatles = core.entityById(musicSeedId)
+            assertNotNull(beatles)
+            assertEquals("musicbrainz", beatles!!.source)
+            assertEquals("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", beatles.sourceId)
+            assertTrue(beatles.tags.contains("rock"))
+
+            assertEquals(
+                tvSeedId,
+                core.upsertEntity(
+                    parsedBatches[2].entities.first {
+                        it.kind == EntityKinds.TV_SHOW && it.sourceId == "1"
+                    },
+                    nowMs = 5_000L,
+                ),
+            )
+            assertEquals("tvmaze", core.entityById(tvSeedId)!!.source)
+
+            assertEquals(
+                animeSeedId,
+                core.upsertEntity(
+                    parsedBatches[3].entities.first {
+                        it.kind == EntityKinds.ANIME && it.sourceId == "16498"
+                    },
+                    nowMs = 5_000L,
+                ),
+            )
+            assertEquals("anilist", core.entityById(animeSeedId)!!.source)
+
+            assertEquals(
+                albumSeedId,
+                core.upsertEntity(
+                    parsedBatches[5].entities.first {
+                        it.kind == EntityKinds.ALBUM && it.sourceId == "6788115676"
+                    },
+                    nowMs = 5_000L,
+                ),
+            )
+            assertEquals("itunes_rss", core.entityById(albumSeedId)!!.source)
+
+            assertEquals(
+                okComputerSeedId,
+                core.upsertEntity(
+                    parsedBatches[1].entities.first {
+                        it.kind == EntityKinds.ALBUM && it.name == "OK Computer"
+                    },
+                    nowMs = 5_000L,
+                ),
+            )
+            assertEquals(
+                okComputerSeedId,
+                core.upsertEntity(
+                    parsedBatches[6].entities.first {
+                        it.kind == EntityKinds.ALBUM && it.name == "OK Computer"
+                    },
+                    nowMs = 5_000L,
+                ),
+            )
+
+            val expectedEntities = buildSet {
+                for (parsedBatch in parsedBatches) {
+                    for (entity in parsedBatch.entities) add(EntityKey.of(entity))
+                }
+            }
+            val expectedRelations = buildSet {
+                for (parsedBatch in parsedBatches) {
+                    for (relation in parsedBatch.relations) {
+                        add(Triple(relation.subjectKey, relation.predicate, relation.objectKey))
+                    }
+                }
+            }
+            assertEquals(expectedEntities.size.toLong(), core.countEntities())
+            assertEquals(expectedRelations.size.toLong(), core.countRelations())
+
+            var foreignKeyViolations = 0
+            driver.query("PRAGMA foreign_key_check", {}, { foreignKeyViolations += 1 })
+            assertEquals(0, foreignKeyViolations)
+
+            assertTrue(core.searchEntities("Beatles", kinds = listOf(EntityKinds.MUSIC_ARTIST)).isNotEmpty())
+            assertTrue(core.searchEntities("Under the Dome", kinds = listOf(EntityKinds.TV_SHOW)).isNotEmpty())
+            assertTrue(core.searchEntities("Attack on Titan", kinds = listOf(EntityKinds.ANIME)).isNotEmpty())
+            assertTrue(core.searchEntities("Charlie Brown", kinds = listOf(EntityKinds.ALBUM)).isNotEmpty())
+            assertTrue(core.searchEntities("OK Computer", kinds = listOf(EntityKinds.ALBUM)).isNotEmpty())
+            assertTrue(core.searchEntities("Radiohead", kinds = listOf(EntityKinds.MUSIC_ARTIST)).isNotEmpty())
+
+            val beatlesNeighbors = core.neighbors(musicSeedId, limit = 40)
+            assertTrue(beatlesNeighbors.any { it.predicate == "from_area" && it.entity.name == "United Kingdom" })
+            assertTrue(beatlesNeighbors.any { it.predicate == "begin_area" && it.entity.name == "Liverpool" })
+            assertTrue(beatlesNeighbors.any { it.predicate == "country" && it.entity.name == "GB" })
+            assertTrue(beatlesNeighbors.any { it.predicate == "genre" && it.entity.name == "rock" })
+
+            val tvNeighbors = core.neighbors(tvSeedId, limit = 30)
+            assertTrue(tvNeighbors.any { it.predicate == "network" && it.entity.name == "CBS" })
+            assertTrue(tvNeighbors.any { it.predicate == "genre" && it.entity.name == "Drama" })
+
+            val animeNeighbors = core.neighbors(animeSeedId, limit = 40)
+            assertTrue(animeNeighbors.any { it.predicate == "studio" && it.entity.name == "WIT STUDIO" })
+            assertTrue(animeNeighbors.any { it.predicate == "genre" && it.entity.name == "Action" })
+            assertTrue(animeNeighbors.any { it.predicate == "tag" && it.entity.name == "Revenge" })
+
+            val albumNeighbors = core.neighbors(albumSeedId, limit = 30)
+            assertTrue(albumNeighbors.any { it.predicate == "artist" && it.entity.name == "Vince Guaraldi Trio" })
+            assertTrue(albumNeighbors.any { it.predicate == "genre" && it.entity.name == "Jazz" })
+
+            val okNeighbors = core.neighbors(okComputerSeedId, limit = 40)
+            assertTrue(okNeighbors.any { it.predicate == "artist" && it.entity.name == "Radiohead" })
+            assertTrue(okNeighbors.any { it.predicate == "label" && it.entity.name == "Parlophone" })
+            assertTrue(okNeighbors.any { it.predicate == "genre" && it.entity.name == "alternative rock" })
+            assertTrue(okNeighbors.all { it.weight in 0.0..1.0 })
+        }
+    }
 }

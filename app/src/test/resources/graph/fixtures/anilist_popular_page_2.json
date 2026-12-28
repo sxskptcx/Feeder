@@ -1,0 +1,100 @@
+{
+  "data": {
+    "Page": {
+      "pageInfo": {
+        "hasNextPage": false,
+        "currentPage": 2
+      },
+      "media": [
+        {
+          "id": 221728,
+          "title": {
+            "romaji": "NEXT GRIDMAN PROJECT (Provisional Title)",
+            "english": null,
+            "native": "NEXT GRIDMAN PROJECT （仮）"
+          },
+          "synonyms": [
+            "NEXT グリッドマン"
+          ],
+          "format": null,
+          "episodes": null,
+          "status": "NOT_YET_RELEASED",
+          "startDate": {
+            "year": null,
+            "month": null,
+            "day": null
+          },
+          "seasonYear": null,
+          "popularity": 0,
+          "favourites": 0,
+          "averageScore": null,
+          "genres": [
+            "Mecha",
+            "Sci-Fi"
+          ],
+          "tags": [],
+          "studios": {
+            "nodes": [
+              {
+                "id": 453,
+                "name": "Tsuburaya Productions"
+              },
+              {
+                "id": 6225,
+                "name": "TriF studio"
+              },
+              {
+                "id": 144,
+                "name": "Pony Canyon"
+              }
+            ]
+          }
+        },
+        {
+          "id": 216620,
+          "title": {
+            "romaji": "Lingjing Xingzhe",
+            "english": "Spiritual Realm Walker",
+            "native": "灵境行者"
+          },
+          "synonyms": [],
+          "format": "ONA",
+          "episodes": 24,
+          "status": "RELEASING",
+          "startDate": {
+            "year": 2026,
+            "month": 9,
+            "day": 3
+          },
+          "seasonYear": 2026,
+          "popularity": 273,
+          "favourites": 8,
+          "averageScore": null,
+          "genres": [
+            "Action",
+            "Adventure",
+            "Supernatural"
+          ],
+          "tags": [
+            {
+              "name": "Full CGI",
+              "rank": 20
+            }
+          ],
+          "studios": {
+            "nodes": [
+              {
+                "id": 6470,
+                "name": "Motion Magic"
+              },
+              {
+                "id": 6382,
+                "name": "Tencent Penguin Pictures"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
