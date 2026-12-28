@@ -32,6 +32,8 @@ Example:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import functools
 import gzip
 import hashlib
 import json
@@ -40,6 +42,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -55,7 +58,7 @@ MAGIC = "FEEDER_ENTITY_SEED_V1"
 SCHEMA_VERSION = 1
 DEFAULT_CACHE_DIR = "scripts/.seed_cache"
 DEFAULT_OUTPUT = "app/src/main/assets/entities_seed.bin"
-DEFAULT_SUMMARY = "docs/evidence/entity_seed_phase2_3.md"
+DEFAULT_SUMMARY = "docs/evidence/entity_seed_expansion_2_10.md"
 MAX_NAME_CHARS = 160
 MAX_EXTRA_CHARS = 512
 MAX_CATEGORIES = 10
@@ -141,6 +144,27 @@ def normalize_name(raw):
             out.append(" ")
             space = True
     return "".join(out).strip()
+
+
+def _name_preference(name):
+    """Deterministic display-name ranking: natural mixed/title case first, then stable text."""
+    if not name:
+        return (3, "")
+    if name.islower():
+        case_rank = 2
+    elif name.isupper():
+        case_rank = 1
+    else:
+        case_rank = 0
+    return (case_rank, name)
+
+
+def preferred_name(current, candidate):
+    if not current:
+        return candidate
+    if not candidate:
+        return current
+    return candidate if _name_preference(candidate) < _name_preference(current) else current
 
 
 def clean_list(values, limit):
@@ -229,11 +253,15 @@ def epoch_to_date(raw):
 # Cached, rate-limited HTTP client
 # ---------------------------------------------------------------------------
 class Fetcher:
+    """Thread-safe cached HTTP client with one serialized rate-limited lane per host."""
+
     def __init__(self, cache_dir: Path, offline: bool):
         self.cache_dir = cache_dir
         self.offline = offline
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.last_request = {}
+        self._stats_lock = threading.Lock()
+        self._host_locks = defaultdict(threading.Lock)
+        self._last_request = {}
         self.network_fetches = 0
         self.cache_hits = 0
         self.source_requests = Counter()
@@ -246,14 +274,22 @@ class Fetcher:
     def _cache_path(self, source, key, suffix):
         return self.cache_dir / source / f"{self._slug(key)}.{suffix}"
 
-    def _throttle(self, source, min_interval):
-        last = self.last_request.get(source)
+    def _stat(self, attr, delta=1):
+        with self._stats_lock:
+            setattr(self, attr, getattr(self, attr) + delta)
+
+    def _record_failure(self, message):
+        with self._stats_lock:
+            self.failures.append(message)
+
+    def _throttle(self, host, min_interval):
+        last = self._last_request.get(host)
         if last is not None:
             elapsed = time.time() - last
             if elapsed < min_interval:
                 wait = min_interval - elapsed
                 if wait > 5.0:
-                    print(f"  [wait {wait:.1f}s] {source}", file=sys.stderr)
+                    print(f"  [wait {wait:.1f}s] {host}", file=sys.stderr, flush=True)
                 time.sleep(wait)
 
     def get_bytes(
@@ -274,69 +310,76 @@ class Fetcher:
     ):
         path = self._cache_path(source, key, suffix)
         if path.exists():
-            self.cache_hits += 1
+            self._stat("cache_hits")
             return path.read_bytes()
         if self.offline:
-            print(f"  [offline missing] {source}/{key}", file=sys.stderr)
+            print(f"  [offline missing] {source}/{key}", file=sys.stderr, flush=True)
             return None
 
-        attempts = max_retries if retry_on_rate else 1
-        current_url = url
-        remaining_redirects = redirects
-        for attempt in range(attempts):
-            self._throttle(source, min_interval)
-            req_headers = {"User-Agent": UA, "Accept": "*/*"}
-            if headers:
-                req_headers.update(headers)
-            req = urllib.request.Request(
-                current_url,
-                data=data,
-                headers=req_headers,
-                method=method or ("POST" if data is not None else "GET"),
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    raw = resp.read()
-                self.last_request[source] = time.time()
-                self.network_fetches += 1
-                self.source_requests[source] += 1
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_bytes(raw)
-                os.replace(tmp, path)
-                return raw
-            except urllib.error.HTTPError as error:
-                self.last_request[source] = time.time()
-                if error.code in (301, 302, 303, 307, 308) and remaining_redirects > 0:
-                    location = error.headers.get("Location") if error.headers else None
-                    if location:
-                        current_url = urllib.parse.urljoin(current_url, location)
-                        remaining_redirects -= 1
+        host = urllib.parse.urlparse(url).netloc.lower() or source
+        with self._host_locks[host]:
+            # Another lane/thread may have populated the same key while we waited.
+            if path.exists():
+                self._stat("cache_hits")
+                return path.read_bytes()
+            attempts = max_retries if retry_on_rate else 1
+            current_url = url
+            remaining_redirects = redirects
+            for attempt in range(attempts):
+                self._throttle(host, min_interval)
+                req_headers = {"User-Agent": UA, "Accept": "*/*"}
+                if headers:
+                    req_headers.update(headers)
+                req = urllib.request.Request(
+                    current_url,
+                    data=data,
+                    headers=req_headers,
+                    method=method or ("POST" if data is not None else "GET"),
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        raw = resp.read()
+                    self._last_request[host] = time.time()
+                    self._stat("network_fetches")
+                    with self._stats_lock:
+                        self.source_requests[source] += 1
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_name(path.name + f".{threading.get_ident()}.tmp")
+                    tmp.write_bytes(raw)
+                    os.replace(tmp, path)
+                    return raw
+                except urllib.error.HTTPError as error:
+                    self._last_request[host] = time.time()
+                    if error.code in (301, 302, 303, 307, 308) and remaining_redirects > 0:
+                        location = error.headers.get("Location") if error.headers else None
+                        if location:
+                            current_url = urllib.parse.urljoin(current_url, location)
+                            remaining_redirects -= 1
+                            continue
+                    if error.code in (429, 503) and retry_on_rate and attempt < attempts - 1:
+                        retry_after = error.headers.get("Retry-After") if error.headers else None
+                        try:
+                            wait = max(float(retry_after), 1.0) if retry_after else 2.0 * (attempt + 1)
+                        except (TypeError, ValueError):
+                            wait = 2.0 * (attempt + 1)
+                        wait = min(wait, 30.0)
+                        print(f"  [retry] {source}/{key} HTTP {error.code}; waiting {wait:.1f}s", file=sys.stderr, flush=True)
+                        time.sleep(wait)
                         continue
-                if error.code in (429, 503) and retry_on_rate and attempt < attempts - 1:
-                    retry_after = error.headers.get("Retry-After") if error.headers else None
-                    try:
-                        wait = max(float(retry_after), 1.0) if retry_after else 2.0 * (attempt + 1)
-                    except (TypeError, ValueError):
-                        wait = 2.0 * (attempt + 1)
-                    wait = min(wait, 30.0)
-                    print(f"  [retry] {source}/{key} HTTP {error.code}; waiting {wait:.1f}s", file=sys.stderr)
-                    time.sleep(wait)
-                    continue
-                self.failures.append(f"{source}/{key}: HTTP {error.code}")
-                print(f"  [http {error.code}] {source}/{key}", file=sys.stderr)
-                return None
-            except Exception as error:  # noqa: BLE001
-                self.last_request[source] = time.time()
-                if retry_on_rate and attempt < attempts - 1:
-                    wait = min(2.0 * (attempt + 1), 15.0)
-                    print(f"  [retry] {source}/{key} {error}; waiting {wait:.1f}s", file=sys.stderr)
-                    time.sleep(wait)
-                    continue
-                self.failures.append(f"{source}/{key}: {type(error).__name__}: {error}")
-                print(f"  [error] {source}/{key}: {error}", file=sys.stderr)
-                return None
-        return None
+                    self._record_failure(f"{source}/{key}: HTTP {error.code}")
+                    print(f"  [http {error.code}] {source}/{key}", file=sys.stderr, flush=True)
+                    return None
+                except Exception as error:  # noqa: BLE001
+                    self._last_request[host] = time.time()
+                    if retry_on_rate and attempt < attempts - 1:
+                        wait = min(2.0 * (attempt + 1), 15.0)
+                        print(f"  [retry] {source}/{key} {error}; waiting {wait:.1f}s", file=sys.stderr, flush=True)
+                        time.sleep(wait)
+                        continue
+                    self._record_failure(f"{source}/{key}: {type(error).__name__}: {error}")
+                    print(f"  [error] {source}/{key}: {error}", file=sys.stderr, flush=True)
+                    return None
+            return None
 
     def get_json(self, source, key, url, **kwargs):
         raw = self.get_bytes(source, key, url, **kwargs)
@@ -345,8 +388,15 @@ class Fetcher:
         try:
             return json.loads(raw.decode("utf-8-sig", errors="replace"))
         except Exception as error:  # noqa: BLE001
-            self.failures.append(f"{source}/{key}: JSON parse: {error}")
-            print(f"  [json error] {source}/{key}: {error}", file=sys.stderr)
+            self._record_failure(f"{source}/{key}: JSON parse: {error}")
+            print(f"  [json error] {source}/{key}: {error}", file=sys.stderr, flush=True)
+            # Never let an HTTP-200 error body (e.g. transient proxy text) poison the cache.
+            if not self.offline:
+                suffix = kwargs.get("suffix", "json")
+                try:
+                    self._cache_path(source, key, suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
             return None
 
 
@@ -399,9 +449,9 @@ class EntityBuilder:
                 "status": None,
             }
             self.entities[key] = rec
-        elif len(name) > 0 and (not rec["name"] or (rec["name"].islower() and not name.islower())):
+        else:
             # Prefer a natural-cased display name deterministically.
-            rec["name"] = name
+            rec["name"] = preferred_name(rec["name"], name)
         rec["refs"].add((str(source), str(source_id or norm)[:120]))
         for value in clean_list(categories, MAX_CATEGORIES):
             rec["categories"].add(value)
@@ -428,6 +478,51 @@ class EntityBuilder:
         if status:
             rec["status"] = clean_text(status, 40).lower()
         return key
+
+    def merge_from(self, other):
+        """Merge another builder in a deterministic key order (safe for concurrent collectors)."""
+        for key in sorted(other.entities.keys(), key=lambda k: (k[0], k[1])):
+            rec = other.entities[key]
+            target = self.entities.get(key)
+            if target is None:
+                self.entities[key] = {
+                    "name": rec["name"],
+                    "kind": rec["kind"],
+                    "categories": set(rec["categories"]),
+                    "tags": set(rec["tags"]),
+                    "aliases": set(rec["aliases"]),
+                    "refs": set(rec["refs"]),
+                    "popularity": rec["popularity"],
+                    "release_year": rec["release_year"],
+                    "start_year": rec["start_year"],
+                    "release_date": rec["release_date"],
+                    "status": rec["status"],
+                }
+                continue
+            target["name"] = preferred_name(target["name"], rec["name"])
+            target["categories"].update(rec["categories"])
+            target["tags"].update(rec["tags"])
+            target["aliases"].update(rec["aliases"])
+            target["refs"].update(rec["refs"])
+            target["popularity"] = max(target["popularity"], rec["popularity"])
+            for field, chooser in (
+                ("release_year", min),
+                ("start_year", min),
+                ("release_date", min),
+            ):
+                value = rec.get(field)
+                if value is not None:
+                    old = target.get(field)
+                    target[field] = value if old is None else chooser(old, value)
+            if rec.get("status"):
+                if not target.get("status") or rec["status"] != "upcoming":
+                    target["status"] = rec["status"]
+        for (subject_key, predicate, object_key) in sorted(other.relations.keys()):
+            weight = other.relations[(subject_key, predicate, object_key)]
+            relation_key = (subject_key, predicate, object_key)
+            old = self.relations.get(relation_key)
+            if old is None or weight > old:
+                self.relations[relation_key] = weight
 
     def relate(self, subject_key, predicate, object_key, weight=0.8):
         if not subject_key or not object_key or subject_key == object_key:
@@ -483,9 +578,10 @@ def collect_steamspy(builder, fetcher, pages=3):
             min_interval=60.0,
         )
         if not isinstance(data, dict) or not data:
-            break
+            print(f"  steamspy page {page}: no data (stopping)", file=sys.stderr, flush=True)
+            continue
         entries = sorted(data.values(), key=lambda row: str(row.get("appid", "")))
-        print(f"  steamspy page {page}: {len(entries)} entries", file=sys.stderr)
+        print(f"  steamspy page {page}: {len(entries)} entries", file=sys.stderr, flush=True)
         owner_anchors = [(100, 0.03), (10000, 0.22), (100000, 0.42), (1000000, 0.60), (10000000, 0.78), (200000000, 0.98)]
         for row in entries:
             name = clean_text(row.get("name"))
@@ -506,10 +602,10 @@ def collect_steamspy(builder, fetcher, pages=3):
             genre = clean_text(row.get("genre"))
             cats = ["Games", "Steam"]
             if genre:
-                cats.extend([part.strip() for part in genre.split(",")][:4])
+                cats.extend([part.strip() for part in genre.split(",")][:3])
             tags = ["steamspy"]
             if row.get("tags") and isinstance(row["tags"], dict):
-                tags.extend(list(row["tags"].keys())[:8])
+                tags.extend(list(row["tags"].keys())[:5])
             if row.get("is_free") or str(row.get("price")) == "0":
                 tags.append("free")
             year = parse_year(row.get("release_date"))
@@ -669,7 +765,7 @@ def collect_freetogame(builder, fetcher):
             builder.relate(key, "platform", plkey, 0.6)
 
 
-def collect_cheapshark(builder, fetcher, pages=5):
+def collect_cheapshark(builder, fetcher, pages=10):
     print("Collecting CheapShark...", file=sys.stderr)
     anchors = [(0, 0.05), (100, 0.18), (1000, 0.35), (10000, 0.55), (100000, 0.75), (1000000, 0.95)]
     collected = 0
@@ -718,7 +814,7 @@ def collect_cheapshark(builder, fetcher, pages=5):
     print(f"  cheapshark deals: {collected}", file=sys.stderr)
 
 
-def collect_tvmaze(builder, fetcher, pages=80):
+def collect_tvmaze(builder, fetcher, pages=240):
     print("Collecting TVmaze...", file=sys.stderr)
     anchors = [(0, 0.04), (5, 0.20), (20, 0.40), (50, 0.65), (100, 0.88), (200, 0.98)]
     total = 0
@@ -727,9 +823,10 @@ def collect_tvmaze(builder, fetcher, pages=80):
             "tvmaze",
             f"shows_page_{page}",
             f"https://api.tvmaze.com/shows?page={page}",
-            min_interval=0.55,
+            min_interval=0.52,
         )
         if not isinstance(data, list) or not data:
+            print(f"  tvmaze page {page}: end/no data", file=sys.stderr, flush=True)
             break
         for show in data:
             if not isinstance(show, dict):
@@ -764,9 +861,8 @@ def collect_tvmaze(builder, fetcher, pages=80):
                 show_id,
                 name,
                 TV_SHOW,
-                categories=["TV", "Shows"] + genres,
-                tags=genres + ([show.get("type")] if show.get("type") else []) +
-                     ([show.get("language")] if show.get("language") else []),
+                categories=["TV"] + genres[:3],
+                tags=genres[:4] + ([show.get("type")] if show.get("type") else []),
                 aliases=aliases,
                 popularity=pop,
                 release_year=parse_year(premiered),
@@ -788,7 +884,9 @@ def collect_tvmaze(builder, fetcher, pages=80):
                     categories=["Creator", "Network", "TV"], popularity=0.28,
                 )
                 builder.relate(key, "network", nkey, 0.85)
-    print(f"  tvmaze shows: {total}", file=sys.stderr)
+        if page % 40 == 0:
+            print(f"  tvmaze page {page}: total shows {total}", file=sys.stderr, flush=True)
+    print(f"  tvmaze shows: {total}", file=sys.stderr, flush=True)
 
 
 def _anilist_page(fetcher, key, query, variables, min_interval=2.1):
@@ -805,8 +903,8 @@ def _anilist_page(fetcher, key, query, variables, min_interval=2.1):
     )
 
 
-def collect_anilist(builder, fetcher, popular_pages=15, obscure_pages=15):
-    print("Collecting AniList...", file=sys.stderr)
+def collect_anilist(builder, fetcher, popular_pages=60, obscure_pages=80, recent_pages=40, upcoming_pages=15):
+    print("Collecting AniList...", file=sys.stderr, flush=True)
     query_tpl = """
     query ($page: Int) {
       Page(page: $page, perPage: 50) {
@@ -828,11 +926,18 @@ def collect_anilist(builder, fetcher, popular_pages=15, obscure_pages=15):
       }
     }
     """
-    popular_q = query_tpl % "type: ANIME, sort: POPULARITY_DESC"
-    obscure_q = query_tpl % "type: ANIME, popularity_lesser: 5000, sort: START_DATE_DESC"
+    modes = [
+        ("popular", "type: ANIME, sort: POPULARITY_DESC", popular_pages),
+        ("obscure", "type: ANIME, popularity_lesser: 5000, sort: START_DATE_DESC", obscure_pages),
+        ("recent", "type: ANIME, sort: START_DATE_DESC", recent_pages),
+        ("upcoming", "type: ANIME, status: NOT_YET_RELEASED, sort: POPULARITY_DESC", upcoming_pages),
+    ]
     anchors = [(1, 0.03), (5000, 0.24), (50000, 0.50), (500000, 0.85), (1000000, 0.98)]
     total = 0
-    for mode, query, max_pages in (("popular", popular_q, popular_pages), ("obscure", obscure_q, obscure_pages)):
+    for mode, filter_expr, max_pages in modes:
+        if max_pages <= 0:
+            continue
+        query = query_tpl % filter_expr
         for page in range(1, max_pages + 1):
             data = _anilist_page(fetcher, f"{mode}_p{page:03d}", query, {"page": page})
             if not isinstance(data, dict):
@@ -874,20 +979,20 @@ def collect_anilist(builder, fetcher, popular_pages=15, obscure_pages=15):
                     except (TypeError, ValueError):
                         pass
                 status = clean_text(media.get("status"), 40)
-                key = builder.add(
+                key_out = builder.add(
                     "anilist",
                     anime_id,
                     name,
                     ANIME,
-                    categories=["Anime", "Media"] + genres,
-                    tags=genres + tag_names[:8] + ([media.get("format")] if media.get("format") else []),
-                    aliases=aliases,
+                    categories=["Anime", "Media"] + genres[:4],
+                    tags=genres[:4] + tag_names[:4] + ([media.get("format")] if media.get("format") else []),
+                    aliases=aliases[:4],
                     popularity=pop,
                     release_year=year,
                     release_date=rel_date,
                     status=status,
                 )
-                if not key:
+                if not key_out:
                     continue
                 total += 1
                 for genre in genres[:6]:
@@ -895,7 +1000,7 @@ def collect_anilist(builder, fetcher, popular_pages=15, obscure_pages=15):
                         "anilist", f"d:{normalize_name(genre)[:60]}", genre, TOPIC,
                         categories=["Genre", "Anime"], popularity=0.24,
                     )
-                    builder.relate(key, "genre", gkey, 0.78)
+                    builder.relate(key_out, "genre", gkey, 0.78)
                 studios = ((media.get("studios") or {}).get("nodes")) or []
                 for studio in studios[:4]:
                     if not isinstance(studio, dict):
@@ -907,15 +1012,16 @@ def collect_anilist(builder, fetcher, popular_pages=15, obscure_pages=15):
                         "anilist", str(studio.get("id") or f"d:{normalize_name(sname)[:60]}"), sname, CREATOR,
                         categories=["Creator", "Studio", "Anime"], popularity=0.28,
                     )
-                    builder.relate(key, "studio", s_key, 0.85)
+                    builder.relate(key_out, "studio", s_key, 0.85)
                 for tag in tag_names[:3]:
                     tkey = builder.add_related(
                         "anilist", f"d:{normalize_name(tag)[:60]}", tag, TOPIC,
                         categories=["Tag", "Anime"], popularity=0.18,
                     )
-                    builder.relate(key, "tag", tkey, 0.55)
-    print(f"  anilist media: {total}", file=sys.stderr)
-
+                    builder.relate(key_out, "tag", tkey, 0.55)
+            if page % 25 == 0:
+                print(f"  anilist {mode} page {page}: total media {total}", file=sys.stderr, flush=True)
+    print(f"  anilist media: {total}", file=sys.stderr, flush=True)
 
 def _mb_richness_popularity(artist):
     tags = artist.get("tags") or []
@@ -934,8 +1040,8 @@ def _mb_richness_popularity(artist):
     return max(0.05, min(0.42, 0.08 + 0.34 * richness))
 
 
-def collect_musicbrainz(builder, fetcher):
-    print("Collecting MusicBrainz...", file=sys.stderr)
+def collect_musicbrainz(builder, fetcher, pages_per_tag=3):
+    print("Collecting MusicBrainz...", file=sys.stderr, flush=True)
     tags = [
         "experimental", "noise", "ambient", "electronic", "indie", "punk", "metal",
         "jazz", "hip hop", "classical", "folk", "techno", "house", "idm", "shoegaze",
@@ -943,91 +1049,112 @@ def collect_musicbrainz(builder, fetcher):
         "soul", "funk", "reggae", "blues", "country", "pop", "rock", "rap",
         "black metal", "death metal", "hardcore", "vaporwave", "hyperpop", "dk",
         "minimal", "breaks", "dub", "garage", "emo", "math rock", "post-rock",
+        "synth-pop", "dream pop", "trip hop", "drum and bass", "dubstep", "gospel",
+        "salsa", "afrobeat", "bossa nova", "flamenco", "bluegrass", "grindcore",
+        "sludge metal", "stoner rock", "mathcore", "post-metal", "neo-soul", "new wave",
     ]
     total = 0
-    for tag in tags:
-        query = urllib.parse.urlencode({"query": f"tag:{tag}", "fmt": "json", "limit": 100})
-        data = fetcher.get_json(
-            "musicbrainz",
-            f"artist_tag_{tag}",
-            f"https://musicbrainz.org/ws/2/artist?{query}",
-            min_interval=1.05,
-            retry_on_rate=True,
-            max_retries=3,
-            timeout=30,
-        )
-        if not isinstance(data, dict):
-            continue
-        artists = data.get("artists") or []
-        for artist in artists:
-            if not isinstance(artist, dict):
-                continue
-            name = clean_text(artist.get("name"))
-            mbid = str(artist.get("id") or "").strip()
-            if not name or not mbid:
-                continue
-            tags_list = [
-                clean_text(t.get("name")) for t in (artist.get("tags") or [])
-                if isinstance(t, dict) and clean_text(t.get("name"))
-            ]
-            aliases = [
-                clean_text(a.get("name")) for a in (artist.get("aliases") or [])
-                if isinstance(a, dict) and clean_text(a.get("name"))
-            ]
-            area = artist.get("area") if isinstance(artist.get("area"), dict) else {}
-            begin_area = artist.get("begin-area") if isinstance(artist.get("begin-area"), dict) else {}
-            area_name = clean_text(area.get("name"))
-            country = clean_text(artist.get("country"))
-            life = artist.get("life-span") if isinstance(artist.get("life-span"), dict) else {}
-            begin_year = parse_year(life.get("begin"))
-            artist_type = clean_text(artist.get("type"))
-            pop = _mb_richness_popularity(artist)
-            key = builder.add(
+    for tag_index, tag in enumerate(tags):
+        for page in range(pages_per_tag):
+            if page == 0:
+                key = f"artist_tag_{tag}"
+            else:
+                key = f"artist_tag_{tag}_p{page}"
+            query = urllib.parse.urlencode({
+                "query": f"tag:{tag}",
+                "fmt": "json",
+                "limit": 100,
+                "offset": page * 100,
+            })
+            data = fetcher.get_json(
                 "musicbrainz",
-                mbid,
-                name,
-                MUSIC_ARTIST,
-                categories=["Music", "Artist"] + ([artist_type] if artist_type else []) + ([country] if country else []),
-                tags=tags_list + ([tag] if tag else []) + ([country] if country else []),
-                aliases=aliases,
-                popularity=pop,
-                start_year=begin_year,
+                key,
+                f"https://musicbrainz.org/ws/2/artist?{query}",
+                min_interval=1.1,
+                retry_on_rate=True,
+                max_retries=3,
+                timeout=30,
             )
-            if not key:
+            if not isinstance(data, dict):
                 continue
-            total += 1
-            if tags_list:
+            artists = data.get("artists") or []
+            if not artists:
+                break
+            for artist in artists:
+                if not isinstance(artist, dict):
+                    continue
+                name = clean_text(artist.get("name"))
+                mbid = str(artist.get("id") or "").strip()
+                if not name or not mbid:
+                    continue
+                tags_list = [
+                    clean_text(t.get("name")) for t in (artist.get("tags") or [])
+                    if isinstance(t, dict) and clean_text(t.get("name"))
+                ]
+                aliases = [
+                    clean_text(a.get("name")) for a in (artist.get("aliases") or [])
+                    if isinstance(a, dict) and clean_text(a.get("name"))
+                ]
+                area = artist.get("area") if isinstance(artist.get("area"), dict) else {}
+                begin_area = artist.get("begin-area") if isinstance(artist.get("begin-area"), dict) else {}
+                area_name = clean_text(area.get("name"))
+                country = clean_text(artist.get("country"))
+                life = artist.get("life-span") if isinstance(artist.get("life-span"), dict) else {}
+                begin_year = parse_year(life.get("begin"))
+                artist_type = clean_text(artist.get("type"))
+                pop = _mb_richness_popularity(artist)
+                key_out = builder.add(
+                    "musicbrainz",
+                    mbid,
+                    name,
+                    MUSIC_ARTIST,
+                    categories=["Music", "Artist"] + ([artist_type] if artist_type else []),
+                    tags=tags_list[:4] + ([tag] if tag else []) + ([country] if country else []),
+                    aliases=aliases[:4],
+                    popularity=pop,
+                    start_year=begin_year,
+                )
+                if not key_out:
+                    continue
+                total += 1
                 for t in tags_list[:6]:
                     tkey = builder.add_related(
                         "musicbrainz", f"d:{normalize_name(t)[:60]}", t, TOPIC,
                         categories=["Genre", "Music"], popularity=0.20,
                     )
-                    builder.relate(key, "genre", tkey, 0.7)
-            if area_name:
-                akey = builder.add_related(
-                    "musicbrainz", f"d:{normalize_name(area_name)[:60]}", area_name, PLACE,
-                    categories=["Place", "Music"], popularity=0.18,
-                )
-                builder.relate(key, "from_area", akey, 0.65)
-            if begin_area.get("name"):
-                barea = clean_text(begin_area.get("name"))
-                bkey = builder.add_related(
-                    "musicbrainz", f"d:{normalize_name(barea)[:60]}", barea, PLACE,
-                    categories=["Place", "Music"], popularity=0.15,
-                )
-                builder.relate(key, "begin_area", bkey, 0.55)
-            if country:
-                ckey = builder.add_related(
-                    "musicbrainz", f"d:{normalize_name(country)[:60]}", country, PLACE,
-                    categories=["Place", "Country"], popularity=0.20,
-                )
-                builder.relate(key, "country", ckey, 0.55)
-    print(f"  musicbrainz artists: {total}", file=sys.stderr)
-
+                    builder.relate(key_out, "genre", tkey, 0.7)
+                if area_name:
+                    akey = builder.add_related(
+                        "musicbrainz", f"d:{normalize_name(area_name)[:60]}", area_name, PLACE,
+                        categories=["Place", "Music"], popularity=0.18,
+                    )
+                    builder.relate(key_out, "from_area", akey, 0.65)
+                if begin_area.get("name"):
+                    barea = clean_text(begin_area.get("name"))
+                    bkey = builder.add_related(
+                        "musicbrainz", f"d:{normalize_name(barea)[:60]}", barea, PLACE,
+                        categories=["Place", "Music"], popularity=0.15,
+                    )
+                    builder.relate(key_out, "begin_area", bkey, 0.55)
+                if country:
+                    ckey = builder.add_related(
+                        "musicbrainz", f"d:{normalize_name(country)[:60]}", country, PLACE,
+                        categories=["Place", "Country"], popularity=0.20,
+                    )
+                    builder.relate(key_out, "country", ckey, 0.55)
+        if tag_index % 8 == 7:
+            print(
+                f"  musicbrainz tags {tag_index+1}/{len(tags)}: {total} artists",
+                file=sys.stderr, flush=True,
+            )
+    print(f"  musicbrainz artists: {total}", file=sys.stderr, flush=True)
 
 def collect_itunes_rss(builder, fetcher):
-    print("Collecting Apple iTunes RSS...", file=sys.stderr)
-    countries = ["us", "gb", "de", "fr", "jp", "kr", "br", "ca", "au", "se", "nl", "it", "es", "mx"]
+    print("Collecting Apple iTunes RSS...", file=sys.stderr, flush=True)
+    countries = [
+        "us", "gb", "de", "fr", "jp", "kr", "br", "ca", "au", "se", "nl", "it", "es", "mx",
+        "in", "ru", "pl", "tr", "za", "ar", "cl", "co", "id", "ph", "th", "vn", "eg", "sa",
+    ]
     total = 0
     for country in countries:
         data = fetcher.get_json(
@@ -1100,107 +1227,213 @@ def collect_itunes_rss(builder, fetcher):
                     categories=["Genre", "Music"], popularity=0.22,
                 )
                 builder.relate(key, "genre", gkey, 0.7)
-    print(f"  itunes albums: {total}", file=sys.stderr)
+    print(f"  itunes albums: {total}", file=sys.stderr, flush=True)
 
 
-def collect_open_library(builder, fetcher):
-    print("Collecting Open Library...", file=sys.stderr)
+def collect_open_library(builder, fetcher, pages=2):
+    print("Collecting Open Library...", file=sys.stderr, flush=True)
     subjects = [
         "science fiction", "fantasy", "mystery", "romance", "horror", "thriller",
         "historical fiction", "biography", "philosophy", "poetry", "science",
         "mathematics", "physics", "computer science", "history", "classic literature",
         "young adult", "comics", "art", "music", "cooking", "travel", "politics",
-        "economics", "psychology",
+        "economics", "psychology", "adventure", "crime", "drama", "essays",
+        "folklore", "gothic", "humor", "journalism", "language", "law", "literature",
+        "medicine", "military", "mythology", "nature", "nautical", "performing arts",
+        "photography", "religion", "romance fiction", "satire", "science fiction films",
+        "short stories", "sociology", "technology", "war", "western", "women",
     ]
     anchors = [(1, 0.05), (3, 0.15), (10, 0.28), (50, 0.48), (200, 0.70), (1000, 0.95)]
     total = 0
+    fields = "key,title,author_name,author_key,first_publish_year,edition_count,subject,cover_i,language,ia"
     for subject in subjects:
-        fields = "key,title,author_name,author_key,first_publish_year,edition_count,subject,cover_i,language,ia"
-        url = "https://openlibrary.org/search.json?" + urllib.parse.urlencode({
-            "q": f'subject:"{subject}"',
-            "limit": 100,
-            "fields": fields,
-        })
-        data = fetcher.get_json(
-            "open_library",
-            f"subject_{subject}",
-            url,
-            min_interval=1.05,
-            timeout=30,
-        )
-        if not isinstance(data, dict):
-            continue
-        for doc in data.get("docs") or []:
-            if not isinstance(doc, dict):
-                continue
-            name = clean_text(doc.get("title"))
-            work_key = str(doc.get("key") or "").strip()
-            if not name or not work_key:
-                continue
-            doc_subjects = [clean_text(s) for s in (doc.get("subject") or []) if clean_text(s)]
-            authors = doc.get("author_name") or []
-            author_keys = doc.get("author_key") or []
-            langs = doc.get("language") or []
-            edition_count = doc.get("edition_count") or 0
-            pop = log_score(edition_count, anchors)
-            key = builder.add(
-                "open_library",
-                work_key,
-                name,
-                BOOK,
-                categories=["Books", "Literature", subject] + doc_subjects[:4],
-                tags=doc_subjects[:10] + [clean_text(x) for x in langs[:3]],
-                aliases=[],
-                popularity=pop,
-                release_year=parse_year(doc.get("first_publish_year")),
-            )
-            if not key:
-                continue
-            total += 1
-            for idx, author in enumerate(authors[:4]):
-                author = clean_text(author)
-                if not author:
-                    continue
-                aid = str(author_keys[idx]) if idx < len(author_keys) and author_keys[idx] else f"d:{normalize_name(author)[:60]}"
-                akey = builder.add_related(
-                    "open_library", aid, author, CREATOR,
-                    categories=["Creator", "Author", "Books"], popularity=min(0.8, max(0.15, pop * 0.8)),
+        for page_num in range(1, pages + 1):
+            params = {"q": f'subject:"{subject}"', "limit": 100, "fields": fields}
+            key = f"subject_{subject}"
+            if page_num > 1:
+                params["page"] = page_num
+                key = f"subject_{subject}_p{page_num}"
+            url = "https://openlibrary.org/search.json?" + urllib.parse.urlencode(params)
+            try:
+                data = fetcher.get_json(
+                    "open_library",
+                    key,
+                    url,
+                    min_interval=1.2,
+                    timeout=30,
                 )
-                builder.relate(key, "author", akey, 0.9)
-            for sub in doc_subjects[:3]:
-                if len(sub) < 2 or not any(ch.isalpha() for ch in sub):
+            except Exception as error:  # noqa: BLE001
+                print(f"  [open_library] {subject} p{page_num}: {error}", file=sys.stderr, flush=True)
+                continue
+            if not isinstance(data, dict):
+                continue
+            docs = data.get("docs") or []
+            if not docs:
+                break
+            for doc in docs:
+                if not isinstance(doc, dict):
                     continue
-                skey = builder.add_related(
-                    "open_library", f"d:{normalize_name(sub)[:60]}", sub, TOPIC,
-                    categories=["Subject", "Books"], popularity=0.16,
+                name = clean_text(doc.get("title"))
+                work_key = str(doc.get("key") or "").strip()
+                if not name or not work_key:
+                    continue
+                doc_subjects = [clean_text(s) for s in (doc.get("subject") or []) if clean_text(s)]
+                authors = doc.get("author_name") or []
+                author_keys = doc.get("author_key") or []
+                langs = doc.get("language") or []
+                edition_count = doc.get("edition_count") or 0
+                pop = log_score(edition_count, anchors)
+                key_out = builder.add(
+                    "open_library",
+                    work_key,
+                    name,
+                    BOOK,
+                    categories=["Books", "Literature", subject] + doc_subjects[:2],
+                    tags=doc_subjects[:4] + [clean_text(x) for x in langs[:2]],
+                    aliases=[],
+                    popularity=pop,
+                    release_year=parse_year(doc.get("first_publish_year")),
                 )
-                builder.relate(key, "subject", skey, 0.5)
-    print(f"  open library books: {total}", file=sys.stderr)
-
+                if not key_out:
+                    continue
+                total += 1
+                for idx, author in enumerate(authors[:4]):
+                    author = clean_text(author)
+                    if not author:
+                        continue
+                    aid = str(author_keys[idx]) if idx < len(author_keys) and author_keys[idx] else f"d:{normalize_name(author)[:60]}"
+                    akey = builder.add_related(
+                        "open_library", aid, author, CREATOR,
+                        categories=["Creator", "Author", "Books"], popularity=min(0.8, max(0.15, pop * 0.8)),
+                    )
+                    builder.relate(key_out, "author", akey, 0.9)
+                for sub in doc_subjects[:3]:
+                    if len(sub) < 2 or not any(ch.isalpha() for ch in sub):
+                        continue
+                    skey = builder.add_related(
+                        "open_library", f"d:{normalize_name(sub)[:60]}", sub, TOPIC,
+                        categories=["Subject", "Books"], popularity=0.16,
+                    )
+                    builder.relate(key_out, "subject", skey, 0.5)
+        if subjects.index(subject) % 10 == 9:
+            print(f"  open library subjects {subjects.index(subject)+1}/{len(subjects)}: {total} works", file=sys.stderr, flush=True)
+    print(f"  open library books: {total}", file=sys.stderr, flush=True)
 
 WIKIPEDIA_QUERIES = [
-    ("history", HISTORY, "History"),
-    ("ancient history", HISTORY, "History"),
-    ("medieval history", HISTORY, "History"),
-    ("world war", HISTORY, "History"),
-    ("archaeology", HISTORY, "History"),
-    ("physics", SCIENCE, "Science"),
-    ("chemistry", SCIENCE, "Science"),
-    ("biology", SCIENCE, "Science"),
-    ("astronomy", SCIENCE, "Science"),
-    ("mathematics", SCIENCE, "Science"),
-    ("neuroscience", SCIENCE, "Science"),
-    ("computer science", TECH, "Tech"),
-    ("software engineering", TECH, "Tech"),
-    ("artificial intelligence", TECH, "Tech"),
-    ("cryptography", TECH, "Tech"),
-    ("robotics", TECH, "Tech"),
-    ("philosophy", HISTORY, "Philosophy"),
-    ("geography", PLACE, "Geography"),
-    ("economics", HISTORY, "Economics"),
-    ("linguistics", SCIENCE, "Linguistics"),
+    ('history', 'history', 'History'),
+    ('ancient history', 'history', 'History'),
+    ('medieval history', 'history', 'History'),
+    ('world war', 'history', 'History'),
+    ('archaeology', 'history', 'History'),
+    ('physics', 'science', 'Science'),
+    ('chemistry', 'science', 'Science'),
+    ('biology', 'science', 'Science'),
+    ('astronomy', 'science', 'Science'),
+    ('mathematics', 'science', 'Science'),
+    ('neuroscience', 'science', 'Science'),
+    ('computer science', 'tech', 'Tech'),
+    ('software engineering', 'tech', 'Tech'),
+    ('artificial intelligence', 'tech', 'Tech'),
+    ('cryptography', 'tech', 'Tech'),
+    ('robotics', 'tech', 'Tech'),
+    ('philosophy', 'history', 'Philosophy'),
+    ('geography', 'place', 'Geography'),
+    ('economics', 'history', 'Economics'),
+    ('linguistics', 'science', 'Linguistics'),
+    ('quantum mechanics', 'science', 'Science'),
+    ('relativity', 'science', 'Science'),
+    ('particle physics', 'science', 'Science'),
+    ('optics', 'science', 'Science'),
+    ('biochemistry', 'science', 'Science'),
+    ('molecular biology', 'science', 'Science'),
+    ('genetics', 'science', 'Science'),
+    ('evolutionary biology', 'science', 'Science'),
+    ('cognitive science', 'science', 'Science'),
+    ('astrophysics', 'science', 'Science'),
+    ('cosmology', 'science', 'Science'),
+    ('geology', 'science', 'Science'),
+    ('meteorology', 'science', 'Science'),
+    ('oceanography', 'science', 'Science'),
+    ('paleontology', 'science', 'Science'),
+    ('algebra', 'science', 'Science'),
+    ('geometry', 'science', 'Science'),
+    ('calculus', 'science', 'Science'),
+    ('statistics', 'science', 'Science'),
+    ('probability', 'science', 'Science'),
+    ('game theory', 'science', 'Science'),
+    ('logic', 'science', 'Science'),
+    ('information theory', 'science', 'Science'),
+    ('software', 'tech', 'Tech'),
+    ('programming language', 'tech', 'Tech'),
+    ('open-source software', 'tech', 'Tech'),
+    ('database', 'tech', 'Tech'),
+    ('SQL', 'tech', 'Tech'),
+    ('Linux distribution', 'tech', 'Tech'),
+    ('operating system', 'tech', 'Tech'),
+    ('computer hardware', 'tech', 'Tech'),
+    ('microprocessor', 'tech', 'Tech'),
+    ('embedded system', 'tech', 'Tech'),
+    ('computer network', 'tech', 'Tech'),
+    ('computer security', 'tech', 'Tech'),
+    ('cloud computing', 'tech', 'Tech'),
+    ('version control', 'tech', 'Tech'),
+    ('virtual reality', 'tech', 'Tech'),
+    ('quantum computing', 'tech', 'Tech'),
+    ('semiconductor', 'tech', 'Tech'),
+    ('internet protocol', 'tech', 'Tech'),
+    ('game engine', 'tech', 'Tech'),
+    ('aerospace engineering', 'tech', 'Tech'),
+    ('biotechnology', 'tech', 'Tech'),
+    ('renewable energy', 'tech', 'Tech'),
+    ('algorithms', 'tech', 'Tech'),
+    ('compilers', 'tech', 'Tech'),
+    ('computer graphics', 'tech', 'Tech'),
+    ('human-computer interaction', 'tech', 'Tech'),
+    ('classical antiquity', 'history', 'History'),
+    ('middle ages', 'history', 'History'),
+    ('renaissance', 'history', 'History'),
+    ('industrial revolution', 'history', 'History'),
+    ('world war i', 'history', 'History'),
+    ('world war ii', 'history', 'History'),
+    ('cold war', 'history', 'History'),
+    ('roman empire', 'history', 'History'),
+    ('byzantine empire', 'history', 'History'),
+    ('ottoman empire', 'history', 'History'),
+    ('chinese dynasties', 'history', 'History'),
+    ('history of japan', 'history', 'History'),
+    ('history of india', 'history', 'History'),
+    ('history of africa', 'history', 'History'),
+    ('bronze age', 'history', 'History'),
+    ('iron age', 'history', 'History'),
+    ('french revolution', 'history', 'History'),
+    ('american revolution', 'history', 'History'),
+    ('russian revolution', 'history', 'History'),
+    ('space race', 'history', 'History'),
+    ('history of science', 'history', 'History'),
+    ('history of technology', 'history', 'History'),
+    ('writers', 'creator', 'Creators / People'),
+    ('novelists', 'creator', 'Creators / People'),
+    ('poets', 'creator', 'Creators / People'),
+    ('playwrights', 'creator', 'Creators / People'),
+    ('film directors', 'creator', 'Creators / People'),
+    ('actors', 'creator', 'Creators / People'),
+    ('composers', 'creator', 'Creators / People'),
+    ('musicians', 'creator', 'Creators / People'),
+    ('painters', 'creator', 'Creators / People'),
+    ('philosophers', 'creator', 'Creators / People'),
+    ('scientists', 'creator', 'Creators / People'),
+    ('physicists', 'creator', 'Creators / People'),
+    ('mathematicians', 'creator', 'Creators / People'),
+    ('inventors', 'creator', 'Creators / People'),
+    ('engineers', 'creator', 'Creators / People'),
+    ('game designers', 'creator', 'Creators / People'),
+    ('anime directors', 'creator', 'Creators / People'),
+    ('cities', 'place', 'Places'),
+    ('countries', 'place', 'Places'),
+    ('mountains', 'place', 'Places'),
+    ('rivers', 'place', 'Places'),
+    ('islands', 'place', 'Places'),
 ]
-
 
 def collect_wikipedia(builder, fetcher):
     print("Collecting Wikipedia...", file=sys.stderr)
@@ -1244,153 +1477,159 @@ def collect_wikipedia(builder, fetcher):
                 pageid,
                 title,
                 kind,
-                categories=[group, "Wikipedia"],
-                tags=[query, group, "wikipedia"],
+                categories=[group],
+                tags=[query, group],
                 aliases=[],
                 popularity=pop,
             )
             if key:
                 total += 1
-    print(f"  wikipedia pages: {total}", file=sys.stderr)
+    print(f"  wikipedia pages: {total}", file=sys.stderr, flush=True)
 
 
-WIKIDATA_SPECS = [
-    # (kind, item triple pattern, date property, year target, domain category)
-    (GAME, "?item wdt:P31 wd:Q7889", "P577", "release", "Games"),
-    (FILM, "?item wdt:P31 wd:Q11424", "P577", "release", "Movies"),
-    (TV_SHOW, "?item wdt:P31 wd:Q5398426", "P577", "release", "TV"),
-    (ALBUM, "?item wdt:P31 wd:Q482994", "P577", "release", "Music"),
-    (BOOK, "?item wdt:P31 wd:Q571", "P577", "release", "Books"),
-    (MUSIC_ARTIST, "?item wdt:P31 wd:Q215380", "P571", "start", "Music"),
-    (MUSIC_ARTIST, "?item wdt:P106 wd:Q177220", "P569", "start", "Music"),
-    (ATHLETE, "?item wdt:P106 wd:Q2066131", "P569", "start", "Sports"),
-    (TEAM, "?item wdt:P31 wd:Q476028", "P571", "release", "Sports"),
+def _wd_slice_sparql(pattern, date_prop=None, start=None, end=None, required_date=False, limit=10000):
+    date_var = ""
+    optional = ""
+    date_filters = []
+    body = pattern
+    if date_prop and required_date:
+        body += f"; wdt:{date_prop} ?date"
+    if date_prop:
+        if not required_date:
+            optional = f" OPTIONAL {{ ?item wdt:{date_prop} ?date }}"
+        if start is not None:
+            date_filters.append(f'?date >= "{start}-01-01"^^xsd:dateTime')
+        if end is not None:
+            date_filters.append(f'?date < "{end}-01-01"^^xsd:dateTime')
+    filters = ' FILTER(LANG(?label) = "en")'
+    if date_filters:
+        filters += " FILTER(" + " && ".join(date_filters) + ")"
+    return f"""
+    SELECT ?item ?label ?sitelinks ?date WHERE {{
+      {body};
+      wikibase:sitelinks ?sitelinks;
+      rdfs:label ?label.
+      {filters}
+      {optional}
+    }} LIMIT {limit}
+    """
+
+
+# (key, kind, domain, year_target, pattern, date_prop, start, end, required_date, limit)
+WIKIDATA_ENTITY_SLICES = [
+    # Games (priority #1).
+    ("game_pre1980", GAME, "Games", "release", "?item wdt:P31 wd:Q7889", "P577", 1000, 1980, True, 10000),
+    ("game_1980s", GAME, "Games", "release", "?item wdt:P31 wd:Q7889", "P577", 1980, 1990, True, 10000),
+    ("game_1990s", GAME, "Games", "release", "?item wdt:P31 wd:Q7889", "P577", 1990, 2000, True, 10000),
+    ("game_2000s", GAME, "Games", "release", "?item wdt:P31 wd:Q7889", "P577", 2000, 2010, True, 10000),
+    ("game_2010s", GAME, "Games", "release", "?item wdt:P31 wd:Q7889", "P577", 2010, 2020, True, 10000),
+    ("game_2020s", GAME, "Games", "release", "?item wdt:P31 wd:Q7889", "P577", 2020, 2031, True, 10000),
+    # Films across eras.
+    ("film_pre1980", FILM, "Movies & TV", "release", "?item wdt:P31 wd:Q11424", "P577", 1000, 1980, True, 10000),
+    ("film_1980_2000", FILM, "Movies & TV", "release", "?item wdt:P31 wd:Q11424", "P577", 1980, 2000, True, 10000),
+    ("film_2000s", FILM, "Movies & TV", "release", "?item wdt:P31 wd:Q11424", "P577", 2000, 2010, True, 10000),
+    ("film_2010s", FILM, "Movies & TV", "release", "?item wdt:P31 wd:Q11424", "P577", 2010, 2020, True, 10000),
+    ("film_2020s", FILM, "Movies & TV", "release", "?item wdt:P31 wd:Q11424", "P577", 2020, 2031, True, 10000),
+    # Albums across eras.
+    ("album_pre1970", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 1000, 1970, True, 10000),
+    ("album_1970s", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 1970, 1980, True, 10000),
+    ("album_1980s", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 1980, 1990, True, 10000),
+    ("album_1990s", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 1990, 2000, True, 10000),
+    ("album_2000s", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 2000, 2010, True, 10000),
+    ("album_2010s", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 2010, 2020, True, 10000),
+    ("album_2020s", ALBUM, "Music", "release", "?item wdt:P31 wd:Q482994", "P577", 2020, 2031, True, 10000),
+    # Literary works across eras.
+    ("book_pre1970", BOOK, "Books", "release", "?item wdt:P31 wd:Q7725634", "P577", 1000, 1970, True, 6500),
+    ("book_1970_1990", BOOK, "Books", "release", "?item wdt:P31 wd:Q7725634", "P577", 1970, 1990, True, 8500),
+    ("book_1990s", BOOK, "Books", "release", "?item wdt:P31 wd:Q7725634", "P577", 1990, 2000, True, 8500),
+    ("book_2000s", BOOK, "Books", "release", "?item wdt:P31 wd:Q7725634", "P577", 2000, 2010, True, 8500),
+    ("book_2010s", BOOK, "Books", "release", "?item wdt:P31 wd:Q7725634", "P577", 2010, 2020, True, 8500),
+    ("book_2020s", BOOK, "Books", "release", "?item wdt:P31 wd:Q7725634", "P577", 2020, 2031, True, 8500),
+    # Musicians/bands.
+    ("artist_bands", MUSIC_ARTIST, "Music", "start", "?item wdt:P31 wd:Q215380", "P571", None, None, False, 5000),
+    ("artist_singers", MUSIC_ARTIST, "Music", "start", "?item wdt:P106 wd:Q177220", "P569", None, None, False, 5000),
+    # Anime classes.
+    ("anime_tv", ANIME, "Anime", "release", "?item wdt:P31 wd:Q63952888", "P577", None, None, False, 10000),
+    ("anime_film", ANIME, "Anime", "release", "?item wdt:P31 wd:Q20650540", "P577", None, None, False, 10000),
+    ("anime_generic", ANIME, "Anime", "release", "?item wdt:P31 wd:Q1107", "P577", None, None, False, 1000),
+    # Sports athletes and clubs.
+    ("athlete_footballers", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q937857", "P569", None, None, False, 6000),
+    ("athlete_generic", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q2066131", "P569", None, None, False, 6000),
+    ("team_football_clubs", TEAM, "Sports", "release", "?item wdt:P31 wd:Q476028", "P571", None, None, False, 6000),
+    ("team_sports_clubs", TEAM, "Sports", "release", "?item wdt:P31 wd:Q847017", "P571", None, None, False, 6000),
+    # Creators / people / science occupation slices.
+    ("creator_writers", CREATOR, "Creators / People", "start", "?item wdt:P106 wd:Q36180", "P569", None, None, False, 3500),
+    ("creator_directors", CREATOR, "Creators / People", "start", "?item wdt:P106 wd:Q2526255", "P569", None, None, False, 3500),
+    ("creator_physicists", CREATOR, "Creators / People", "start", "?item wdt:P106 wd:Q169470", "P569", None, None, False, 3500),
+    ("creator_cs", CREATOR, "Creators / People", "start", "?item wdt:P106 wd:Q82594", "P569", None, None, False, 3500),
+    # Tech and history.
+    ("tech_software", TECH, "Tech", "release", "?item wdt:P31 wd:Q7397", "P571", None, None, False, 6000),
+    ("tech_proglang", TECH, "Tech", "release", "?item wdt:P31 wd:Q9143", "P571", None, None, False, 5000),
+    ("history_battles", HISTORY, "History", "release", "?item wdt:P31 wd:Q178561", "P585", None, None, False, 6000),
+    ("history_events", HISTORY, "History", "release", "?item wdt:P31 wd:Q13418847", "P585", None, None, False, 1000),
 ]
 
+# (key, origin kind, origin pattern, property, predicate, object kind, object categories, limit)
 WIKIDATA_REL_QUERIES = [
-    # (origin kind, item pattern, property, predicate, object kind, object categories)
-    (GAME, "?item wdt:P31 wd:Q7889", "P136", "genre", TOPIC, ["Genre", "Games"]),
-    (GAME, "?item wdt:P31 wd:Q7889", "P178", "developer", CREATOR, ["Creator", "Developer", "Games"]),
-    (GAME, "?item wdt:P31 wd:Q7889", "P179", "series", TOPIC, ["Series", "Games"]),
-    (FILM, "?item wdt:P31 wd:Q11424", "P136", "genre", TOPIC, ["Genre", "Movies"]),
-    (FILM, "?item wdt:P31 wd:Q11424", "P57", "director", CREATOR, ["Creator", "Director", "Movies"]),
-    (TV_SHOW, "?item wdt:P31 wd:Q5398426", "P136", "genre", TOPIC, ["Genre", "TV"]),
-    (ALBUM, "?item wdt:P31 wd:Q482994", "P136", "genre", TOPIC, ["Genre", "Music"]),
-    (ALBUM, "?item wdt:P31 wd:Q482994", "P175", "artist", MUSIC_ARTIST, ["Music", "Artist"]),
-    (ALBUM, "?item wdt:P31 wd:Q482994", "P264", "label", CREATOR, ["Creator", "Label", "Music"]),
-    (BOOK, "?item wdt:P31 wd:Q571", "P50", "author", CREATOR, ["Creator", "Author", "Books"]),
-    (MUSIC_ARTIST, "?item wdt:P31 wd:Q215380", "P136", "genre", TOPIC, ["Genre", "Music"]),
-    (ATHLETE, "?item wdt:P106 wd:Q2066131", "P641", "sport", TOPIC, ["Sport", "Sports"]),
-    (ATHLETE, "?item wdt:P106 wd:Q2066131", "P54", "team", TEAM, ["Team", "Sports"]),
-    (TEAM, "?item wdt:P31 wd:Q476028", "P118", "league", TOPIC, ["League", "Sports"]),
+    ("game_genre", GAME, "?item wdt:P31 wd:Q7889", "P136", "genre", TOPIC, ["Genre", "Games"], 10000),
+    ("game_developer", GAME, "?item wdt:P31 wd:Q7889", "P178", "developer", CREATOR, ["Creator", "Developer", "Games"], 10000),
+    ("game_publisher", GAME, "?item wdt:P31 wd:Q7889", "P123", "publisher", CREATOR, ["Creator", "Publisher", "Games"], 6000),
+    ("game_series", GAME, "?item wdt:P31 wd:Q7889", "P179", "series", TOPIC, ["Series", "Games"], 6000),
+    ("game_platform", GAME, "?item wdt:P31 wd:Q7889", "P400", "platform", TOPIC, ["Platform", "Games"], 6000),
+    ("film_genre", FILM, "?item wdt:P31 wd:Q11424", "P136", "genre", TOPIC, ["Genre", "Movies"], 8000),
+    ("film_director", FILM, "?item wdt:P31 wd:Q11424", "P57", "director", CREATOR, ["Creator", "Director", "Movies"], 10000),
+    ("album_genre", ALBUM, "?item wdt:P31 wd:Q482994", "P136", "genre", TOPIC, ["Genre", "Music"], 8000),
+    ("album_artist", ALBUM, "?item wdt:P31 wd:Q482994", "P175", "artist", MUSIC_ARTIST, ["Music", "Artist"], 10000),
+    ("album_label", ALBUM, "?item wdt:P31 wd:Q482994", "P264", "label", CREATOR, ["Creator", "Label", "Music"], 6000),
+    ("book_author", BOOK, "?item wdt:P31 wd:Q7725634", "P50", "author", CREATOR, ["Creator", "Author", "Books"], 10000),
+    ("book_genre", BOOK, "?item wdt:P31 wd:Q7725634", "P136", "genre", TOPIC, ["Genre", "Books"], 5000),
+    ("artist_genre", MUSIC_ARTIST, "?item wdt:P31 wd:Q215380", "P136", "genre", TOPIC, ["Genre", "Music"], 10000),
+    ("athlete_sport", ATHLETE, "?item wdt:P106 wd:Q2066131", "P641", "sport", TOPIC, ["Sport", "Sports"], 8000),
+    ("athlete_team", ATHLETE, "?item wdt:P106 wd:Q2066131", "P54", "team", TEAM, ["Team", "Sports"], 6000),
+    ("team_league", TEAM, "?item wdt:P31 wd:Q476028", "P118", "league", TOPIC, ["League", "Sports"], 10000),
+    ("team_sport", TEAM, "?item wdt:P31 wd:Q476028", "P641", "sport", TOPIC, ["Sport", "Sports"], 8000),
 ]
 
 
-def collect_wikidata(builder, fetcher, slice_limit=1500):
-    print("Collecting Wikidata SPARQL...", file=sys.stderr)
+def collect_wikidata(builder, fetcher, slice_limit=10000):
+    print("Collecting Wikidata SPARQL...", file=sys.stderr, flush=True)
     anchors = [(0, 0.03), (1, 0.12), (5, 0.22), (20, 0.38), (100, 0.65), (250, 0.85), (400, 0.98)]
     qid_maps = defaultdict(dict)  # kind -> {qid: key}
     total = 0
-    for idx, (kind, pattern, date_prop, year_target, domain) in enumerate(WIKIDATA_SPECS):
-        for mode, filter_clause in (("notable", "?sitelinks >= 8"), ("obscure", "?sitelinks <= 5")):
-            sparql = f"""
-            SELECT ?item ?label ?sitelinks ?date WHERE {{
-              {pattern};
-              wikibase:sitelinks ?sitelinks;
-              rdfs:label ?label.
-              FILTER(LANG(?label) = "en" && {filter_clause})
-              OPTIONAL {{ ?item wdt:{date_prop} ?date }}
-            }} LIMIT {slice_limit}
-            """
-            key = f"spec_{idx}_{mode}"
-            raw = fetcher.get_bytes(
-                "wikidata",
-                key,
-                "https://query.wikidata.org/sparql?" + urllib.parse.urlencode({
-                    "format": "json", "query": sparql,
-                }),
-                min_interval=1.05,
-                headers={"Accept": "application/sparql-results+json"},
-                retry_on_rate=False,
-                timeout=30,
-                suffix="json",
-            )
-            if raw is None:
-                continue
-            try:
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-            except Exception as error:  # noqa: BLE001
-                print(f"  [wikidata json] {key}: {error}", file=sys.stderr)
-                continue
-            bindings = ((data.get("results") or {}).get("bindings")) or []
-            for b in bindings:
-                qid = (b.get("item") or {}).get("value", "").rsplit("/", 1)[-1]
-                label = clean_text((b.get("label") or {}).get("value"))
-                if not qid or not label:
-                    continue
-                try:
-                    sitelinks = int((b.get("sitelinks") or {}).get("value") or 0)
-                except (TypeError, ValueError):
-                    sitelinks = 0
-                date_raw = (b.get("date") or {}).get("value")
-                year = parse_year(date_raw)
-                iso_date = parse_date_iso(date_raw)
-                pop = log_score(sitelinks, anchors)
-                kwargs = {}
-                if year_target == "release":
-                    kwargs["release_year"] = year
-                    kwargs["release_date"] = iso_date
-                else:
-                    kwargs["start_year"] = year
-                entity_key = builder.add(
-                    "wikidata",
-                    qid,
-                    label,
-                    kind,
-                    categories=[domain, "Wikidata"],
-                    tags=[],
-                    popularity=pop,
-                    **kwargs,
-                )
-                if entity_key:
-                    qid_maps[kind][qid] = entity_key
-                    total += 1
-    # Recent/upcoming films are under-represented by unordered class LIMITs.
-    extra_queries = [
-        (
-            "recent_films",
-            FILM,
-            "Movies",
-            """
-            SELECT ?item ?label ?sitelinks ?date WHERE {
-              ?item wdt:P31 wd:Q11424; wdt:P577 ?date;
-                    wikibase:sitelinks ?sitelinks; rdfs:label ?label.
-              FILTER(LANG(?label) = "en")
-              FILTER(?date >= "2015-01-01"^^xsd:dateTime)
-            } LIMIT 1000
-            """,
-        ),
-    ]
-    for name, kind, domain, sparql in extra_queries:
+
+    def fetch_bindings(key, sparql, timeout=55):
         raw = fetcher.get_bytes(
             "wikidata",
-            f"extra_{name}",
+            f"exp_{key}",
             "https://query.wikidata.org/sparql?" + urllib.parse.urlencode({
                 "format": "json", "query": sparql,
             }),
             min_interval=1.05,
             headers={"Accept": "application/sparql-results+json"},
             retry_on_rate=False,
-            timeout=35,
+            timeout=timeout,
             suffix="json",
         )
         if raw is None:
-            continue
+            return None
         try:
             data = json.loads(raw.decode("utf-8", errors="replace"))
-        except Exception:
+        except Exception as error:  # noqa: BLE001
+            print(f"  [wikidata json] {key}: {error}", file=sys.stderr, flush=True)
+            return None
+        return ((data.get("results") or {}).get("bindings")) or []
+
+    for idx, (key, kind, domain, year_target, pattern, date_prop, start_year, end_year, required_date, limit) in enumerate(WIKIDATA_ENTITY_SLICES):
+        limit = min(limit, slice_limit) if slice_limit else limit
+        sparql = _wd_slice_sparql(
+            pattern, date_prop=date_prop, start=start_year, end=end_year,
+            required_date=required_date, limit=limit,
+        )
+        bindings = fetch_bindings(key, sparql)
+        if bindings is None:
             continue
-        for b in ((data.get("results") or {}).get("bindings")) or []:
+        added = 0
+        for b in bindings[:limit]:
             qid = (b.get("item") or {}).get("value", "").rsplit("/", 1)[-1]
             label = clean_text((b.get("label") or {}).get("value"))
             if not qid or not label:
@@ -1400,52 +1639,54 @@ def collect_wikidata(builder, fetcher, slice_limit=1500):
             except (TypeError, ValueError):
                 sitelinks = 0
             date_raw = (b.get("date") or {}).get("value")
+            year = parse_year(date_raw)
+            iso_date = parse_date_iso(date_raw)
+            pop = log_score(sitelinks, anchors)
+            kwargs = {}
+            if year_target == "release":
+                kwargs["release_year"] = year
+                kwargs["release_date"] = iso_date
+            elif year_target == "both":
+                kwargs["release_year"] = year
+                kwargs["release_date"] = iso_date
+                kwargs["start_year"] = year
+            else:
+                kwargs["start_year"] = year
+            extra_cats = []
+            if kind == CREATOR:
+                extra_cats = ["People", "Scientist" if "creator_" in key else "Creator"]
             entity_key = builder.add(
                 "wikidata",
                 qid,
                 label,
                 kind,
-                categories=[domain, "Wikidata"],
+                categories=[domain] + extra_cats,
                 tags=[],
-                popularity=log_score(sitelinks, anchors),
-                release_year=parse_year(date_raw),
-                release_date=parse_date_iso(date_raw),
+                popularity=pop,
+                **kwargs,
             )
             if entity_key:
                 qid_maps[kind][qid] = entity_key
                 total += 1
-    print(f"  wikidata entities: {total}", file=sys.stderr)
+                added += 1
+        print(f"  wikidata {key}: +{added} (total {total})", file=sys.stderr, flush=True)
+    print(f"  wikidata entities: {total}", file=sys.stderr, flush=True)
 
-    # Relation queries are intentionally small LIMITs and one attempt only.
     rel_total = 0
-    for ridx, (origin_kind, pattern, prop, predicate, obj_kind, obj_cats) in enumerate(WIKIDATA_REL_QUERIES):
+    for key, origin_kind, pattern, prop, predicate, obj_kind, obj_cats, limit in WIKIDATA_REL_QUERIES:
         sparql = f"""
         SELECT ?item ?rel ?relLabel WHERE {{
           {pattern};
           wdt:{prop} ?rel.
           ?rel rdfs:label ?relLabel.
           FILTER(LANG(?relLabel) = "en")
-        }} LIMIT 1200
+        }} LIMIT {limit}
         """
-        raw = fetcher.get_bytes(
-            "wikidata",
-            f"rel_{ridx}_{origin_kind}_{prop}",
-            "https://query.wikidata.org/sparql?" + urllib.parse.urlencode({
-                "format": "json", "query": sparql,
-            }),
-            min_interval=1.05,
-            headers={"Accept": "application/sparql-results+json"},
-            retry_on_rate=False,
-            timeout=25,
-            suffix="json",
-        )
-        if raw is None:
+        bindings = fetch_bindings(f"rel_{key}", sparql, timeout=45)
+        if bindings is None:
             continue
-        try:
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-        except Exception:
-            continue
-        for b in ((data.get("results") or {}).get("bindings")) or []:
+        matched = 0
+        for b in bindings:
             item_qid = (b.get("item") or {}).get("value", "").rsplit("/", 1)[-1]
             rel_qid = (b.get("rel") or {}).get("value", "").rsplit("/", 1)[-1]
             label = clean_text((b.get("relLabel") or {}).get("value"))
@@ -1465,8 +1706,9 @@ def collect_wikidata(builder, fetcher, slice_limit=1500):
             if obj_key:
                 builder.relate(subject_key, predicate, obj_key, 0.8)
                 rel_total += 1
-    print(f"  wikidata relation rows: {rel_total}", file=sys.stderr)
-
+                matched += 1
+        print(f"  wikidata relation {key}: {matched}/{len(bindings)} matched", file=sys.stderr, flush=True)
+    print(f"  wikidata relation rows: {rel_total}", file=sys.stderr, flush=True)
 
 def collect_thesportsdb(builder, fetcher):
     print("Collecting TheSportsDB...", file=sys.stderr)
@@ -2073,7 +2315,7 @@ def _extra_json(rec, seed_year, seed_date):
     return text
 
 
-def build_output(builder, output_path: Path, summary_path: Path | None, limit=0):
+def build_output(builder, output_path: Path, summary_path: Path | None, limit=0, build_seconds=None):
     keys = sorted(builder.entities.keys(), key=lambda k: (k[0], k[1]))
     if limit and limit > 0 and len(keys) > limit:
         keys = sorted(
@@ -2192,6 +2434,7 @@ def build_output(builder, output_path: Path, summary_path: Path | None, limit=0)
         "relation_predicates": dict(sorted(relation_pred_counts.items())),
         "generated_at": builder.generated_at,
         "schema_version": SCHEMA_VERSION,
+        "build_wall_seconds": build_seconds,
     }
     write_summary(summary_path, stats) if summary_path else None
     print_summary(stats)
@@ -2227,11 +2470,12 @@ def write_summary(summary_path: Path, stats):
         f"| `{predicate}` | {count} |"
         for predicate, count in sorted(stats["relation_predicates"].items(), key=lambda kv: (-kv[1], kv[0]))
     )
-    text = f"""# Phase 2.3 — Entity Seed Summary
+    text = f"""# Phase 2.10 — Expanded Entity Seed Summary
 
 - **Asset:** `{stats['output']}`
 - **Format:** gzip-compressed `FEEDER_ENTITY_SEED_V1`, schema version `{stats['schema_version']}`
 - **Generated at:** `{stats['generated_at']}`
+- **Build wall-clock time:** {f"{stats['build_wall_seconds']:.1f} s" if stats.get('build_wall_seconds') is not None else "n/a"}
 - **Compressed bytes:** `{stats['compressed_bytes']}`
 - **Uncompressed bytes:** `{stats['uncompressed_bytes']}`
 - **Total entities:** `{stats['total_entities']}`
@@ -2292,6 +2536,8 @@ def print_summary(stats):
     )
     print(f"  content_sha256: {stats['content_sha256']}", file=sys.stderr)
     print(f"  file_sha256:    {stats['file_sha256']}", file=sys.stderr)
+    if stats.get("build_wall_seconds") is not None:
+        print(f"  build wall-clock: {stats['build_wall_seconds']:.1f} s", file=sys.stderr)
     print("  kinds: " + ", ".join(f"{k}={v}" for k, v in sorted(stats["kind_breakdown"].items())), file=sys.stderr)
     print("  domains: " + ", ".join(f"{k}={v}" for k, v in sorted(_domain_breakdown(stats["kind_breakdown"]).items())), file=sys.stderr)
     print("  sources: " + ", ".join(f"{k}={v}" for k, v in sorted(stats["source_breakdown"].items())), file=sys.stderr)
@@ -2321,6 +2567,26 @@ def save_generated_at(cache_dir: Path, generated_at: str, meta_extra=None):
     meta_path.write_text(json.dumps(meta, sort_keys=True, indent=2), encoding="utf-8")
 
 
+def run_collector(index, name, fn, fetcher, generated_at, generated_epoch):
+    worker_builder = EntityBuilder(generated_at, generated_epoch)
+    started = time.time()
+    print(f"[start] {name}", file=sys.stderr, flush=True)
+    error = None
+    try:
+        fn(worker_builder, fetcher)
+    except Exception as exc:  # noqa: BLE001
+        error = f"{type(exc).__name__}: {exc}"
+        print(f"[collector error] {name}: {error}", file=sys.stderr, flush=True)
+    elapsed = time.time() - started
+    print(
+        f"[done {elapsed:.1f}s] {name}: entities_raw={len(worker_builder.entities)} "
+        f"relations_raw={len(worker_builder.relations)}" + (f" ERROR={error}" if error else ""),
+        file=sys.stderr,
+        flush=True,
+    )
+    return index, name, worker_builder, error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Resumable raw-response cache directory")
@@ -2329,12 +2595,19 @@ def main():
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output seed path")
     parser.add_argument("--summary-out", default=DEFAULT_SUMMARY, help="Markdown summary output path")
     parser.add_argument("--steamspy-pages", type=int, default=3, help="SteamSpy request=all pages (1 request/60s)")
-    parser.add_argument("--tvmaze-pages", type=int, default=80, help="TVmaze show pages (240 shows/page)")
-    parser.add_argument("--anilist-popular-pages", type=int, default=15)
-    parser.add_argument("--anilist-obscure-pages", type=int, default=15)
-    parser.add_argument("--wikidata-slice-limit", type=int, default=1500)
+    parser.add_argument("--tvmaze-pages", type=int, default=240, help="TVmaze show pages (240 shows/page)")
+    parser.add_argument("--anilist-popular-pages", type=int, default=60)
+    parser.add_argument("--anilist-obscure-pages", type=int, default=80)
+    parser.add_argument("--anilist-recent-pages", type=int, default=40)
+    parser.add_argument("--anilist-upcoming-pages", type=int, default=15)
+    parser.add_argument("--wikidata-slice-limit", type=int, default=10000)
+    parser.add_argument("--musicbrainz-pages", type=int, default=3)
+    parser.add_argument("--openlibrary-pages", type=int, default=2)
+    parser.add_argument("--cheapshark-pages", type=int, default=10)
+    parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args()
 
+    build_started = time.time()
     cache_dir = Path(args.cache_dir)
     output_path = Path(args.output)
     summary_path = Path(args.summary_out) if args.summary_out else None
@@ -2342,30 +2615,57 @@ def main():
     old_generated_at, old_meta = load_or_create_generated_at(cache_dir, args.offline)
     fetcher = Fetcher(cache_dir, args.offline)
 
-    # Collect from verified keyless sources (deterministic order; cached).
-    # Use a temporary builder with the old timestamp if all requests hit cache.
+    # Collect from verified keyless sources concurrently (one serialized rate-limited lane per
+    # host in Fetcher). Each worker writes its own builder; results are merged in fixed order so
+    # cache/offline rebuilds are byte-identical.
     provisional_at = old_generated_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     provisional_epoch = int(datetime.fromisoformat(provisional_at.replace("Z", "+00:00")).timestamp() * 1000)
     builder = EntityBuilder(provisional_at, provisional_epoch)
 
-    collect_steamspy(builder, fetcher, pages=args.steamspy_pages)
-    collect_freetogame(builder, fetcher)
-    collect_cheapshark(builder, fetcher)
-    collect_tvmaze(builder, fetcher, pages=args.tvmaze_pages)
-    collect_anilist(builder, fetcher, popular_pages=args.anilist_popular_pages, obscure_pages=args.anilist_obscure_pages)
-    collect_musicbrainz(builder, fetcher)
-    collect_itunes_rss(builder, fetcher)
-    collect_open_library(builder, fetcher)
-    collect_wikipedia(builder, fetcher)
-    collect_wikidata(builder, fetcher, slice_limit=args.wikidata_slice_limit)
-    collect_thesportsdb(builder, fetcher)
-    collect_openf1(builder, fetcher)
-    collect_jolpica(builder, fetcher)
-    collect_nhl(builder, fetcher)
-    collect_mlb(builder, fetcher)
-    collect_openligadb(builder, fetcher)
-    collect_hn(builder, fetcher)
-    collect_arxiv(builder, fetcher)
+    collectors = [
+        ("steamspy", functools.partial(collect_steamspy, pages=args.steamspy_pages)),
+        ("freetogame", collect_freetogame),
+        ("cheapshark", functools.partial(collect_cheapshark, pages=args.cheapshark_pages)),
+        ("tvmaze", functools.partial(collect_tvmaze, pages=args.tvmaze_pages)),
+        ("anilist", functools.partial(
+            collect_anilist,
+            popular_pages=args.anilist_popular_pages,
+            obscure_pages=args.anilist_obscure_pages,
+            recent_pages=args.anilist_recent_pages,
+            upcoming_pages=args.anilist_upcoming_pages,
+        )),
+        ("musicbrainz", functools.partial(collect_musicbrainz, pages_per_tag=args.musicbrainz_pages)),
+        ("itunes_rss", collect_itunes_rss),
+        ("open_library", functools.partial(collect_open_library, pages=args.openlibrary_pages)),
+        ("wikipedia", collect_wikipedia),
+        ("wikidata", functools.partial(collect_wikidata, slice_limit=args.wikidata_slice_limit)),
+        ("thesportsdb", collect_thesportsdb),
+        ("openf1", collect_openf1),
+        ("jolpica", collect_jolpica),
+        ("nhl", collect_nhl),
+        ("mlb", collect_mlb),
+        ("openligadb", collect_openligadb),
+        ("hn", collect_hn),
+        ("arxiv", collect_arxiv),
+    ]
+    ordered_results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futures = [
+            pool.submit(run_collector, idx, name, fn, fetcher, provisional_at, provisional_epoch)
+            for idx, (name, fn) in enumerate(collectors)
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            idx, name, worker_builder, _error = future.result()
+            ordered_results[idx] = (name, worker_builder)
+
+    for idx in sorted(ordered_results):
+        name, worker_builder = ordered_results[idx]
+        builder.merge_from(worker_builder)
+        print(
+            f"[merged] {name}: total entities={len(builder.entities)} relations={len(builder.relations)}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     # Rebuild with a stable generated_at: if new network responses arrived,
     # record a fresh timestamp; pure cache hits/offline reuse the cached one.
@@ -2376,26 +2676,29 @@ def main():
         generated_at = old_generated_at
     final_epoch = int(datetime.fromisoformat(generated_at.replace("Z", "+00:00")).timestamp() * 1000)
     if generated_at != builder.generated_at:
-        # Re-run is unnecessary: only timestamps changed; update and reload
-        # statuses from records via final serialization helper.
         builder.generated_at = generated_at
         builder.generated_epoch_ms = final_epoch
         builder.seed_date = datetime.fromisoformat(generated_at.replace("Z", "+00:00")).date()
 
     if fetcher.failures:
         print(f"Warnings: {len(fetcher.failures)} source failures (see log above):", file=sys.stderr)
-        for failure in fetcher.failures[:20]:
+        for failure in fetcher.failures[:30]:
             print(f"  - {failure}", file=sys.stderr)
+    collect_seconds = time.time() - build_started
     print(
-        f"Collection done: cache_hits={fetcher.cache_hits} network_fetches={fetcher.network_fetches} "
-        f"entities_raw={len(builder.entities)} relations_raw={len(builder.relations)}",
+        f"Collection done in {collect_seconds:.1f}s: cache_hits={fetcher.cache_hits} "
+        f"network_fetches={fetcher.network_fetches} entities_raw={len(builder.entities)} "
+        f"relations_raw={len(builder.relations)}",
         file=sys.stderr,
+        flush=True,
     )
     if not builder.entities:
         print("No entity rows collected; refusing to overwrite the seed asset", file=sys.stderr)
         sys.exit(2)
-    build_output(builder, output_path, summary_path, limit=args.limit)
-
+    build_output(
+        builder, output_path, summary_path, limit=args.limit,
+        build_seconds=time.time() - build_started,
+    )
 
 if __name__ == "__main__":
     main()

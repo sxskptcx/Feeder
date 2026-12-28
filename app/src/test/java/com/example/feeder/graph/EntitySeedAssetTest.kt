@@ -41,6 +41,10 @@ class EntitySeedAssetTest {
         val asset = assetFile()
         assertTrue("entities_seed.bin is missing at ${asset.absolutePath}", asset.isFile)
         assertTrue("entities_seed.bin should be non-trivial compressed seed", asset.length() > 100_000)
+        assertTrue(
+            "entities_seed.bin should stay under 25 MB compressed, got ${asset.length()}",
+            asset.length() <= 25L * 1024L * 1024L,
+        )
 
         val prefix = ByteArray(2)
         FileInputStream(asset).use { it.read(prefix) }
@@ -173,8 +177,8 @@ class EntitySeedAssetTest {
 
                 assertEquals("manifest entity_count mismatch", entityCount, seenEntities)
                 assertEquals("manifest relation_count mismatch", relationCount, seenRelations)
-                assertTrue("expected tens of thousands of entities, got $seenEntities", seenEntities >= 50_000)
-                assertTrue("expected tens of thousands of relations, got $seenRelations", seenRelations >= 50_000)
+                assertTrue("expected expanded entity volume, got $seenEntities", seenEntities >= 380_000)
+                assertTrue("expected expanded relation volume, got $seenRelations", seenRelations >= 350_000)
                 assertEquals(expectedHash, hex(digest.digest()))
 
                 // Manifest breakdowns must match parsed rows.
@@ -185,20 +189,21 @@ class EntitySeedAssetTest {
 
                 // All target domains are represented with meaningful volume.
                 val minimumByKind = mapOf(
-                    EntityKinds.GAME to 1_000,
-                    EntityKinds.MUSIC_ARTIST to 1_000,
-                    EntityKinds.ALBUM to 500,
-                    EntityKinds.FILM to 500,
-                    EntityKinds.TV_SHOW to 5_000,
-                    EntityKinds.ANIME to 500,
-                    EntityKinds.BOOK to 500,
-                    EntityKinds.ATHLETE to 500,
-                    EntityKinds.TEAM to 500,
-                    EntityKinds.CREATOR to 1_000,
-                    EntityKinds.TECH to 100,
-                    EntityKinds.SCIENCE to 100,
-                    EntityKinds.HISTORY to 100,
-                    EntityKinds.TOPIC to 100,
+                    EntityKinds.GAME to 30_000,
+                    EntityKinds.MUSIC_ARTIST to 15_000,
+                    EntityKinds.ALBUM to 40_000,
+                    EntityKinds.FILM to 20_000,
+                    EntityKinds.TV_SHOW to 50_000,
+                    EntityKinds.ANIME to 10_000,
+                    EntityKinds.BOOK to 50_000,
+                    EntityKinds.ATHLETE to 10_000,
+                    EntityKinds.TEAM to 10_000,
+                    EntityKinds.CREATOR to 30_000,
+                    EntityKinds.TECH to 15_000,
+                    EntityKinds.SCIENCE to 10_000,
+                    EntityKinds.HISTORY to 10_000,
+                    EntityKinds.PLACE to 3_000,
+                    EntityKinds.TOPIC to 10_000,
                 )
                 for ((kind, minimum) in minimumByKind) {
                     assertTrue(
@@ -208,14 +213,14 @@ class EntitySeedAssetTest {
                 }
 
                 // Obscure entries must be a substantial share and cover games/music.
-                assertTrue("obscure count too low: $obscureCount", obscureCount > seenEntities / 10)
-                assertTrue("expected obscure games", (obscureKinds[EntityKinds.GAME] ?: 0) > 100)
-                assertTrue("expected obscure music artists", (obscureKinds[EntityKinds.MUSIC_ARTIST] ?: 0) > 100)
+                assertTrue("obscure count too low: $obscureCount", obscureCount > seenEntities / 2)
+                assertTrue("expected obscure games", (obscureKinds[EntityKinds.GAME] ?: 0) > 20_000)
+                assertTrue("expected obscure music artists", (obscureKinds[EntityKinds.MUSIC_ARTIST] ?: 0) > 8_000)
 
                 // Release year coverage spread across major work kinds and recent years.
                 assertTrue(
                     "release_year coverage too low: $releaseYearCount/$seenEntities",
-                    releaseYearCount > seenEntities * 3 / 10,
+                    releaseYearCount > seenEntities / 2,
                 )
                 assertTrue("too few distinct release years: ${releaseYears.size}", releaseYears.size >= 40)
                 assertTrue("missing older release years", releaseYears.any { it <= 1980 })
@@ -254,8 +259,8 @@ class EntitySeedAssetTest {
                 }
             }
         }
-        assertTrue(entityCount >= 50_000)
-        assertTrue(relationCount >= 50_000)
+        assertTrue(entityCount >= 380_000)
+        assertTrue(relationCount >= 350_000)
         for (predicate in listOf(
             "genre", "developer", "publisher", "studio",
             "artist", "author", "director", "label", "network",
@@ -292,8 +297,8 @@ class EntitySeedAssetTest {
                 }
             }
         }
-        assertTrue(total >= 50_000)
-        assertTrue(obscure > total / 10)
+        assertTrue(total >= 380_000)
+        assertTrue(obscure > total / 2)
         for (kind in listOf(
             EntityKinds.GAME, EntityKinds.ALBUM, EntityKinds.FILM,
             EntityKinds.TV_SHOW, EntityKinds.ANIME, EntityKinds.BOOK,

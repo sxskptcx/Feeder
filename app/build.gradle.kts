@@ -26,6 +26,12 @@ android {
         }
     }
 
+    androidResources {
+        // .bin assets are already deterministic gzip/compact payloads; store them as-is
+        // instead of letting APK deflate inflate them by ~5%.
+        noCompress += "bin"
+    }
+
     packaging {
         jniLibs {
             // Legacy packaging = .so files are extracted to the native library

@@ -5,12 +5,18 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
 import java.util.Locale
+import java.util.zip.GZIPInputStream
 
 /**
  * On-device check of the bundled SQLite seed import path (Phase 2.4).
@@ -26,6 +32,9 @@ class EntityGraphSeedInstrumentedTest {
     @Test
     fun importsBundledSeedThroughBundledSqliteDriver() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manifest = readManifest(context)
+        val expectedEntities = manifest.getValue("entity_count").jsonPrimitive.content.toLong()
+        val expectedRelations = manifest.getValue("relation_count").jsonPrimitive.content.toLong()
         val dbFile = File(context.cacheDir, "entity_seed_check_${System.nanoTime()}.db")
         deleteDb(dbFile)
         try {
@@ -33,14 +42,23 @@ class EntityGraphSeedInstrumentedTest {
             EntityGraphDatabase.open(dbFile).use { db ->
                 val result = runBlocking { db.importBundledSeed(context) }
                 val elapsedMs = SystemClock.elapsedRealtime() - startedAt
-                Log.i(TAG, "seed import result=$result; resultDurationMs=${(result as? SeedImportResult.Imported)?.durationMs}; elapsedMs=$elapsedMs")
+                val dbBytes = dbFile.length()
+                val walBytes = File(dbFile.path + "-wal").let { if (it.exists()) it.length() else 0L }
+                val shmBytes = File(dbFile.path + "-shm").let { if (it.exists()) it.length() else 0L }
+                Log.i(
+                    TAG,
+                    "seed import result=$result; resultDurationMs=${(result as? SeedImportResult.Imported)?.durationMs}; " +
+                        "elapsedMs=$elapsedMs; db=$dbBytes; wal=$walBytes; shm=$shmBytes",
+                )
                 assertTrue("expected Imported, got $result", result is SeedImportResult.Imported)
+                assertTrue("expected expanded seed volume, got $expectedEntities", expectedEntities >= 350_000L)
+                assertTrue("WAL should be truncated after import, got $walBytes", walBytes <= 1_000_000L)
 
                 val entities = db.core.countEntities()
                 val relations = db.core.countRelations()
                 Log.i(TAG, "rows entities=$entities relations=$relations")
-                assertEquals(78_855L, entities)
-                assertEquals(106_877L, relations)
+                assertEquals(expectedEntities, entities)
+                assertEquals(expectedRelations, relations)
 
                 val queries = listOf(
                     "Minecraft" to EntityKinds.GAME,
@@ -76,6 +94,19 @@ class EntityGraphSeedInstrumentedTest {
             }
         } finally {
             deleteDb(dbFile)
+        }
+    }
+
+    private fun readManifest(context: android.content.Context): kotlinx.serialization.json.JsonObject {
+        context.assets.open(EntitySeedImporter.ASSET_NAME).use { input ->
+            GZIPInputStream(input).use { gzip ->
+                BufferedReader(InputStreamReader(gzip, Charsets.UTF_8)).use { reader ->
+                    assertEquals(EntitySeedImporter.MAGIC, reader.readLine())
+                    val manifestLine = reader.readLine()
+                    assertTrue(manifestLine.startsWith("M\t"))
+                    return Json.parseToJsonElement(manifestLine.substring(2)).jsonObject
+                }
+            }
         }
     }
 

@@ -173,6 +173,7 @@ class EntitySyncCoordinator(
                 graph.core.clearAll()
                 for (key in SEED_META_KEYS) graph.core.deleteMeta(key)
             }
+            graph.core.checkpointWal()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -183,7 +184,11 @@ class EntitySyncCoordinator(
                 error = error,
             )
         }
-        runSyncLocked(mode = null, sourceIds = null, existingGraph = graph)
+        return try {
+            runSyncLocked(mode = null, sourceIds = null, existingGraph = graph)
+        } finally {
+            graph.core.checkpointWal()
+        }
     }
 
     private suspend fun runSyncLocked(

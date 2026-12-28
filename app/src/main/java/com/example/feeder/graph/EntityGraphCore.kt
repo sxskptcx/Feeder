@@ -150,6 +150,31 @@ object EntityGraphSchema {
         "DROP TRIGGER IF EXISTS entities_au",
     )
 
+    /** Secondary indexes recreated after a fresh-database bulk seed insert. */
+    val SECONDARY_INDEX_DROP_STATEMENTS: List<String> = listOf(
+        "DROP INDEX IF EXISTS idx_entities_kind_name",
+        "DROP INDEX IF EXISTS idx_entities_kind",
+        "DROP INDEX IF EXISTS idx_entities_popularity",
+        "DROP INDEX IF EXISTS idx_entities_release_year",
+        "DROP INDEX IF EXISTS idx_entities_start_year",
+        "DROP INDEX IF EXISTS idx_entities_source",
+        "DROP INDEX IF EXISTS idx_relations_subject",
+        "DROP INDEX IF EXISTS idx_relations_object",
+        "DROP INDEX IF EXISTS idx_relations_predicate",
+    )
+
+    val SECONDARY_INDEX_STATEMENTS: List<String> = listOf(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_kind_name ON entities(kind, normalized_name)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_popularity ON entities(popularity)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_release_year ON entities(release_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_start_year ON entities(start_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source, source_id)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_subject ON relations(subject_id)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_object ON relations(object_id)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_predicate ON relations(predicate)",
+    )
+
     val STATEMENTS: List<String> = listOf(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -544,6 +569,18 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         db.exec("DELETE FROM entities")
         db.exec("DELETE FROM sync_state")
         db.exec("DELETE FROM sync_quotas")
+    }
+
+    /**
+     * Best-effort WAL truncation so a large bulk import/reset does not leave a permanent
+     * multi-megabyte `-wal` sidecar next to the database.
+     */
+    fun checkpointWal() {
+        try {
+            db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+        } catch (_: Throwable) {
+            // Checkpointing is housekeeping; callers keep their original result/error.
+        }
     }
 
     /** Runs [block] inside a SQLite transaction, rolling back on failure. */
