@@ -12,6 +12,9 @@ object GraphQueryTemplates {
     const val SEED_NEIGHBOR_PAIR = "seed_neighbor_pair"
     const val SIBLING_BARE = "sibling_bare"
     const val SIBLING_SUFFIX = "sibling_suffix"
+    const val NEIGHBOR_SUFFIX = "neighbor_suffix"
+    const val BUCKET_BARE = "bucket_bare"
+    const val BUCKET_SUFFIX = "bucket_suffix"
 }
 
 /**
@@ -33,6 +36,9 @@ data class GraphQueryCandidate(
     val releaseYear: Int?,
     val source: String,
     val templateId: String,
+    val popularityTier: String = "",
+    val noveltyTier: String = "",
+    val samplingPath: String = "",
 )
 
 /** A traversed neighbor with hop provenance (1 = outgoing hub, 2 = sibling through hub). */
@@ -323,6 +329,7 @@ class EntityGraphQueryBuilder(
     private val maxHubs: Int = DEFAULT_MAX_HUBS,
     private val siblingsPerHub: Int = DEFAULT_SIBLINGS_PER_HUB,
     private val megaHubDegreeThreshold: Int = DEFAULT_MEGA_HUB_DEGREE_THRESHOLD,
+    private val referenceYear: Int = java.time.LocalDate.now().year,
 ) {
 
     private val excludedPredicates: Set<String> get() = EntityQueryGuards.EXCLUDED_HUB_PREDICATES
@@ -668,6 +675,13 @@ class EntityGraphQueryBuilder(
                 releaseYear = target.releaseYear,
                 source = target.source,
                 templateId = templateId,
+                popularityTier = PopularityTierPolicy.classify(target.popularity),
+                noveltyTier = NoveltyTierPolicy.classify(target, referenceYear).id,
+                samplingPath = when (hopDepth) {
+                    0 -> EntitySamplingPath.SEED
+                    1 -> EntitySamplingPath.HOP1
+                    else -> EntitySamplingPath.HOP2
+                },
             )
             if (!candidateFilter(candidate)) return false
             seen += key

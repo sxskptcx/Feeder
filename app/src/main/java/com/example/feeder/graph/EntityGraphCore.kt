@@ -98,6 +98,20 @@ data class EntityNeighbor(
     val weight: Double,
 )
 
+/**
+ * Filter for an indexed `(popularity, release_year)` entity bucket. `releaseYear` bounds are
+ * ignored when [requireNullReleaseYear] is true.
+ */
+data class EntityBucketQuery(
+    val kinds: Collection<String> = emptyList(),
+    val minPopularity: Double = 0.0,
+    val maxPopularity: Double = 1.0,
+    val maxPopularityInclusive: Boolean = true,
+    val minReleaseYear: Int? = null,
+    val maxReleaseYear: Int? = null,
+    val requireNullReleaseYear: Boolean = false,
+)
+
 data class SyncState(
     val source: String,
     val cursor: String = "",
@@ -156,6 +170,8 @@ object EntityGraphSchema {
         "DROP INDEX IF EXISTS idx_entities_kind",
         "DROP INDEX IF EXISTS idx_entities_popularity",
         "DROP INDEX IF EXISTS idx_entities_release_year",
+        "DROP INDEX IF EXISTS idx_entities_popularity_year",
+        "DROP INDEX IF EXISTS idx_entities_kind_popularity_year",
         "DROP INDEX IF EXISTS idx_entities_start_year",
         "DROP INDEX IF EXISTS idx_entities_source",
         "DROP INDEX IF EXISTS idx_entities_normalized_name",
@@ -171,6 +187,8 @@ object EntityGraphSchema {
         "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind)",
         "CREATE INDEX IF NOT EXISTS idx_entities_popularity ON entities(popularity)",
         "CREATE INDEX IF NOT EXISTS idx_entities_release_year ON entities(release_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_popularity_year ON entities(popularity, release_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_kind_popularity_year ON entities(kind, popularity, release_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_start_year ON entities(start_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source, source_id)",
         "CREATE INDEX IF NOT EXISTS idx_entities_normalized_name ON entities(normalized_name)",
@@ -210,6 +228,8 @@ object EntityGraphSchema {
         "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind)",
         "CREATE INDEX IF NOT EXISTS idx_entities_popularity ON entities(popularity)",
         "CREATE INDEX IF NOT EXISTS idx_entities_release_year ON entities(release_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_popularity_year ON entities(popularity, release_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_kind_popularity_year ON entities(kind, popularity, release_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_start_year ON entities(start_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source, source_id)",
         "CREATE INDEX IF NOT EXISTS idx_entities_normalized_name ON entities(normalized_name)",
@@ -390,7 +410,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
                    e.categories, e.tags, e.aliases, e.popularity, e.release_year,
                    e.start_year, e.extra, e.last_synced,
                    r.predicate, r.weight
-            FROM relations r
+            FROM relations r INDEXED BY idx_relations_subject_predicate
             JOIN entities e ON e.id = r.object_id
             WHERE r.subject_id = ?$predicateClause
             ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
@@ -440,7 +460,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
                    e.categories, e.tags, e.aliases, e.popularity, e.release_year,
                    e.start_year, e.extra, e.last_synced,
                    r.predicate, r.weight
-            FROM relations r
+            FROM relations r INDEXED BY idx_relations_object_predicate
             JOIN entities e ON e.id = r.subject_id
             WHERE r.object_id = ? AND r.subject_id != ?$kindClause$predicateClause
             ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
@@ -477,7 +497,8 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         }
         var count = 0
         db.query(
-            "SELECT COUNT(*) FROM relations WHERE object_id = ?$predicateClause",
+            "SELECT COUNT(*) FROM relations INDEXED BY idx_relations_object_predicate " +
+                "WHERE object_id = ?$predicateClause",
             { bind ->
                 bind.long(1, objectId)
                 var index = 2
@@ -533,7 +554,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
                    e.start_year, e.extra, e.last_synced,
                    bm25(entities_fts) AS rank
             FROM entities_fts
-            JOIN entities e ON e.id = entities_fts.rowid
+            CROSS JOIN entities e ON e.id = entities_fts.rowid
             WHERE entities_fts MATCH ?
               AND e.popularity >= ? AND e.popularity <= ?$kindClause
             ORDER BY rank ASC, e.popularity DESC, e.name COLLATE NOCASE ASC
@@ -701,6 +722,131 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
             counts[row.text(0)] = row.long(1)
         }
         return counts
+    }
+
+    /**
+     * Counts entities in a popularity/release-year bucket via the matching covering index.
+     * Single-kind queries use `idx_entities_kind_popularity_year`; multi/unfiltered-kind queries
+     * use `idx_entities_popularity_year`, so 402k-row samples never fall back to a full scan.
+     */
+    fun countEntitiesInBucket(query: EntityBucketQuery): Long {
+        val bucket = normalizeBucket(query) ?: return 0L
+        var count = 0L
+        db.query(bucketCountSql(bucket), { bind -> bindBucketWhere(bind, bucket, 1) }) { row ->
+            count = row.long(0)
+        }
+        return count
+    }
+
+    /** Fetches an indexed slice of entities from a bucket, ordered for stable offsets. */
+    fun sampleEntitiesInBucket(
+        query: EntityBucketQuery,
+        limit: Int = 32,
+        offset: Long = 0L,
+    ): List<EntityRecord> {
+        val bucket = normalizeBucket(query) ?: return emptyList()
+        val cap = limit.coerceIn(1, 500)
+        val start = offset.coerceAtLeast(0L)
+        val out = ArrayList<EntityRecord>(cap)
+        db.query(bucketSampleSql(bucket), { bind ->
+            val next = bindBucketWhere(bind, bucket, 1)
+            bind.long(next, cap.toLong())
+            bind.long(next + 1, start)
+        }) { row ->
+            out += readEntity(row, 0)
+        }
+        return out
+    }
+
+    /** `EXPLAIN QUERY PLAN` diagnostics for the indexed bucket-sampling query. */
+    fun explainBucketSamplePlan(query: EntityBucketQuery): List<String> {
+        val bucket = normalizeBucket(query) ?: return emptyList()
+        val plan = ArrayList<String>()
+        db.query("EXPLAIN QUERY PLAN ${bucketSampleSql(bucket)}", { bind ->
+            val next = bindBucketWhere(bind, bucket, 1)
+            bind.long(next, 8L)
+            bind.long(next + 1, 0L)
+        }) { row ->
+            plan += row.text(3)
+        }
+        return plan
+    }
+
+    private data class NormalizedBucket(
+        val kinds: List<String>,
+        val minPopularity: Double,
+        val maxPopularity: Double,
+        val maxPopularityInclusive: Boolean,
+        val minReleaseYear: Int?,
+        val maxReleaseYear: Int?,
+        val requireNullReleaseYear: Boolean,
+    )
+
+    private fun normalizeBucket(query: EntityBucketQuery): NormalizedBucket? {
+        val min = if (query.minPopularity.isFinite()) query.minPopularity.coerceIn(0.0, 1.0) else 0.0
+        val max = if (query.maxPopularity.isFinite()) query.maxPopularity.coerceIn(0.0, 1.0) else 1.0
+        if (min > max || (min == max && !query.maxPopularityInclusive)) return null
+        val minYear = query.minReleaseYear
+        val maxYear = query.maxReleaseYear
+        if (!query.requireNullReleaseYear && minYear != null && maxYear != null && minYear > maxYear) {
+            return null
+        }
+        return NormalizedBucket(
+            kinds = query.kinds.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            minPopularity = min,
+            maxPopularity = max,
+            maxPopularityInclusive = query.maxPopularityInclusive,
+            minReleaseYear = if (query.requireNullReleaseYear) null else minYear,
+            maxReleaseYear = if (query.requireNullReleaseYear) null else maxYear,
+            requireNullReleaseYear = query.requireNullReleaseYear,
+        )
+    }
+
+    private fun bucketIndexName(bucket: NormalizedBucket): String =
+        if (bucket.kinds.size == 1) {
+            "idx_entities_kind_popularity_year"
+        } else {
+            "idx_entities_popularity_year"
+        }
+
+    private fun bucketWhereSql(bucket: NormalizedBucket): String {
+        val clauses = ArrayList<String>()
+        if (bucket.kinds.isNotEmpty()) {
+            clauses += "kind IN (${bucket.kinds.joinToString(",") { "?" }})"
+        }
+        clauses += if (bucket.maxPopularityInclusive) {
+            "popularity >= ? AND popularity <= ?"
+        } else {
+            "popularity >= ? AND popularity < ?"
+        }
+        if (bucket.requireNullReleaseYear) {
+            clauses += "release_year IS NULL"
+        } else {
+            if (bucket.minReleaseYear != null) clauses += "release_year >= ?"
+            if (bucket.maxReleaseYear != null) clauses += "release_year <= ?"
+        }
+        return clauses.joinToString(" AND ")
+    }
+
+    private fun bucketCountSql(bucket: NormalizedBucket): String =
+        "SELECT COUNT(*) FROM entities INDEXED BY ${bucketIndexName(bucket)} " +
+            "WHERE ${bucketWhereSql(bucket)}"
+
+    private fun bucketSampleSql(bucket: NormalizedBucket): String =
+        "$ENTITY_SELECT INDEXED BY ${bucketIndexName(bucket)} " +
+            "WHERE ${bucketWhereSql(bucket)} " +
+            "ORDER BY popularity, release_year, id LIMIT ? OFFSET ?"
+
+    private fun bindBucketWhere(bind: SqlBinder, bucket: NormalizedBucket, startIndex: Int): Int {
+        var index = startIndex
+        for (kind in bucket.kinds) bind.text(index++, kind)
+        bind.double(index++, bucket.minPopularity)
+        bind.double(index++, bucket.maxPopularity)
+        if (!bucket.requireNullReleaseYear) {
+            bucket.minReleaseYear?.let { bind.long(index++, it.toLong()) }
+            bucket.maxReleaseYear?.let { bind.long(index++, it.toLong()) }
+        }
+        return index
     }
 
     fun deleteEntity(id: Long) {
