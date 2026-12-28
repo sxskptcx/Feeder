@@ -436,6 +436,12 @@ class EntityHttpClient(
         )
     }
 
+    /** Remaining persisted 429/503 backoff for [bucket]; adapters forward it as [EntitySyncResult.RateLimited]. */
+    suspend fun cooldownRemainingMs(bucket: String): Long {
+        val until = rateLimiter.backoffUntil(bucket)
+        return (until - clock.nowMs().coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
     suspend fun get(
         url: String,
         bucket: String? = null,

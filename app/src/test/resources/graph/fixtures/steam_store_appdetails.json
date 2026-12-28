@@ -1,0 +1,173 @@
+{
+  "10": {
+    "success": true,
+    "data": {
+      "type": "game",
+      "name": "Counter-Strike",
+      "steam_appid": 10,
+      "is_free": false,
+      "short_description": "Play the world's number 1 online action game. Engage in an incredibly realistic brand of terrorist warfare in this wildly popular team-based game. Ally with teammates to complete strategic missions. Take out enemy sites. Rescue hostages. Your role affects your team's success. Your team's success affects your role.",
+      "developers": [
+        "Valve"
+      ],
+      "publishers": [
+        "Valve"
+      ],
+      "genres": [
+        {
+          "id": "1",
+          "description": "Action"
+        }
+      ],
+      "categories": [
+        {
+          "id": 1,
+          "description": "Multi-player"
+        },
+        {
+          "id": 49,
+          "description": "PvP"
+        },
+        {
+          "id": 36,
+          "description": "Online PvP"
+        },
+        {
+          "id": 37,
+          "description": "Shared/Split Screen PvP"
+        }
+      ],
+      "release_date": {
+        "coming_soon": false,
+        "date": "1 Nov, 2000"
+      }
+    }
+  },
+  "105600": {
+    "success": true,
+    "data": {
+      "type": "game",
+      "name": "Terraria",
+      "steam_appid": 105600,
+      "is_free": false,
+      "short_description": "Dig, fight, explore, build! Nothing is impossible in this action-packed adventure game. Four Pack also available!",
+      "developers": [
+        "Re-Logic"
+      ],
+      "publishers": [
+        "Re-Logic"
+      ],
+      "genres": [
+        {
+          "id": "1",
+          "description": "Action"
+        },
+        {
+          "id": "25",
+          "description": "Adventure"
+        },
+        {
+          "id": "23",
+          "description": "Indie"
+        },
+        {
+          "id": "3",
+          "description": "RPG"
+        }
+      ],
+      "categories": [
+        {
+          "id": 2,
+          "description": "Single-player"
+        },
+        {
+          "id": 1,
+          "description": "Multi-player"
+        },
+        {
+          "id": 49,
+          "description": "PvP"
+        },
+        {
+          "id": 36,
+          "description": "Online PvP"
+        }
+      ],
+      "release_date": {
+        "coming_soon": false,
+        "date": "16 May, 2011"
+      }
+    }
+  },
+  "999999": {
+    "success": true,
+    "data": {
+      "type": "game",
+      "name": "Future Test Game",
+      "steam_appid": 999999,
+      "is_free": false,
+      "short_description": "Upcoming fixture payload shaped like a live appdetails response.",
+      "developers": [
+        "Future Studio"
+      ],
+      "publishers": [
+        "Future Publishing"
+      ],
+      "genres": [
+        {
+          "id": "1",
+          "description": "Action"
+        },
+        {
+          "id": "25",
+          "description": "Adventure"
+        }
+      ],
+      "categories": [
+        {
+          "id": 2,
+          "description": "Single-player"
+        }
+      ],
+      "release_date": {
+        "coming_soon": true,
+        "date": "Coming soon"
+      }
+    }
+  },
+  "888888": {
+    "success": false
+  },
+  "777777": {
+    "success": true,
+    "data": {
+      "type": "game",
+      "name": "TBD Date Game",
+      "steam_appid": 777777,
+      "is_free": false,
+      "short_description": "Released listing with an unparsable date string.",
+      "developers": [
+        "TBD Studio"
+      ],
+      "publishers": [
+        "TBD Studio"
+      ],
+      "genres": [
+        {
+          "id": "23",
+          "description": "Indie"
+        }
+      ],
+      "categories": [
+        {
+          "id": 2,
+          "description": "Single-player"
+        }
+      ],
+      "release_date": {
+        "coming_soon": false,
+        "date": "TBD"
+      }
+    }
+  }
+}
