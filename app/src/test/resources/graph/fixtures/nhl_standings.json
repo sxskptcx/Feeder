@@ -1,0 +1,68 @@
+{
+  "wildCardIndicator": true,
+  "standingsDateTimeUtc": "2026-12-28T14:01:00Z",
+  "standings": [
+    {
+      "conferenceAbbrev": "W",
+      "conferenceName": "Western",
+      "divisionAbbrev": "P",
+      "divisionName": "Pacific",
+      "date": "2026-12-27",
+      "gamesPlayed": 40,
+      "points": 60,
+      "pointPctg": 0.75,
+      "winPctg": 0.7,
+      "wins": 28,
+      "losses": 8,
+      "otLosses": 4,
+      "goalDifferential": 37,
+      "placeName": {
+        "default": "Edmonton"
+      },
+      "teamName": {
+        "default": "Edmonton Oilers",
+        "fr": "Oilers d'Edmonton"
+      },
+      "teamCommonName": {
+        "default": "Oilers"
+      },
+      "teamAbbrev": {
+        "default": "EDM"
+      },
+      "teamLogo": "https://assets.nhle.com/logos/nhl/svg/EDM_light.svg",
+      "streakCode": "W",
+      "streakCount": 4
+    },
+    {
+      "conferenceAbbrev": "E",
+      "conferenceName": "Eastern",
+      "divisionAbbrev": "A",
+      "divisionName": "Atlantic",
+      "date": "2026-12-27",
+      "gamesPlayed": 39,
+      "points": 43,
+      "pointPctg": 0.551282,
+      "winPctg": 0.538462,
+      "wins": 21,
+      "losses": 17,
+      "otLosses": 1,
+      "goalDifferential": 10,
+      "placeName": {
+        "default": "Boston"
+      },
+      "teamName": {
+        "default": "Boston Bruins",
+        "fr": "Bruins de Boston"
+      },
+      "teamCommonName": {
+        "default": "Bruins"
+      },
+      "teamAbbrev": {
+        "default": "BOS"
+      },
+      "teamLogo": "https://assets.nhle.com/logos/nhl/svg/BOS_light.svg",
+      "streakCode": "W",
+      "streakCount": 2
+    }
+  ]
+}

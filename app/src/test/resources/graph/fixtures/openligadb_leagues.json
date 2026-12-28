@@ -1,0 +1,62 @@
+[
+  {
+    "leagueId": 3,
+    "leagueName": "1. Fußball-Bundesliga 2007/2008",
+    "leagueShortcut": "bl1",
+    "leagueSeason": "2007",
+    "sport": {
+      "sportId": 1,
+      "sportName": "Fußball"
+    }
+  },
+  {
+    "leagueId": 4937,
+    "leagueName": "1. Fußball-Bundesliga 2026/2027",
+    "leagueShortcut": "bl1",
+    "leagueSeason": "2026",
+    "sport": {
+      "sportId": 1,
+      "sportName": "Fußball"
+    }
+  },
+  {
+    "leagueId": 4,
+    "leagueName": "2. Fussball-Bundesliga 2007/2008",
+    "leagueShortcut": "bl2",
+    "leagueSeason": "2007",
+    "sport": {
+      "sportId": 1,
+      "sportName": "Fußball"
+    }
+  },
+  {
+    "leagueId": 4938,
+    "leagueName": "2. Fußball-Bundesliga 2026/2027",
+    "leagueShortcut": "bl2",
+    "leagueSeason": "2026",
+    "sport": {
+      "sportId": 1,
+      "sportName": "Fußball"
+    }
+  },
+  {
+    "leagueId": 4396,
+    "leagueName": "Probe liga",
+    "leagueShortcut": "pb1",
+    "leagueSeason": "2020",
+    "sport": {
+      "sportId": 10,
+      "sportName": "Tischtennis"
+    }
+  },
+  {
+    "leagueId": 507,
+    "leagueName": "Test",
+    "leagueShortcut": "Tst",
+    "leagueSeason": "2012",
+    "sport": {
+      "sportId": 1,
+      "sportName": "Fußball"
+    }
+  }
+]

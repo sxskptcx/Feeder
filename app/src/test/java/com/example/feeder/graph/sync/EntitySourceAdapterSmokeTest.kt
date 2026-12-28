@@ -534,4 +534,253 @@ class EntitySourceAdapterSmokeTest {
             assertTrue(attentionNeighbors.all { it.weight in 0.0..1.0 })
         }
     }
+
+    @Test
+    fun `sports batches from all six sources enrich seed rows with fts relations and shared drivers teams`() {
+        JdbcSqlDriver.inMemory().use { driver ->
+            val core = EntityGraphCore(driver)
+            core.initialize()
+
+            // Seed-shaped rows that live sports updates must enrich in place (same kind/normalized_name).
+            val landoSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qdriver1",
+                    name = "Lando Norris",
+                    kind = EntityKinds.ATHLETE,
+                    categories = listOf("Sports"),
+                    tags = listOf("Formula 1"),
+                    popularity = 0.20,
+                    startYear = 2019,
+                ),
+                nowMs = 100L,
+            )
+            val mclarenSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qteam1",
+                    name = "McLaren",
+                    kind = EntityKinds.TEAM,
+                    categories = listOf("Team", "Sports"),
+                    tags = listOf("Motorsport"),
+                    popularity = 0.20,
+                ),
+                nowMs = 100L,
+            )
+            val theSportsLeagueSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qleague1",
+                    name = "English Premier League",
+                    kind = EntityKinds.TOPIC,
+                    categories = listOf("League", "Sports"),
+                    tags = listOf("Soccer"),
+                    popularity = 0.10,
+                ),
+                nowMs = 100L,
+            )
+            val nhlTeamSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qnhl1",
+                    name = "Edmonton Oilers",
+                    kind = EntityKinds.TEAM,
+                    categories = listOf("Team", "Sports"),
+                    tags = listOf("NHL"),
+                    popularity = 0.10,
+                ),
+                nowMs = 100L,
+            )
+            val mlbTeamSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qmlb1",
+                    name = "Athletics",
+                    kind = EntityKinds.TEAM,
+                    categories = listOf("Team", "Sports"),
+                    tags = listOf("MLB"),
+                    popularity = 0.10,
+                ),
+                nowMs = 100L,
+            )
+            val openLigaSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Qliga1",
+                    name = "1. Fußball-Bundesliga 2026/2027",
+                    kind = EntityKinds.TOPIC,
+                    categories = listOf("League", "Sports"),
+                    tags = listOf("Fußball"),
+                    popularity = 0.10,
+                ),
+                nowMs = 100L,
+            )
+            assertEquals(6L, core.countEntities())
+            assertEquals(0L, core.countRelations())
+
+            val theSportsLeague = TheSportsDBParser.parseAllLeagues(
+                fixture("thesportsdb_all_leagues.json"),
+            ).first()
+            val teamLeague = OpenLigaDBTeamLeague(
+                shortcut = "bl1",
+                season = "2025",
+                leagueName = "1. Fußball-Bundesliga 2025/2026",
+                sportName = "Fußball",
+                leagueSourceId = "4937",
+            )
+            val parsedBatches = listOf(
+                TheSportsDBParser.parseTeams(
+                    fixture("thesportsdb_teams_4328.json"),
+                    theSportsLeague,
+                    today,
+                ),
+                OpenF1Parser.parseDrivers(fixture("openf1_drivers_latest.json"), today),
+                JolpicaParser.parseDriversPage(
+                    fixture("jolpica_drivers_2025_page1.json"),
+                    season = 2025,
+                    today = today,
+                ).batch,
+                JolpicaParser.parseDriversPage(
+                    fixture("jolpica_drivers_2025_page2.json"),
+                    season = 2025,
+                    today = today,
+                ).batch,
+                JolpicaParser.parseConstructorsPage(
+                    fixture("jolpica_constructors_2025.json"),
+                    season = 2025,
+                    today = today,
+                ).batch,
+                NhlParser.parseStandings(fixture("nhl_standings.json"), today),
+                MlbParser.parseTeams(fixture("mlb_teams.json"), today),
+                OpenLigaDBParser.parseLeagues(fixture("openligadb_leagues.json"), today),
+                OpenLigaDBParser.parseTeams(
+                    fixture("openligadb_teams_bl1_2025.json"),
+                    teamLeague,
+                    today,
+                ),
+            )
+            val batches = parsedBatches.map { batch(it) }
+            for ((index, parsedBatch) in batches.withIndex()) {
+                val applied = EntityBatchApplier.apply(core, parsedBatch, nowMs = 1_000L + index)
+                assertEquals("batch $index skipped relations", 0, applied.skippedRelations)
+                assertEquals("batch $index relation count", parsedBatch.relations.size, applied.relationCount)
+            }
+
+            // Shared rows from OpenF1 + Jolpica enrich in place instead of duplicating.
+            val openF1Lando = parsedBatches[1].entities.single {
+                it.kind == EntityKinds.ATHLETE && it.name == "Lando NORRIS"
+            }
+            val jolpicaLando = parsedBatches[3].entities.single {
+                it.kind == EntityKinds.ATHLETE && it.sourceId == "norris"
+            }
+            assertEquals(landoSeedId, core.upsertEntity(openF1Lando, nowMs = 5_000L))
+            assertEquals(landoSeedId, core.upsertEntity(jolpicaLando, nowMs = 5_000L))
+            val lando = core.entityById(landoSeedId)
+            assertNotNull(lando)
+            assertEquals(1, core.searchEntities("Lando Norris", kinds = listOf(EntityKinds.ATHLETE)).size)
+            assertEquals("jolpica", lando!!.source)
+            assertEquals("norris", lando.sourceId)
+            assertEquals(0.5114556065940108, lando.popularity, 1e-9)
+
+            val openF1Team = parsedBatches[1].entities.single {
+                it.kind == EntityKinds.TEAM && it.name == "McLaren"
+            }
+            val jolpicaTeam = parsedBatches[4].entities.single {
+                it.kind == EntityKinds.TEAM && it.sourceId == "mclaren"
+            }
+            assertEquals(mclarenSeedId, core.upsertEntity(openF1Team, nowMs = 5_000L))
+            assertEquals(mclarenSeedId, core.upsertEntity(jolpicaTeam, nowMs = 5_000L))
+            val mclaren = core.entityById(mclarenSeedId)
+            assertNotNull(mclaren)
+            assertEquals(1, core.searchEntities("McLaren", kinds = listOf(EntityKinds.TEAM)).size)
+            assertEquals("jolpica", mclaren!!.source)
+            assertEquals("mclaren", mclaren.sourceId)
+            assertEquals(0.4238736453615468, mclaren.popularity, 1e-9)
+
+            val theSportsLeagueEntity = parsedBatches[0].entities.single {
+                it.kind == EntityKinds.TOPIC && it.sourceId == "4328"
+            }
+            assertEquals(theSportsLeagueSeedId, core.upsertEntity(theSportsLeagueEntity, nowMs = 5_000L))
+            assertEquals("thesportsdb", core.entityById(theSportsLeagueSeedId)!!.source)
+
+            val nhlTeam = parsedBatches[5].entities.single {
+                it.kind == EntityKinds.TEAM && it.sourceId == "EDM"
+            }
+            assertEquals(nhlTeamSeedId, core.upsertEntity(nhlTeam, nowMs = 5_000L))
+            assertEquals("nhl", core.entityById(nhlTeamSeedId)!!.source)
+
+            val mlbTeam = parsedBatches[6].entities.single {
+                it.kind == EntityKinds.TEAM && it.sourceId == "133"
+            }
+            assertEquals(mlbTeamSeedId, core.upsertEntity(mlbTeam, nowMs = 5_000L))
+            assertEquals("mlb", core.entityById(mlbTeamSeedId)!!.source)
+
+            val openLigaLeague = parsedBatches[7].entities.single {
+                it.kind == EntityKinds.TOPIC && it.sourceId == "4937"
+            }
+            assertEquals(openLigaSeedId, core.upsertEntity(openLigaLeague, nowMs = 5_000L))
+            assertEquals("openligadb", core.entityById(openLigaSeedId)!!.source)
+
+            val expectedEntities = buildSet {
+                for (parsedBatch in parsedBatches) {
+                    for (entity in parsedBatch.entities) add(EntityKey.of(entity))
+                }
+            }
+            val expectedRelations = buildSet {
+                for (parsedBatch in parsedBatches) {
+                    for (relation in parsedBatch.relations) {
+                        add(Triple(relation.subjectKey, relation.predicate, relation.objectKey))
+                    }
+                }
+            }
+            assertEquals(expectedEntities.size.toLong(), core.countEntities())
+            assertEquals(expectedRelations.size.toLong(), core.countRelations())
+
+            var foreignKeyViolations = 0
+            driver.query("PRAGMA foreign_key_check", {}, { foreignKeyViolations += 1 })
+            assertEquals(0, foreignKeyViolations)
+
+            assertTrue(core.searchEntities("Lando Norris", kinds = listOf(EntityKinds.ATHLETE)).isNotEmpty())
+            assertTrue(core.searchEntities("McLaren", kinds = listOf(EntityKinds.TEAM)).isNotEmpty())
+            assertTrue(core.searchEntities("Wigan Athletic", kinds = listOf(EntityKinds.TEAM)).isNotEmpty())
+            assertTrue(core.searchEntities("Edmonton Oilers", kinds = listOf(EntityKinds.TEAM)).isNotEmpty())
+            assertTrue(core.searchEntities("Athletics", kinds = listOf(EntityKinds.TEAM)).isNotEmpty())
+            assertTrue(core.searchEntities("Bundesliga", kinds = listOf(EntityKinds.TOPIC)).isNotEmpty())
+            assertTrue(core.searchEntities("Bayern", kinds = listOf(EntityKinds.TEAM)).isNotEmpty())
+
+            val landoNeighbors = core.neighbors(landoSeedId, limit = 30)
+            assertTrue(landoNeighbors.any { it.predicate == "team" && it.entity.name == "McLaren" })
+            assertTrue(landoNeighbors.any { it.predicate == "nationality" && it.entity.name == "British" })
+            assertTrue(landoNeighbors.all { it.weight in 0.0..1.0 })
+
+            val wigan = core.searchEntities("Wigan Athletic", kinds = listOf(EntityKinds.TEAM))
+                .map { it.entity }
+                .first { it.source == "thesportsdb" }
+            val wiganNeighbors = core.neighbors(wigan.id, limit = 30)
+            assertTrue(wiganNeighbors.any { it.predicate == "league" && it.entity.name == "English Premier League" })
+            assertTrue(wiganNeighbors.any { it.predicate == "league" && it.entity.name == "English League 1" })
+            assertTrue(wiganNeighbors.any { it.predicate == "sport" && it.entity.name == "Soccer" })
+
+            val edmontonNeighbors = core.neighbors(nhlTeamSeedId, limit = 30)
+            assertTrue(edmontonNeighbors.any { it.predicate == "league" && it.entity.name == "National Hockey League" })
+            assertTrue(edmontonNeighbors.any { it.predicate == "division" && it.entity.name == "Pacific" })
+            assertTrue(edmontonNeighbors.any { it.predicate == "sport" && it.entity.name == "Ice Hockey" })
+
+            val athleticsNeighbors = core.neighbors(mlbTeamSeedId, limit = 30)
+            assertTrue(athleticsNeighbors.any { it.predicate == "league" && it.entity.name == "American League" })
+            assertTrue(athleticsNeighbors.any { it.predicate == "division" && it.entity.name == "American League West" })
+            assertTrue(athleticsNeighbors.any { it.predicate == "sport" && it.entity.name == "Baseball" })
+
+            val leagueNeighbors = core.neighbors(openLigaSeedId, limit = 20)
+            assertTrue(leagueNeighbors.any { it.predicate == "sport" && it.entity.name == "Fußball" })
+
+            val bayern = core.searchEntities("Bayern", kinds = listOf(EntityKinds.TEAM))
+                .map { it.entity }
+                .first { it.sourceId == "40" }
+            val bayernNeighbors = core.neighbors(bayern.id, limit = 20)
+            assertTrue(bayernNeighbors.any { it.predicate == "league" && it.entity.name == "1. Fußball-Bundesliga 2025/2026" })
+            assertTrue(bayernNeighbors.any { it.predicate == "sport" && it.entity.name == "Fußball" })
+            assertTrue(bayernNeighbors.all { it.weight in 0.0..1.0 })
+        }
+    }
 }

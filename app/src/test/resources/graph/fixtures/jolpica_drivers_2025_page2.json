@@ -1,0 +1,25 @@
+{
+  "MRData": {
+    "xmlns": "",
+    "series": "f1",
+    "url": "https://api.jolpi.ca/ergast/f1/2025/drivers.json",
+    "limit": "2",
+    "offset": "2",
+    "total": "3",
+    "DriverTable": {
+      "season": "2025",
+      "Drivers": [
+        {
+          "driverId": "norris",
+          "permanentNumber": "1",
+          "code": "NOR",
+          "url": "http://en.wikipedia.org/wiki/Lando_Norris",
+          "givenName": "Lando",
+          "familyName": "Norris",
+          "dateOfBirth": "1999-11-13",
+          "nationality": "British"
+        }
+      ]
+    }
+  }
+}

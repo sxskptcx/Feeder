@@ -1,0 +1,47 @@
+[
+  {
+    "meeting_key": 1302,
+    "session_key": 11436,
+    "driver_number": 1,
+    "broadcast_name": "L NORRIS",
+    "full_name": "Lando NORRIS",
+    "name_acronym": "NOR",
+    "team_name": "McLaren",
+    "team_colour": "F47600",
+    "first_name": "Lando",
+    "last_name": "Norris",
+    "headshot_url": "https://media.formula1.com/d_driver_fallback_image.png/content/dam/fom-website/drivers/L/LANNOR01_Lando_Norris/lannor01.png.transform/1col/image.png",
+    "country_code": null
+  },
+  {
+    "meeting_key": 1302,
+    "session_key": 11436,
+    "driver_number": 99,
+    "full_name": "Fallback Driver",
+    "name_acronym": "FAL",
+    "team_colour": "4781D7",
+    "headshot_url": "https://media.formula1.com/d_driver_fallback_image.png/content/dam/fom-website/drivers/M/MAXVER01_Max_Verstappen/maxver01.png.transform/1col/image.png"
+  },
+  {
+    "meeting_key": 1302,
+    "session_key": 11436,
+    "driver_number": 7,
+    "full_name": null,
+    "name_acronym": "MIS",
+    "team_name": null,
+    "first_name": "Missing",
+    "last_name": "Optional",
+    "country_code": null
+  },
+  {
+    "meeting_key": 1302,
+    "session_key": 11436,
+    "driver_number": null,
+    "full_name": "No Number",
+    "name_acronym": "NON",
+    "team_name": "No Team",
+    "first_name": "No",
+    "last_name": "Number",
+    "country_code": "GBR"
+  }
+]

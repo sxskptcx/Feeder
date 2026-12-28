@@ -1,0 +1,146 @@
+{
+  "copyright": "Copyright 2026 MLB Advanced Media, L.P.  Use of any content on this page acknowledges agreement to the terms posted here http://gdx.mlb.com/components/copyright.txt",
+  "teams": [
+    {
+      "springLeague": {
+        "id": 114,
+        "name": "Cactus League",
+        "link": "/api/v1/league/114",
+        "abbreviation": "CL"
+      },
+      "allStarStatus": "N",
+      "id": 133,
+      "name": "Athletics",
+      "link": "/api/v1/teams/133",
+      "season": 2026,
+      "venue": {
+        "id": 2529,
+        "name": "Sutter Health Park",
+        "link": "/api/v1/venues/2529"
+      },
+      "springVenue": {
+        "id": 2507,
+        "link": "/api/v1/venues/2507"
+      },
+      "teamCode": "ath",
+      "fileCode": "ath",
+      "abbreviation": "ATH",
+      "teamName": "Athletics",
+      "locationName": "Sacramento",
+      "firstYearOfPlay": "1901",
+      "league": {
+        "id": 103,
+        "name": "American League",
+        "link": "/api/v1/league/103"
+      },
+      "division": {
+        "id": 200,
+        "name": "American League West",
+        "link": "/api/v1/divisions/200"
+      },
+      "sport": {
+        "id": 1,
+        "link": "/api/v1/sports/1",
+        "name": "Major League Baseball"
+      },
+      "shortName": "Athletics",
+      "franchiseName": "Athletics",
+      "clubName": "Athletics",
+      "active": true
+    },
+    {
+      "springLeague": {
+        "id": 115,
+        "name": "Grapefruit League",
+        "link": "/api/v1/league/115",
+        "abbreviation": "GL"
+      },
+      "allStarStatus": "N",
+      "id": 134,
+      "name": "Pittsburgh Pirates",
+      "link": "/api/v1/teams/134",
+      "season": 2026,
+      "venue": {
+        "id": 31,
+        "name": "PNC Park",
+        "link": "/api/v1/venues/31"
+      },
+      "springVenue": {
+        "id": 2526,
+        "link": "/api/v1/venues/2526"
+      },
+      "teamCode": "pit",
+      "fileCode": "pit",
+      "abbreviation": "PIT",
+      "teamName": "Pirates",
+      "locationName": "Pittsburgh",
+      "firstYearOfPlay": "1882",
+      "league": {
+        "id": 104,
+        "name": "National League",
+        "link": "/api/v1/league/104"
+      },
+      "division": {
+        "id": 205,
+        "name": "National League Central",
+        "link": "/api/v1/divisions/205"
+      },
+      "sport": {
+        "id": 1,
+        "link": "/api/v1/sports/1",
+        "name": "Major League Baseball"
+      },
+      "shortName": "Pittsburgh",
+      "franchiseName": "Pittsburgh",
+      "clubName": "Pirates",
+      "active": true
+    },
+    {
+      "springLeague": {
+        "id": 114,
+        "name": "Cactus League",
+        "link": "/api/v1/league/114",
+        "abbreviation": "CL"
+      },
+      "allStarStatus": "N",
+      "id": 135,
+      "name": "San Diego Padres",
+      "link": "/api/v1/teams/135",
+      "season": 2026,
+      "venue": {
+        "id": 2680,
+        "name": "Petco Park",
+        "link": "/api/v1/venues/2680"
+      },
+      "springVenue": {
+        "id": 2530,
+        "link": "/api/v1/venues/2530"
+      },
+      "teamCode": "sdn",
+      "fileCode": "sd",
+      "abbreviation": "SD",
+      "teamName": "Padres",
+      "locationName": "San Diego",
+      "firstYearOfPlay": "1968",
+      "league": {
+        "id": 104,
+        "name": "National League",
+        "link": "/api/v1/league/104"
+      },
+      "division": {
+        "id": 203,
+        "name": "National League West",
+        "link": "/api/v1/divisions/203"
+      },
+      "sport": {
+        "id": 1,
+        "link": "/api/v1/sports/1",
+        "name": "Major League Baseball"
+      },
+      "shortName": "San Diego",
+      "franchiseName": "San Diego",
+      "clubName": "Padres",
+      "active": true
+    }
+  ]
+}

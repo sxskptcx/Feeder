@@ -1,0 +1,20 @@
+[
+  {
+    "teamId": 40,
+    "teamName": "FC Bayern München",
+    "shortName": "FCB",
+    "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/1/1b/FC_Bayern_M%C3%BCnchen_logo_%282017%29.svg"
+  },
+  {
+    "teamId": 7,
+    "teamName": "Borussia Dortmund",
+    "shortName": "BVB",
+    "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/6/67/Borussia_Dortmund_logo.svg"
+  },
+  {
+    "teamId": 1,
+    "teamName": "1. FC Nürnberg",
+    "shortName": "FCN",
+    "teamIconUrl": null
+  }
+]
