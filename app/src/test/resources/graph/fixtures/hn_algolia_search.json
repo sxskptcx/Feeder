@@ -1,0 +1,33 @@
+{
+  "exhaustive": {
+    "nbHits": false,
+    "typo": false
+  },
+  "nbHits": 2,
+  "page": 0,
+  "nbPages": 1,
+  "hitsPerPage": 2,
+  "hits": [
+    {
+      "_tags": ["story", "author_pg", "story_12345"],
+      "author": "pg",
+      "created_at": "2022-09-01T12:00:00.000Z",
+      "created_at_i": 1662033600,
+      "num_comments": 120,
+      "objectID": "12345",
+      "points": 350,
+      "story_id": 12345,
+      "title": "SQLite: Past, Present, and Future",
+      "url": "https://www.sqlite.org/past-present-future.html"
+    },
+    {
+      "_tags": ["story", "author_historian", "story_12346"],
+      "author": "historian",
+      "created_at_i": 1662000000,
+      "num_comments": 3,
+      "objectID": "12346",
+      "story_id": 12346,
+      "title": "A history of ancient Rome"
+    }
+  ]
+}

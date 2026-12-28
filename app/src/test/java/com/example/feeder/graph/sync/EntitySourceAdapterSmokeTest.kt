@@ -389,4 +389,149 @@ class EntitySourceAdapterSmokeTest {
             assertTrue(okNeighbors.all { it.weight in 0.0..1.0 })
         }
     }
+
+    @Test
+    fun `knowledge books hacker news and arxiv batches enrich seed rows with fts and relations intact`() {
+        JdbcSqlDriver.inMemory().use { driver ->
+            val core = EntityGraphCore(driver)
+            core.initialize()
+
+            // Seed-shaped row that the Open Library batch must enrich in place (same kind/name key).
+            val duneSeedId = core.upsertEntity(
+                EntityRecord(
+                    source = "wikidata",
+                    sourceId = "Q191552",
+                    name = "Dune",
+                    kind = EntityKinds.BOOK,
+                    categories = listOf("Books", "Literature"),
+                    tags = listOf("science fiction"),
+                    popularity = 0.20,
+                    releaseYear = 1965,
+                ),
+                nowMs = 100L,
+            )
+            assertEquals(1L, core.countEntities())
+            assertEquals(0L, core.countRelations())
+
+            val parsedBatches = listOf(
+                WikidataParser.parseEntities(
+                    fixture("wikidata_sparql_entities.json"),
+                    kind = EntityKinds.GAME,
+                    domain = "Games",
+                    yearTarget = "release",
+                    today = today,
+                ),
+                WikidataParser.parseRelations(
+                    fixture("wikidata_sparql_relations.json"),
+                    originKind = EntityKinds.GAME,
+                    predicate = "genre",
+                    objectKind = EntityKinds.TOPIC,
+                    objectCategories = listOf("Genre", "Games"),
+                    domain = "Games",
+                    yearTarget = "release",
+                    today = today,
+                ),
+                WikipediaParser.parseSearch(
+                    fixture("wikipedia_search.json"),
+                    query = "history",
+                    kind = EntityKinds.HISTORY,
+                    group = "History",
+                    today = today,
+                ),
+                OpenLibraryParser.parseSearch(
+                    fixture("openlibrary_search.json"),
+                    subject = "science fiction",
+                    today = today,
+                ),
+                HackerNewsParser.parseFirebaseItems(
+                    listOf(
+                        fixture("hn_firebase_item_8863.json"),
+                        fixture("hn_firebase_item_8864.json"),
+                    ),
+                    listOf("8863", "8864"),
+                    today,
+                ),
+                HackerNewsParser.parseAlgoliaSearch(
+                    fixture("hn_algolia_search.json"),
+                    today,
+                ).batch,
+                ArxivParser.parse(
+                    fixture("arxiv_cs_ai.xml"),
+                    category = "cs.AI",
+                    today = today,
+                ),
+            )
+            val batches = parsedBatches.map { batch(it) }
+            for ((index, parsedBatch) in batches.withIndex()) {
+                val applied = EntityBatchApplier.apply(core, parsedBatch, nowMs = 1_000L + index)
+                assertEquals("batch $index skipped relations", 0, applied.skippedRelations)
+                assertEquals("batch $index relation count", parsedBatch.relations.size, applied.relationCount)
+            }
+
+            // Open Library updates the existing seed row rather than duplicating Dune.
+            val openLibraryDune = parsedBatches[3].entities.single {
+                it.kind == EntityKinds.BOOK && it.sourceId == "/works/OL45804W"
+            }
+            assertEquals(
+                duneSeedId,
+                core.upsertEntity(openLibraryDune, nowMs = 9_000L),
+            )
+            val dune = core.entityById(duneSeedId)
+            assertNotNull(dune)
+            assertEquals("open_library", dune!!.source)
+            assertEquals("/works/OL45804W", dune.sourceId)
+            assertEquals(0.7346617209633034, dune.popularity, 1e-9)
+
+            val expectedEntities = buildSet {
+                for (parsedBatch in parsedBatches) {
+                    for (entity in parsedBatch.entities) add(EntityKey.of(entity))
+                }
+            }
+            val expectedRelations = buildSet {
+                for (parsedBatch in parsedBatches) {
+                    for (relation in parsedBatch.relations) {
+                        add(Triple(relation.subjectKey, relation.predicate, relation.objectKey))
+                    }
+                }
+            }
+            assertEquals(expectedEntities.size.toLong(), core.countEntities())
+            assertEquals(expectedRelations.size.toLong(), core.countRelations())
+
+            var foreignKeyViolations = 0
+            driver.query("PRAGMA foreign_key_check", {}, { foreignKeyViolations += 1 })
+            assertEquals(0, foreignKeyViolations)
+
+            assertTrue(core.searchEntities("Hollow Knight", kinds = listOf(EntityKinds.GAME)).isNotEmpty())
+            assertTrue(core.searchEntities("Radiohead", kinds = listOf(EntityKinds.HISTORY)).isNotEmpty())
+            assertTrue(core.searchEntities("Dune", kinds = listOf(EntityKinds.BOOK)).isNotEmpty())
+            assertTrue(core.searchEntities("SQLite", kinds = listOf(EntityKinds.TECH)).isNotEmpty())
+            assertTrue(core.searchEntities("Attention Is All You Need", kinds = listOf(EntityKinds.SCIENCE)).isNotEmpty())
+            assertTrue(core.searchEntities("A Tiny Paper on ArXiv", kinds = listOf(EntityKinds.SCIENCE)).isNotEmpty())
+
+            val hollowKnight = core.searchEntities("Hollow Knight", kinds = listOf(EntityKinds.GAME))
+                .map { it.entity }
+                .first { it.name == "Hollow Knight" }
+            val hollowNeighbors = core.neighbors(hollowKnight.id, limit = 20)
+            assertTrue(hollowNeighbors.any { it.predicate == "genre" && it.entity.name == "Metroidvania" })
+
+            val duneNeighbors = core.neighbors(duneSeedId, limit = 30)
+            assertTrue(duneNeighbors.any { it.predicate == "author" && it.entity.name == "Frank Herbert" })
+            assertTrue(duneNeighbors.any { it.predicate == "subject" && it.entity.name == "Science fiction" })
+
+            val hnSqlite = core.searchEntities("SQLite rewritten in Rust", kinds = listOf(EntityKinds.TECH))
+                .map { it.entity }
+                .first { it.sourceId == "8864" }
+            val hnNeighbors = core.neighbors(hnSqlite.id, limit = 20)
+            assertTrue(hnNeighbors.any { it.predicate == "author" && it.entity.name == "pg" })
+            assertTrue(hnNeighbors.any { it.predicate == "source_host" && it.entity.name == "sqlite.org" })
+
+            val attention = core.searchEntities("Attention Is All You Need", kinds = listOf(EntityKinds.SCIENCE))
+                .map { it.entity }
+                .first { it.sourceId == "1706.03762v7" }
+            val attentionNeighbors = core.neighbors(attention.id, limit = 40)
+            assertTrue(attentionNeighbors.any { it.predicate == "field" && it.entity.name == "cs.CL" })
+            assertTrue(attentionNeighbors.any { it.predicate == "author" && it.entity.name == "Ashish Vaswani" })
+            assertTrue(attentionNeighbors.all { it.weight in 0.0..1.0 })
+        }
+    }
 }

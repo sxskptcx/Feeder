@@ -1,0 +1,29 @@
+{
+  "head": {
+    "vars": ["item", "label", "description", "sitelinks", "date"]
+  },
+  "results": {
+    "bindings": [
+      {
+        "item": {"type": "uri", "value": "http://www.wikidata.org/entity/Q1234"},
+        "label": {"type": "literal", "xml:lang": "en", "value": "Hollow Knight"},
+        "description": {"type": "literal", "xml:lang": "en", "value": "2017 action-adventure video game"},
+        "sitelinks": {"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "value": "48"},
+        "date": {"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#dateTime", "value": "2017-02-24T00:00:00Z"}
+      },
+      {
+        "item": {"type": "uri", "value": "http://www.wikidata.org/entity/Q5678"},
+        "label": {"type": "literal", "xml:lang": "en", "value": "Dwarf Fortress"},
+        "sitelinks": {"type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#integer", "value": "12"}
+      },
+      {
+        "label": {"type": "literal", "xml:lang": "en", "value": "Missing Item Binding"}
+      },
+      {
+        "item": {"type": "uri", "value": "http://www.wikidata.org/entity/Q9999"},
+        "label": {"type": "literal", "xml:lang": "en", "value": "   "}
+      },
+      "broken-binding"
+    ]
+  }
+}

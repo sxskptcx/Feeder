@@ -1,0 +1,35 @@
+{
+  "numFound": 5,
+  "start": 0,
+  "numFoundExact": true,
+  "docs": [
+    {
+      "key": "/works/OL45804W",
+      "title": "Dune",
+      "author_name": ["Frank Herbert", "Brian Herbert"],
+      "author_key": ["OL79034A"],
+      "first_publish_year": 1965,
+      "edition_count": 250,
+      "subject": ["Science fiction", "Dune (Imaginary place)", "Fiction", "Classics", "Long tail subject"],
+      "language": ["eng", "fre", "ger", "spa"],
+      "cover_i": 12345
+    },
+    {
+      "key": "/works/OL999W",
+      "title": "Minimal Book",
+      "author_name": ["Anonymous"],
+      "author_key": [],
+      "first_publish_year": "2001",
+      "edition_count": 0,
+      "subject": ["1", "OK"],
+      "language": []
+    },
+    {
+      "key": "/works/OLBADW",
+      "title": "   "
+    },
+    {
+      "title": "Missing Work Key"
+    }
+  ]
+}

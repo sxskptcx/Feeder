@@ -1,0 +1,10 @@
+{
+  "by": "pg",
+  "descendants": 42,
+  "id": 8864,
+  "score": 42,
+  "time": 1700000000,
+  "title": "SQLite rewritten in Rust",
+  "type": "story",
+  "url": "https://www.sqlite.org/rust.html"
+}

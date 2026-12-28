@@ -1,0 +1,23 @@
+{
+  "numFound": 3,
+  "start": 0,
+  "docs": [
+    {
+      "key": "/works/OL1W",
+      "title": "Page One Alpha",
+      "author_name": ["Author One"],
+      "author_key": ["OL1A"],
+      "first_publish_year": 1999,
+      "edition_count": 2,
+      "subject": ["fantasy"],
+      "language": ["eng"]
+    },
+    {
+      "key": "/works/OL2W",
+      "title": "Page One Beta",
+      "first_publish_year": 2001,
+      "edition_count": 4,
+      "subject": ["fantasy"]
+    }
+  ]
+}

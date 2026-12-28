@@ -1,0 +1,13 @@
+{
+  "numFound": 3,
+  "start": 2,
+  "docs": [
+    {
+      "key": "/works/OL3W",
+      "title": "Page Two Gamma",
+      "first_publish_year": 2003,
+      "edition_count": 8,
+      "subject": ["fantasy"]
+    }
+  ]
+}
