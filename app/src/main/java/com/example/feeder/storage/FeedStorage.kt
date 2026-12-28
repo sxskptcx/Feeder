@@ -10,6 +10,7 @@ import com.example.feeder.ai.StoredAiMenuChanges
 import com.example.feeder.ai.StoredAiModels
 import com.example.feeder.evidence.StoredEatEnrichment
 import com.example.feeder.evidence.StoredEnrichmentEntry
+import com.example.feeder.menu.MenuPolicy
 import com.example.feeder.discovery.StoredTikTokGraph
 import com.example.feeder.discovery.TikTokSnowballPolicy
 import com.example.feeder.menu.BlacklistPolicy
@@ -1174,7 +1175,15 @@ class FeedStorage private constructor(
     private suspend fun loadUserProfileUnlocked(): StoredUserProfile {
         val text = readPayload(StorageFiles.USER_MENU) ?: return StoredUserProfile()
         return try {
-            json.decodeFromString(text)
+            val decoded = json.decodeFromString<StoredUserProfile>(text)
+            val sanitized = MenuPolicy.sanitizeProfile(decoded)
+            val migrated = MenuPolicy.migrateLegacyMenu(sanitized)
+            if (migrated != decoded) {
+                writePayload(StorageFiles.USER_MENU, json.encodeToString(migrated))
+                menuSearchIndex = null
+                Log.i(STORAGE_TAG, "Migrated legacy menu rows to protected user rows")
+            }
+            migrated
         } catch (error: Exception) {
             Log.w(STORAGE_TAG, "Corrupt user-menu payload", error)
             StoredUserProfile()

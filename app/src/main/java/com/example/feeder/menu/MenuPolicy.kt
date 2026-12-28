@@ -675,6 +675,31 @@ object MenuPolicy {
         return MenuRebuildPolicy.dedupeForSanitize(sanitized)
     }
 
+    /**
+     * One-way migration for menus saved while the on-device model pipeline
+     * existed: legacy AI-authored rows (and locked rows) become ordinary
+     * protected USER rows instead of being dropped or left writable. The
+     * deterministic legacy dedupe runs first so duplicate AI rows merge once.
+     */
+    fun migrateLegacyMenu(profile: StoredUserProfile): StoredUserProfile {
+        val deduped = MenuRebuildPolicy.dedupeForSanitize(profile)
+        val migrated = deduped.menuItems.map { item ->
+            val legacyAi = !item.source.equals("USER", ignoreCase = true) ||
+                item.id.startsWith("ai_") ||
+                item.categorySource.equals(CATEGORY_SOURCE_AI, ignoreCase = true)
+            item.copy(
+                source = "USER",
+                locked = item.locked || legacyAi,
+                categorySource = if (item.categorySource.equals(CATEGORY_SOURCE_AI, ignoreCase = true)) {
+                    CATEGORY_SOURCE_USER
+                } else {
+                    item.categorySource
+                },
+            )
+        }
+        return deduped.copy(menuItems = migrated)
+    }
+
     /** Adds a USER topic. Returns null when validation fails. */
     fun addUserMenuItem(profile: StoredUserProfile, rawTopic: String): StoredUserProfile? {
         val topic = when (val result = validateNewTopic(rawTopic, profile.menuItems)) {
