@@ -30,6 +30,22 @@ interface GraphSqlDriver {
     fun exec(sql: String)
     fun execute(sql: String, bind: (SqlBinder) -> Unit)
     fun query(sql: String, bind: (SqlBinder) -> Unit = {}, read: (SqlRow) -> Unit)
+    fun prepare(sql: String): GraphStatement
+}
+
+/** Reusable prepared statement (bind indices 1-based, column reads 0-based). */
+interface GraphStatement : AutoCloseable {
+    fun reset()
+    fun clearBindings()
+    fun bindText(index: Int, value: String?)
+    fun bindLong(index: Int, value: Long)
+    fun bindDouble(index: Int, value: Double)
+    fun bindNull(index: Int)
+    fun step(): Boolean
+    fun isNull(column: Int): Boolean
+    fun getText(column: Int): String
+    fun getLong(column: Int): Long
+    fun getDouble(column: Int): Double
 }
 
 interface SqlBinder {
@@ -104,6 +120,36 @@ data class SyncQuota(
 object EntityGraphSchema {
     const val VERSION: Int = 1
 
+    /** Exact FTS sync triggers; also recreated after seed bulk import. */
+    val FTS_TRIGGER_STATEMENTS: List<String> = listOf(
+        """
+        CREATE TRIGGER IF NOT EXISTS entities_ai AFTER INSERT ON entities BEGIN
+            INSERT INTO entities_fts(rowid, name, aliases, tags, categories)
+            VALUES (new.id, new.name, new.aliases, new.tags, new.categories);
+        END
+        """.trimIndent(),
+        """
+        CREATE TRIGGER IF NOT EXISTS entities_ad AFTER DELETE ON entities BEGIN
+            INSERT INTO entities_fts(entities_fts, rowid, name, aliases, tags, categories)
+            VALUES ('delete', old.id, old.name, old.aliases, old.tags, old.categories);
+        END
+        """.trimIndent(),
+        """
+        CREATE TRIGGER IF NOT EXISTS entities_au AFTER UPDATE ON entities BEGIN
+            INSERT INTO entities_fts(entities_fts, rowid, name, aliases, tags, categories)
+            VALUES ('delete', old.id, old.name, old.aliases, old.tags, old.categories);
+            INSERT INTO entities_fts(rowid, name, aliases, tags, categories)
+            VALUES (new.id, new.name, new.aliases, new.tags, new.categories);
+        END
+        """.trimIndent(),
+    )
+
+    val FTS_TRIGGER_DROP_STATEMENTS: List<String> = listOf(
+        "DROP TRIGGER IF EXISTS entities_ai",
+        "DROP TRIGGER IF EXISTS entities_ad",
+        "DROP TRIGGER IF EXISTS entities_au",
+    )
+
     val STATEMENTS: List<String> = listOf(
         """
         CREATE TABLE IF NOT EXISTS meta (
@@ -159,26 +205,7 @@ object EntityGraphSchema {
             tokenize='unicode61 remove_diacritics 2'
         )
         """.trimIndent(),
-        """
-        CREATE TRIGGER IF NOT EXISTS entities_ai AFTER INSERT ON entities BEGIN
-            INSERT INTO entities_fts(rowid, name, aliases, tags, categories)
-            VALUES (new.id, new.name, new.aliases, new.tags, new.categories);
-        END
-        """.trimIndent(),
-        """
-        CREATE TRIGGER IF NOT EXISTS entities_ad AFTER DELETE ON entities BEGIN
-            INSERT INTO entities_fts(entities_fts, rowid, name, aliases, tags, categories)
-            VALUES ('delete', old.id, old.name, old.aliases, old.tags, old.categories);
-        END
-        """.trimIndent(),
-        """
-        CREATE TRIGGER IF NOT EXISTS entities_au AFTER UPDATE ON entities BEGIN
-            INSERT INTO entities_fts(entities_fts, rowid, name, aliases, tags, categories)
-            VALUES ('delete', old.id, old.name, old.aliases, old.tags, old.categories);
-            INSERT INTO entities_fts(rowid, name, aliases, tags, categories)
-            VALUES (new.id, new.name, new.aliases, new.tags, new.categories);
-        END
-        """.trimIndent(),
+    ) + FTS_TRIGGER_STATEMENTS + listOf(
         """
         CREATE TABLE IF NOT EXISTS sync_state (
             source TEXT PRIMARY KEY NOT NULL,
@@ -556,6 +583,22 @@ class EntityGraphDatabase private constructor(
 
     val core: EntityGraphCore = EntityGraphCore(driver).also { it.initialize() }
 
+    val seedImporter: EntitySeedImporter by lazy { EntitySeedImporter(core, driver) }
+
+    /** Streams the bundled seed asset on Dispatchers.IO; safe to call from the main thread. */
+    suspend fun importBundledSeed(
+        context: android.content.Context,
+        nowMs: Long = System.currentTimeMillis(),
+        onProgress: ((SeedImportPhase) -> Unit)? = null,
+    ): SeedImportResult {
+        val assets = context.applicationContext.assets
+        return seedImporter.importOnIo(
+            inputProvider = { assets.open(EntitySeedImporter.ASSET_NAME) },
+            nowMs = nowMs,
+            onProgress = onProgress,
+        )
+    }
+
     override fun close() {
         connection.close()
     }
@@ -608,6 +651,33 @@ private class BundledConnectionDriver(private val connection: SQLiteConnection) 
             statement.close()
         }
     }
+
+    override fun prepare(sql: String): GraphStatement =
+        BundledGraphStatement(connection.prepare(sql))
+}
+
+private class BundledGraphStatement(private val statement: SQLiteStatement) : GraphStatement {
+    override fun reset() = statement.reset()
+    override fun clearBindings() = statement.clearBindings()
+
+    override fun bindText(index: Int, value: String?) {
+        if (value == null) statement.bindNull(index) else statement.bindText(index, value)
+    }
+
+    override fun bindLong(index: Int, value: Long) = statement.bindLong(index, value)
+    override fun bindDouble(index: Int, value: Double) = statement.bindDouble(index, value)
+    override fun bindNull(index: Int) = statement.bindNull(index)
+
+    override fun step(): Boolean = statement.step()
+    override fun isNull(column: Int): Boolean = statement.isNull(column)
+    override fun getText(column: Int): String =
+        if (statement.isNull(column)) "" else statement.getText(column)
+    override fun getLong(column: Int): Long =
+        if (statement.isNull(column)) 0L else statement.getLong(column)
+    override fun getDouble(column: Int): Double =
+        if (statement.isNull(column)) 0.0 else statement.getDouble(column)
+
+    override fun close() = statement.close()
 }
 
 private class BundledBinder(private val statement: SQLiteStatement) : SqlBinder {

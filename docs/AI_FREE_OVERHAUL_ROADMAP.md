@@ -2,13 +2,14 @@
 
 ## SESSION HANDOFF
 
-- **Current phase / last completed checkbox:** Phase 2.3 complete (`scripts/generate_entity_seed.py`, `assets/entities_seed.bin` 78,855 entities / 106,877 relations, asset/parser test, `docs/evidence/entity_seed_phase2_3.md`). Next: `2.4` `EntityGraphDatabase` seed loader/importer (first-boot streaming, idempotent, progress, FTS rebuild/optimize, asset hash/version check).
-- **Git branch / HEAD:** `master` / `05d09ff` (slice 2.2; 2.3 commit follows)
+- **Current phase / last completed checkbox:** Phase 2.4 complete (`EntityGraphCore.kt` reusable `GraphStatement` + `PRAGMA synchronous=NORMAL` bulk path, `EntitySeedImporter.kt` streaming gzip import/validation/idempotent meta/FTS rebuild, host tests `EntitySeedImporterTest.kt`, on-device `EntityGraphSeedInstrumentedTest.kt`; `docs/evidence/entity_seed_import_phase2_4.md`). Next: `2.5` per-host rate limiter + HTTP client policy (`RateLimiter`, contactable `User-Agent`, `Retry-After`/429, backoff, persisted sync cursors).
+- **Git branch / HEAD:** `master` / `ea343e7` (slice 2.3; 2.4 commit follows)
 - **Latest metrics:**
-  - APK bytes: `93,961,020` (Phase 2.1 was `89,920,833`; `entities_seed.bin` 3,836,364 bytes gzip added ~4.0 MB)
-  - Unit tests: 93 result files / **667 tests / 0 failures / 0 errors / 0 skipped** (includes 3 new entity-seed asset tests)
+  - APK bytes: `94,051,255` (Phase 2.3 was `93,961,020`)
+  - Unit tests: 94 result files / **673 tests / 0 failures / 0 errors / 0 skipped** (6 new `EntitySeedImporterTest` tests; 3 entity-seed asset tests still pass)
   - Entity seed: `78,855` entities / `106,877` relations; `3,836,364` bytes compressed (`20,214,619` bytes raw); `47.06%` with `release_year` (range 1469–2033); `41.93%` obscure (`< 0.25`); content SHA-256 `f153b51280dec9ba9afa0aa9a173089b9fe002d383f46a0f79c20636d2f26fba`; file SHA-256 `9164bc4a9e840926b54a5d675390f55edbd207d57ea01cd7d606e0f7c581c0af`
-  - Entity DB row count: 0 on device (seed asset ready; importer starts at 2.4)
+  - Seed import: host JDBC end-to-end **2,796 ms** (`durationMs`; 2,831 ms wall), no-op recheck **1 ms**; device `sqlite-bundled:2.7.1` end-to-end **11,764 ms** (`durationMs`; 11,965 ms elapsed) on `RFCX71FZAFB`, second call `AlreadyCurrent` no-op
+  - Entity DB row count: production app db still 0 (importer verified in temp host/device DBs; first-boot hydration wiring follows in 2.7)
   - Query quality: `docs/benchmarks/queries_phase1.json` == baseline (`queries_before.json`) on all 5×100 queries
   - Cook baseline: `docs/benchmarks/cook_before.json`
 - **Active blockers / endpoint failures / warnings:**
@@ -16,7 +17,8 @@
   - Phase 2.2 probe findings (`docs/evidence/endpoint_probes_phase2.md`): itch.io RSS paths return HTTP 404 HTML (fallback browse HTML 200, no RSS; adapter blocked unless official feed found); Jikan timed out twice at 15 s (use AniList primary); MusicBrainz first probe hit HTTP 503 `Retry-After: 1` then succeeded on retry (strict 1 req/s); NHL `standings/now` returns 307 to dated URL (follow redirects). All other probed sources returned 200 with expected JSON/Atom shapes (iTunes uses `text/javascript`, steamspy `all` is an appid-keyed object).
   - Phase 2.3 collection warnings (skipped gracefully, seed still valid): MusicBrainz tag queries `jazz`/`idm`/`lo-fi`/`blues`/`rock` returned HTTP 503 after Retry-After retries; Open Library `subject_history` returned 503; Wikidata `spec_6_obscure` timed out once (no retry on timeout per policy). Raw responses are cached under gitignored `scripts/.seed_cache/`; `--offline` rebuild verified byte-identical (`9164bc4a...`).
   - Connected Android device online (`RFCX71FZAFB`, arm64-v8a API 37). Entity graph core is tested on host via sqlite-jdbc using the SAME schema/SQL; production uses `androidx.sqlite:sqlite-bundled:2.7.1` `BundledSQLiteDriver` (binding index conventions: bind 1-based, column read 0-based). Must verify on-device in Phase 2.9.
-  - `EntityGraphCore.kt` line 209 already executes `PRAGMA foreign_keys = ON` (line 210 sets WAL); no missing foreign-key pragma gap for 2.4.
+  - `EntityGraphCore.kt` line 209 executes `PRAGMA foreign_keys = ON` (line 210 sets WAL); 2.4 bulk import uses `PRAGMA synchronous = NORMAL` (restored afterwards), drops/recreates the exact FTS triggers inside one `BEGIN IMMEDIATE` transaction, then one FTS5 `rebuild` + `optimize`.
+  - Phase 2.4 device check passed via `EntityGraphSeedInstrumentedTest` (1 test, 0 failures): 78,855 entities / 106,877 relations, BM25 queries and neighbor lookup logged under `EntitySeedCheck`, no crash/ANR/SQLite errors. Production startup is intentionally not wired to the importer yet (no 2.7/2.8 work started).
   - Stale AI model files remain in app-private `files/models` on device (ignored, not in APK).
   - No specific device model names in code/docs.
   - Never use deprecated endpoints (`ISteamApps/GetAppList/v2`, `IStoreService`, `api.wikimedia.org`, TheSportsDB key `3`, Google Play HTML scraping, live keyless OpenAlex).
@@ -26,7 +28,7 @@
   cd /home/sick/AndroidStudioProjects/Feeder && python3 scripts/generate_entity_seed.py --offline # reproducible seed check (cache scripts/.seed_cache/, gitignored)
   ./gradlew testDebugUnitTest && ./gradlew assembleDebug
   ```
-  Then open this file, start at checkbox `2.4` (implement seed loader/importer against `assets/entities_seed.bin` format `FEEDER_ENTITY_SEED_V1`).
+  Then open this file, start at checkbox `2.5` (per-host rate limiter + HTTP client policy; probe evidence is in `docs/evidence/endpoint_probes_phase2.md`).
 
 ---
 
@@ -67,7 +69,7 @@
 - [x] `2.1` Add `androidx.sqlite:sqlite-bundled:2.7.1`; design/create `EntityGraphDatabase` schema: entities (id, name, normalized_name, kind/type, categories, popularity/obscurity score, release/start year, tags, aliases, source, source_id, last_synced), relations (subject_id, predicate, object_id, weight), FTS5 virtual table + triggers, sync_state/checkpoints/quotas. JVM unit tests for schema/insert/FTS5 BM25 queries.
 - [x] `2.2` Probe live keyless sources with `curl` and record evidence (`docs/evidence/endpoint_probes_phase2.md`): SteamSpy, Steam Store, itch.io RSS, FreeToGame, CheapShark, MusicBrainz, Wikidata/Wikipedia/Wikimedia REST, TVmaze, AniList/Jikan, Open Library, Apple iTunes Search/RSS, TheSportsDB key `123`, OpenF1/Jolpica, NHL, MLB, OpenLigaDB, HN Firebase/Algolia, arXiv. Record status/headers/rate limits/fields; flag failures.
 - [x] `2.3` Python seed builder `scripts/generate_entity_seed.py` + `assets/entities_seed.bin` (compact snapshot, tens/hundreds of thousands entities prioritized across games incl. obscure indie, music underground, anime/TV/movies/books, sports/athletes, science/tech/history; deterministic schema/version/hash; unit test for parser/header).
-- [ ] `2.4` `EntityGraphDatabase` seed loader/importer (first-boot streaming insert in transaction, idempotent, progress flow, FTS rebuild/optimize, asset hash/version check).
+- [x] `2.4` `EntityGraphDatabase` seed loader/importer (first-boot streaming insert in transaction, idempotent, progress flow, FTS rebuild/optimize, asset hash/version check).
 - [ ] `2.5` Per-host rate limiter + HTTP client policy (`RateLimiter`, contactable `User-Agent`, `Retry-After`/429 handling, exponential backoff, single-connection arXiv/MusicBrainz throttles, persisted sync cursors) with unit tests.
 - [ ] `2.6a` `EntitySourceAdapter` interface + parser/adapter implementations for gaming/play sources: Steam (SteamSpy+Store), itch.io RSS (blocked unless official feed found), FreeToGame, CheapShark. Parser unit tests with captured fixtures.
 - [ ] `2.6b` `EntitySourceAdapter` implementations for music/TV/anime/books sources: MusicBrainz, TVmaze, AniList/Jikan, Apple iTunes Search/RSS. Parser unit tests with captured fixtures.
@@ -103,6 +105,13 @@
 
 ---
 
+## Future Improvements (post-2.9, non-blocking)
+
+- **Seed refresh — expand `game` coverage:** the seed currently has `3,848` games while the compressed asset is only `3.84 MB` out of the ~`25 MB` budget; a later seed-refresh pass can add more games (e.g., expanded Steam/FreeToGame/CheapShark coverage) without blocking `2.4`.
+- **Phase 3 query-source guards:** when Phase 3 generates graph-connected queries, guard against raw `hn_algolia`/`arxiv` headlines (long/news/paper titles) and avoid using generic hub predicates (`source_host`, `country`, `from_area`, `begin_area`, `platform`) as primary query topics; filter or demote them in the query builder and cover with validator tests.
+
+---
+
 ## Slice Log
 
 | Slice | Commit | Tests | APK bytes | Notes |
@@ -114,4 +123,5 @@
 | 1.3–1.8 | c4fe3f9 | 654 pass / 0 fail | 89,132,612 | Decoupled non-AI consumers; deleted AI runtime/tests/cards/native/deps; packaging cleanup; device smoke + migration verified; queries_phase1 identical to baseline |
 | 2.1 | 8c44e3d | 664 pass / 0 fail | 89,920,833 | Added androidx.sqlite:sqlite-bundled:2.7.1; EntityGraphCore schema (entities/relations/FTS5+triggers/sync_state/sync_quotas/meta), upsert/search BM25/neighbors/quotas; host JDBC tests with same SQL |
 | 2.2 | 05d09ff | 664 pass / 0 fail | 89,920,833 | Live keyless endpoint probes recorded (`docs/evidence/endpoint_probes_phase2.md`): ready/degraded/blocked table, headers, rate limits, fields; itch.io RSS 404, Jikan timeout, MusicBrainz 503→retry 200, NHL 307 redirect; 2.6 split into 2.6a/2.6b/2.6c |
-| 2.3 | pending | 667 pass / 0 fail | 93,961,020 | `scripts/generate_entity_seed.py` + gzip `entities_seed.bin` (header/manifest, checksum): 78,855 entities / 106,877 relations, 3,836,364 bytes gzip; 47.06% release_year, 41.93% obscure <0.25; 20 sources, cached/offline reproducible; `EntitySeedAssetTest` validates gzip/magic/schema/counts/hash/rows/domains; summary in `docs/evidence/entity_seed_phase2_3.md` |
+| 2.3 | ea343e7 | 667 pass / 0 fail | 93,961,020 | `scripts/generate_entity_seed.py` + gzip `entities_seed.bin` (header/manifest, checksum): 78,855 entities / 106,877 relations, 3,836,364 bytes gzip; 47.06% release_year, 41.93% obscure <0.25; 20 sources, cached/offline reproducible; `EntitySeedAssetTest` validates gzip/magic/schema/counts/hash/rows/domains; summary in `docs/evidence/entity_seed_phase2_3.md` |
+| 2.4 | pending | 673 pass / 0 fail | 94,051,255 | `EntitySeedImporter` streaming gzip parser/validator + single-transaction bulk import (`synchronous=NORMAL`, FTS triggers dropped/recreated, one `rebuild`+`optimize`), progress StateFlow/callback on IO, idempotent meta (`seed_schema_version/content_sha256/file_sha256/counts/imported_at`), upgrade preserves live entities/sync state; host import **2,796 ms** (no-op **1 ms**), device `BundledSQLiteDriver` import **11,764 ms** (78,855/106,877 rows, BM25/neighbor checks passed); `EntitySeedImporterTest` (6 tests) + `EntityGraphSeedInstrumentedTest`; evidence in `docs/evidence/entity_seed_import_phase2_4.md` |
