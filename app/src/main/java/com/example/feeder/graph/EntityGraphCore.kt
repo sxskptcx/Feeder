@@ -158,9 +158,12 @@ object EntityGraphSchema {
         "DROP INDEX IF EXISTS idx_entities_release_year",
         "DROP INDEX IF EXISTS idx_entities_start_year",
         "DROP INDEX IF EXISTS idx_entities_source",
+        "DROP INDEX IF EXISTS idx_entities_normalized_name",
         "DROP INDEX IF EXISTS idx_relations_subject",
         "DROP INDEX IF EXISTS idx_relations_object",
         "DROP INDEX IF EXISTS idx_relations_predicate",
+        "DROP INDEX IF EXISTS idx_relations_subject_predicate",
+        "DROP INDEX IF EXISTS idx_relations_object_predicate",
     )
 
     val SECONDARY_INDEX_STATEMENTS: List<String> = listOf(
@@ -170,9 +173,12 @@ object EntityGraphSchema {
         "CREATE INDEX IF NOT EXISTS idx_entities_release_year ON entities(release_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_start_year ON entities(start_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source, source_id)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_normalized_name ON entities(normalized_name)",
         "CREATE INDEX IF NOT EXISTS idx_relations_subject ON relations(subject_id)",
         "CREATE INDEX IF NOT EXISTS idx_relations_object ON relations(object_id)",
         "CREATE INDEX IF NOT EXISTS idx_relations_predicate ON relations(predicate)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_subject_predicate ON relations(subject_id, predicate)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_object_predicate ON relations(object_id, predicate)",
     )
 
     val STATEMENTS: List<String> = listOf(
@@ -206,6 +212,7 @@ object EntityGraphSchema {
         "CREATE INDEX IF NOT EXISTS idx_entities_release_year ON entities(release_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_start_year ON entities(start_year)",
         "CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source, source_id)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_normalized_name ON entities(normalized_name)",
         """
         CREATE TABLE IF NOT EXISTS relations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,6 +226,8 @@ object EntityGraphSchema {
         "CREATE INDEX IF NOT EXISTS idx_relations_subject ON relations(subject_id)",
         "CREATE INDEX IF NOT EXISTS idx_relations_object ON relations(object_id)",
         "CREATE INDEX IF NOT EXISTS idx_relations_predicate ON relations(predicate)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_subject_predicate ON relations(subject_id, predicate)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_object_predicate ON relations(object_id, predicate)",
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(
             name,
@@ -344,6 +353,140 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
             result = readEntity(row, 0)
         }
         return result
+    }
+
+    /** Exact normalized-name lookup (uses idx_entities_normalized_name). */
+    fun entitiesByNormalizedName(rawName: String, limit: Int = 32): List<EntityRecord> {
+        val normalized = EntityTextPolicy.normalizeName(rawName)
+        if (normalized.isEmpty()) return emptyList()
+        val out = ArrayList<EntityRecord>()
+        db.query(
+            "$ENTITY_SELECT WHERE normalized_name = ? " +
+                "ORDER BY popularity DESC, kind ASC, id ASC LIMIT ?",
+            {
+                it.text(1, normalized)
+                it.long(2, limit.coerceIn(1, 200).toLong())
+            },
+        ) { row ->
+            out += readEntity(row, 0)
+        }
+        return out
+    }
+
+    /** Outgoing relations from [entityId] (subject -> object) over optional predicates. */
+    fun outgoingNeighbors(
+        entityId: Long,
+        limit: Int = 50,
+        predicates: Collection<String> = emptyList(),
+    ): List<EntityNeighbor> {
+        val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val predicateClause = if (cleanPredicates.isEmpty()) {
+            ""
+        } else {
+            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
+        }
+        val sql = """
+            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
+                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
+                   e.start_year, e.extra, e.last_synced,
+                   r.predicate, r.weight
+            FROM relations r
+            JOIN entities e ON e.id = r.object_id
+            WHERE r.subject_id = ?$predicateClause
+            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
+            LIMIT ?
+        """.trimIndent()
+        val out = ArrayList<EntityNeighbor>()
+        db.query(sql, { bind ->
+            bind.long(1, entityId)
+            var index = 2
+            for (predicate in cleanPredicates) bind.text(index++, predicate)
+            bind.long(index, limit.coerceIn(1, 500).toLong())
+        }) { row ->
+            out += EntityNeighbor(
+                entity = readEntity(row, 0),
+                predicate = row.text(14),
+                weight = row.double(15),
+            )
+        }
+        return out
+    }
+
+    /**
+     * Reverse traversal: entities whose relation points at [hubId] (object_id = hub).
+     * Uses idx_relations_object_predicate so hub expansion stays bounded and fast.
+     */
+    fun siblingsByObject(
+        hubId: Long,
+        excludeEntityId: Long,
+        kinds: Collection<String> = emptyList(),
+        predicates: Collection<String> = emptyList(),
+        limit: Int = 50,
+    ): List<EntityNeighbor> {
+        val cleanKinds = kinds.map { it.trim() }.filter { it.isNotEmpty() }
+        val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val kindClause = if (cleanKinds.isEmpty()) {
+            ""
+        } else {
+            " AND e.kind IN (${cleanKinds.joinToString(",") { "?" }})"
+        }
+        val predicateClause = if (cleanPredicates.isEmpty()) {
+            ""
+        } else {
+            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
+        }
+        val sql = """
+            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
+                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
+                   e.start_year, e.extra, e.last_synced,
+                   r.predicate, r.weight
+            FROM relations r
+            JOIN entities e ON e.id = r.subject_id
+            WHERE r.object_id = ? AND r.subject_id != ?$kindClause$predicateClause
+            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
+            LIMIT ?
+        """.trimIndent()
+        val out = ArrayList<EntityNeighbor>()
+        db.query(sql, { bind ->
+            bind.long(1, hubId)
+            bind.long(2, excludeEntityId)
+            var index = 3
+            for (kind in cleanKinds) bind.text(index++, kind)
+            for (predicate in cleanPredicates) bind.text(index++, predicate)
+            bind.long(index, limit.coerceIn(1, 500).toLong())
+        }) { row ->
+            out += EntityNeighbor(
+                entity = readEntity(row, 0),
+                predicate = row.text(14),
+                weight = row.double(15),
+            )
+        }
+        return out
+    }
+
+    /** Incoming relation count for a hub (uses idx_relations_object_predicate). */
+    fun incomingRelationCount(
+        objectId: Long,
+        predicates: Collection<String> = emptyList(),
+    ): Int {
+        val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val predicateClause = if (cleanPredicates.isEmpty()) {
+            ""
+        } else {
+            " AND predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
+        }
+        var count = 0
+        db.query(
+            "SELECT COUNT(*) FROM relations WHERE object_id = ?$predicateClause",
+            { bind ->
+                bind.long(1, objectId)
+                var index = 2
+                for (predicate in cleanPredicates) bind.text(index++, predicate)
+            },
+        ) { row ->
+            count = row.long(0).toInt()
+        }
+        return count
     }
 
     fun insertRelation(
