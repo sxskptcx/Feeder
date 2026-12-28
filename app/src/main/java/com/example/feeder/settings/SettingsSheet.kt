@@ -54,6 +54,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,7 +67,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.feeder.FeederApplication
 import com.example.feeder.feed.FeedDebug
+import com.example.feeder.graph.sync.EntityHydrationStatus
+import com.example.feeder.graph.sync.EntitySyncWorker
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoragePreview
@@ -76,6 +80,7 @@ import com.example.feeder.storage.StoredAppSettings
 import com.example.feeder.storage.WatchHistoryRetention
 import com.example.feeder.ui.components.FredLoadingMascot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -107,9 +112,14 @@ fun SettingsSheet(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val app = context.applicationContext as? FeederApplication
     val scope = rememberCoroutineScope()
     val vault = remember { storage.vault() }
     val snackbarHostState = remember { SnackbarHostState() }
+    val hydrationStatusFlow = remember(app) {
+        app?.entitySync?.status ?: MutableStateFlow<EntityHydrationStatus>(EntityHydrationStatus.Idle)
+    }
+    val hydrationStatus by hydrationStatusFlow.collectAsState()
 
     var stats by remember { mutableStateOf<StorageStats?>(null) }
     var appSettings by remember { mutableStateOf<StoredAppSettings?>(null) }
@@ -530,6 +540,26 @@ fun SettingsSheet(
                 }
                 item {
                     StatsCard(stats)
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Knowledge database",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    KnowledgeDatabaseCard(
+                        loader = app?.knowledgeDatabase,
+                        hydrationStatus = hydrationStatus,
+                        onUpdateNow = {
+                            app?.let { EntitySyncWorker.enqueueManualSync(it) }
+                        },
+                        onResetAndRebuild = {
+                            app?.entitySync?.resetAndRebuild()
+                        },
+                    )
                 }
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
                 item {

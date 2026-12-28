@@ -12,6 +12,7 @@ import com.example.feeder.graph.EntityGraphDatabaseHolder
 import com.example.feeder.graph.sync.EntitySyncCoordinator
 import com.example.feeder.graph.sync.EntitySyncWorker
 import com.example.feeder.saved.installFeederImageLoader
+import com.example.feeder.settings.KnowledgeDatabaseStateLoader
 
 /**
  * Starts the app-scoped resolver before any feed URL can be resolved, and
@@ -25,6 +26,10 @@ class FeederApplication : Application() {
 
     /** Serialized first-boot seed hydrator + incremental source sync coordinator. */
     lateinit var entitySync: EntitySyncCoordinator
+        private set
+
+    /** IO-backed snapshot loader for the Settings "Knowledge database" card. */
+    lateinit var knowledgeDatabase: KnowledgeDatabaseStateLoader
         private set
 
     override fun onCreate() {
@@ -53,6 +58,10 @@ class FeederApplication : Application() {
         entityGraph = EntityGraphDatabaseHolder(this)
         entitySync = EntitySyncCoordinator(
             openGraph = { entityGraph.components() },
+        )
+        knowledgeDatabase = KnowledgeDatabaseStateLoader(
+            openCore = { entityGraph.components().core },
+            statusProvider = { entitySync.status.value },
         )
         EntitySyncWorker.enqueueHydration(this)
         EntitySyncWorker.enqueuePeriodicSync(this)
