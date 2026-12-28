@@ -846,6 +846,8 @@ class EntityGraphQueryBuilder(
     data class QueryTopicSeed(
         val topic: String,
         val category: String = "",
+        /** Optional menu-derived kind hints; empty falls back to category mapping. */
+        val preferredKinds: List<String> = emptyList(),
     )
 
     companion object {

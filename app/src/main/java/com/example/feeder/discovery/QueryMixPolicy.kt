@@ -1,5 +1,6 @@
 package com.example.feeder.discovery
 
+import com.example.feeder.graph.GraphQueryCandidate
 import com.example.feeder.language.LanguagePolicy
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -29,6 +30,7 @@ object QueryMixPolicy {
     const val REASON_MENU: String = "menu"
     const val REASON_ADJACENT: String = "adjacent"
     const val REASON_FALLBACK: String = "fallback"
+    const val REASON_GRAPH: String = "graph"
 
     /** A query must contain at least this many letters to be searched. */
     const val MIN_QUERY_LETTERS: Int = 2
@@ -42,6 +44,46 @@ object QueryMixPolicy {
 
     /** Menu combinations stay within this many words for crisp keywords. */
     private const val MAX_MENU_QUERY_WORDS: Int = 3
+
+    /**
+     * Pure provenance carried by every mixed query through selection and
+     * [SourceQueryRouter] routing. Graph candidates populate all fields from
+     * [GraphQueryCandidate]; menu/fallback queries only set [source].
+     */
+    data class QueryProvenance(
+        val source: String = "",
+        val hopDepth: Int = 0,
+        val samplingPath: String = "",
+        val domain: String = "",
+        val kind: String = "",
+        val popularityTier: String = "",
+        val noveltyTier: String = "",
+        val seedEntityId: Long = 0L,
+        val targetEntityId: Long = 0L,
+        val hubEntityId: Long = 0L,
+        val viaPredicate: String = "",
+    ) {
+        companion object {
+            const val GRAPH: String = "graph"
+            const val FALLBACK: String = "fallback"
+            const val MENU: String = "menu"
+
+            fun fromCandidate(candidate: GraphQueryCandidate): QueryProvenance =
+                QueryProvenance(
+                    source = GRAPH,
+                    hopDepth = candidate.hopDepth,
+                    samplingPath = candidate.samplingPath,
+                    domain = candidate.domain,
+                    kind = candidate.kind,
+                    popularityTier = candidate.popularityTier,
+                    noveltyTier = candidate.noveltyTier,
+                    seedEntityId = candidate.seedEntityId,
+                    targetEntityId = candidate.targetEntityId,
+                    hubEntityId = candidate.hubEntityId,
+                    viaPredicate = candidate.viaPredicate,
+                )
+        }
+    }
 
     data class MenuSeed(
         val topic: String,
@@ -68,12 +110,15 @@ object QueryMixPolicy {
         val slotKind: String = "",
         /** For paired/menu-subreddit slots: the fixed user subreddit (r/name). */
         val targetSubreddit: String = "",
+        /** Graph/fallback/menu provenance retained through routing. */
+        val provenance: QueryProvenance = QueryProvenance(),
     )
 
     data class Mix(
         val queries: List<Query>,
         val menuShare: Double,
         val fallbackShare: Double = 0.0,
+        val graphShare: Double = 0.0,
     ) {
         fun byReason(reason: String): List<Query> = queries.filter { it.reason == reason }
     }
@@ -93,6 +138,7 @@ object QueryMixPolicy {
         val menuItem: String = "",
         val bare: Boolean = false,
         val menuSubcategory: String = "",
+        val provenance: QueryProvenance = QueryProvenance(),
     )
 
     /**
@@ -295,6 +341,12 @@ object QueryMixPolicy {
         allowedLanguages: Collection<String> = emptyList(),
         popularityMix: Double = 0.5,
         recentQueries: Collection<String> = emptyList(),
+        /**
+         * Optional pure graph candidate pool from [GraphQueryProvider]. Null
+         * keeps the deterministic fallback-only mix and benchmark callers
+         * byte-for-byte unchanged; SQLite never enters this policy.
+         */
+        graphPool: GraphQueryPool? = null,
     ): Mix {
         val total = count.coerceIn(1, MAX_QUERIES)
         val c = if (comfort.isFinite()) comfort.coerceIn(0.0, 1.0) else 0.5
@@ -339,11 +391,20 @@ object QueryMixPolicy {
             menuItem: String = "",
             bare: Boolean = false,
             menuSubcategory: String = "",
+            provenance: QueryProvenance = QueryProvenance(),
         ): Boolean {
             if (picked.size >= total) return false
             val key = text.lowercase()
             if (!seen.add(key)) return false
-            picked += Draft(text, reason, itemWeight, menuItem, bare, menuSubcategory)
+            picked += Draft(
+                text,
+                reason,
+                itemWeight,
+                menuItem,
+                bare,
+                menuSubcategory,
+                provenance,
+            )
             return true
         }
 
@@ -359,6 +420,7 @@ object QueryMixPolicy {
                         entry.menuItem,
                         bare = true,
                         menuSubcategory = entry.menuSubcategory,
+                        provenance = QueryProvenance(source = QueryProvenance.MENU),
                     )
                 ) {
                     menuDrawn++
@@ -376,6 +438,7 @@ object QueryMixPolicy {
                         entry.menuItem,
                         bare = false,
                         menuSubcategory = entry.menuSubcategory,
+                        provenance = QueryProvenance(source = QueryProvenance.MENU),
                     )
                 ) {
                     menuDrawn++
@@ -388,19 +451,51 @@ object QueryMixPolicy {
         //    with unrelated topics!). When menu is empty, fill up to total.
         val freeAllowance = if (menuDrawn > 0) targetFreeCount else total
         var freeDrawn = 0
+        val recent = recentQueries
+            .map { cleanQuery(it).lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val graphCandidates = graphPool?.candidates.orEmpty()
+        val hasGraphPool = graphCandidates.isNotEmpty()
+
+        // 3a. Graph-connected candidates first; deterministic fallback pads any
+        //     shortfall below so discovery never stalls on a small/empty graph.
+        if (hasGraphPool && freeDrawn < freeAllowance && picked.size < total) {
+            val usedKeys = picked.mapTo(HashSet()) { it.text.lowercase() }
+            for (candidate in graphCandidates) {
+                if (freeDrawn >= freeAllowance || picked.size >= total) break
+                val text = cleanQuery(candidate.query)
+                val key = text.lowercase()
+                if (key.isEmpty() || key in recent || key in usedKeys) continue
+                if (!allowed(text) || !allowedLanguage(text)) continue
+                if (addDraft(
+                        text = text,
+                        reason = REASON_GRAPH,
+                        provenance = QueryProvenance.fromCandidate(candidate),
+                    )
+                ) {
+                    usedKeys += key
+                    freeDrawn++
+                }
+            }
+        }
+
+        // 3b. Deterministic fallback pool for empty/unready graphs and shortfall.
         if (freeDrawn < freeAllowance && picked.size < total) {
-            val recent = recentQueries
-                .map { cleanQuery(it).lowercase() }
-                .filter { it.isNotEmpty() }
-                .toSet()
             val fallbackAll = FallbackQueryPolicy.pool(format, random, popularityMix)
                 .filter { allowed(it) }
             val filtered = fallbackAll.filter { allowedLanguage(it) }
             val base = filtered.ifEmpty { fallbackAll }.distinctBy { it.lowercase() }
-            val fresh = if (recent.isEmpty()) {
+            val freshBase = if (recent.isEmpty()) {
                 base
             } else {
                 base.filter { it.lowercase() !in recent }.ifEmpty { base }
+            }
+            val fresh = if (hasGraphPool) {
+                val used = picked.mapTo(HashSet()) { it.text.lowercase() }
+                freshBase.filter { it.lowercase() !in used }.ifEmpty { freshBase }
+            } else {
+                freshBase
             }
             val remainingSlots = minOf(freeAllowance - freeDrawn, total - picked.size)
                 .coerceAtLeast(0)
@@ -412,7 +507,14 @@ object QueryMixPolicy {
             )
             for (text in selected) {
                 if (freeDrawn >= freeAllowance || picked.size >= total) break
-                if (addDraft(text, REASON_FALLBACK)) freeDrawn++
+                if (addDraft(
+                        text = text,
+                        reason = REASON_FALLBACK,
+                        provenance = QueryProvenance(source = QueryProvenance.FALLBACK),
+                    )
+                ) {
+                    freeDrawn++
+                }
             }
         }
 
@@ -462,6 +564,7 @@ object QueryMixPolicy {
                 menuItem = query.menuItem,
                 itemWeight = query.itemWeight,
                 menuSubcategory = query.menuSubcategory,
+                provenance = query.provenance,
             )
         }
         val sum = raw.sumOf { it.weight }
@@ -474,6 +577,7 @@ object QueryMixPolicy {
             queries = queries,
             menuShare = queries.filter { it.reason == REASON_MENU }.sumOf { it.weight },
             fallbackShare = queries.filter { it.reason == REASON_FALLBACK }.sumOf { it.weight },
+            graphShare = queries.filter { it.reason == REASON_GRAPH }.sumOf { it.weight },
         )
     }
 

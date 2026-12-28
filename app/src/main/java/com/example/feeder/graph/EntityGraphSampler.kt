@@ -444,7 +444,9 @@ class EntityGraphSampler(
                 category = spec.category,
                 profile = profile,
                 maxQueries = perTopic,
-                preferredKinds = EntityDomainPolicy.preferredKindsFor(spec.category),
+                preferredKinds = spec.preferredKinds.ifEmpty {
+                    EntityDomainPolicy.preferredKindsFor(spec.category)
+                },
                 random = random,
                 candidateFilter = candidateFilter,
             )

@@ -39,6 +39,28 @@ class EntityGraphDatabaseHolder(
         }
     }
 
+    /**
+     * Best-effort non-creating open for read-only discovery callers: returns
+     * the cached connection or opens it only when the on-disk database file
+     * already exists. Never blocks on seed hydration and never creates an empty
+     * database just because discovery ran before first-boot import.
+     */
+    suspend fun existingOrNull(): EntityGraphDatabase? {
+        opened?.let { return it }
+        // Never wait on a concurrent first-open/index upgrade or seed import:
+        // discovery can fall back immediately while another worker is opening.
+        if (!openLock.tryLock()) return null
+        try {
+            opened?.let { return it }
+            val file = appContext.applicationContext.getDatabasePath(EntityGraphDatabase.FILE_NAME)
+            if (!file.exists()) return null
+            return withContext(Dispatchers.IO) { opener(appContext.applicationContext) }
+                .also { opened = it }
+        } finally {
+            openLock.unlock()
+        }
+    }
+
     suspend fun components(): EntityGraphComponents {
         val database = get()
         val assets = appContext.applicationContext.assets

@@ -185,6 +185,22 @@ class DiscoveryWorker(
         kotlinx.coroutines.CoroutineScope(Dispatchers.IO),
     )
     private val cooldowns = PlatformCooldowns(context)
+    private val graphQueryProvider: GraphQueryProvider by lazy {
+        val app = applicationContext as? com.example.feeder.FeederApplication
+        if (app != null) {
+            GraphQueryProvider(
+                holder = app.entityGraph,
+                historyStore = QueryHistoryStore(applicationContext),
+                hydrationStatus = { app.entitySync.status.value },
+            )
+        } else {
+            GraphQueryProvider(
+                openCore = { null },
+                historyReader = { QueryHistoryStore(applicationContext).recentEntries() },
+                historyAppender = { QueryHistoryStore(applicationContext).appendEntries(it) },
+            )
+        }
+    }
     /** Per-URL detected language cache for this run (never persisted). */
     private val languageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** Attempted queries per platform within one discovery run (cross-round). */
@@ -234,6 +250,7 @@ class DiscoveryWorker(
     }
 
     private suspend fun loadSnapshot(now: Long): RunSnapshot {
+        val batchStartNanos = System.nanoTime()
         val settings = try {
             storage.loadAppSettings()
         } catch (error: Exception) {
@@ -251,6 +268,13 @@ class DiscoveryWorker(
         val active = SourceWeightPolicy.activeSources(weights)
         val queryHistory = QueryHistoryStore(applicationContext)
         val recentQueries = queryHistory.recent()
+        val graphPool = graphQueryProvider.planForProfile(
+            profile = profile,
+            blacklist = settings.blacklistedTopics,
+            targetCount = QueryMixPolicy.MAX_QUERIES,
+            nowMs = now,
+            random = Random.Default,
+        )
         val mix = QueryMixPolicy.mix(
             // Direct Creator / Subreddit items are fetched from their exact
             // target below; they are never turned into general topic queries.
@@ -271,12 +295,14 @@ class DiscoveryWorker(
             popularityMix = profile.popularityMix,
             random = Random.Default,
             recentQueries = recentQueries,
+            graphPool = graphPool,
         )
-        // Persist the free/exploration queries just used so the next fetch
-        // draws fresh terms outside the rolling 150-query cooldown.
+        // Persist deterministic fallback queries as legacy records; graph
+        // candidates are recorded as rich cooldown entries via recordEmitted
+        // only after selection/routing below.
         queryHistory.record(
             mix.queries
-                .filter { it.reason != QueryMixPolicy.REASON_MENU }
+                .filter { it.reason == QueryMixPolicy.REASON_FALLBACK }
                 .map { it.text },
         )
         val freeMixQueries = mix.queries.filter { it.reason != QueryMixPolicy.REASON_MENU }
@@ -313,6 +339,30 @@ class DiscoveryWorker(
                     " routingWeights=$routingWeights",
             )
         }
+        // recordEmitted only the graph candidates that survived into routed slices.
+        if (graphPool.candidates.isNotEmpty()) {
+            val candidateByText = HashMap<String, com.example.feeder.graph.GraphQueryCandidate>()
+            for (candidate in graphPool.candidates) {
+                candidateByText.putIfAbsent(
+                    candidate.query.trim().replace(Regex("\\s+"), " ").lowercase(),
+                    candidate,
+                )
+            }
+            val dispatched = routes.values
+                .flatten()
+                .filter { it.provenance.source == QueryMixPolicy.QueryProvenance.GRAPH }
+                .distinctBy { it.text.trim().replace(Regex("\\s+"), " ").lowercase() }
+                .mapNotNull { query ->
+                    candidateByText[query.text.trim().replace(Regex("\\s+"), " ").lowercase()]
+                }
+            graphQueryProvider.recordDispatched(graphPool, dispatched)
+        }
+        val batchSummary = GraphQuerySummary.from(
+            mix = mix,
+            pool = graphPool,
+            elapsedMs = ((System.nanoTime() - batchStartNanos).coerceAtLeast(0L) / 1_000_000L),
+        )
+        android.util.Log.i(WORKER_TAG, batchSummary.toLogLine())
         return RunSnapshot(
             profile = profile,
             settings = settings,

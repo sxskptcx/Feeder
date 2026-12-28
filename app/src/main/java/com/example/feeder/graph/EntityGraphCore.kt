@@ -286,13 +286,46 @@ object EntityGraphSchema {
 
 class EntityGraphCore(private val db: GraphSqlDriver) {
 
+    /** Wall time of the most recent [initialize] call, including schema/index ensure. */
+    @Volatile
+    var lastInitializeMs: Long = 0L
+        private set
+
+    /** Portion of [lastInitializeMs] spent in `CREATE [UNIQUE] INDEX IF NOT EXISTS`. */
+    @Volatile
+    var lastIndexEnsureMs: Long = 0L
+        private set
+
     fun initialize() {
+        val startedAt = System.nanoTime()
+        var indexNanos = 0L
         db.exec("PRAGMA foreign_keys = ON")
         db.exec("PRAGMA journal_mode = WAL")
-        for (statement in EntityGraphSchema.STATEMENTS) db.exec(statement)
+        for (statement in EntityGraphSchema.STATEMENTS) {
+            val statementStart = System.nanoTime()
+            db.exec(statement)
+            if (isIndexStatement(statement)) {
+                indexNanos += (System.nanoTime() - statementStart).coerceAtLeast(0L)
+            }
+        }
         if (meta("schema_version") == null) {
             setMeta("schema_version", EntityGraphSchema.VERSION.toString())
         }
+        lastInitializeMs = ((System.nanoTime() - startedAt).coerceAtLeast(0L) / 1_000_000L)
+        lastIndexEnsureMs = (indexNanos.coerceAtLeast(0L) / 1_000_000L)
+    }
+
+    private fun isIndexStatement(sql: String): Boolean {
+        val trimmed = sql.trimStart()
+        return trimmed.startsWith("CREATE INDEX", ignoreCase = true) ||
+            trimmed.startsWith("CREATE UNIQUE INDEX", ignoreCase = true)
+    }
+
+    /** Cheap readiness probe: true when at least one entity row is queryable. */
+    fun hasEntities(): Boolean {
+        var found = false
+        db.query("SELECT 1 FROM entities LIMIT 1") { _ -> found = true }
+        return found
     }
 
     fun meta(key: String): String? {

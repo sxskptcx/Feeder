@@ -644,7 +644,9 @@ class EntityGraphBatchPlanner(
 
         val menuWeights = LinkedHashMap<String, Double>()
         for (topic in topics) {
-            val preferredKinds = EntityDomainPolicy.preferredKindsFor(topic.category)
+            val preferredKinds = topic.preferredKinds.ifEmpty {
+                EntityDomainPolicy.preferredKindsFor(topic.category)
+            }
             val kindDomains = preferredKinds
                 .mapNotNull(GraphDiversityDomains::forKind)
                 .distinct()
