@@ -8,6 +8,9 @@ import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker
 import com.example.feeder.discovery.PlatformFetchers
 import com.example.feeder.feed.StreamResolver
+import com.example.feeder.graph.EntityGraphDatabaseHolder
+import com.example.feeder.graph.sync.EntitySyncCoordinator
+import com.example.feeder.graph.sync.EntitySyncWorker
 import com.example.feeder.saved.installFeederImageLoader
 
 /**
@@ -16,6 +19,14 @@ import com.example.feeder.saved.installFeederImageLoader
  * user opens the feed (periodic 30-min top-ups + one immediate run).
  */
 class FeederApplication : Application() {
+    /** Lazy app-scoped production `entity_graph.db` holder (no I/O until first use). */
+    lateinit var entityGraph: EntityGraphDatabaseHolder
+        private set
+
+    /** Serialized first-boot seed hydrator + incremental source sync coordinator. */
+    lateinit var entitySync: EntitySyncCoordinator
+        private set
+
     override fun onCreate() {
         super.onCreate()
         // Debug builds: the embed WebView is inspectable via chrome://inspect
@@ -35,5 +46,15 @@ class FeederApplication : Application() {
         // Best-effort backfill of evidence for eats captured before 2.9a.
         // Cooldown, network and battery constraints are enforced by the worker.
         EvidenceEnrichmentWorker.enqueue(this)
+
+        // Knowledge graph: app-scoped DB holder + serialized hydrator/sync.
+        // All DB/gzip/network work happens on IO inside workers; enqueue here
+        // only posts lightweight WorkManager requests.
+        entityGraph = EntityGraphDatabaseHolder(this)
+        entitySync = EntitySyncCoordinator(
+            openGraph = { entityGraph.components() },
+        )
+        EntitySyncWorker.enqueueHydration(this)
+        EntitySyncWorker.enqueuePeriodicSync(this)
     }
 }

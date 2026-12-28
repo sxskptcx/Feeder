@@ -259,6 +259,10 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         }
     }
 
+    fun deleteMeta(key: String) {
+        db.execute("DELETE FROM meta WHERE key = ?") { it.text(1, key) }
+    }
+
     /** Inserts or updates one entity keyed by (kind, normalized_name). Returns its id. */
     fun upsertEntity(record: EntityRecord, nowMs: Long = record.lastSynced): Long {
         val normalized = EntityTextPolicy.normalizeName(record.normalizedName.ifBlank { record.name })
@@ -521,6 +525,14 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         var count = 0L
         db.query("SELECT COUNT(*) FROM relations") { row -> count = row.long(0) }
         return count
+    }
+
+    fun countEntitiesByKind(): Map<String, Long> {
+        val counts = LinkedHashMap<String, Long>()
+        db.query("SELECT kind, COUNT(*) FROM entities GROUP BY kind ORDER BY kind") { row ->
+            counts[row.text(0)] = row.long(1)
+        }
+        return counts
     }
 
     fun deleteEntity(id: Long) {
