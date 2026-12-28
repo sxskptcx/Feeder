@@ -82,12 +82,14 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     // Phase 2: WorkManager background discovery worker
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.sqlite.bundled)
     // Phase 2: Media3 datasource for cache-aware data sources
     implementation(libs.androidx.media3.datasource)
     // Saved Videos: Coil 3 image loading (shared OkHttp network stack)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
     testImplementation(libs.junit)
+    testImplementation(libs.sqlite.jdbc)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

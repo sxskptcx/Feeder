@@ -1,0 +1,636 @@
+package com.example.feeder.graph
+
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import java.io.File
+
+/** Broad entity types stored in the on-device graph. */
+object EntityKinds {
+    const val GAME = "game"
+    const val MUSIC_ARTIST = "music_artist"
+    const val ALBUM = "album"
+    const val FILM = "film"
+    const val TV_SHOW = "tv_show"
+    const val ANIME = "anime"
+    const val BOOK = "book"
+    const val ATHLETE = "athlete"
+    const val TEAM = "team"
+    const val CREATOR = "creator"
+    const val TECH = "tech"
+    const val SCIENCE = "science"
+    const val HISTORY = "history"
+    const val PLACE = "place"
+    const val TOPIC = "topic"
+    const val OTHER = "other"
+}
+
+/** Minimal SQL abstraction so the same SQL runs on Android SQLite and host JDBC tests. */
+interface GraphSqlDriver {
+    fun exec(sql: String)
+    fun execute(sql: String, bind: (SqlBinder) -> Unit)
+    fun query(sql: String, bind: (SqlBinder) -> Unit = {}, read: (SqlRow) -> Unit)
+}
+
+interface SqlBinder {
+    fun text(index: Int, value: String?)
+    fun long(index: Int, value: Long)
+    fun double(index: Int, value: Double)
+    fun nullValue(index: Int)
+}
+
+interface SqlRow {
+    fun isNull(column: Int): Boolean
+    fun text(column: Int): String
+    fun long(column: Int): Long
+    fun double(column: Int): Double
+}
+
+data class EntityRecord(
+    val id: Long = 0,
+    val source: String,
+    val sourceId: String,
+    val name: String,
+    val normalizedName: String = EntityTextPolicy.normalizeName(name),
+    val kind: String,
+    val categories: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
+    val aliases: List<String> = emptyList(),
+    val popularity: Double = 0.5,
+    val releaseYear: Int? = null,
+    val startYear: Int? = null,
+    val extra: String = "",
+    val lastSynced: Long = 0,
+)
+
+data class EntityRelation(
+    val subjectId: Long,
+    val predicate: String,
+    val objectId: Long,
+    val weight: Double = 0.5,
+)
+
+data class EntityMatch(
+    val entity: EntityRecord,
+    /** FTS5 bm25 score: more negative = better match. */
+    val bm25: Double,
+)
+
+data class EntityNeighbor(
+    val entity: EntityRecord,
+    val predicate: String,
+    val weight: Double,
+)
+
+data class SyncState(
+    val source: String,
+    val cursor: String = "",
+    val lastSyncedAt: Long = 0,
+    val nextAllowedAt: Long = 0,
+    val status: String = "idle",
+    val error: String = "",
+    val updatedAt: Long = 0,
+)
+
+data class SyncQuota(
+    val source: String,
+    val window: String,
+    val used: Int = 0,
+    val limit: Int = 0,
+    val resetAt: Long = 0,
+)
+
+/** Schema, sync metadata and entity/relation queries for the knowledge graph. */
+object EntityGraphSchema {
+    const val VERSION: Int = 1
+
+    val STATEMENTS: List<String> = listOf(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY NOT NULL,
+            value TEXT NOT NULL
+        )
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS entities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL DEFAULT '',
+            source_id TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            normalized_name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            categories TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '',
+            aliases TEXT NOT NULL DEFAULT '',
+            popularity REAL NOT NULL DEFAULT 0.5,
+            release_year INTEGER,
+            start_year INTEGER,
+            extra TEXT NOT NULL DEFAULT '',
+            last_synced INTEGER NOT NULL DEFAULT 0
+        )
+        """.trimIndent(),
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_kind_name ON entities(kind, normalized_name)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities(kind)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_popularity ON entities(popularity)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_release_year ON entities(release_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_start_year ON entities(start_year)",
+        "CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source, source_id)",
+        """
+        CREATE TABLE IF NOT EXISTS relations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+            predicate TEXT NOT NULL,
+            object_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+            weight REAL NOT NULL DEFAULT 0.5,
+            UNIQUE(subject_id, predicate, object_id)
+        )
+        """.trimIndent(),
+        "CREATE INDEX IF NOT EXISTS idx_relations_subject ON relations(subject_id)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_object ON relations(object_id)",
+        "CREATE INDEX IF NOT EXISTS idx_relations_predicate ON relations(predicate)",
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(
+            name,
+            aliases,
+            tags,
+            categories,
+            content='entities',
+            content_rowid='id',
+            tokenize='unicode61 remove_diacritics 2'
+        )
+        """.trimIndent(),
+        """
+        CREATE TRIGGER IF NOT EXISTS entities_ai AFTER INSERT ON entities BEGIN
+            INSERT INTO entities_fts(rowid, name, aliases, tags, categories)
+            VALUES (new.id, new.name, new.aliases, new.tags, new.categories);
+        END
+        """.trimIndent(),
+        """
+        CREATE TRIGGER IF NOT EXISTS entities_ad AFTER DELETE ON entities BEGIN
+            INSERT INTO entities_fts(entities_fts, rowid, name, aliases, tags, categories)
+            VALUES ('delete', old.id, old.name, old.aliases, old.tags, old.categories);
+        END
+        """.trimIndent(),
+        """
+        CREATE TRIGGER IF NOT EXISTS entities_au AFTER UPDATE ON entities BEGIN
+            INSERT INTO entities_fts(entities_fts, rowid, name, aliases, tags, categories)
+            VALUES ('delete', old.id, old.name, old.aliases, old.tags, old.categories);
+            INSERT INTO entities_fts(rowid, name, aliases, tags, categories)
+            VALUES (new.id, new.name, new.aliases, new.tags, new.categories);
+        END
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS sync_state (
+            source TEXT PRIMARY KEY NOT NULL,
+            cursor TEXT NOT NULL DEFAULT '',
+            last_synced_at INTEGER NOT NULL DEFAULT 0,
+            next_allowed_at INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle',
+            error TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        )
+        """.trimIndent(),
+        """
+        CREATE TABLE IF NOT EXISTS sync_quotas (
+            source TEXT NOT NULL,
+            window TEXT NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0,
+            limit_count INTEGER NOT NULL DEFAULT 0,
+            reset_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(source, window)
+        )
+        """.trimIndent(),
+    )
+}
+
+class EntityGraphCore(private val db: GraphSqlDriver) {
+
+    fun initialize() {
+        db.exec("PRAGMA foreign_keys = ON")
+        db.exec("PRAGMA journal_mode = WAL")
+        for (statement in EntityGraphSchema.STATEMENTS) db.exec(statement)
+        if (meta("schema_version") == null) {
+            setMeta("schema_version", EntityGraphSchema.VERSION.toString())
+        }
+    }
+
+    fun meta(key: String): String? {
+        var result: String? = null
+        db.query("SELECT value FROM meta WHERE key = ?", { it.text(1, key) }) { row ->
+            result = row.text(0)
+        }
+        return result
+    }
+
+    fun setMeta(key: String, value: String) {
+        db.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) " +
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        ) {
+            it.text(1, key)
+            it.text(2, value)
+        }
+    }
+
+    /** Inserts or updates one entity keyed by (kind, normalized_name). Returns its id. */
+    fun upsertEntity(record: EntityRecord, nowMs: Long = record.lastSynced): Long {
+        val normalized = EntityTextPolicy.normalizeName(record.normalizedName.ifBlank { record.name })
+        require(normalized.isNotEmpty()) { "Entity name cannot be blank" }
+        val kind = record.kind.ifBlank { EntityKinds.OTHER }
+        db.execute(
+            """
+            INSERT INTO entities(
+                source, source_id, name, normalized_name, kind, categories, tags,
+                aliases, popularity, release_year, start_year, extra, last_synced
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(kind, normalized_name) DO UPDATE SET
+                source = excluded.source,
+                source_id = excluded.source_id,
+                name = excluded.name,
+                categories = excluded.categories,
+                tags = excluded.tags,
+                aliases = excluded.aliases,
+                popularity = excluded.popularity,
+                release_year = COALESCE(excluded.release_year, entities.release_year),
+                start_year = COALESCE(excluded.start_year, entities.start_year),
+                extra = excluded.extra,
+                last_synced = excluded.last_synced
+            """.trimIndent(),
+        ) {
+            it.text(1, record.source)
+            it.text(2, record.sourceId)
+            it.text(3, record.name.trim().take(EntityTextPolicy.MAX_NAME_CHARS))
+            it.text(4, normalized)
+            it.text(5, kind)
+            it.text(6, EntityTextPolicy.encodeList(record.categories))
+            it.text(7, EntityTextPolicy.encodeList(record.tags))
+            it.text(8, EntityTextPolicy.encodeList(record.aliases))
+            it.double(9, record.popularity.coerceIn(0.0, 1.0))
+            if (record.releaseYear == null) it.nullValue(10) else it.long(10, record.releaseYear.toLong())
+            if (record.startYear == null) it.nullValue(11) else it.long(11, record.startYear.toLong())
+            it.text(12, record.extra.take(512))
+            it.long(13, nowMs.coerceAtLeast(0))
+        }
+        var id = 0L
+        db.query(
+            "SELECT id FROM entities WHERE kind = ? AND normalized_name = ?",
+            {
+                it.text(1, kind)
+                it.text(2, normalized)
+            },
+        ) { row -> id = row.long(0) }
+        return id
+    }
+
+    fun entityById(id: Long): EntityRecord? {
+        var result: EntityRecord? = null
+        db.query("$ENTITY_SELECT WHERE id = ?", { it.long(1, id) }) { row ->
+            result = readEntity(row, 0)
+        }
+        return result
+    }
+
+    fun insertRelation(
+        subjectId: Long,
+        predicate: String,
+        objectId: Long,
+        weight: Double = 0.5,
+    ) {
+        val cleanPredicate = predicate.trim().lowercase().ifBlank { "related_to" }
+        db.execute(
+            """
+            INSERT INTO relations(subject_id, predicate, object_id, weight)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(subject_id, predicate, object_id) DO UPDATE SET
+                weight = excluded.weight
+            """.trimIndent(),
+        ) {
+            it.long(1, subjectId)
+            it.text(2, cleanPredicate)
+            it.long(3, objectId)
+            it.double(4, weight.coerceIn(0.0, 1.0))
+        }
+    }
+
+    /** FTS5 BM25 search over name/aliases/tags/categories. */
+    fun searchEntities(
+        query: String,
+        limit: Int = 20,
+        kinds: Collection<String> = emptyList(),
+        minPopularity: Double = 0.0,
+        maxPopularity: Double = 1.0,
+    ): List<EntityMatch> {
+        val fts = EntityTextPolicy.ftsQuery(query) ?: return emptyList()
+        val cap = limit.coerceIn(1, 200)
+        val cleanKinds = kinds.map { it.trim() }.filter { it.isNotEmpty() }
+        val kindClause = if (cleanKinds.isEmpty()) {
+            ""
+        } else {
+            " AND e.kind IN (${cleanKinds.joinToString(",") { "?" }})"
+        }
+        val sql = """
+            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
+                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
+                   e.start_year, e.extra, e.last_synced,
+                   bm25(entities_fts) AS rank
+            FROM entities_fts
+            JOIN entities e ON e.id = entities_fts.rowid
+            WHERE entities_fts MATCH ?
+              AND e.popularity >= ? AND e.popularity <= ?$kindClause
+            ORDER BY rank ASC, e.popularity DESC, e.name COLLATE NOCASE ASC
+            LIMIT ?
+        """.trimIndent()
+        val out = ArrayList<EntityMatch>()
+        db.query(sql, { bind ->
+            bind.text(1, fts)
+            bind.double(2, minPopularity.coerceIn(0.0, 1.0))
+            bind.double(3, maxPopularity.coerceIn(0.0, 1.0))
+            var index = 4
+            for (kind in cleanKinds) {
+                bind.text(index++, kind)
+            }
+            bind.long(index, cap.toLong())
+        }) { row ->
+            out += EntityMatch(
+                entity = readEntity(row, 0),
+                bm25 = row.double(14),
+            )
+        }
+        return out
+    }
+
+    /** One-hop relations in either direction, strongest first. */
+    fun neighbors(entityId: Long, limit: Int = 50, predicates: Collection<String> = emptyList()): List<EntityNeighbor> {
+        val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val predicateClause = if (cleanPredicates.isEmpty()) {
+            ""
+        } else {
+            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
+        }
+        val sql = """
+            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
+                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
+                   e.start_year, e.extra, e.last_synced,
+                   r.predicate, r.weight
+            FROM relations r
+            JOIN entities e ON e.id = CASE WHEN r.subject_id = ? THEN r.object_id ELSE r.subject_id END
+            WHERE (r.subject_id = ? OR r.object_id = ?)$predicateClause
+            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC
+            LIMIT ?
+        """.trimIndent()
+        val out = ArrayList<EntityNeighbor>()
+        db.query(sql, { bind ->
+            bind.long(1, entityId)
+            bind.long(2, entityId)
+            bind.long(3, entityId)
+            var index = 4
+            for (predicate in cleanPredicates) bind.text(index++, predicate)
+            bind.long(index, limit.coerceIn(1, 500).toLong())
+        }) { row ->
+            out += EntityNeighbor(
+                entity = readEntity(row, 0),
+                predicate = row.text(14),
+                weight = row.double(15),
+            )
+        }
+        return out
+    }
+
+    fun loadSyncState(source: String): SyncState? {
+        var state: SyncState? = null
+        db.query(
+            "SELECT source, cursor, last_synced_at, next_allowed_at, status, error, updated_at " +
+                "FROM sync_state WHERE source = ?",
+            { it.text(1, source) },
+        ) { row ->
+            state = SyncState(
+                source = row.text(0),
+                cursor = row.text(1),
+                lastSyncedAt = row.long(2),
+                nextAllowedAt = row.long(3),
+                status = row.text(4),
+                error = row.text(5),
+                updatedAt = row.long(6),
+            )
+        }
+        return state
+    }
+
+    fun saveSyncState(state: SyncState) {
+        db.execute(
+            """
+            INSERT INTO sync_state(source, cursor, last_synced_at, next_allowed_at, status, error, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source) DO UPDATE SET
+                cursor = excluded.cursor,
+                last_synced_at = excluded.last_synced_at,
+                next_allowed_at = excluded.next_allowed_at,
+                status = excluded.status,
+                error = excluded.error,
+                updated_at = excluded.updated_at
+            """.trimIndent(),
+        ) {
+            it.text(1, state.source)
+            it.text(2, state.cursor)
+            it.long(3, state.lastSyncedAt.coerceAtLeast(0))
+            it.long(4, state.nextAllowedAt.coerceAtLeast(0))
+            it.text(5, state.status)
+            it.text(6, state.error.take(500))
+            it.long(7, state.updatedAt.coerceAtLeast(0))
+        }
+    }
+
+    fun loadQuota(source: String, window: String): SyncQuota? {
+        var quota: SyncQuota? = null
+        db.query(
+            "SELECT source, window, used, limit_count, reset_at FROM sync_quotas " +
+                "WHERE source = ? AND window = ?",
+            {
+                it.text(1, source)
+                it.text(2, window)
+            },
+        ) { row ->
+            quota = SyncQuota(
+                source = row.text(0),
+                window = row.text(1),
+                used = row.long(2).toInt(),
+                limit = row.long(3).toInt(),
+                resetAt = row.long(4),
+            )
+        }
+        return quota
+    }
+
+    fun saveQuota(quota: SyncQuota) {
+        db.execute(
+            """
+            INSERT INTO sync_quotas(source, window, used, limit_count, reset_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(source, window) DO UPDATE SET
+                used = excluded.used,
+                limit_count = excluded.limit_count,
+                reset_at = excluded.reset_at
+            """.trimIndent(),
+        ) {
+            it.text(1, quota.source)
+            it.text(2, quota.window)
+            it.long(3, quota.used.coerceAtLeast(0).toLong())
+            it.long(4, quota.limit.coerceAtLeast(0).toLong())
+            it.long(5, quota.resetAt.coerceAtLeast(0))
+        }
+    }
+
+    fun countEntities(): Long {
+        var count = 0L
+        db.query("SELECT COUNT(*) FROM entities") { row -> count = row.long(0) }
+        return count
+    }
+
+    fun countRelations(): Long {
+        var count = 0L
+        db.query("SELECT COUNT(*) FROM relations") { row -> count = row.long(0) }
+        return count
+    }
+
+    fun deleteEntity(id: Long) {
+        db.execute("DELETE FROM entities WHERE id = ?") { it.long(1, id) }
+    }
+
+    fun clearAll() {
+        db.exec("DELETE FROM relations")
+        db.exec("DELETE FROM entities")
+        db.exec("DELETE FROM sync_state")
+        db.exec("DELETE FROM sync_quotas")
+    }
+
+    /** Runs [block] inside a SQLite transaction, rolling back on failure. */
+    fun <T> transaction(block: () -> T): T {
+        db.exec("BEGIN IMMEDIATE")
+        return try {
+            val result = block()
+            db.exec("COMMIT")
+            result
+        } catch (error: Throwable) {
+            try {
+                db.exec("ROLLBACK")
+            } catch (_: Throwable) {
+                // Original failure wins.
+            }
+            throw error
+        }
+    }
+
+    private fun readEntity(row: SqlRow, offset: Int): EntityRecord {
+        val releaseYear = if (row.isNull(offset + 10)) null else row.long(offset + 10).toInt()
+        val startYear = if (row.isNull(offset + 11)) null else row.long(offset + 11).toInt()
+        return EntityRecord(
+            id = row.long(offset + 0),
+            source = row.text(offset + 1),
+            sourceId = row.text(offset + 2),
+            name = row.text(offset + 3),
+            normalizedName = row.text(offset + 4),
+            kind = row.text(offset + 5),
+            categories = EntityTextPolicy.decodeList(row.text(offset + 6)),
+            tags = EntityTextPolicy.decodeList(row.text(offset + 7)),
+            aliases = EntityTextPolicy.decodeList(row.text(offset + 8)),
+            popularity = row.double(offset + 9),
+            releaseYear = releaseYear,
+            startYear = startYear,
+            extra = row.text(offset + 12),
+            lastSynced = row.long(offset + 13),
+        )
+    }
+
+    private companion object {
+        const val ENTITY_SELECT =
+            "SELECT id, source, source_id, name, normalized_name, kind, categories, tags, " +
+                "aliases, popularity, release_year, start_year, extra, last_synced FROM entities"
+    }
+}
+
+/** JVM/Android wrapper over a SQLite connection. Host unit tests use the JDBC adapter. */
+class EntityGraphDatabase private constructor(
+    private val connection: SQLiteConnection,
+) : AutoCloseable {
+    private val driver = BundledConnectionDriver(connection)
+
+    val core: EntityGraphCore = EntityGraphCore(driver).also { it.initialize() }
+
+    override fun close() {
+        connection.close()
+    }
+
+    companion object {
+        const val FILE_NAME: String = "entity_graph.db"
+
+        fun open(file: File): EntityGraphDatabase {
+            file.parentFile?.mkdirs()
+            val connection = BundledSQLiteDriver().open(file.absolutePath)
+            return EntityGraphDatabase(connection)
+        }
+
+        fun openInMemory(): EntityGraphDatabase =
+            EntityGraphDatabase(BundledSQLiteDriver().open(":memory:"))
+
+        fun openFor(context: android.content.Context): EntityGraphDatabase =
+            open(context.getDatabasePath(FILE_NAME))
+    }
+}
+
+private class BundledConnectionDriver(private val connection: SQLiteConnection) : GraphSqlDriver {
+    override fun exec(sql: String) {
+        val statement = connection.prepare(sql)
+        try {
+            statement.step()
+        } finally {
+            statement.close()
+        }
+    }
+
+    override fun execute(sql: String, bind: (SqlBinder) -> Unit) {
+        val statement = connection.prepare(sql)
+        try {
+            bind(BundledBinder(statement))
+            statement.step()
+        } finally {
+            statement.close()
+        }
+    }
+
+    override fun query(sql: String, bind: (SqlBinder) -> Unit, read: (SqlRow) -> Unit) {
+        val statement = connection.prepare(sql)
+        try {
+            bind(BundledBinder(statement))
+            while (statement.step()) {
+                read(BundledRow(statement))
+            }
+        } finally {
+            statement.close()
+        }
+    }
+}
+
+private class BundledBinder(private val statement: SQLiteStatement) : SqlBinder {
+    override fun text(index: Int, value: String?) {
+        if (value == null) statement.bindNull(index) else statement.bindText(index, value)
+    }
+
+    override fun long(index: Int, value: Long) {
+        statement.bindLong(index, value)
+    }
+
+    override fun double(index: Int, value: Double) {
+        statement.bindDouble(index, value)
+    }
+
+    override fun nullValue(index: Int) {
+        statement.bindNull(index)
+    }
+}
+
+private class BundledRow(private val statement: SQLiteStatement) : SqlRow {
+    override fun isNull(column: Int): Boolean = statement.isNull(column)
+    override fun text(column: Int): String = if (statement.isNull(column)) "" else statement.getText(column)
+    override fun long(column: Int): Long = if (statement.isNull(column)) 0L else statement.getLong(column)
+    override fun double(column: Int): Double = if (statement.isNull(column)) 0.0 else statement.getDouble(column)
+}
