@@ -71,6 +71,7 @@ import com.example.feeder.FeederApplication
 import com.example.feeder.feed.FeedDebug
 import com.example.feeder.graph.sync.EntityHydrationStatus
 import com.example.feeder.graph.sync.EntitySyncWorker
+import com.example.feeder.menu.AutoOrganizeCard
 import com.example.feeder.repository.FeedRepository
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoragePreview
@@ -560,6 +561,30 @@ fun SettingsSheet(
                         onResetAndRebuild = {
                             app?.entitySync?.resetAndRebuild()
                         },
+                    )
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Menu",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    AutoOrganizeCard(
+                        autoCook = app?.autoCook,
+                        eatEventsReader = { storage.loadEatEvents() },
+                        onMenuChanged = { updated ->
+                            scope.launch {
+                                try {
+                                    repository.updateUserMenu(updated)
+                                } catch (error: Exception) {
+                                    Log.w(SETTINGS_TAG, "Failed to sync organized menu", error)
+                                }
+                            }
+                        },
+                        compact = true,
                     )
                 }
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }

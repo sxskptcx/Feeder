@@ -90,11 +90,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.feeder.FeederApplication
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.SourceWeightPolicy
@@ -105,6 +107,7 @@ import com.example.feeder.discovery.SubredditIndex
 import com.example.feeder.storage.MenuItemKind
 import com.example.feeder.storage.ScopedTheme
 import com.example.feeder.storage.SourcePlatform
+import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
 import com.example.feeder.storage.TimeRange
@@ -149,6 +152,8 @@ fun MenuScreen(
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val app = LocalContext.current.applicationContext as? FeederApplication
+    val autoCook = app?.autoCook
 
     var profile by remember { mutableStateOf<StoredUserProfile?>(null) }
     var eatCount by remember { mutableIntStateOf(0) }
@@ -533,6 +538,23 @@ fun MenuScreen(
                             0 -> MenuItemsTab(
                                 profile = current,
                                 blacklistedTopics = blacklistedTopics,
+                                autoCook = autoCook,
+                                eatEventsReader = { repository.getEatEvents() },
+                                onAutoOrganizeBeforeAction = { persistAllPending() },
+                                onAutoOrganizedMenuChanged = { updated ->
+                                    val safe = MenuPolicy.sanitizeProfile(updated)
+                                    profile = safe
+                                    latestProfile.set(safe)
+                                    dirty = false
+                                    scope.launch {
+                                        try {
+                                            repository.updateUserMenu(safe)
+                                        } catch (error: Exception) {
+                                            Log.w(MENU_TAG, "Failed to sync organized menu", error)
+                                        }
+                                        onConfigChanged()
+                                    }
+                                },
                                 onAddTopic = ::addTopic,
                                 onAddCreator = ::addCreator,
                                 onRestoreBlacklisted = ::restoreBlacklisted,
@@ -688,6 +710,10 @@ fun MenuScreen(
 private fun MenuItemsTab(
     profile: StoredUserProfile,
     blacklistedTopics: List<String>,
+    autoCook: AutoCookService?,
+    eatEventsReader: suspend () -> List<StoredEatEvent>,
+    onAutoOrganizeBeforeAction: suspend () -> Unit,
+    onAutoOrganizedMenuChanged: (StoredUserProfile) -> Unit,
     onAddTopic: (String) -> String?,
     onAddCreator: (SourcePlatform, String) -> String?,
     onRestoreBlacklisted: (String) -> Unit,
@@ -774,6 +800,16 @@ private fun MenuItemsTab(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // 0. Deterministic Auto-organize entry point (review / apply / undo).
+        item(key = "auto-organize") {
+            AutoOrganizeCard(
+                autoCook = autoCook,
+                eatEventsReader = eatEventsReader,
+                onBeforeAction = onAutoOrganizeBeforeAction,
+                onMenuChanged = onAutoOrganizedMenuChanged,
+            )
+        }
+
         // 1. Instant inline Quick-Add bar — add 1 or 5+ items with zero friction.
         item(key = "quick-add") {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1065,9 +1101,9 @@ private fun MenuItemCard(
     modifier: Modifier = Modifier,
 ) {
     val weight = if (item.weight.isFinite()) item.weight.toFloat().coerceIn(0f, 1f) else 0f
-    val isUserItem = item.source.equals("USER", ignoreCase = true)
     val portion = MenuPolicy.portionInfo(item.portion)
     val isCreatorItem = item.kind != MenuItemKind.TOPIC && item.platform != null
+    val rowBadge = AutoOrganizeRowBadges.badgeFor(item)
     var newThemeQuery by remember(item.id) { mutableStateOf("") }
     var newThemeOnly by remember(item.id) { mutableStateOf(false) }
 
@@ -1107,14 +1143,17 @@ private fun MenuItemCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         StatusPill(
-                            text = when {
-                                isCreatorItem ->
-                                    if (item.kind == MenuItemKind.SUBREDDIT) "SUBREDDIT · Reddit"
-                                    else "CREATOR · ${item.platform.displayName}"
-                                else -> "USER"
+                            text = rowBadge.text,
+                            container = if (rowBadge.isAutoOrganized) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.tertiaryContainer
                             },
-                            container = MaterialTheme.colorScheme.tertiaryContainer,
-                            content = MaterialTheme.colorScheme.onTertiaryContainer,
+                            content = if (rowBadge.isAutoOrganized) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            },
                         )
                         if (showShare) {
                             StatusPill(
