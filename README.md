@@ -40,7 +40,7 @@ The seed builder also supports a full live collection (`python3 scripts/generate
 
 ## Current verified headline metrics
 
-Verified at Phase 5.1 (2026-12-29) with `./gradlew testDebugUnitTest && ./gradlew assembleDebug`; full evidence is in [docs/evidence/phase5_static_scan_5_1.md](docs/evidence/phase5_static_scan_5_1.md).
+Verified at Phase 5.1 (2026-12-29) and re-verified in the Phase 5.3 final release audit (2026-12-29) with `./gradlew testDebugUnitTest && ./gradlew assembleDebug`; full evidence is in [docs/evidence/phase5_release_audit_5_3.md](docs/evidence/phase5_release_audit_5_3.md) and [docs/evidence/phase5_static_scan_5_1.md](docs/evidence/phase5_static_scan_5_1.md).
 
 | Area | Verified result |
 |---|---|
@@ -61,6 +61,7 @@ The benchmark details and frozen fixtures live in [query_comparison_report.md](d
 - [docs/RELEASE_1_0_NOTES.md](docs/RELEASE_1_0_NOTES.md) — historical 1.0.0 release notes, preserved as-is with a dated pointer to the AI-free notes.
 - [docs/AI_FREE_OVERHAUL_ROADMAP.md](docs/AI_FREE_OVERHAUL_ROADMAP.md) — active multi-session checklist, slice log, and verified metrics.
 - [docs/evidence/phase5_static_scan_5_1.md](docs/evidence/phase5_static_scan_5_1.md) — Phase 5.1 static dependency/keeper audit and APK inventory.
+- [docs/evidence/phase5_release_audit_5_3.md](docs/evidence/phase5_release_audit_5_3.md) — Phase 5.3 final release verification, non-destructive device audit, and AI-free overhaul closeout.
 - [docs/evidence/entity_seed_expansion_2_10.md](docs/evidence/entity_seed_expansion_2_10.md) — seed expansion, bulk importer benchmarks, and source breakdown.
 - [docs/evidence/endpoint_probes_phase2.md](docs/evidence/endpoint_probes_phase2.md) — live keyless endpoint probes and rate-limit guidance.
 - [docs/benchmarks/query_comparison_report.md](docs/benchmarks/query_comparison_report.md) and [docs/benchmarks/cook_comparison_report.md](docs/benchmarks/cook_comparison_report.md) — Before/After benchmark reports.

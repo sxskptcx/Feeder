@@ -1,4 +1,4 @@
-> **Historical release notes (updated 2026-12-29):** These 1.0.0 notes are preserved as historical facts and describe the retired on-device LLM/ONNX stack from before the AI-free overhaul. For current Phases 0–5.1 behavior, metrics, and limitations, see [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md) and [README.md](../README.md).
+> **Historical release notes (updated 2026-12-29):** These 1.0.0 notes are preserved as historical facts and describe the retired on-device LLM/ONNX stack from before the AI-free overhaul. For current AI-free behavior, metrics, and limitations, see [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md) and [README.md](../README.md).
 
 # Feeder 1.0.0 — Release Notes (2026-12-21)
 

@@ -1,7 +1,7 @@
-# Feeder — AI-Free Overhaul Release Notes (Phases 0–5.1)
+# Feeder — AI-Free Overhaul Release Notes (Phases 0–5.3)
 
 **Date:** 2026-12-29
-**Scope:** Phases 0–5.1 of the AI-free overhaul (Phase 5.2 is documentation only). Historical 1.0.0 notes describing the retired model stack remain preserved in [RELEASE_1_0_NOTES.md](RELEASE_1_0_NOTES.md).
+**Scope:** Phases 0–5.3 of the AI-free overhaul (Phase 5.2 documentation; Phase 5.3 final release audit completed — see [evidence/phase5_release_audit_5_3.md](evidence/phase5_release_audit_5_3.md)). Historical 1.0.0 notes describing the retired model stack remain preserved in [RELEASE_1_0_NOTES.md](RELEASE_1_0_NOTES.md).
 
 Feeder now runs with **zero on-device LLM/ONNX/embedding runtime dependencies**. Discovery, menu organization, and entity search are deterministic local Kotlin/SQLite logic; the debug APK is **`28.5 MB` smaller (-20.2%)** than the Phase 0 baseline despite shipping a 402k-entity knowledge graph and a 138k-entry subreddit index.
 
@@ -84,7 +84,7 @@ Feeder now runs with **zero on-device LLM/ONNX/embedding runtime dependencies**.
 - **Benchmark scope:** query/cook latency figures are host-JVM (`sqlite-jdbc`) measurements over a fixed 30-eat fixture and 5×100 query profiles; device verification covers import, cold start, UI flows, and live discovery behavior. Larger menus/long-running incremental workloads are not benchmarked.
 - **AndroidX Room transitive dependency:** `androidx.room:2.6.1` arrives transitively via WorkManager `2.10.0`; Feeder does not use Room APIs — `androidx.sqlite:sqlite-bundled:2.7.1` is the sole direct DB stack.
 - **Separate "Hide AI-generated" filter:** it is a deterministic metadata/hashtag/text feed filter, not a local AI detector; bare `"ai"` is not treated as a marker, so legitimate AI/tech topics can still appear unless they match explicit signals.
-- **Release packaging:** this repository tracks no third-party license/notice files; upstream notices (AndroidX, Kotlin, Coil/OkHttp, youtubedl-android, Python/FFmpeg/QuickJS/yt-dlp) and source terms listed in [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md) must be verified/packaged for release. The final device release audit remains roadmap slice 5.3 (not started by these notes).
+- **Release packaging:** this repository tracks no third-party license/notice files; upstream notices (AndroidX, Kotlin, Coil/OkHttp, youtubedl-android, Python/FFmpeg/QuickJS/yt-dlp) and source terms listed in [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md) must be verified/packaged for release. The final device release audit was completed as roadmap slice 5.3 — see [evidence/phase5_release_audit_5_3.md](evidence/phase5_release_audit_5_3.md).
 
 ## Related documentation
 
