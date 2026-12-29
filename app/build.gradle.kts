@@ -64,6 +64,7 @@ android {
         unitTests.all {
             it.systemProperty("feeder.benchmark.out", System.getProperty("feeder.benchmark.out", ""))
             it.systemProperty("feeder.cookbenchmark.out", System.getProperty("feeder.cookbenchmark.out", ""))
+            it.systemProperty("feeder.cookafter.out", System.getProperty("feeder.cookafter.out", ""))
             it.systemProperty("feeder.comparison.out", System.getProperty("feeder.comparison.out", ""))
         }
     }
