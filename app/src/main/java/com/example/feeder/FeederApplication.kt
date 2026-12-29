@@ -11,8 +11,15 @@ import com.example.feeder.feed.StreamResolver
 import com.example.feeder.graph.EntityGraphDatabaseHolder
 import com.example.feeder.graph.sync.EntitySyncCoordinator
 import com.example.feeder.graph.sync.EntitySyncWorker
+import com.example.feeder.menu.AutoCookService
+import com.example.feeder.menu.CookStateStore
+import com.example.feeder.menu.SharedPreferencesCookKeyValueStore
 import com.example.feeder.saved.installFeederImageLoader
 import com.example.feeder.settings.KnowledgeDatabaseStateLoader
+import com.example.feeder.storage.FeedStorage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /**
  * Starts the app-scoped resolver before any feed URL can be resolved, and
@@ -31,6 +38,12 @@ class FeederApplication : Application() {
     /** IO-backed snapshot loader for the Settings "Knowledge database" card. */
     lateinit var knowledgeDatabase: KnowledgeDatabaseStateLoader
         private set
+
+    /** Deterministic, AI-free auto-cook coordinator (no model/network dependency). */
+    lateinit var autoCook: AutoCookService
+        private set
+
+    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
@@ -65,5 +78,17 @@ class FeederApplication : Application() {
         )
         EntitySyncWorker.enqueueHydration(this)
         EntitySyncWorker.enqueuePeriodicSync(this)
+
+        // Deterministic AutoCook: pure menu proposal/apply/undo over the
+        // existing storage + optional entity graph, with zero model calls.
+        val storage = FeedStorage.getInstance(this, applicationScope)
+        autoCook = AutoCookService(
+            menuReader = { storage.loadUserProfile() },
+            menuWriter = { storage.saveUserProfile(it) },
+            eatReader = { storage.loadEatEvents() },
+            blacklistReader = { storage.loadAppSettings().blacklistedTopics },
+            graphProvider = { entityGraph.existingOrNull()?.core },
+            stateStore = CookStateStore(SharedPreferencesCookKeyValueStore(this)),
+        )
     }
 }
