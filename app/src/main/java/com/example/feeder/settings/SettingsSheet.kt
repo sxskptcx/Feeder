@@ -748,16 +748,12 @@ fun SettingsSheet(
                                                     openCore = { holder.existingOrNull()?.core },
                                                     historyReader = { emptyList() },
                                                     clock = { System.currentTimeMillis() },
-                                                    referenceYear = 2026,
                                                 ).planForProfile(
                                                     profile = menu,
                                                     blacklist = blacklist,
                                                     targetCount =
                                                         com.example.feeder.discovery.QueryMixPolicy.MAX_QUERIES,
-                                                    noveltyMix =
-                                                        com.example.feeder.discovery.GraphQueryProfilePolicy
-                                                            .DEFAULT_NOVELTY_MIX,
-                                                    referenceYear = 2026,
+                                                    noveltyMix = menu.noveltyMix,
                                                     nowMs = 0L,
                                                     random = kotlin.random.Random(seed),
                                                 )

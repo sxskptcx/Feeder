@@ -23,22 +23,20 @@ import java.util.Locale
 import kotlin.random.Random
 
 /**
- * Pure mapping between the user's existing [StoredUserProfile] dials/menu and
- * the graph sampling planner. Does not touch [StoredUserProfile], so Phase 4.6
- * can add `noveltyMix` without breaking persisted files.
+ * Pure mapping between the user's persisted [StoredUserProfile] dials/menu and
+ * the graph sampling planner.
  */
 object GraphQueryProfilePolicy {
-    const val DEFAULT_NOVELTY_MIX: Double = 0.5
-
     /**
-     * Maps the existing popularity dial to [GraphSamplingProfile]. `formatMix`
-     * and `comfortMix` stay in [QueryMixPolicy]/fetch planning; menu item
-     * weights order the graph seeds. [noveltyMix] is already exposed for 4.6
-     * and [referenceYear] is injectable so tests stay calendar-deterministic.
+     * Maps the stored popularity/novelty dials to [GraphSamplingProfile].
+     * `formatMix` and `comfortMix` stay in [QueryMixPolicy]/fetch planning;
+     * menu item weights order the graph seeds. [noveltyMix] defaults to the
+     * profile's persisted value, and [referenceYear] is injectable so tests
+     * stay calendar-deterministic.
      */
     fun samplingProfile(
         profile: StoredUserProfile,
-        noveltyMix: Double = DEFAULT_NOVELTY_MIX,
+        noveltyMix: Double = profile.noveltyMix,
         referenceYear: Int = LocalDate.now().year,
     ): GraphSamplingProfile = GraphSamplingProfile(
         popularityMix = profile.popularityMix,
@@ -167,7 +165,7 @@ class GraphQueryProvider(
         profile: StoredUserProfile,
         blacklist: Collection<String> = emptyList(),
         targetCount: Int = QueryMixPolicy.MAX_QUERIES,
-        noveltyMix: Double = GraphQueryProfilePolicy.DEFAULT_NOVELTY_MIX,
+        noveltyMix: Double = profile.noveltyMix,
         referenceYear: Int = this.referenceYear,
         nowMs: Long = clock(),
         random: Random = Random.Default,

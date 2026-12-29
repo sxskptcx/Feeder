@@ -100,6 +100,8 @@ import com.example.feeder.FeederApplication
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.SourceWeightPolicy
+import com.example.feeder.graph.EntityAutocomplete
+import com.example.feeder.graph.EntitySuggestion
 import com.example.feeder.language.LanguageCatalog
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
@@ -113,7 +115,9 @@ import com.example.feeder.storage.StoredUserProfile
 import com.example.feeder.storage.TimeRange
 import com.example.feeder.ui.components.FredLoadingMascot
 import com.example.feeder.ui.components.FredLoadingOverlay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -133,7 +137,8 @@ private const val MENU_TAG = "FeederMenu"
  *  - Menu: instant inline topic add and clean, scannable item cards with
  *    accurate normalized share badges, frequency slider, explicit portion chips,
  *    Edit dialog, and Delete (+ optional Blacklist).
- *  - Dials: Comfort (Random ↔ Menu), Format (Short ↔ Long), Popularity (Niche ↔ Viral).
+ *  - Dials: Comfort (Random ↔ Menu), Format (Short ↔ Long), Popularity (Niche ↔ Viral),
+ *    Novelty (Retro ↔ Balanced ↔ New & upcoming).
  *  - Languages: searchable user-owned language filter.
  *  - Sources: per-platform weights with live deficit/health hints and Refeed.
  *
@@ -154,6 +159,9 @@ fun MenuScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val app = LocalContext.current.applicationContext as? FeederApplication
     val autoCook = app?.autoCook
+    val entityAutocomplete = remember(app) {
+        app?.entityGraph?.let { EntityAutocomplete(it) }
+    }
 
     var profile by remember { mutableStateOf<StoredUserProfile?>(null) }
     var eatCount by remember { mutableIntStateOf(0) }
@@ -271,7 +279,7 @@ fun MenuScreen(
         scheduleSave()
     }
 
-    fun addTopic(rawTopic: String): String? {
+    fun addTopic(rawTopic: String, rawCategory: String = ""): String? {
         val base = latestProfile.get() ?: profile ?: return "Menu still loading"
         return when (val v = MenuPolicy.validateNewTopic(rawTopic, base.menuItems)) {
             MenuPolicy.TopicValidation.Blank -> "Enter a topic name"
@@ -279,7 +287,8 @@ fun MenuScreen(
             MenuPolicy.TopicValidation.TooLong -> "Keep it under ${MenuPolicy.MAX_TOPIC_LENGTH} characters"
             MenuPolicy.TopicValidation.Duplicate -> "That topic is already on your menu"
             is MenuPolicy.TopicValidation.Valid -> {
-                val updated = MenuPolicy.addUserMenuItem(base, v.topic) ?: return "Already on your menu"
+                val updated = MenuPolicy.addUserMenuItem(base, v.topic, rawCategory)
+                    ?: return "Already on your menu"
                 val safe = MenuPolicy.sanitizeProfile(updated)
                 profile = safe
                 latestProfile.set(safe)
@@ -539,6 +548,7 @@ fun MenuScreen(
                                 profile = current,
                                 blacklistedTopics = blacklistedTopics,
                                 autoCook = autoCook,
+                                autocomplete = entityAutocomplete,
                                 eatEventsReader = { repository.getEatEvents() },
                                 onAutoOrganizeBeforeAction = { persistAllPending() },
                                 onAutoOrganizedMenuChanged = { updated ->
@@ -555,7 +565,7 @@ fun MenuScreen(
                                         onConfigChanged()
                                     }
                                 },
-                                onAddTopic = ::addTopic,
+                                onAddTopic = { topic, category -> addTopic(topic, category) },
                                 onAddCreator = ::addCreator,
                                 onRestoreBlacklisted = ::restoreBlacklisted,
                                 onEditItem = { editTarget = it },
@@ -592,6 +602,10 @@ fun MenuScreen(
                                     updateLocal { MenuPolicy.setPopularityMix(it, v.toDouble()) }
                                 },
                                 onPopularityMixCommit = { scheduleSave() },
+                                onNoveltyMixChange = { v ->
+                                    updateLocal { MenuPolicy.setNoveltyMix(it, v.toDouble()) }
+                                },
+                                onNoveltyMixCommit = { scheduleSave() },
                                 onTimeRangeChange = { range ->
                                     applyAndSave { MenuPolicy.setTimeRange(it, range) }
                                 },
@@ -644,6 +658,7 @@ fun MenuScreen(
             item = item,
             existingItems = existingItems,
             categories = MenuPolicy.categoryNames(existingItems),
+            autocomplete = entityAutocomplete,
             onDismiss = { editTarget = null },
             onSave = { topic, category, portion, locked, scopedThemes ->
                 val base = latestProfile.get() ?: profile ?: return@EditItemDialog false
@@ -711,10 +726,11 @@ private fun MenuItemsTab(
     profile: StoredUserProfile,
     blacklistedTopics: List<String>,
     autoCook: AutoCookService?,
+    autocomplete: EntityAutocomplete?,
     eatEventsReader: suspend () -> List<StoredEatEvent>,
     onAutoOrganizeBeforeAction: suspend () -> Unit,
     onAutoOrganizedMenuChanged: (StoredUserProfile) -> Unit,
-    onAddTopic: (String) -> String?,
+    onAddTopic: (String, String) -> String?,
     onAddCreator: (SourcePlatform, String) -> String?,
     onRestoreBlacklisted: (String) -> Unit,
     onEditItem: (StoredMenuItem) -> Unit,
@@ -728,11 +744,33 @@ private fun MenuItemsTab(
     modifier: Modifier = Modifier,
 ) {
     var draftTopic by rememberSaveable { mutableStateOf("") }
+    var draftCategory by rememberSaveable { mutableStateOf("") }
+    var draftCategoryEdited by remember { mutableStateOf(false) }
+    var autocompleteSuppressed by remember { mutableStateOf(false) }
+    var draftSuggestions by remember { mutableStateOf(emptyList<EntitySuggestion>()) }
     var addError by remember { mutableStateOf<String?>(null) }
     var addMode by rememberSaveable { mutableStateOf("topic") }
     var addPlatform by rememberSaveable { mutableStateOf(SourcePlatform.YOUTUBE) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showMore by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(draftTopic, addMode, autocomplete, autocompleteSuppressed) {
+        if (addMode != "topic" || autocomplete == null || autocompleteSuppressed ||
+            !TopicAutocompleteUi.shouldRequest(draftTopic)
+        ) {
+            draftSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(TopicAutocompleteUi.DEBOUNCE_MS)
+        val query = draftTopic.trim()
+        draftSuggestions = try {
+            autocomplete.suggest(query, TopicAutocompleteUi.MAX_SUGGESTIONS)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     val shares = remember(profile.menuItems) {
         MenuPolicy.normalizedShares(profile.menuItems)
@@ -763,12 +801,16 @@ private fun MenuItemsTab(
 
     fun submitQuickAdd() {
         val err = if (addMode == "topic") {
-            onAddTopic(draftTopic)
+            onAddTopic(draftTopic, draftCategory)
         } else {
             onAddCreator(addPlatform, draftTopic)
         }
         if (err == null) {
             draftTopic = ""
+            draftCategory = ""
+            draftCategoryEdited = false
+            autocompleteSuppressed = false
+            draftSuggestions = emptyList()
             addError = null
         } else {
             addError = err
@@ -822,6 +864,7 @@ private fun MenuItemsTab(
                         selected = addMode == "topic",
                         onClick = {
                             addMode = "topic"
+                            autocompleteSuppressed = false
                             addError = null
                         },
                         label = { Text("Topic") },
@@ -830,6 +873,7 @@ private fun MenuItemsTab(
                         selected = addMode == "creator",
                         onClick = {
                             addMode = "creator"
+                            autocompleteSuppressed = false
                             addError = null
                         },
                         label = { Text("Creator / Subreddit") },
@@ -880,6 +924,7 @@ private fun MenuItemsTab(
                         value = draftTopic,
                         onValueChange = { value ->
                             draftTopic = value
+                            autocompleteSuppressed = false
                             if (addError != null) addError = null
                         },
                         placeholder = {
@@ -908,6 +953,37 @@ private fun MenuItemsTab(
                             contentDescription = if (addMode == "topic") "Add topic" else "Add creator or subreddit",
                         )
                     }
+                }
+                if (addMode == "topic" && draftSuggestions.isNotEmpty()) {
+                    TopicAutocompleteSuggestionList(
+                        suggestions = draftSuggestions,
+                        onSelect = { suggestion ->
+                            val selection = TopicAutocompleteUi.applySuggestion(
+                                currentCategory = draftCategory,
+                                categoryManuallyEdited = draftCategoryEdited,
+                                suggestion = suggestion,
+                            )
+                            draftTopic = selection.topic
+                            draftCategory = selection.category
+                            autocompleteSuppressed = true
+                            draftSuggestions = emptyList()
+                            addError = null
+                        },
+                    )
+                }
+                if (addMode == "topic") {
+                    OutlinedTextField(
+                        value = draftCategory,
+                        onValueChange = { value ->
+                            draftCategory = value.take(MenuPolicy.MAX_CATEGORY_LENGTH)
+                            draftCategoryEdited = true
+                        },
+                        label = { Text("Category (optional)") },
+                        placeholder = { Text("e.g. Gaming, Music, Books & Words") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 if (redditSuggestions.isNotEmpty()) {
                     FlowRow(
@@ -1417,6 +1493,8 @@ private fun DialsTab(
     onFormatMixCommit: () -> Unit,
     onPopularityMixChange: (Float) -> Unit,
     onPopularityMixCommit: () -> Unit,
+    onNoveltyMixChange: (Float) -> Unit,
+    onNoveltyMixCommit: () -> Unit,
     onTimeRangeChange: (TimeRange) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1514,6 +1592,24 @@ private fun DialsTab(
                 onCommit = onPopularityMixCommit,
             )
         }
+        item(key = "dial-novelty") {
+            DialCard(
+                title = "Novelty",
+                startLabel = "Retro",
+                middleLabel = "Balanced",
+                endLabel = "New & upcoming",
+                value = profile.noveltyMix.toFloat().coerceIn(0f, 1f),
+                valueText = MenuPolicy.noveltyMixModeLabel(profile.noveltyMix),
+                description = MenuPolicy.noveltyMixLabel(profile.noveltyMix),
+                onChange = onNoveltyMixChange,
+                onCommit = onNoveltyMixCommit,
+                presets = listOf(
+                    0f to "Retro",
+                    0.5f to "Balanced",
+                    1f to "New",
+                ),
+            )
+        }
         item(key = "dial-note") {
             Text(
                 text = "Dials steer query generation and candidate ranking using only your " +
@@ -1536,6 +1632,12 @@ private fun DialCard(
     description: String,
     onChange: (Float) -> Unit,
     onCommit: () -> Unit,
+    middleLabel: String? = null,
+    presets: List<Pair<Float, String>> = listOf(
+        0f to "0%",
+        0.5f to "50%",
+        1f to "100%",
+    ),
 ) {
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -1572,21 +1674,49 @@ private fun DialCard(
                 onValueChangeFinished = onCommit,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = startLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = endLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.End,
-                )
+            if (middleLabel != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = startLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = middleLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = endLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = startLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = endLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                    )
+                }
             }
             Text(
                 text = description,
@@ -1594,7 +1724,7 @@ private fun DialCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (preset in listOf(0f to "0%", 0.5f to "50%", 1f to "100%")) {
+                for (preset in presets) {
                     val active = ((value * 100).roundToInt() == (preset.first * 100).roundToInt())
                     FilterChip(
                         selected = active,
@@ -1912,12 +2042,16 @@ private fun EditItemDialog(
     item: StoredMenuItem,
     existingItems: List<StoredMenuItem>,
     categories: List<String>,
+    autocomplete: EntityAutocomplete?,
     onDismiss: () -> Unit,
     onSave: (topic: String, category: String, portion: Int, locked: Boolean, scopedThemes: List<ScopedTheme>) -> Boolean,
 ) {
     val isCreatorItem = item.kind != MenuItemKind.TOPIC && item.platform != null
     var topic by remember(item.id) { mutableStateOf(item.topic) }
     var category by remember(item.id) { mutableStateOf(item.category) }
+    var categoryEdited by remember(item.id) { mutableStateOf(false) }
+    var autocompleteSuppressed by remember(item.id) { mutableStateOf(true) }
+    var suggestions by remember(item.id) { mutableStateOf(emptyList<EntitySuggestion>()) }
     var portion by remember(item.id) {
         mutableIntStateOf(item.portion.coerceIn(MenuPolicy.MIN_PORTION, MenuPolicy.MAX_PORTION))
     }
@@ -1926,6 +2060,24 @@ private fun EditItemDialog(
     var newThemeQuery by remember(item.id) { mutableStateOf("") }
     var newThemeOnly by remember(item.id) { mutableStateOf(false) }
     val isUserItem = item.source.equals("USER", ignoreCase = true)
+
+    LaunchedEffect(topic, isCreatorItem, autocomplete, autocompleteSuppressed) {
+        if (isCreatorItem || autocomplete == null || autocompleteSuppressed ||
+            !TopicAutocompleteUi.shouldRequest(topic)
+        ) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(TopicAutocompleteUi.DEBOUNCE_MS)
+        val query = topic.trim()
+        suggestions = try {
+            autocomplete.suggest(query, TopicAutocompleteUi.MAX_SUGGESTIONS)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     val catTooLong = category.length > MenuPolicy.MAX_CATEGORY_LENGTH
 
@@ -1972,6 +2124,7 @@ private fun EditItemDialog(
                     value = topic,
                     onValueChange = {
                         topic = it
+                        autocompleteSuppressed = false
                         if (error != null) error = null
                     },
                     label = {
@@ -1999,6 +2152,23 @@ private fun EditItemDialog(
                     keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (!isCreatorItem && suggestions.isNotEmpty()) {
+                    TopicAutocompleteSuggestionList(
+                        suggestions = suggestions,
+                        onSelect = { suggestion ->
+                            val selection = TopicAutocompleteUi.applySuggestion(
+                                currentCategory = category,
+                                categoryManuallyEdited = categoryEdited,
+                                suggestion = suggestion,
+                            )
+                            topic = selection.topic
+                            category = selection.category
+                            autocompleteSuppressed = true
+                            suggestions = emptyList()
+                            error = null
+                        },
+                    )
+                }
                 if (isCreatorItem) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
@@ -2087,7 +2257,10 @@ private fun EditItemDialog(
                 } else {
                     OutlinedTextField(
                         value = category,
-                        onValueChange = { category = it },
+                        onValueChange = {
+                            category = it
+                            categoryEdited = true
+                        },
                         label = { Text("Category (optional)") },
                         placeholder = { Text("e.g. Gaming, Food, Tech") },
                         singleLine = true,
@@ -2108,7 +2281,10 @@ private fun EditItemDialog(
                             for (name in categories.take(10)) {
                                 FilterChip(
                                     selected = category.trim().equals(name, ignoreCase = true),
-                                    onClick = { category = name },
+                                    onClick = {
+                                        category = name
+                                        categoryEdited = true
+                                    },
                                     label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 )
                             }
@@ -2146,6 +2322,59 @@ private fun EditItemDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+@Composable
+private fun TopicAutocompleteSuggestionList(
+    suggestions: List<EntitySuggestion>,
+    onSelect: (EntitySuggestion) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (suggestions.isEmpty()) return
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        ),
+    ) {
+        Column(modifier = Modifier.padding(vertical = 2.dp)) {
+            suggestions.forEachIndexed { index, suggestion ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(suggestion) }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = suggestion.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = TopicAutocompleteUi.suggestionMeta(suggestion),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

@@ -35,6 +35,7 @@ object MenuPolicy {
     const val DEFAULT_COMFORT_MIX = 0.6
     const val DEFAULT_FORMAT_MIX = 0.4
     const val DEFAULT_POPULARITY_MIX = 0.5
+    const val DEFAULT_NOVELTY_MIX = 0.5
     const val DEFAULT_USER_WEIGHT = 0.5
 
     private val WHITESPACE = Regex("\\s+")
@@ -670,6 +671,7 @@ object MenuPolicy {
             comfortMix = sanitizeUnit(profile.comfortMix, DEFAULT_COMFORT_MIX),
             formatMix = sanitizeUnit(profile.formatMix, DEFAULT_FORMAT_MIX),
             popularityMix = sanitizeUnit(profile.popularityMix, DEFAULT_POPULARITY_MIX),
+            noveltyMix = sanitizeNoveltyMix(profile.noveltyMix),
         )
         // Heal legacy duplicate unlocked AI rows on load; USER/locked rows are kept.
         return MenuRebuildPolicy.dedupeForSanitize(sanitized)
@@ -701,11 +703,16 @@ object MenuPolicy {
     }
 
     /** Adds a USER topic. Returns null when validation fails. */
-    fun addUserMenuItem(profile: StoredUserProfile, rawTopic: String): StoredUserProfile? {
+    fun addUserMenuItem(
+        profile: StoredUserProfile,
+        rawTopic: String,
+        rawCategory: String = "",
+    ): StoredUserProfile? {
         val topic = when (val result = validateNewTopic(rawTopic, profile.menuItems)) {
             is TopicValidation.Valid -> result.topic
             else -> return null
         }
+        val category = MenuRebuildPolicy.normalizeCategory(rawCategory, topic)
         val newItem = StoredMenuItem(
             id = UUID.randomUUID().toString(),
             topic = topic,
@@ -713,7 +720,8 @@ object MenuPolicy {
             source = "USER",
             eatCount = 0,
             lastEaten = 0,
-            category = "",
+            category = category,
+            categorySource = if (category.isBlank()) "" else CATEGORY_SOURCE_USER,
             portion = DEFAULT_PORTION,
         )
         return profile.copy(
@@ -917,6 +925,16 @@ object MenuPolicy {
             lastUpdated = System.currentTimeMillis(),
         )
 
+    /** Clamps the novelty dial safely to 0..1; NaN/infinite falls back to balanced 0.5. */
+    fun sanitizeNoveltyMix(value: Double): Double =
+        sanitizeUnit(value, DEFAULT_NOVELTY_MIX)
+
+    fun setNoveltyMix(profile: StoredUserProfile, value: Double): StoredUserProfile =
+        profile.copy(
+            noveltyMix = sanitizeNoveltyMix(value),
+            lastUpdated = System.currentTimeMillis(),
+        )
+
     /** Human-readable description of the comfort ↔ chef's speciality dial. */
     fun comfortMixLabel(value: Double): String {
         val v = sanitizeUnit(value, DEFAULT_COMFORT_MIX)
@@ -950,6 +968,28 @@ object MenuPolicy {
             v >= 0.4 -> "Balanced mix of popular and niche videos"
             v >= 0.15 -> "Leaning toward niche, low-view videos"
             else -> "Mostly niche, unknown videos with few views"
+        }
+    }
+
+    /** Crisp mode caption for the retro ↔ balanced ↔ new/upcoming novelty slider. */
+    fun noveltyMixModeLabel(value: Double): String {
+        val v = sanitizeNoveltyMix(value)
+        return when {
+            v <= 0.25 -> "Retro / archive"
+            v >= 0.75 -> "Fresh & upcoming"
+            else -> "Balanced"
+        }
+    }
+
+    /** Human-readable description of the retro/archive ↔ fresh/upcoming dial. */
+    fun noveltyMixLabel(value: Double): String {
+        val v = sanitizeNoveltyMix(value)
+        return when {
+            v >= 0.875 -> "Mostly brand-new and upcoming releases"
+            v >= 0.75 -> "Leaning toward new and upcoming releases"
+            v > 0.25 && v < 0.75 -> "Balanced mix of archive classics, modern picks, and new releases"
+            v > 0.125 -> "Leaning toward retro and archive-era classics"
+            else -> "Mostly retro and archive-era classics"
         }
     }
 

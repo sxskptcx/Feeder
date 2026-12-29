@@ -218,6 +218,12 @@ data class StoredUserProfile(
      * 0.5 is neutral (unknown view counts are never punished).
      */
     val popularityMix: Double = 0.5,
+    /**
+     * Novelty dial, 0.0–1.0:
+     * 0.0 = retro / archive classics, 0.5 = balanced, 1.0 = fresh / upcoming.
+     * Defaults to 0.5 so legacy profiles without this field load cleanly.
+     */
+    val noveltyMix: Double = 0.5,
     /** Time window dial for discovery (legacy profiles default to YEAR). */
     val timeRange: TimeRange = TimeRange.YEAR,
 )
@@ -328,11 +334,18 @@ class FeedStorage private constructor(
     /** Application context for rare best-effort probes (e.g. saved IG metadata). */
     internal val appContextRef: Context get() = appContext
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        // Legacy/synthetic documents may contain non-finite dial values; decode
+        // them so MenuPolicy.sanitizeProfile (and saveUserProfile) can clamp to
+        // safe finite values without losing the rest of the user's data.
+        allowSpecialFloatingPointValues = true
+    }
     /** Documents whose header/default fields must be spelled out on disk. */
     private val fullJson = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        allowSpecialFloatingPointValues = true
     }
     private val backend = FileStorageBackend(
         File(appContext.filesDir, StorageVault.WORKING_DIR).apply { mkdirs() },
@@ -1020,9 +1033,12 @@ class FeedStorage private constructor(
     // User Menu
     // ------------------------------------------------------------------
 
-    /** Save the user profile (menu + stats) to disk. */
+    /** Save the user profile (menu + stats) to disk with safe finite dials. */
     suspend fun saveUserProfile(profile: StoredUserProfile) = io {
-        writePayload(StorageFiles.USER_MENU, json.encodeToString(profile))
+        val safe = profile.copy(
+            noveltyMix = MenuPolicy.sanitizeNoveltyMix(profile.noveltyMix),
+        )
+        writePayload(StorageFiles.USER_MENU, json.encodeToString(safe))
         menuSearchIndex = null
     }
 
@@ -1038,7 +1054,7 @@ class FeedStorage private constructor(
             if (migrated != decoded) {
                 writePayload(StorageFiles.USER_MENU, json.encodeToString(migrated))
                 menuSearchIndex = null
-                Log.i(STORAGE_TAG, "Migrated legacy menu rows to protected user rows")
+                Log.i(STORAGE_TAG, "Sanitized/migrated user profile on load")
             }
             migrated
         } catch (error: Exception) {

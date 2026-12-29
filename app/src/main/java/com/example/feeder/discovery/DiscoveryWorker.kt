@@ -272,6 +272,7 @@ class DiscoveryWorker(
             profile = profile,
             blacklist = settings.blacklistedTopics,
             targetCount = QueryMixPolicy.MAX_QUERIES,
+            noveltyMix = profile.noveltyMix,
             nowMs = now,
             random = Random.Default,
         )
