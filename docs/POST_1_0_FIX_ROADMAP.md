@@ -1,6 +1,8 @@
 # Feeder Post-1.0 Fix Roadmap (2026-12-21)
 
-Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a).
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
+Device: Android test device (Android 17, arm64-v8a).
 Build verified: `./gradlew :app:testDebugUnitTest :app:assembleDebug --offline` —
 **834 tests, 0 failures, 0 errors, 0 skipped**, `BUILD SUCCESSFUL`.
 Debug APK: `app/build/outputs/apk/debug/app-debug.apk` — **132 MiB (138,366,011 bytes)**,
@@ -28,7 +30,7 @@ No Room, no StorageIntegrity/JSON-envelope/model changes; Llamatik stays 2.2.2 w
    plus the generator's structural truncation above. The old scorer also had no subscriber
    ranking, so small clones could outrank canonical subs on partial matches.
 3. Arctic Shift exact-response diagnostics (`/api/subreddits/search?subreddit=cars|slovakia|games`,
-   `subreddit_prefix=c/g/s`) could **not** be re-probed live: both host and Fold 6 received
+   `subreddit_prefix=c/g/s`) could **not** be re-probed live: both host and test device received
    **HTTP 530 Cloudflare `error code: 1033`** (origin down) for root, `/api/subreddits/search`,
    `/api/posts/search`, and `/api/posts/ids`. Reddit JSON endpoints returned HTTP 403, and
    PullPush timed out after 25 s.
@@ -89,7 +91,7 @@ python3 scripts/generate_subreddit_index.py \
   subscriber tie-break (L641/L644); MiniLM rerank only for weak lexical matches, shortlist top
   **25** (L437/L768); deterministic threshold 0.45 preserved.
 
-### 1.4 Measured results (Fold 6, debug build)
+### 1.4 Measured results (test device, debug build)
 
 | Metric | 1.0.0 | Post-fix |
 |---|---:|---:|
@@ -184,7 +186,7 @@ FxTwitter v2 live shapes confirmed: e.g. status `2134125906721407304` has top-le
 720p MP4 plus `formats[].container/codec` h264 entries; no HTTP 429 occurred in host/device
 probes of 35+ statuses (34 resolved, 20 videos, 1 HTTP 404).
 
-### 2.3 X before → after live funnel (Fold 6)
+### 2.3 X before → after live funnel (test device)
 
 | Run | Raw sources | FxTwitter | Candidates | Accepted/Committed |
 |---|---|---|---|---:|
@@ -217,8 +219,8 @@ slice can add query rotation/resumable cursor if 13/13 regresses on poor-topic d
 3. **No process cancellation / no timeout**: `YoutubeDL.execute(request, null, null)` had no
    process id, so coroutine cancellation could not call `destroyProcessById`; shared `Deferred`
    jobs stayed alive with no waiters; `PrefetchPolicy` left no hard timeout or deferral path.
-4. **yt-dlp CPU bottleneck**: manual Fold 6 profile of yt-dlp `2026.12.12` showed default client
-   `tv_samsung` solved the JS challenge with QuickJS spending **14.57 s user CPU / 17.25 s real**
+4. **yt-dlp CPU bottleneck**: manual test device profile of yt-dlp `2026.12.12` showed default client
+   the default TV-client extractor solved the JS challenge with QuickJS spending **14.57 s user CPU / 17.25 s real**
    (`--cache-dir` was already active; the library only adds `--no-cache-dir` when no cache dir is
    provided — verified in `youtube-dl-android/library/0.18.1` source). Live app runs timed out at
    12 s and deferred YouTube.
@@ -263,12 +265,12 @@ Feed prefetch (PrefetchPolicy.AHEAD = 4, window current-1..current+4)
   and for YouTube `--extractor-args "youtube:player_client=android_vr,ios"`
   (`StreamResolver.kt:860-887`).
 
-### 3.3 Measured before → after (Fold 6)
+### 3.3 Measured before → after (test device)
 
 | Metric | Before | After |
 |---|---:|---:|
 | yt-dlp version / cache | 2026.12.12; cache dir active | same; cache kept (`--cache-dir`) |
-| YouTube manual resolve | **17.25 s real / 14.57 s user** (default tv_samsung JS challenge) | **3.03 / 3.19 / 2.94 s** (`android_vr`), 3.28–3.66 s (`android_vr,ios`) |
+| YouTube manual resolve | **17.25 s real / 14.57 s user** (default TV-client JS challenge) | **3.03 / 3.19 / 2.94 s** (`android_vr`), 3.28–3.66 s (`android_vr,ios`) |
 | Live YouTube RESOLVE_READY | 20–23 s cold, then 12 s timeout/defer in pre-fix build | **3.73 s** (`OBWGmbymcZQ`), **4.02 s** (`HjZFrE4xGjQ`), **4.06 s** (`fzhfyFM6s-8`) |
 | Fast lane queue wait | serialized behind global mutex | **0 ms** for X/TikTok/Reddit; max **107 ms** observed on Instagram (yt-dlp lane) |
 | ExoPlayer load-to-ready | stalled 20–30 s possible | **128–602 ms** across swipes (e.g. YT 128/202/256 ms; X 237–602 ms) |
@@ -303,7 +305,7 @@ never blocks the fast lane.
 
 | # | Slice | File:line | Severity | Effort | Acceptance |
 |---|---|---|---|---|---|
-| 1 | Release signing + R8 device smoke | `app/build.gradle.kts:54-58`, `app/src/main/keepRules/rules.keep` | High | M | Configure env/keystore `signingConfig`, produce installable release APK, install on Fold 6, verify yt-dlp/JNI, ONNX, Llamatik, serialization, and WorkManager workers. |
+| 1 | Release signing + R8 device smoke | `app/build.gradle.kts:54-58`, `app/src/main/keepRules/rules.keep` | High | M | Configure env/keystore `signingConfig`, produce installable release APK, install on test device, verify yt-dlp/JNI, ONNX, Llamatik, serialization, and WorkManager workers. |
 | 2 | Resolve offline `lintVital` dependency | `gradle/libs.versions.toml:11/…` | Medium | S | Release build with `lintVitalAnalyzeRelease`/`lintVitalReportRelease` succeeds offline (material-icons-core-desktop) and release APK is signed/tested. |
 | 3 | Arctic Shift NSFW live re-check | `DiscoveryHttp.kt:706`, `StreamResolver.kt` Reddit path | High | S | When Arctic returns 200, verify `r/cars`, `r/Slovakia`, `r/Games`, `r/gonewild` posts search 200 and `over_18=true` `v.redd.it` HLS resolves/plays with the same path as SFW. |
 | 4 | Index cold-load/RAM trim | `SubredditMatcher.kt:40-210, 252-370` | Medium | M | Reduce 4.5 s debug load / ~101 MiB heap delta (e.g. pre-sliced binary index or lazy token shard) to <2 s / <70 MiB with `cars|slovakia|games|NSFW` lookups still <10 ms. |
@@ -345,7 +347,7 @@ never blocks the fast lane.
 ## 6. Post-Fix Update — Reddit Arctic Shift Outage Fallback (2026-12-21)
 
 - Arctic Shift maintainer confirmed the server broke and is unavailable for the near term
-  (GitHub issue #99/#100, `issuecomment-7926427554`), and Fold 6/host still receive HTTP 530
+  (GitHub issue #99/#100, `issuecomment-7926427554`), and test device/host still receive HTTP 530
   Cloudflare 1033. PullPush returned one 19.8 s response then repeatedly timed out / rate-limited
   (`Rate limit exceeded`), so it cannot fill the 30-video Reddit quota.
 - Added a keyless official-embed fallback (no login/backend/reddit JSON):
@@ -358,7 +360,7 @@ never blocks the fast lane.
     (`parseRedditEmbedPost`) for the signed `v.redd.it` HLS URL, then rxddit.
   - Global Yahoo backup now verifies post refs through embed pages (`parseRedditEmbedPost`)
     instead of Arctic Shift `/api/posts/ids`.
-- Live Fold 6 verification:
+- Live test device verification:
   - Single menu item `Slovakia`: matcher `r/Slovakia, r/slovakiamemes` → **4 Reddit video
     candidates** via embed (~0.5–0.8 s/sub); Reddit playback READY→PLAYING in **371 ms / 324 ms**
     from `v.redd.it/.../HLSPlaylist.m3u8`.

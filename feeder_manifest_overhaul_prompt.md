@@ -1,3 +1,5 @@
+> **Historical / superseded (2026-12-29):** This pre-overhaul product brief is retained as historical evidence and still describes the retired LLM/ONNX model stack. Current documentation: [README.md](README.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SOURCES_AND_LICENSES.md](docs/SOURCES_AND_LICENSES.md), and [docs/RELEASE_NOTES_AI_FREE.md](docs/RELEASE_NOTES_AI_FREE.md).
+
 > **Note (2026-12-20):** Some sections lag current code — read `docs/NEON_PREP_MAP.md` first.
 > `RefeedCommitPolicy` is deleted (Refeed is progressive per-platform, not all-or-nothing).
 > `SourceWeightPolicy.DEFAULT` is `BALANCED` 25/25/25/12.5/12.5, not 20/20/20/20/20.
@@ -14,9 +16,9 @@
 
 * **Product:** Open-source, 100% free, zero-backend, zero-login Android video feed (Kotlin + Jetpack Compose + Material 3 + `WindowSizeClass` + Media3 ExoPlayer + embedded `youtubedl-android` / yt-dlp) aggregating **YouTube, Reddit, X (Twitter), Instagram, and TikTok** into one unified vertical scrolling feed.
 * **Zero cloud, zero logins:** Everything runs locally on-device. No central servers, no paid APIs, no burner accounts, no headless browsers.
-* **Explicit double-tap "Eat" signals ONLY:** Double-tapping a video spawns a random food emoji particle at the tap pixel with haptics and records an `EatEvent`. **Never** infer preference from watchtime, completion rate, scroll depth, play count, skips, or any hidden engagement metric. Watchtime must remain unrepresentable in ranking, prompt views, and model inputs.
+* **Explicit double-tap "Eat" signals ONLY:** Double-tapping a video spawns a random food emoji particle at the tap point with haptics and records an `EatEvent`. **Never** infer preference from watchtime, completion rate, scroll depth, play count, skips, or any hidden engagement metric. Watchtime must remain unrepresentable in ranking, prompt views, and model inputs.
 * **Zero-error feed UX:** Dead, expired, login-gated, or HTML/JSON error streams are preflight-probed (`Range: bytes=0-0`) and silently quarantined—never shown as error cards in the pager. Runtime errors online quarantine and advance; offline states wait and retry without quarantining.
-* **Adaptive layout:** Full-screen `VerticalPager` on compact screens; two-pane split layout (video left, transparency/controls right) on unfolded foldable / expanded screens (Samsung Galaxy Z Fold 6 inner screen first).
+* **Adaptive layout:** Full-screen `VerticalPager` on compact screens; two-pane split layout (video left, transparency/controls right) on unfolded foldable / expanded screens (expanded/foldable screens first).
 * **Fullscreen player:** Every native ExoPlayer video has a fullscreen button (compact bottom overlay, split-layout video/InfoPanel controls). Fullscreen is immersive, hides system bars, keeps the shared ExoPlayer playing, supports portrait/landscape rotation without activity recreation, tap-to-pause, and two-finger pinch zoom/pan. A small pinch from fit snaps to zoom-to-fill (cover, no black bars), zooming further stays after release, unzooming snaps back to fill or fit, and exiting/scrolling resets zoom/pan.
 * **Model proposes, Kotlin policy disposes:** LLMs are untrusted text generators. Pure JVM policies own validation, sanitization, caps, dedupe, hierarchy, locking, blacklisting, and persistence. No invalid output may ever partially write.
 
@@ -77,10 +79,10 @@
 ## 3. Hard Technical Constraints & Known Traps (Do Not Violate)
 
 * **Build toolchain:** `minSdk 26`, `targetSdk 36`, `compileSdk 37`, **`arm64-v8a` only** (the earlier `x86_64` conflict is resolved). **NO Room**—annotation processing is incompatible with AGP 9.5 + built-in Kotlin. Keep `kotlinx.serialization` JSON envelopes (`StorageIntegrity` SHA-256 + `.bak` slot + append-only `.journal` + SAF durable folder mirror + monthly eat archives). **Do not rewrite the storage layer.**
-* **Test hardware & NPU physics:** Galaxy Z Fold 6 (`SM-F956B`), `arm64-v8a`, Snapdragon 8 Gen 3, 12 GB RAM, Android 17, Hexagon v75. Retail unrooted Android apps get **exactly ONE Hexagon NPU session** (`HTP1` fails with `EACCES`). 8B is retired for in-app use (~1.5 tok/s CPU).
+* **Test hardware & NPU physics:** Android test device (`arm64-v8a`, 12 GB RAM, Android 17; retired Hexagon v75 target). Retail unrooted Android apps get **exactly ONE Hexagon NPU session** (`HTP1` fails with `EACCES`). 8B is retired for in-app use (~1.5 tok/s CPU).
 * **Pinned local AI stack:**
   * Embeddings: `all-MiniLM-L6-v2` int8 ONNX (23 MB) via ONNX Runtime Android `1.22.0` (bundled `vocab.txt`).
-  * Main cook LLM (for now): abliterated `Qwen3-4B-Instruct-2507` Q4_K_M (~2.5 GB, non-thinking, ~9–12 tok/s on Hexagon). Kept as main per measured Fold 6 A/B; 1.7B abliterated is the 6 GB+ CPU-only mid-tier fallback; 0.6B abliterated is the `RandomQueries` query model.
+  * Main cook LLM (for now): abliterated `Qwen3-4B-Instruct-2507` Q4_K_M (~2.5 GB, non-thinking, ~9–12 tok/s on Hexagon). Kept as main per measured test device A/B; 1.7B abliterated is the 6 GB+ CPU-only mid-tier fallback; 0.6B abliterated is the `RandomQueries` query model.
   * Catalog includes `qwen3-0.6b-abliterated-q4-k-m` (publisher LFS SHA-256 `405ecd90…b5c97`) and `qwen3-1.7b-abliterated-q4-k-m` (`6fb5977e…8f448`); model downloads are user-initiated and checksum-verified.
   * Runtime: custom JNI bridge (`libfeeder_llama` / Snapdragon `llama.cpp`) on `arm64-v8a` with **Llamatik `com.llamatik:core:2.2.2`** fallback (`2.3+` needs Kotlin 2.4; project uses Kotlin 2.2).
   * **Trap:** Llamatik's native `generateJson(prompt, jsonSchema)` **aborts the process** inside `llama_grammar_accept_token`. Keep grammar mode disabled; use strict JSON parsing + validation + max 1 repair retry.
@@ -96,12 +98,12 @@
 The roadmap's confirmed problems and all nine slices are implemented and checked (`roadmap.md`). Verification after the final fixes:
 
 * `./gradlew :app:testDebugUnitTest :app:assembleDebug --offline --rerun-tasks` — **855/855 JVM tests pass**, APK assembled with `arm64-v8a` native libraries only (includes the 2026-12-20 fetch stabilization suite in `docs/FETCH_STABILIZATION_ROADMAP_2026-12-20.md`: 100/20% pool contracts, transactional Refeed, cancellable keep-alive HTTP + jittered pacing, measured-yield surface ordering, all-`EndpointKind` contract fixtures, and device Reset→English→Refeed verification).
-* Installed with `adb install -r` on `SM-F956B` (Android 17), never `connectedAndroidTest`.
+* Installed with `adb install -r` on `test device` (Android 17), never `connectedAndroidTest`.
 * Device checks confirmed:
   * Fresh/no-model discovery uses clean fallback queries; no "waiting for AI seed queries" deadlock.
   * `[cs]` filter fills with `und`/Czech rows; `[en]` drops confidently foreign candidates (including Devanagari); rapid language toggles trigger immediate discovery without retry backoff; language histogram/filter drop counts match logcat.
   * Menu slider edit + close persists first, trims ahead pages, refreshes filters and starts a `REPLACE` discovery run with the new mix; Instagram log includes routed queries plus tags; Reddit 422 falls back; TikTok throttling/telemetry updates.
-  * Manual cook on 48 eats completes in ~11 s with a persisted reviewable proposal; 4B remains selected/recommended on Fold 6; 0.6B is routed for queries.
+  * Manual cook on 48 eats completes in ~11 s with a persisted reviewable proposal; 4B remains selected/recommended on test device; 0.6B is routed for queries.
   * Fullscreen button enters the immersive player, rotation toggles portrait/landscape without recreation, and the popularity slider persists (`popularityMix`) and shapes both discovery queries and curation (unit tests cover fill snap, further zoom, unzoom reset, and popular/niche ordering).
   * Dev overlay shows all five platform states, queries, language histogram, quarantine stats, skip reason and throttling; toggling it off leaves a clean feed.
   * Backgrounding pauses standing loops and quiets logs with flat battery temperature; yt-dlp update attempt is only recorded on success.
@@ -145,7 +147,7 @@ HARD RULES:
 5. After edits run:
      ./gradlew :app:testDebugUnitTest :app:assembleDebug --offline
      adb install -r app/build/outputs/apk/debug/app-debug.apk
-   then verify on the Fold 6 via logcat/UI (back up app JSON/prefs via `run-as` and restore after
+   then verify on the test device via logcat/UI (back up app JSON/prefs via `run-as` and restore after
    any destructive test). Update roadmap.md checkboxes/notes and this manifest when behavior changes.
 ```
 

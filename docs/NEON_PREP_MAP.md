@@ -1,5 +1,7 @@
 # NEON PREP MAP — Feeder
 
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
 Code-verified 2026-12-20 against the working tree. Trust this map/source over `docs/archive/*`.
 Baseline: `./gradlew :app:testDebugUnitTest :app:assembleDebug --offline` → **810 tests, 0 failures**, debug APK built.
 Paths below are relative to `app/src/main/java/com/example/feeder/` unless noted.

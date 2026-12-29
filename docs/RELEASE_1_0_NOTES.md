@@ -1,6 +1,8 @@
+> **Historical release notes (updated 2026-12-29):** These 1.0.0 notes are preserved as historical facts and describe the retired on-device LLM/ONNX stack from before the AI-free overhaul. For current Phases 0–5.1 behavior, metrics, and limitations, see [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md) and [README.md](../README.md).
+
 # Feeder 1.0.0 — Release Notes (2026-12-21)
 
-Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a).
+Device: Android test device (Android 17, arm64-v8a).
 Build: `versionName="1.0.0"`, `versionCode=2`.
 No `connectedAndroidTest` was run. Installs used `adb install -r` only.
 
@@ -10,7 +12,7 @@ No `connectedAndroidTest` was run. Installs used `adb install -r` only.
 
 - `./gradlew :app:testDebugUnitTest --offline`: **826 tests, 0 failures, 0 errors, 0 skipped** (baseline was 801; +25 new tests).
 - `./gradlew :app:assembleDebug --offline`: **BUILD SUCCESSFUL**.
-- Debug APK: `app/build/outputs/apk/debug/app-debug.apk` — **126 MB** (installed on Fold 6 via `adb install -r`).
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk` — **126 MB** (installed on the Android test device via `adb install -r`).
 - Release check:
   - Added keep rules in `app/src/main/keepRules/rules.keep` for `NativeLlama` JNI, `kotlinx.serialization`, `ai.onnxruntime.**`, `com.llamatik.**`, `yausername`/Python, and WorkManager workers.
   - R8 `minifyReleaseWithR8` **succeeded** with the new rules; produced `app/build/outputs/apk/release/app-release-unsigned.apk` (**95 MB**).
@@ -21,7 +23,7 @@ No `connectedAndroidTest` was run. Installs used `adb install -r` only.
 
 ## Phase 1 — Reddit Subreddit Index, Matcher & Arctic Shift
 
-### Live Arctic Shift probes (Fold 6, `adb shell curl`)
+### Live Arctic Shift probes (Android test device, `adb shell curl`)
 - `GET /api/posts/search?subreddit=minecraft&limit=100&sort=desc`: **HTTP 200**, 100 posts, ~0.5–1.9 s per page.
   - Video fields confirmed: `is_video` (4/100), `media.reddit_video.{fallback_url,hls_url,dash_url,duration}`, and `domain=v.redd.it`/`url=https://v.redd.it/...` posts even where `is_video=false` and `media=null`.
   - Unsafe filter params are rejected: `filter=`, `is_video=` → HTTP 400 `Unknown query parameter`.
@@ -44,7 +46,7 @@ No `connectedAndroidTest` was run. Installs used `adb install -r` only.
 - `EndpointBudgetPolicy` adds `REDDIT_ARCTIC_SHIFT = "arctic-shift"`.
 - `QueryMixPolicy.Query` carries `menuSubcategory`; `SourceFetchPlanPolicy` for Reddit preserves menu/free share but replaces duplicate same-item menu queries with bare queries for missing active menu items (unit-tested with 5 items).
 
-### Live Reddit proof (Fold 6)
+### Live Reddit proof (Android test device)
 - Menu = `Minecraft`, `Formula 1`, `Chess`:
   - `Chess -> [r/chess, r/chessbeginners, r/AnarchyChess]`
   - `Formula 1 -> [r/formula1, r/formuladank]`
@@ -79,7 +81,7 @@ No `connectedAndroidTest` was run. Installs used `adb install -r` only.
 - `AiMenuChange.previousCursor` stored in undo snapshot and restored by `CookService.restoreCursor` on Undo (`CookCursorPolicy` pure lifecycle tested).
 - `MenuScreen` Cook card shows `N new eats ready to cook` based on the real delta, disables Cook at 0, shows `No new eats since last cook`, and offers explicit no-op acknowledge; `CookCard` in Settings has the same acknowledge action.
 
-### Live Cook delta proof (Fold 6, Qwen3-4B on Hexagon HTP1, 4096 ctx)
+### Live Cook delta proof (Android test device, Qwen3-4B on Hexagon HTP1, 4096 ctx)
 1. **Explicit no-op acknowledgment:** 4 eats from topics already covered by USER menu (`Minecraft`, `Formula 1`, `Chess`) -> `Cook delta: 4 new eat(s) since cursor=none (skipped 0 already-cooked eat(s))`, valid model output, plan `added=0 keptUser=3 keptExisting=2`, cursor NOT advanced. UI showed `"Menu unchanged — your existing protected item(s) already cover these eats"` + `Mark these eats as seen (0 menu changes)`. Tapping it saved cursor `1797814473701|https://www.youtube.com/watch?v=6-8tYIPjvgY` (+seenKeys).
 2. **Cook #1:** 4 fresh eats added (4 old skipped). Log: `Cook delta: 4 new eat(s) since cursor=1797814473701|... (skipped 4 already-cooked eat(s))`; `Digest: 4 interest(s) from 4 eats`; generated 61 tokens in 5.59 s + polish 59 tokens in 5.87 s; plan `added=2 ... maxNewAdditions=2` (`standup comedy`, `game`), valid proposal in 12.5 s. **Apply** advanced cursor to `1797814739306|https://www.youtube.com/watch?v=0GAT4rX6Vk0`; menu = 5 items (3 USER + 2 AI).
 3. **Cook #2 with 0 new eats:** triggered via Settings Cook now. Log: `Cook delta: 0 new eat(s) since cursor=1797814739306|... (skipped 8 already-cooked eat(s))` -> `Cook skipped: No new eats since last cook`. **No `FeederTextGen`/`FeederNative` lines** (LLM not loaded, no inference). Menu card showed `No new eats since last cook` and Cook button disabled.
@@ -102,7 +104,7 @@ No `connectedAndroidTest` was run. Installs used `adb install -r` only.
 10. Added `DiscoveryRefeedPolicy` + JVM tests proving strict single-source Refeed with duplicate cached URLs accepts them (20/20 pool preserved) and retains existing unplayed rows when nothing delivers.
 11. `versionName="1.0.0"`, `versionCode=2`; keep rules expanded and R8 release minify verified as described above.
 
-### Cross-platform playback smoke (live Fold 6, ExoPlayer READY/PLAYING)
+### Cross-platform playback smoke (live Android test device, ExoPlayer READY/PLAYING)
 - YouTube `O4p3XzAg2I0`: LOAD `02:04:51.214` -> READY/PLAYING `02:04:51.399` (66,261 ms).
 - Reddit `1ymrsht`: LOAD `02:05:00.072` -> READY/PLAYING `02:05:01.327` (29,700 ms, `v.redd.it` HLS).
 - X `builtbydimi/status/2118790754327781749`: LOAD `02:05:09.046` -> READY/PLAYING `02:05:09.287` (30,058 ms).

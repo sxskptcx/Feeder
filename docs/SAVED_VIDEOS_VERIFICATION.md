@@ -1,6 +1,8 @@
 # Feeder — Saved Videos Verification (2026-12-22)
 
-Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a), inner
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
+Device: Android test device (Android 17, arm64-v8a), inner
 display `968x2376 @ 420dpi` (current rotation 0).
 Build (final): `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:minifyReleaseWithR8 --offline`
 and `./gradlew :app:assembleRelease` —
@@ -20,7 +22,7 @@ off and `org.jetbrains.kotlin.android` remains removed. No Room; no changes to
 `StorageIntegrity.kt`, storage envelopes, `.bak`/`.journal`, `StorageVault`, monthly
 eat archives, or `files/models/`.
 
-> All S1–S5 tests used the real Fold 6 UI via `adb shell input`, `uiautomator dump`,
+> All S1–S5 tests used the real test device UI via `adb shell input`, `uiautomator dump`,
 > `screencap`, `run-as` data inspection, and `logcat`. App data was backed up before
 > testing and restored afterward. Feature verification ran on the Phase 2 debug build;
 > a final warning-only cleanup (content-color `Surface` wrap, ArrowBack AutoMirrored,
@@ -95,11 +97,11 @@ eat archives, or `files/models/`.
 
 ---
 
-## 2. Live Fold 6 Results
+## 2. Live test device Results
 
 ### U1 — Kotlin 2.5.0 / serialization 1.13.0 / Coil 3.7.0 upgrade smoke — **PASS**
 - Phase 1 commit `1f45395 Upgrade to Kotlin 2.5.0, kotlinx-serialization 1.13.0, and Coil 3.7.0`.
-- Fold 6 U1 smoke (earlier run on same device): app launched without crash, profiles
+- test device U1 smoke (earlier run on same device): app launched without crash, profiles
   loaded, ONNX JNI initialized, yt-dlp resolved YouTube/Instagram URLs, Reddit HLS reached
   `LOAD → READY → PLAYING` in `exoLoadToReadyMs=411`.
 - Screenshot: `/tmp/opencode/u1_upgrade_smoke.png`.
@@ -121,7 +123,7 @@ eat archives, or `files/models/`.
 
 ### S2 — Saved list, strict sort, snapshot metadata, pinned thumbs, backfill — **PASS**
 - Saved 11 links across all five platforms (YT 2, Reddit 3, X 2, IG 2, TikTok 2).
-- List rows verified via UI bounds and pixel inspection: thumbnail frame ≈`305x205 px`
+- List rows verified via UI bounds and image inspection: thumbnail frame ≈`305x205 px`
   at 420 dpi (`116x78.dp`), platform tags `YT/R/X/TT/IG`, duration badge only when known,
   title max 2 lines with ellipsis, stats line only for known values, blue truncated short
   link, filled bookmark remove button, count in header.
@@ -132,7 +134,7 @@ eat archives, or `files/models/`.
 - Pinned thumbnails: **11/11** rows pinned in `files/saved_thumbs/`; deterministic
   SHA-256-prefix filenames (`bb0a91f1fa04fca7.jpg`, `6ad811e0dbcc3807.jpg`, etc.).
 - Long-press short link: toast **`Link copied`** observed on-device
-  (`s_longpress_toast.png`). Tap short link: `reddit.com/...` opened Samsung Internet
+  (`s_longpress_toast.png`). Tap short link: `reddit.com/...` opened the system browser
   (`SBrowserMainActivity`); one Back returned to Saved list with identical UI bounds
   (`SAME UI True`). `tiktok.com/...` opened the installed TikTok app (`ACTION_VIEW`).
 

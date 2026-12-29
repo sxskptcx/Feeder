@@ -1,5 +1,7 @@
 # Discovery Diversity, NSFW/AI Filters & Release Dates
 
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
 Base: `29ebc3e` (Kotlin 2.5.0, kotlinx-serialization-json 1.13.0, Coil 3.7.0, AGP 9.5.3, compileSdk 37.1).
 
 All changes keep the zero-login / zero-cookie architecture and stay purely user-controlled:
@@ -231,7 +233,7 @@ Implemented in [VideoMetadata.kt](app/src/main/java/com/example/feeder/feed/Vide
   **BUILD SUCCESSFUL**, 0 test failures, **0 Kotlin compiler warnings**, 0 R8 missing-class /
   metadata warnings.
 
-### Live verification on Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`)
+### Live verification on Android test device
 
 App data was backed up first to `/tmp/opencode/feeder_data_backup.tar` (including `files/models/`,
 `feed_candidates.json`, `eat_events.json`, `user_settings.json`), debug APK installed strictly via
@@ -296,7 +298,7 @@ Observed live stats lines (views/likes/date omitted cleanly where absent):
 - TikTok: `14.1M views · 517.7K likes · Dec 16, 2026`
 - Reddit: `Dec 21, 2026` (no counts known; date only)
 
-Screenshots (captured from the Fold 6 debug build):
+Screenshots (captured from the test device debug build):
 - [X stats + release date](screenshots/stats_x_release_date.jpg)
 - [X stats + release date (second)](screenshots/stats_x_second_release_date.jpg)
 - [Instagram likes + release date](screenshots/stats_instagram_release_date.jpg)

@@ -1,7 +1,9 @@
 # FEEDER — Honest Playable-First Overhaul Roadmap
 
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
 Date: 2026-12-20
-Device: Galaxy Z Fold 6 (`SM-F956B`), Android 17, `arm64-v8a`
+Device: Android test device, Android 17, `arm64-v8a`
 Authority rule: source code and device logs win over old roadmaps/checkmarks. Where this document disagrees with code, fix this document or the code — never claim device proof from JVM mocks.
 
 ## 0. Source-vs-brief verification (trust the code)

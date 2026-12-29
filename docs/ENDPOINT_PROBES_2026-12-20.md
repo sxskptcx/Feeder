@@ -1,6 +1,8 @@
 # Endpoint probes — 2026-12-20
 
-Device: Galaxy Z Fold 6 `SM-F956B`, Android 17, network from the phone's active connection.
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
+Device: Android test device, Android 17, network from the phone's active connection.
 Method: `adb shell curl` (read-only GETs, no login/API keys), scripted in
 `scripts/probe_endpoints.sh`; app discovery UA used where noted.
 
@@ -65,7 +67,7 @@ Method: `adb shell curl` (read-only GETs, no login/API keys), scripted in
 
 ## Detailed X / Instagram / TikTok re-probe (2026-12-20, LTE)
 
-Method: `adb shell curl` from `SM-F956B` on LTE (mobile network from the phone);
+Method: `adb shell curl` from `test device` on LTE (mobile network from the phone);
 same discovery UA except Desktop UA for Bing videos. Measure status, wall time,
 bytes, and usable matches.
 

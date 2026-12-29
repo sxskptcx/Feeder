@@ -1,7 +1,9 @@
 # Feeder — Category-Matched Query Suffixes, Overlay Cleanup, Persistent Fullscreen & Collapsible Side Menu
 
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
 Base: clean tree after the Discovery Diversity / Filters / Release Date pass (`5b121ca`).
-Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a), cover display
+Device: Android test device (Android 17, arm64-v8a), cover display
 `968×2376 @ 420dpi` (95 px cutout/status inset), inner display `1856×2160 @ 420dpi`.
 
 ## Final follow-up pass 3 — Reddit menu pairing/scoped search, zero-chrome fullscreen, two-stage persistent pinch zoom, diagnostics (2026-12-22)
@@ -69,7 +71,7 @@ Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a), cove
   transform resets, adds a fullscreen two-finger `pointerInput` using `awaitEachGesture` (consumes
   only `pressedCount >= 2`, suppresses pager/tap/long-press/menu, never blocks single-finger vertical
   scroll), and logs `FeederZoom` start/update/end/stage transition/metrics/page preservation/reset lines.
-- Live Fold 6 verification (final build): XML dumps across folded, folded scrolled pages 1/2, unfolded,
+- Live test device verification (final build): XML dumps across folded, folded scrolled pages 1/2, unfolded,
   fold→unfold, rotated fullscreen and rotation reset all show `nodes=8, texts=0, only content-desc="Exit
   fullscreen"`; screenshots and dumps archived under `docs/evidence/dumps/` and `docs/screenshots/`.
   Tap pause/resume, double-tap EatEvent (hash change, transient burst, no badge), long-press sheet, Back
@@ -142,7 +144,7 @@ Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a), cove
    documented as intentional for both failed and succeeded queries. Live sparse-X run: Round 1 dispatched
    `cursed mountain hiking … secret maple syrup`; Round 2 dispatched 7 different queries
    (`physics demo … drone show explained`) with zero R1 repeats.
-6. **Live verification (Fold 6, final APK, no connectedAndroidTest):**
+6. **Live verification (test device, final APK, no connectedAndroidTest):**
    - Fresh Refeed #1/#2: `REDDIT=30` each time, **30 item lines / 30 distinct resultSubreddits, max 1 per
      subreddit, `subReuseFallback=false`**; all three query mixes `free=100 weird=20 coherent=100/100`;
      zero `coherent=false`, zero `cleaning tips restoration` / `sari draping tour`; summaries show full
@@ -316,13 +318,13 @@ Live proof:
 - Feed with bar visible (folded): [folded_debug_mode_on.jpg](docs/screenshots/folded_debug_mode_on.jpg)
 - Bar persists after force-stop + relaunch (`Loaded debugMode=true`):
   [folded_debug_mode_on_after_restart.jpg](docs/screenshots/folded_debug_mode_on_after_restart.jpg)
-- Folded debug OFF clean overlay / no banner: [folded_debug_mode_off.jpg](docs/screenshots/folded_debug_mode_off.jpg)
+- Compact-mode debug OFF clean overlay / no banner: [folded_debug_mode_off.jpg](docs/screenshots/folded_debug_mode_off.jpg)
 - Unfolded with bar ON + side panel clear below it:
   [unfolded_debug_on_infopanel_open.jpg](docs/screenshots/unfolded_debug_on_infopanel_open.jpg)
 
 ---
 
-## Phase 3 — Folded overlay cleanup, Reddit subreddit line & controls
+## Phase 3 — Compact overlay cleanup, Reddit subreddit line & controls
 
 Implemented in [VideoFeedScreen.kt](app/src/main/java/com/example/feeder/feed/VideoFeedScreen.kt) and
 [VideoMetadata.kt](app/src/main/java/com/example/feeder/feed/VideoMetadata.kt).
@@ -368,7 +370,7 @@ Long-press action sheet verified live in folded and fullscreen modes.
 - Tap-to-pause, double-tap `EatEvent` emoji burst, long-press action sheet, and bottom-right
   exit toggle all use the live page overlay; Back exits fullscreen only after sheets/overlays are
   closed, and ON_STOP clears fullscreen when leaving the app.
-- Live Fold 6 proof: entered on Reddit, vertical swiped through X (page 1) and TikTok (page 2)
+- Live test device proof: entered on Reddit, vertical swiped through X (page 1) and TikTok (page 2)
   (ExoPlayer `LOAD` logs), `Exit fullscreen` remained present, no `exited` event until explicit
   bottom-right tap; tap paused/resumed (`playWhenReady=false/true`), long-press opened the sheet,
   double-tap recorded a new eat and showed `🍽️ Eaten` + emoji burst.
@@ -447,11 +449,11 @@ Long-press action sheet verified live in folded and fullscreen modes.
 warnings, no R8 missing-class/metadata warnings (re-run after the follow-up fixes; debug APK
 140,156,918 bytes installed via `adb install -r` only).
 
-### Live Fold 6 (`SM-F956B`, `RFCX71FZAFB`) verification
+### Live test device (`test device`, `test device`) verification
 - Data backed up before testing (`run-as tar` of `files/feeder_storage`, `shared_prefs`,
   `files/profileInstalled`, `files/saved_thumbs`); app installed strictly via `adb install -r`.
 - Debug mode OFF clean feed, ON visible + persisted across force-stop, live in-place toggle both ways.
-- Folded overlay: no duplicate top line, no semantic line, no `⋮`, Reddit `r/Minecraft` under creator,
+- Compact overlay: no duplicate top line, no semantic line, no `⋮`, Reddit `r/Minecraft` under creator,
   query above scrubber, single bottom-right fullscreen button; long-press action sheet works.
 - Fullscreen: remained active across 3 videos (Reddit → X → TikTok), tap-to-pause, double-tap eat
   burst / eat record, long-press action sheet, explicit exit only when toggled; Back precedence live-verified

@@ -1,6 +1,8 @@
 # Feeder — Creators/Subreddits, Scoped Themes & Time Dial Verification (2026-12-21)
 
-Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a), cover display
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
+Device: Android test device (Android 17, arm64-v8a), cover display
 `968x2376 @ 420dpi` (cutout/status-bar inset top = `95px`).
 Build: `./gradlew :app:testDebugUnitTest :app:assembleDebug --offline` —
 **854 tests, 0 failures, 0 errors, 0 skipped; BUILD SUCCESSFUL**.
@@ -9,7 +11,7 @@ installed only via `adb install -r` (no `connectedAndroidTest` run).
 Llamatik remains 2.2.2 with native `generateJson` grammar disabled; no Room, no
 `StorageIntegrity.kt`/envelope/`.bak`/`.journal`/StorageVault/monthly-archive changes.
 
-> All tests below used the real Fold 6 UI via `adb shell input`, `uiautomator dump`,
+> All tests below used the real test device UI via `adb shell input`, `uiautomator dump`,
 > `adb exec-out screencap -p` (OCR-inspected with Tesseract + UI bounds), `logcat`, and
 > ExoPlayer `LOAD -> READY -> PLAYING` logs. App data was backed up with `run-as` before
 > testing and restored afterward.
@@ -92,7 +94,7 @@ Llamatik remains 2.2.2 with native `generateJson` grammar disabled; no Room, no
 
 ---
 
-## 2. Live Endpoint Probes (Fold 6, 2026-12-21)
+## 2. Live Endpoint Probes (test device, 2026-12-21)
 
 | Platform | Probe | Result |
 |---|---|---|
@@ -112,7 +114,7 @@ Llamatik remains 2.2.2 with native `generateJson` grammar disabled; no Room, no
 
 ---
 
-## 3. Live Fold 6 Test Results
+## 3. Live test device Test Results
 
 ### T1 — YouTube Creator `@FiFqoYT` + soft "Mostly" theme `Clash Royale` — **PASS (core)**
 - Added via UI `Creator / Subreddit -> YouTube -> FiFqoYT`; saved as
@@ -200,7 +202,7 @@ Llamatik remains 2.2.2 with native `generateJson` grammar disabled; no Room, no
   `positionMs=40277` (`exoLoadToPlayingMs=11576`). No obstruction.
 
 ### T6 — Query/profile/creator name visibility across description lengths — **PASS**
-- Screen width: `968px` cover display (Fold 6 folded/cover width), 420 dpi.
+- Screen width: `968px` cover display (test device folded/cover width), 420 dpi.
 - Captured and OCR/UI-checked:
   - Short description (42 chars, X `@F1`): `t6_short_f1.png` — header
     `Formula 1 · 🔍 @F1` at `y=1648–1690`, fully visible.

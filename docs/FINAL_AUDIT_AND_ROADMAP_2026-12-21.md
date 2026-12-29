@@ -1,6 +1,8 @@
 # Feeder — Final Gemini 4 Neon Audit & Handoff Roadmap (2026-12-21)
 
-Device: Galaxy Z Fold 6 (`SM-F956B`, `RFCX71FZAFB`, Android 17, arm64-v8a, 968×2376 cover display).
+> **Historical / superseded (2026-12-29):** This pre-overhaul document is retained as historical evidence and predates Feeder's AI-free overhaul; references to LLM/ONNX models, `ai/` code, or `files/models` describe the retired stack, not current behavior. Current documentation: [README](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SOURCES_AND_LICENSES.md](SOURCES_AND_LICENSES.md), and [RELEASE_NOTES_AI_FREE.md](RELEASE_NOTES_AI_FREE.md).
+
+Device: foldable Android test device (Android 17, arm64-v8a, 968×2376 cover display).
 Scope verified live on-device unless explicitly marked JVM-only. Original user data restored from `run-as` backup after testing; all four model files in `files/models/` verified byte-for-byte unchanged (SHA-256 identical before/after).
 
 ---
@@ -37,7 +39,7 @@ Preceding logcat: `fastrpc_mmap failed to map buffer fd 280, addr 0x6e8018b000, 
   - `runCook` catches `OutOfMemoryError` and any `Throwable`, logging and surfacing an honest status message instead of crashing.
   - Plan diagnostics logged (added/updated/removed/keptExisting/skipped).
 
-### Live proof on Fold 6 (after fix)
+### Live proof on test device (after fix)
 - HTP1 load: `loaded ... on htp1 (4096 ctx, 256 batch, 4 threads)`, `Hexagon env: devices=1` — 4.3–4.6 s.
 - Cook with 7 genuine eats: `Digest: 6 interest(s) from 7 eats (0 without vector)` → `Generated 81 tokens in 8565 ms (task=menu_rebuild)` → `Cook finished in 13280ms ... added=1 ... keptUser=4 keptLocked=1 keptExisting=2`. No crash, no `ggml-hex` error, valid JSON, UI showed proposal with skipped collision reasons.
 - Repeated Cook runs (≥5 total across fresh/empty/overlapping/locked/while-editing cases) all completed cleanly. Zero `FATAL EXCEPTION`, zero SIGABRT/SIGSEGV on the new build.
@@ -75,7 +77,7 @@ Preceding logcat: `fastrpc_mmap failed to map buffer fd 280, addr 0x6e8018b000, 
 
 ---
 
-## 3. Menu & Cook On-Device Test Matrix (M1–M6, Fold 6)
+## 3. Menu & Cook On-Device Test Matrix (M1–M6, test device)
 
 Screenshots captured (PNG) to `/tmp/opencode/feeder_shots/` (menu_01_initial, menu_02_five_items, menu_03_edit_dialog, menu_04_dials, menu_05_languages, menu_06_sources, menu_07_cook_running, menu_08_cook_result, menu_09_proposal, menu_10_after_scroll, menu_11_bottom, feed_01, ig1a/b, iga/b). Layout correctness was inspected via `uiautomator dump` bounds at 968×2376 plus the PNG captures; no element bounds exceeded the display or overlapped the bottom bar in inspected states (keyboard uses `imePadding`). Image files are left outside the repo for human review.
 
@@ -98,7 +100,7 @@ Screenshots captured (PNG) to `/tmp/opencode/feeder_shots/` (menu_01_initial, me
 
 ---
 
-## 4. Live Probe Table & Latency Breakdown (Fold 6, phone IP)
+## 4. Live Probe Table & Latency Breakdown (test device, phone IP)
 
 ### Reddit (strictly global query-only; no subreddits)
 | Surface | Live probe | Result |
@@ -123,7 +125,7 @@ Screenshots captured (PNG) to `/tmp/opencode/feeder_shots/` (menu_01_initial, me
 | `api.fxtwitter.com/2/search` | HTTP 503 "search unavailable due to API limitations" | Not usable |
 | OpenAPI `/2/openapi.json` | Reachable (v2.0.0 paths include `/2/status/{id}` etc.) | Checked |
 
-**Before → after:** prior runs `fx=47–87 req / 35–51 ok`, ~2.9 s/req, 8/25 and 1+3/25 committed. After: concurrency 10, v2 endpoint, Yahoo Video parallel 2 pages (b=1,31) + Bing News 3 pages, persistent negative cache of non-video tweet IDs (TTL 24 h, max 1200), identifying UA `Feeder/0.1.0 (+https://github.com/feeder)`, v2 format selector fix. Live Fold 6: 29 candidates in ~17 s (`fx=51 req/48 ok/negSkip=143`) accepted 14/25; another run 37 candidates accepted 24/25 in ~11 s (`fx=39 req/39 ok/negSkip=159`); small top-up run 16 candidates. Remaining X deficit 1–13/25 and `Redirect/429` sensitivity documented in roadmap.
+**Before → after:** prior runs `fx=47–87 req / 35–51 ok`, ~2.9 s/req, 8/25 and 1+3/25 committed. After: concurrency 10, v2 endpoint, Yahoo Video parallel 2 pages (b=1,31) + Bing News 3 pages, persistent negative cache of non-video tweet IDs (TTL 24 h, max 1200), identifying UA `Feeder/0.1.0 (+https://github.com/feeder)`, v2 format selector fix. Live test device: 29 candidates in ~17 s (`fx=51 req/48 ok/negSkip=143`) accepted 14/25; another run 37 candidates accepted 24/25 in ~11 s (`fx=39 req/39 ok/negSkip=159`); small top-up run 16 candidates. Remaining X deficit 1–13/25 and `Redirect/429` sensitivity documented in roadmap.
 
 ### YouTube
 - InnerTube WEB search directly (`hl`, `gl` from language filter): 75 candidates in 1.5–2.9 s (`innertube=ok, hl=en gl=US`, later `hl=cs gl=CZ` verified).
