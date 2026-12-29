@@ -186,6 +186,21 @@ object VideoMetadata {
             it.isNotBlank() && it != "Unknown" && it != "Unknown creator"
         }
         val streamHasCounts = stream.viewCount > 0 || stream.likeCount > 0
+        val streamDescription = stream.description.trim()
+        // Never let a thin resolver stub ("nsfw" from an embed-only resolve)
+        // overwrite rich discovery metadata (e.g. Shreddit selftext).
+        val description = when {
+            candidate.description.isNotBlank() &&
+                (streamDescription.isBlank() ||
+                    streamDescription.equals("nsfw", ignoreCase = true)) ->
+                candidate.description
+            streamDescription.isNotEmpty() -> streamDescription
+            else -> candidate.description
+        }
+        val categories = (stream.categories + candidate.categories)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("nsfw", ignoreCase = true) }
+            .distinctBy { it.lowercase() }
         return candidate.copy(
             title = streamTitle ?: candidate.title,
             creator = streamCreator ?: candidate.creator,
@@ -194,7 +209,8 @@ object VideoMetadata {
                 .coerceAtLeast(0),
             likeCount = (if (streamHasCounts) stream.likeCount else candidate.likeCount)
                 .coerceAtLeast(0),
-            description = stream.description.ifBlank { candidate.description },
+            description = description,
+            categories = categories,
             // The resolver declares the video's own language (audio/spoken),
             // which beats title guessing at pick time. Bounded, never a signal.
             videoLanguage = stream.language.take(16),

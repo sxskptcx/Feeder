@@ -60,6 +60,8 @@ object SourceFetchPlanPolicy {
         val reasonCounts: Map<String, Int>,
         /** Epoch ms cutoff; items older than this are excluded client-side. */
         val cutoffEpochMs: Long = 0L,
+        /** Updated Reddit scoped-query rotation to persist after this plan. */
+        val redditNextRotation: RedditSlotPlanner.RotationState? = null,
     )
 
     /**
@@ -158,6 +160,7 @@ object SourceFetchPlanPolicy {
         attemptedQueries: Collection<String> = emptySet(),
         menuSubreddits: List<RedditDiscoveryPolicy.MenuSubreddit> = emptyList(),
         menuTopics: List<RedditDiscoveryPolicy.MenuTopic> = emptyList(),
+        redditRotation: RedditSlotPlanner.RotationState = RedditSlotPlanner.RotationState(),
     ): SourceFetchPlan {
         val safeQuota = quota.coerceAtLeast(0)
         val format = if (dials.formatMix.isFinite()) dials.formatMix.coerceIn(0.0, 1.0) else 0.5
@@ -278,12 +281,23 @@ object SourceFetchPlanPolicy {
                     it.text.equals(it.menuItem, ignoreCase = true)
             }.thenByDescending { it.weight },
         )
-        val pairing = if (sourceUpper == "REDDIT" && menuSubreddits.isNotEmpty()) {
-            RedditDiscoveryPolicy.planMenuPairing(
+        val scopedPlan = if (sourceUpper == "REDDIT" && menuSubreddits.isNotEmpty()) {
+            RedditSlotPlanner.plan(
                 menuSubreddits = menuSubreddits,
                 menuTopics = menuTopics,
-                maxPaired = 2,
-                maxStandaloneSubreddits = 1,
+                quota = safeQuota,
+                maxQueries = maxOf(effectiveCap, 6).coerceAtMost(8),
+                rotation = redditRotation,
+            )
+        } else {
+            RedditSlotPlanner.ScopedPlan()
+        }
+        val pairing = if (sourceUpper == "REDDIT" && menuTopics.isNotEmpty()) {
+            RedditDiscoveryPolicy.planMenuPairing(
+                menuSubreddits = emptyList(),
+                menuTopics = menuTopics,
+                maxPaired = 0,
+                maxStandaloneSubreddits = 0,
                 maxStandaloneTopics = 1,
                 random = random,
             )
@@ -336,12 +350,16 @@ object SourceFetchPlanPolicy {
                 result[replaceIdx] = bare
                 presentItems += key
             }
-            if (pairing.all.isNotEmpty()) {
-                // Bounded menu-pairing mix: paired (user subreddit + user
-                // topic) first, then standalone subreddit and standalone topic
-                // slots; keep a couple of sampled free/random queries so
-                // random discovery still runs alongside explicit menu slots.
-                val maxPlanQueries = maxOf(effectiveCap, pairing.all.size + 2).coerceAtMost(8)
+            if (scopedPlan.slots.isNotEmpty() || pairing.all.isNotEmpty()) {
+                // Scoped subreddit slots (mixed browse + rotated scoped
+                // searches) come first, then one standalone topic, then
+                // sampled free/random queries so random discovery keeps
+                // running alongside explicit menu slots.
+                val scopedSlots = scopedPlan.slots.map { RedditSlotPlanner.toQuery(it) }
+                val maxPlanQueries = maxOf(
+                    effectiveCap,
+                    scopedSlots.size + pairing.all.size + 2,
+                ).coerceAtMost(8)
                 val merged = ArrayList<QueryMixPolicy.Query>(maxPlanQueries)
                 fun keyOf(q: QueryMixPolicy.Query) =
                     "${RedditDiscoveryPolicy.slotKindOf(q)}|" +
@@ -354,21 +372,12 @@ object SourceFetchPlanPolicy {
                     merged += q
                     return true
                 }
-                pairing.paired.forEach(::offer)
+                scopedSlots.forEach(::offer)
                 pairing.standaloneSubreddits.forEach(::offer)
                 pairing.standaloneTopics.forEach(::offer)
-                // Keep sampled queries, but avoid a second identical
-                // standalone-topic label; free/RANDOM queries remain.
                 for (q in result) {
                     if (merged.size >= maxPlanQueries) break
-                    val normalized = if (RedditDiscoveryPolicy.slotKindOf(q) == RedditDiscoveryPolicy.SLOT_MENU_TOPIC &&
-                        pairing.standaloneTopics.any {
-                            RedditDiscoveryPolicy.queryKey(it.text) ==
-                                RedditDiscoveryPolicy.queryKey(q.text)
-                        }
-                    ) {
-                        q.copy(slotKind = RedditDiscoveryPolicy.SLOT_MENU_TOPIC)
-                    } else if (RedditDiscoveryPolicy.slotKindOf(q) == RedditDiscoveryPolicy.SLOT_MENU_TOPIC) {
+                    val normalized = if (RedditDiscoveryPolicy.slotKindOf(q) == RedditDiscoveryPolicy.SLOT_MENU_TOPIC) {
                         q.copy(slotKind = RedditDiscoveryPolicy.SLOT_MENU_TOPIC)
                     } else {
                         q.copy(slotKind = RedditDiscoveryPolicy.SLOT_RANDOM)
@@ -427,6 +436,7 @@ object SourceFetchPlanPolicy {
             queryModifiersApplied = false,
             reasonCounts = QuerySamplingPolicy.reasonCounts(uniqueQueries),
             cutoffEpochMs = dials.timeRangeCutoffMs.coerceAtLeast(0L),
+            redditNextRotation = if (sourceUpper == "REDDIT") scopedPlan.nextRotation else null,
         )
     }
 }

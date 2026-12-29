@@ -32,9 +32,9 @@ import kotlin.random.Random
  * - YouTube:  @handle -> cached 24-char UC… channel ID; RSS + channel /videos
  *             (+ continuation pages) + channel-scoped search + InnerTube
  *             player descriptions for description-only theme matching.
- * - Reddit:   r/subreddit via Arctic Shift primary with `after=<cutoff>`,
- *             keyword-param fallback to paginated client-side scan; PullPush
- *             and embed feeds as keyless outage fallbacks. Subreddits only.
+ * - Reddit:   r/subreddit via the pluggable provider chain (authenticated
+ *             Shreddit WebView when connected, official embed zero-login
+ *             fallback). Subreddits only.
  * - X:        FxTwitter v2 /profile/{handle}/media with cursor pagination,
  *             own posts only, strict created_timestamp cutoff, search fallback.
  * - TikTok:   yt-dlp flat playlist (bounded process + timeout) with strict
@@ -523,198 +523,19 @@ object CreatorFetcher {
         telemetry: DiscoveryTelemetrySink,
     ): List<FeedItem> {
         if (subreddit.isBlank()) return emptyList()
-        val found = LinkedHashMap<String, FeedItem>()
-        fun addAll(items: List<FeedItem>, label: String): Int {
-            var added = 0
-            for (item in items) {
-                if (item.pageUrl.isBlank()) continue
-                val existing = found[item.pageUrl]
-                val merged = if (existing == null) item else existing.copy(
-                    description = existing.description.ifBlank { item.description },
-                    publishedAt = existing.publishedAt.takeIf { it > 0 } ?: item.publishedAt,
-                )
-                if (found.put(item.pageUrl, merged) == null) added++
-            }
-            if (items.isNotEmpty()) {
-                Log.i(TAG, "Reddit r/$subreddit via $label added=$added total=${found.size}")
-            }
-            return added
+        val items = RedditDiscoveryFetchers.fetchSubredditForCreator(
+            subreddit = subreddit,
+            themes = themes,
+            limit = limit,
+            deadlineAtMs = deadlineAtMs,
+            cutoffEpochMs = cutoffEpochMs,
+        )
+        if (items.isNotEmpty()) {
+            Log.i(TAG, "Reddit r/$subreddit via provider-chain items=${items.size}")
+        } else {
+            Log.w(TAG, "Reddit r/$subreddit provider-chain returned 0 items")
         }
-
-        // 1. Arctic Shift primary. Try a keyword param first only when tiny
-        // and fall back to paginated client-side scan on 400/422/timeout or
-        // when the active sub's keyword search is unsupported (r/videos).
-        val arcticUrl = "https://arctic-shift.photon-reddit.com/api/posts/search"
-        val afterSec = if (cutoffEpochMs > 0) cutoffEpochMs / 1000L else 0L
-        val maxPages = if (themes.isNotEmpty()) 4 else 2
-        var before: Long? = null
-        var arcticOk = false
-        var keywordAttempted = false
-        for (page in 1..maxPages) {
-            if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
-            val url = buildString {
-                append("$arcticUrl?subreddit=").append(subreddit.encodeQuery())
-                append("&limit=100&sort=desc")
-                if (afterSec > 0) append("&after=$afterSec")
-                if (!keywordAttempted && page == 1 && themes.size == 1 && !subreddit.equals("videos", true)) {
-                    append("&title=").append(themes[0].query.encodeQuery())
-                }
-                if (before != null) append("&before=$before")
-            }
-            try {
-                val budget = budgetMs(deadlineAtMs, 6_000L)
-                if (budget <= 0) break
-                val body = httpGetString(
-                    url = url,
-                    accept = "application/json",
-                    connectTimeoutMs = minOf(3_000, budget.toInt()),
-                    readTimeoutMs = budget.toInt(),
-                    userAgent = WORKER_UA,
-                )
-                val parsed = parseArcticShiftPosts(body)
-                if (page == 1 && themes.size == 1 && !subreddit.equals("videos", true)) {
-                    keywordAttempted = true
-                    Log.i(TAG, "Reddit ArcticShift keyword probe r/$subreddit q=${themes[0].query} -> ${parsed.size}")
-                }
-                arcticOk = true
-                addAll(parsed, "arctic page=$page")
-                val oldest = oldestArcticShiftCreatedUtc(body)
-                if (oldest == null || oldest == before || parsed.isEmpty()) break
-                if (cutoffEpochMs > 0 && oldest * 1000L < cutoffEpochMs) break
-                before = oldest
-                if (found.size >= limit) break
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(TAG, "Reddit ArcticShift r/$subreddit page=$page failed: ${error.message}")
-                if (error.isHttpThrottle()) telemetry.throttled(error.message.orEmpty())
-                // If a keyword-param request 400/422s, retry immediately without
-                // the keyword param (client-side filter handles the theme).
-                if (page == 1 && themes.size == 1 && error is HttpStatusException &&
-                    (error.status == 400 || error.status == 422) &&
-                    !subreddit.equals("videos", true)
-                ) {
-                    keywordAttempted = true
-                    before = null
-                    continue
-                }
-                break
-            }
-        }
-
-        // 2. PullPush fallback (keyless archive) when Arctic Shift is down or
-        // empty. Uses subreddit + optional q, plus client-side filtering.
-        if ((!arcticOk || found.isEmpty()) && (deadlineAtMs == null || System.currentTimeMillis() < deadlineAtMs)) {
-            val maxPpPages = if (themes.isNotEmpty()) 3 else 2
-            var ppBefore: Long? = null
-            for (page in 1..maxPpPages) {
-                if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
-                val url = buildString {
-                    append("https://api.pullpush.io/reddit/search/submission/?subreddit=")
-                    append(subreddit.encodeQuery())
-                    append("&size=100&sort=desc&sort_type=created_utc")
-                    if (themes.size == 1) append("&q=").append(themes[0].query.encodeQuery())
-                    if (cutoffEpochMs > 0) append("&after=").append(afterSec)
-                    if (ppBefore != null) append("&before=$ppBefore")
-                }
-                try {
-                    val budget = budgetMs(deadlineAtMs, 8_000L)
-                    if (budget <= 0) break
-                    val body = httpGetString(
-                        url = url,
-                        accept = "application/json",
-                        connectTimeoutMs = minOf(3_000, budget.toInt()),
-                        readTimeoutMs = budget.toInt(),
-                        userAgent = WORKER_UA,
-                    )
-                    val parsed = parseArcticShiftPosts(body)
-                    addAll(parsed, "pullpush page=$page")
-                    val oldest = oldestArcticShiftCreatedUtc(body)
-                    if (oldest == null || oldest == ppBefore || parsed.isEmpty()) break
-                    ppBefore = oldest
-                    if (found.size >= limit) break
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    Log.w(TAG, "Reddit PullPush r/$subreddit page=$page failed: ${error.message}")
-                    break
-                }
-            }
-        }
-
-        // 3. Embed feed fallback (keyless; provides recent post titles even
-        // when media players are not server-rendered).
-        if (found.isEmpty() && (deadlineAtMs == null || System.currentTimeMillis() < deadlineAtMs)) {
-            try {
-                val budget = budgetMs(deadlineAtMs, 6_500L)
-                if (budget > 0) {
-                    val html = httpGetString(
-                        url = "https://embed.reddit.com/r/${subreddit.encodeQuery()}/?embed=true",
-                        accept = "text/html",
-                        connectTimeoutMs = minOf(3_000, budget.toInt()),
-                        readTimeoutMs = budget.toInt(),
-                        userAgent = DESKTOP_SEARCH_UA,
-                    )
-                    val parsed = parseRedditEmbedFeed(html, subreddit)
-                    addAll(parsed, "embed")
-                    if (parsed.isEmpty()) {
-                        // Embedv2 may render native/external video posts with
-                        // only a thumbnail block (no <shreddit-player>), e.g.
-                        // r/videos link posts. Verify candidates via their
-                        // embed post page (native player or external video).
-                        val candidates = parseRedditEmbedFeedCandidates(html, subreddit)
-                        val cap = minOf(limit, 6)
-                        var checked = 0
-                        for (candidate in candidates) {
-                            if (found.size >= cap || checked >= 8) break
-                            if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) break
-                            val postId = Regex("""/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
-                                .find(candidate.pageUrl)?.groupValues?.getOrNull(1)
-                                ?.lowercase()
-                                .orEmpty()
-                            if (postId.isEmpty()) continue
-                            checked++
-                            try {
-                                val postBudget = budgetMs(deadlineAtMs, 4_000L)
-                                if (postBudget <= 0) break
-                                val postHtml = httpGetString(
-                                    url = "https://embed.reddit.com/r/${subreddit.encodeQuery()}/comments/$postId/?embed=true",
-                                    accept = "text/html",
-                                    connectTimeoutMs = minOf(2_500, postBudget.toInt()),
-                                    readTimeoutMs = postBudget.toInt(),
-                                    userAgent = DESKTOP_SEARCH_UA,
-                                )
-                                val post = parseRedditEmbedPost(postHtml) ?: continue
-                                if (post.streamUrl.isBlank() && post.externalUrl.isBlank()) continue
-                                val merged = candidate.copy(
-                                    title = candidate.title.takeIf { it.isNotBlank() && it != "(Reddit video)" }
-                                        ?: post.title,
-                                    durationSec = post.durationSec.takeIf { it > 0 } ?: candidate.durationSec,
-                                    thumbnailUrl = candidate.thumbnailUrl.ifBlank { post.thumbnailUrl },
-                                    isNsfw = candidate.isNsfw || post.nsfw,
-                                    description = candidate.description.ifBlank {
-                                        if (post.nsfw) "nsfw" else ""
-                                    },
-                                )
-                                addAll(listOf(merged), "embed-verified")
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (error: Exception) {
-                                Log.w(TAG, "Reddit embed post r/$subreddit/$postId failed: ${error.message}")
-                            }
-                        }
-                    }
-                    if (found.isEmpty()) {
-                        Log.w(TAG, "Reddit embed r/$subreddit returned 0 verified video posts (HTTP blocked/JS-rendered)")
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w(TAG, "Reddit embed r/$subreddit failed: ${error.message}")
-            }
-        }
-        return found.values.toList()
+        return items
     }
 
     // ------------------------------------------------------------------

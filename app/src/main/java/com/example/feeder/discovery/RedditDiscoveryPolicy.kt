@@ -13,7 +13,7 @@ import kotlin.random.Random
  * subreddit.
  *
  * Query-capable backends receive the actual full query text. Subreddit-scoped
- * backends (Arctic Shift's active path, embed.reddit.com/r/<sub>) receive no
+ * browse backends (Shreddit browse / embed.reddit.com/r/<sub>) receive no
  * query parameter; the assigned random query is still recorded as provenance
  * and used to pick/match a unique subreddit for the slot. Wire truth is logged
  * separately from the assigned query label.
@@ -198,7 +198,7 @@ object RedditDiscoveryPolicy {
 
     /**
      * Unified random-mode result-subreddit uniqueness gate applied across all
-     * merged Reddit backends (arctic/embed/pullpush/backup).
+     * merged Reddit backends (shreddit/embed/search-engine).
      *
      * - Random items: at most one per result subreddit; subreddits already in
      *   [excludedSubreddits] (current pool/recent window) are dropped.
@@ -312,6 +312,8 @@ object RedditDiscoveryPolicy {
         val targetSubreddit: String,
         val label: String = "",
         val weight: Double = 1.0,
+        /** Explicit scoped search queries attached directly under this subreddit. */
+        val subredditQueries: List<String> = emptyList(),
     )
 
     data class MenuTopic(
@@ -320,6 +322,12 @@ object RedditDiscoveryPolicy {
         val category: String = "",
         val subcategory: String = "",
         val weight: Double = 1.0,
+        /**
+         * When true this topic is also searched inside the user's added
+         * subreddits. Defaults to true for legacy direct planner callers;
+         * persisted StoredMenuItem defaults to false and is passed explicitly.
+         */
+        val searchInSubreddits: Boolean = true,
     )
 
     data class MenuPairingPlan(
@@ -386,9 +394,33 @@ object RedditDiscoveryPolicy {
         }
 
         val paired = ArrayList<QueryMixPolicy.Query>()
-        if (subs.isNotEmpty() && topics.isNotEmpty() && maxPaired > 0) {
+        // Explicit scoped queries attached to each subreddit always pair.
+        for (sub in subs) {
+            for (raw in sub.subredditQueries) {
+                val clean = normalizeQuery(raw)
+                if (clean.isEmpty() || !QueryMixPolicy.isRealQuery(clean)) continue
+                if (paired.size >= maxPaired * maxOf(1, subs.size)) break
+                if (paired.any {
+                        it.slotKind == SLOT_MENU_PAIRED &&
+                            normalizeSubreddit(it.targetSubreddit) == sub.targetSubreddit &&
+                            queryKey(it.text) == queryKey(clean)
+                    }
+                ) continue
+                paired += QueryMixPolicy.Query(
+                    text = clean,
+                    weight = sub.weight,
+                    reason = QueryMixPolicy.REASON_MENU,
+                    menuItem = sub.label.ifBlank { sub.targetSubreddit },
+                    itemWeight = sub.weight,
+                    slotKind = SLOT_MENU_PAIRED,
+                    targetSubreddit = "r/${sub.targetSubreddit}",
+                )
+            }
+        }
+        val searchableTopics = topics.filter { it.searchInSubreddits }
+        if (subs.isNotEmpty() && searchableTopics.isNotEmpty() && maxPaired > 0) {
             val subOrder = subs.shuffled(random)
-            val topicOrder = topics.shuffled(random)
+            val topicOrder = searchableTopics.shuffled(random)
             val totalPairs = minOf(
                 maxPaired,
                 maxOf(subOrder.size, topicOrder.size) * maxOf(subOrder.size, topicOrder.size),
@@ -537,12 +569,10 @@ object RedditDiscoveryPolicy {
         finalCount: Int,
         asked: Int,
         slots: Int,
-        arctic: Int,
+        shreddit: Int,
         embed: Int,
         embedOutcome: String,
-        backup: Int,
-        pullpush: String,
-        yahoo: String,
+        searchEngine: Int,
         preDedupe: Int,
         urlDupDropped: Int,
         raw: Int,
@@ -552,22 +582,19 @@ object RedditDiscoveryPolicy {
         excludedSubDropped: Int,
         limitTrimmed: Int = 0,
         subReuseFallback: Boolean,
-        arcticCircuit: String,
         hideNsfw: Boolean,
         extraFields: String = "",
         queries: List<String>,
     ): String {
         val extras = if (extraFields.isBlank()) "" else "$extraFields, "
         return "Reddit discovered $finalCount candidates (asked=$asked, slots=$slots, " +
-            "arctic=$arctic, embed=$embed ($embedOutcome), " +
-            "backup=$backup (pullpush=$pullpush, yahoo=$yahoo), " +
+            "shreddit=$shreddit, embed=$embed ($embedOutcome), searchEngine=$searchEngine, " +
             "preDedupe=$preDedupe, urlDupDropped=$urlDupDropped, " +
             "raw=$raw, timeKept=$timeKept, nsfwDropped=$nsfwDropped, " +
             "uniqueSubDropped=$uniqueSubDropped, " +
             "excludedSubDropped=$excludedSubDropped, " +
             "limitTrimmed=$limitTrimmed, " +
             "subReuseFallback=$subReuseFallback, " +
-            "arcticCircuit=$arcticCircuit, " +
             "hideNsfw=$hideNsfw, " +
             extras +
             "queries=${queries.joinToString(" | ")}"
@@ -585,8 +612,7 @@ object RedditDiscoveryPolicy {
 
 /**
  * Small failure-count circuit breaker for an upstream endpoint that is failing
- * globally (e.g. Arctic Shift returning HTTP 500 "Technical difficulties" for
- * every request). It avoids waiting on guaranteed failures in later rounds and
+ * globally. It avoids waiting on guaranteed failures in later rounds and
  * closes again after a short cooldown.
  */
 class EndpointCircuitBreaker(

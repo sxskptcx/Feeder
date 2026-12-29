@@ -961,6 +961,7 @@ class DiscoveryWorker(
                     ),
                     label = it.topic,
                     weight = it.weight,
+                    subredditQueries = it.subredditQueries,
                 )
             }
         val menuTopicSeeds = snapshot.profile.menuItems
@@ -972,8 +973,14 @@ class DiscoveryWorker(
                     category = it.category,
                     subcategory = it.subcategory,
                     weight = it.weight,
+                    searchInSubreddits = it.searchInSubreddits,
                 )
             }
+        val rotationStore = if (source.equals("REDDIT", ignoreCase = true)) {
+            RedditScopedRotationStore(applicationContext)
+        } else {
+            null
+        }
         val plan = SourceFetchPlanPolicy.plan(
             source = source,
             quota = quota,
@@ -983,7 +990,9 @@ class DiscoveryWorker(
             attemptedQueries = attemptedQueries.toSet(),
             menuSubreddits = redditMenuSubreddits,
             menuTopics = menuTopicSeeds,
+            redditRotation = rotationStore?.load() ?: RedditSlotPlanner.RotationState(),
         )
+        plan.redditNextRotation?.let { rotationStore?.save(it) }
         for (query in plan.queries) attemptedQueries += runQueryKey(query.text)
         if (!source.equals("REDDIT", ignoreCase = true)) {
             plan.queries.forEachIndexed { index, query ->

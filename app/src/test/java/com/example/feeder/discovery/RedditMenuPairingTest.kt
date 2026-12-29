@@ -298,7 +298,7 @@ class RedditMenuPairingTest {
 
     @Test
     fun `http status failures map to HTTP_500 not NETWORK_ERROR and limitTrimmed is always emitted`() {
-        val http500 = HttpStatusException(500, "https://arctic-shift.photon-reddit.com/api/posts/search")
+        val http500 = HttpStatusException(500, "https://example.invalid/reddit")
         assertEquals(EndpointBudgetPolicy.Outcome.HTTP_ERROR, EndpointBudgetPolicy.classifyError(http500))
         assertEquals("HTTP_500", EndpointBudgetPolicy.outcomeLabel(http500))
         assertTrue(EndpointBudgetPolicy.Outcome.HTTP_ERROR != EndpointBudgetPolicy.Outcome.NETWORK_ERROR)
@@ -314,12 +314,10 @@ class RedditMenuPairingTest {
             finalCount = 30,
             asked = 90,
             slots = 36,
-            arctic = 0,
-            embed = 30,
-            embedOutcome = "SUCCESS",
-            backup = 0,
-            pullpush = "-",
-            yahoo = "-",
+            shreddit = 30,
+            embed = 0,
+            embedOutcome = "EMPTY",
+            searchEngine = 0,
             preDedupe = 32,
             urlDupDropped = 0,
             raw = 32,
@@ -329,7 +327,6 @@ class RedditMenuPairingTest {
             excludedSubDropped = 0,
             limitTrimmed = 2,
             subReuseFallback = false,
-            arcticCircuit = "OPEN",
             hideNsfw = true,
             queries = listOf("nature documentary", "wildlife encounter"),
         )
@@ -339,12 +336,10 @@ class RedditMenuPairingTest {
             finalCount = 0,
             asked = 0,
             slots = 0,
-            arctic = 0,
+            shreddit = 0,
             embed = 0,
             embedOutcome = "EMPTY",
-            backup = 0,
-            pullpush = "-",
-            yahoo = "-",
+            searchEngine = 0,
             preDedupe = 0,
             urlDupDropped = 0,
             raw = 0,
@@ -354,7 +349,6 @@ class RedditMenuPairingTest {
             excludedSubDropped = 0,
             limitTrimmed = 0,
             subReuseFallback = false,
-            arcticCircuit = "CLOSED",
             hideNsfw = false,
             queries = emptyList(),
         )

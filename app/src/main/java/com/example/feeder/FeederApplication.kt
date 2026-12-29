@@ -58,6 +58,7 @@ class FeederApplication : Application() {
         installFeederImageLoader()
         DiscoveryTelemetry.init(this)
         DiscoveryLedger.init(this)
+        com.example.feeder.discovery.reddit.RedditSessionStore.init(this)
         PlatformFetchers.initSubredditMatcher(this)
         DiscoveryWorker.enqueuePeriodic(this)
         DiscoveryWorker.enqueue(this)

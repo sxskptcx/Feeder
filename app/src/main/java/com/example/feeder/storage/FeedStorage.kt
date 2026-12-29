@@ -197,6 +197,16 @@ data class StoredMenuItem(
     val targetHandle: String = "",
     /** Scoped theme filters attached to a creator / subreddit item. */
     val scopedThemes: List<ScopedTheme> = emptyList(),
+    /**
+     * Subreddit-scoped search queries attached directly to a Reddit subreddit
+     * item (e.g. "nature" under r/videos). Legacy rows default to empty.
+     */
+    val subredditQueries: List<String> = emptyList(),
+    /**
+     * Topic item only: also search this topic inside the user's added
+     * subreddits. Legacy rows default to false (no implicit subreddit search).
+     */
+    val searchInSubreddits: Boolean = false,
 )
 
 /** The user's complete editable menu. */
@@ -1427,6 +1437,8 @@ data class FeedItem(
     val viewCount: Long = 0,
     /** Likes/upvotes when the platform exposes them (0 = unknown). */
     val likeCount: Long = 0,
+    /** Comment count when the platform exposes it (0 = unknown). */
+    val commentCount: Long = 0,
     /** Caption/description text when available (already cleaned and bounded). */
     val description: String = "",
     val played: Boolean = false,
@@ -1442,7 +1454,7 @@ data class FeedItem(
     val discoveryQuery: String = "",
     /**
      * The language the resolver metadata declares for the video itself
-     * (yt-dlp language, FxTwitter lang, Arctic Shift language) - the language
+     * (yt-dlp language, FxTwitter lang, Reddit language) - the language
      * IN the video, not the upload region. Empty when unknown; the textual
      * detector is the fallback at pick time. Never a preference signal.
      */
@@ -1471,4 +1483,12 @@ data class FeedItem(
      * written to storage (defaults to false and is omitted from JSON).
      */
     val pruned: Boolean = false,
+    /** Platform categories/flairs (e.g. Reddit post flair). */
+    val categories: List<String> = emptyList(),
+    /**
+     * Discovered playable media URL (e.g. Shreddit HLS/MP4 or v.redd.it
+     * playlist). Not a secret; lets playback reuse rich metadata without
+     * falling back to a thin embed-only resolve. Empty when not provided.
+     */
+    val mediaUrl: String = "",
 )

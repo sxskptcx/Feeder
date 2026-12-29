@@ -48,8 +48,8 @@ private suspend fun paceIfNeeded(
  *  - YouTube:   direct keyless InnerTube WEB `POST /youtubei/v1/search` (+ continuations)
  *               with live Piped/Invidious fallbacks.
  *  - Reddit:    delegated to RedditDiscoveryFetchers (unique-subreddit
- *               random-query slots, Arctic Shift primary with circuit breaker,
- *               official embed fallback, query-capable PullPush/Yahoo backup).
+ *               random-query slots, authenticated Shreddit WebView primary when connected,
+ *               official embed fallback and scoped search-engine fallback).
  *  - X:         Bing News `site:x.com <q> video` (paginated) + Yahoo Video backup,
  *               every found tweet validated via FxTwitter (vxTwitter fallback on error).
  *  - Instagram: Yahoo Video `instagram reels <q>` + Bing Videos `instagram reel <q>`

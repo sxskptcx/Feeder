@@ -560,6 +560,17 @@ fun SettingsSheet(
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
                 item {
                     Text(
+                        "Reddit",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    RedditConnectionCard()
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
                         "Menu",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,

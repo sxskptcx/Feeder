@@ -5,7 +5,7 @@ import android.util.Log
 import com.example.feeder.discovery.DESKTOP_SEARCH_UA
 import com.example.feeder.discovery.httpGetString
 import com.example.feeder.discovery.httpPostJson
-import com.example.feeder.discovery.parseArcticShiftPosts
+import com.example.feeder.discovery.parseRedditEmbedPost
 import com.example.feeder.discovery.parseFxTwitterPost
 import com.example.feeder.discovery.parseOEmbedMetadata
 import com.example.feeder.discovery.parseYouTubePlayerTitle
@@ -335,29 +335,35 @@ object SavedLinkMetadata {
                 .find(link.pageUrl)
                 ?.groupValues?.getOrNull(1)
             ?: return FetchedMeta()
+        val sub = Regex("""/r/([A-Za-z0-9_]+)/comments/""", RegexOption.IGNORE_CASE)
+            .find(link.pageUrl)
+            ?.groupValues?.getOrNull(1).orEmpty()
+        val url = if (sub.isNotBlank()) {
+            "https://embed.reddit.com/r/$sub/comments/$id/?embed=true"
+        } else {
+            "https://embed.reddit.com/comments/$id/?embed=true"
+        }
         val body = try {
             httpGetString(
-                url = "https://arctic-shift.photon-reddit.com/api/posts/ids?ids=$id",
-                accept = "application/json",
+                url = url,
+                accept = "text/html",
                 connectTimeoutMs = 4_000,
                 readTimeoutMs = 6_000,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            // HTTP 530 / timeouts from Arctic Shift are expected outages; stay quiet.
             Log.d(TAG, "Reddit metadata unavailable for $id: ${error.message}")
             return FetchedMeta()
         }
-        val item = parseArcticShiftPosts(body).firstOrNull() ?: return FetchedMeta()
+        val post = parseRedditEmbedPost(body) ?: return FetchedMeta()
         return FetchedMeta(
-            title = item.title.takeIf { it.isNotBlank() && it != "(untitled)" }.orEmpty(),
-            creator = item.creator.takeIf { it.isNotBlank() }.orEmpty(),
-            creatorHandle = item.creator.takeIf { it.startsWith("u/") || it.startsWith("@") },
-            thumbnailUrl = item.thumbnailUrl.takeIf { it.startsWith("http") },
-            durationMs = item.durationSec.takeIf { it > 0 }?.times(1000L),
-            viewCount = item.viewCount.takeIf { it > 0L },
-            likeCount = item.likeCount.takeIf { it > 0L },
+            title = post.title.takeIf { it.isNotBlank() && it != "(untitled)" }.orEmpty(),
+            creator = post.author.takeIf { it.isNotBlank() }?.let { "u/$it" }.orEmpty(),
+            creatorHandle = post.author.takeIf { it.isNotBlank() }?.let { "u/$it" },
+            thumbnailUrl = post.thumbnailUrl.takeIf { it.startsWith("http") },
+            durationMs = post.durationSec.takeIf { it > 0 }?.times(1000L),
+            likeCount = post.score.takeIf { it > 0L },
         )
     }
 

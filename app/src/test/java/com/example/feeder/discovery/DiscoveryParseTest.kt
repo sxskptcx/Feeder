@@ -38,42 +38,6 @@ class DiscoveryParseTest {
     }
 
     @Test
-    fun `arctic shift keeps only video posts`() {
-        val body = """
-            {"data":[
-              {"permalink":"/r/nextfuckinglevel/comments/1yds5zn/one_of_the_best_shots/","title":"Best shot","author":"bob","score":50234,"is_video":true,"thumbnail":"https://b.thumbs.redditmedia.com/x.jpg","media":{"reddit_video":{"duration":24,"hls_url":"https://v.redd.it/x/HLSPlaylist.m3u8"}}},
-              {"permalink":"/r/AskReddit/comments/abc/text_post/","title":"Text post","author":"amy","score":10,"is_video":false}
-            ]}
-        """.trimIndent()
-        val items = parseArcticShiftPosts(body)
-        assertEquals(1, items.size)
-        val post = items[0]
-        assertEquals("REDDIT", post.source)
-        assertEquals(
-            "https://www.reddit.com/r/nextfuckinglevel/comments/1yds5zn/one_of_the_best_shots/",
-            post.pageUrl,
-        )
-        assertEquals("u/bob", post.creator)
-        assertEquals(24, post.durationSec)
-        assertEquals(0L, post.viewCount)
-        assertEquals(50234L, post.likeCount)
-    }
-    @Test
-    fun `arctic shift treats explicit null fields as absent not removed`() {
-        val body = """
-            {"data":[
-              {"permalink":"/r/a/comments/ok/live/","title":"Has null removal","author":"bob",
-               "score":5,"removed_by_category":null,"is_video":true,
-               "media":{"reddit_video":{"duration":8,"fallback_url":"https://v.redd.it/y/CMAF_720.mp4"}}},
-              {"permalink":"/r/a/comments/nullmedia/","title":"Null media","author":"amy",
-               "score":9,"removed_by_category":null,"is_video":true,"media":null}
-            ]}
-        """.trimIndent()
-        val items = parseArcticShiftPosts(body)
-        assertEquals(1, items.size)
-        assertEquals("Has null removal", items[0].title)
-    }
-    @Test
     fun `instagram links are extracted in every post shape`() {
         val html = """
             <a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.instagram.com%2Freel%2FDfrnryxvGcK%2F">reel</a>
@@ -212,29 +176,6 @@ class DiscoveryParseTest {
         assertEquals(15, items[0].durationSec)
         assertEquals("TIKTOK", items[1].source)
         assertEquals("https://www.tiktok.com/@someone/video/123", items[1].pageUrl)
-    }
-
-    @Test
-    fun `arctic shift requires real playable reddit video media`() {
-        val body = """
-            {"data":[
-              {"permalink":"/r/a/comments/ok/fallback/","title":"Fallback only","author":"bob","score":5,"is_video":true,
-               "media":{"reddit_video":{"duration":12,"fallback_url":"https://v.redd.it/x/CMAF_720.mp4"}}},
-              {"permalink":"/r/a/comments/no_video_media/","title":"Flag only","author":"amy","score":99,"is_video":true,"media":null},
-              {"permalink":"/r/a/comments/no_urls/","title":"Empty rv","author":"ann","score":10,"is_video":true,
-               "media":{"reddit_video":{"duration":0}}},
-              {"permalink":"/r/a/comments/removed/","title":"Removed","author":"rem","score":3,"is_video":true,
-               "removed_by_category":"moderator","media":{"reddit_video":{"hls_url":"https://v.redd.it/r/HLSPlaylist.m3u8"}}},
-              {"permalink":"/r/a/comments/deleted/","title":"[removed]","author":"del","score":3,"is_video":true,
-               "media":{"reddit_video":{"hls_url":"https://v.redd.it/d/HLSPlaylist.m3u8"}}},
-              {"permalink":"not-a-reddit-permalink","title":"Bad link","author":"x","score":3,"is_video":true,
-               "media":{"reddit_video":{"hls_url":"https://v.redd.it/b/HLSPlaylist.m3u8"}}}
-            ]}
-        """.trimIndent()
-        val items = parseArcticShiftPosts(body)
-        assertEquals(1, items.size)
-        assertEquals("Fallback only", items[0].title)
-        assertEquals(12, items[0].durationSec)
     }
 
     @Test
@@ -533,20 +474,6 @@ class DiscoveryParseTest {
         assertEquals("Minecraft 100 Days Short", page.items[1].title)
         assertEquals(2_400_000L, page.items[1].viewCount)
         assertEquals("4qmFsgI_TEST_TOKEN", page.continuationToken)
-    }
-
-    @Test
-    fun `arctic shift accepts direct v red it video posts without inlined reddit_video`() {
-        val body = """
-            {"data":[
-              {"permalink":"/r/PhoenixSC/comments/1x4xfp6/minecraft_house/","title":"Minecraft house","author":"builder","score":42,"is_video":true,"url":"https://v.redd.it/u1xnjf49c6vh1"},
-              {"permalink":"/r/textonly/comments/1abcde/text/","title":"Text post","author":"writer","score":99,"is_video":false,"url":"https://www.reddit.com/r/textonly/comments/1abcde/text/"}
-            ],"error":null}
-        """.trimIndent()
-        val items = parseArcticShiftPosts(body)
-        assertEquals(1, items.size)
-        assertEquals("https://www.reddit.com/r/PhoenixSC/comments/1x4xfp6/minecraft_house/", items[0].pageUrl)
-        assertEquals("Minecraft house", items[0].title)
     }
 
     @Test

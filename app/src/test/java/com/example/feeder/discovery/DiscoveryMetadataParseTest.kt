@@ -9,35 +9,6 @@ import org.junit.Test
 class DiscoveryMetadataParseTest {
 
     @Test
-    fun `arctic shift parser reads over_18 and ai flags`() {
-        val body = """
-            {"data":[
-              {"id":"a1","subreddit":"nature","permalink":"/r/nature/comments/a1/clean/",
-               "title":"Clean clip","author":"bob","score":12,"over_18":false,
-               "created_utc":1797500000,
-               "media":{"reddit_video":{"duration":12,"fallback_url":"https://v.redd.it/a1/CMAF_720.mp4"}}},
-              {"id":"a2","subreddit":"gonewild","permalink":"/r/gonewild/comments/a2/nsfw/",
-               "title":"NSFW clip","author":"eve","score":99,"over_18":true,
-               "created_utc":1797490000,
-               "media":{"reddit_video":{"duration":9,"fallback_url":"https://v.redd.it/a2/CMAF_720.mp4"}}},
-              {"id":"a3","subreddit":"nature","permalink":"/r/nature/comments/a3/ai/",
-               "title":"Made with AI","author":"amy","score":44,"over_18":false,
-               "is_ai_generated":true,"created_utc":1797480000,
-               "media":{"reddit_video":{"duration":8,"fallback_url":"https://v.redd.it/a3/CMAF_720.mp4"}}}
-            ]}
-        """.trimIndent()
-        val items = parseArcticShiftPosts(body)
-        assertEquals(3, items.size)
-        val clean = items[0]
-        assertFalse(clean.isNsfw)
-        assertFalse(clean.isAiGenerated)
-        assertEquals(1797500000_000L, clean.publishedAt)
-        assertTrue(items[1].isNsfw)
-        assertTrue(items[2].isAiGenerated)
-        assertFalse(items[2].isNsfw)
-    }
-
-    @Test
     fun `embed feed marks nsfw and ai metadata`() {
         val html = """
             <div id="embed-feed-post-t3_abc123">

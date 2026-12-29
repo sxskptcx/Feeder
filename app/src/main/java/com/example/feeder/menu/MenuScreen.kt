@@ -581,6 +581,12 @@ fun MenuScreen(
                                 onToggleScopedThemeOnly = { item, query, only ->
                                     applyAndSave { MenuPolicy.setScopedThemeOnly(it, item.id, query, only) }
                                 },
+                                onAddSubredditQuery = { item, query ->
+                                    applyAndSave { MenuPolicy.addSubredditQuery(it, item.id, query) }
+                                },
+                                onRemoveSubredditQuery = { item, query ->
+                                    applyAndSave { MenuPolicy.removeSubredditQuery(it, item.id, query) }
+                                },
                                 modifier = contentModifier,
                             )
                             1 -> DialsTab(
@@ -655,7 +661,7 @@ fun MenuScreen(
             categories = MenuPolicy.categoryNames(existingItems),
             autocomplete = entityAutocomplete,
             onDismiss = { editTarget = null },
-            onSave = { topic, category, portion, locked, scopedThemes ->
+            onSave = { topic, category, portion, locked, scopedThemes, searchInSubreddits ->
                 val base = latestProfile.get() ?: profile ?: return@EditItemDialog false
                 val updated = MenuPolicy.editMenuItem(
                     profile = base,
@@ -665,6 +671,7 @@ fun MenuScreen(
                     portion = portion,
                     locked = locked,
                     scopedThemes = scopedThemes,
+                    searchInSubreddits = searchInSubreddits,
                 ) ?: return@EditItemDialog false
                 val safe = MenuPolicy.sanitizeProfile(updated)
                 profile = safe
@@ -736,6 +743,8 @@ private fun MenuItemsTab(
     onAddScopedTheme: (StoredMenuItem, String, Boolean) -> Unit,
     onRemoveScopedTheme: (StoredMenuItem, String) -> Unit,
     onToggleScopedThemeOnly: (StoredMenuItem, String, Boolean) -> Unit,
+    onAddSubredditQuery: (StoredMenuItem, String) -> Unit,
+    onRemoveSubredditQuery: (StoredMenuItem, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var draftTopic by rememberSaveable { mutableStateOf("") }
@@ -1075,6 +1084,8 @@ private fun MenuItemsTab(
                     onAddScopedTheme = onAddScopedTheme,
                     onRemoveScopedTheme = onRemoveScopedTheme,
                     onToggleScopedThemeOnly = onToggleScopedThemeOnly,
+                    onAddSubredditQuery = onAddSubredditQuery,
+                    onRemoveSubredditQuery = onRemoveSubredditQuery,
                 )
             }
         } else {
@@ -1105,6 +1116,8 @@ private fun MenuItemsTab(
                     onAddScopedTheme = onAddScopedTheme,
                     onRemoveScopedTheme = onRemoveScopedTheme,
                     onToggleScopedThemeOnly = onToggleScopedThemeOnly,
+                    onAddSubredditQuery = onAddSubredditQuery,
+                    onRemoveSubredditQuery = onRemoveSubredditQuery,
                         )
                     }
                 }
@@ -1136,6 +1149,8 @@ private fun MenuItemsTab(
                     onAddScopedTheme = onAddScopedTheme,
                     onRemoveScopedTheme = onRemoveScopedTheme,
                     onToggleScopedThemeOnly = onToggleScopedThemeOnly,
+                    onAddSubredditQuery = onAddSubredditQuery,
+                    onRemoveSubredditQuery = onRemoveSubredditQuery,
                     )
                 }
             }
@@ -1169,6 +1184,8 @@ private fun MenuItemCard(
     onAddScopedTheme: (StoredMenuItem, String, Boolean) -> Unit,
     onRemoveScopedTheme: (StoredMenuItem, String) -> Unit,
     onToggleScopedThemeOnly: (StoredMenuItem, String, Boolean) -> Unit,
+    onAddSubredditQuery: (StoredMenuItem, String) -> Unit,
+    onRemoveSubredditQuery: (StoredMenuItem, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val weight = if (item.weight.isFinite()) item.weight.toFloat().coerceIn(0f, 1f) else 0f
@@ -1177,6 +1194,8 @@ private fun MenuItemCard(
     val rowBadge = AutoOrganizeRowBadges.badgeFor(item)
     var newThemeQuery by remember(item.id) { mutableStateOf("") }
     var newThemeOnly by remember(item.id) { mutableStateOf(false) }
+    var addSubQueryOpen by remember(item.id) { mutableStateOf(false) }
+    var subQueryDraft by remember(item.id) { mutableStateOf("") }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -1226,6 +1245,13 @@ private fun MenuItemCard(
                                 MaterialTheme.colorScheme.onTertiaryContainer
                             },
                         )
+                        if (item.kind == MenuItemKind.TOPIC && item.searchInSubreddits) {
+                            StatusPill(
+                                text = "In subs",
+                                container = MaterialTheme.colorScheme.secondaryContainer,
+                                content = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
                         if (showShare) {
                             StatusPill(
                                 text = "$sharePercent% share",
@@ -1366,6 +1392,90 @@ private fun MenuItemCard(
                             modifier = Modifier.size(44.dp),
                         ) {
                             Icon(Icons.Default.Add, contentDescription = "Add theme")
+                        }
+                    }
+                }
+            }
+
+            if (isCreatorItem && item.platform == SourcePlatform.REDDIT) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for (rawQuery in item.subredditQueries) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(start = 8.dp),
+                                ) {
+                                    Text(
+                                        text = rawQuery,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    IconButton(
+                                        onClick = { onRemoveSubredditQuery(item, rawQuery) },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove search $rawQuery",
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                addSubQueryOpen = !addSubQueryOpen
+                                if (!addSubQueryOpen) subQueryDraft = ""
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = "+ Search",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    if (addSubQueryOpen) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = subQueryDraft,
+                                onValueChange = { subQueryDraft = it.take(MenuPolicy.MAX_TOPIC_LENGTH) },
+                                placeholder = { Text("Search this subreddit for…") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilledTonalIconButton(
+                                onClick = {
+                                    val clean = subQueryDraft.trim()
+                                    if (clean.isNotEmpty()) {
+                                        onAddSubredditQuery(item, clean)
+                                        subQueryDraft = ""
+                                        addSubQueryOpen = false
+                                    }
+                                },
+                                enabled = subQueryDraft.trim().isNotEmpty(),
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Add subreddit search")
+                            }
                         }
                     }
                 }
@@ -2039,7 +2149,7 @@ private fun EditItemDialog(
     categories: List<String>,
     autocomplete: EntityAutocomplete?,
     onDismiss: () -> Unit,
-    onSave: (topic: String, category: String, portion: Int, locked: Boolean, scopedThemes: List<ScopedTheme>) -> Boolean,
+    onSave: (topic: String, category: String, portion: Int, locked: Boolean, scopedThemes: List<ScopedTheme>, searchInSubreddits: Boolean) -> Boolean,
 ) {
     val isCreatorItem = item.kind != MenuItemKind.TOPIC && item.platform != null
     var topic by remember(item.id) { mutableStateOf(item.topic) }
@@ -2054,6 +2164,7 @@ private fun EditItemDialog(
     var scopedThemes by remember(item.id) { mutableStateOf(item.scopedThemes) }
     var newThemeQuery by remember(item.id) { mutableStateOf("") }
     var newThemeOnly by remember(item.id) { mutableStateOf(false) }
+    var searchInSubreddits by remember(item.id) { mutableStateOf(item.searchInSubreddits) }
     val isUserItem = item.source.equals("USER", ignoreCase = true)
 
     LaunchedEffect(topic, isCreatorItem, autocomplete, autocompleteSuppressed) {
@@ -2082,7 +2193,7 @@ private fun EditItemDialog(
             when (val v = MenuPolicy.validateCreator(platform, topic, existingItems, excludeId = item.id)) {
                 is MenuPolicy.CreatorValidation.Invalid -> error = v.message
                 is MenuPolicy.CreatorValidation.Valid -> {
-                    if (!onSave(v.handle, category.trim(), portion, item.locked, scopedThemes)) {
+                    if (!onSave(v.handle, category.trim(), portion, item.locked, scopedThemes, searchInSubreddits)) {
                         error = "Could not save changes"
                     }
                 }
@@ -2097,7 +2208,7 @@ private fun EditItemDialog(
             MenuPolicy.TopicValidation.Duplicate -> error = "Another menu item already has that name"
             is MenuPolicy.TopicValidation.Valid -> {
                 if (catTooLong) return
-                if (!onSave(v.topic, category.trim(), portion, item.locked, scopedThemes)) {
+                if (!onSave(v.topic, category.trim(), portion, item.locked, scopedThemes, searchInSubreddits)) {
                     error = "Could not save changes"
                 }
             }
@@ -2283,6 +2394,27 @@ private fun EditItemDialog(
                                     label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 )
                             }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Checkbox(
+                            checked = searchInSubreddits,
+                            onCheckedChange = { searchInSubreddits = it },
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Search in subreddits",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = "Also searches this topic inside your added subreddits",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }

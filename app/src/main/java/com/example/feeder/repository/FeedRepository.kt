@@ -131,7 +131,7 @@ class FeedRepository(
     suspend fun resolveStreamFor(
         feedItem: FeedItem,
         priority: ResolvePriority = ResolvePriority.NEXT,
-    ): ResolvedStream = StreamResolver.resolve(feedItem.pageUrl, priority)
+    ): ResolvedStream = StreamResolver.resolve(feedItem, priority)
 
     /** Permanently quarantine a candidate that failed resolution or playback. */
     suspend fun rejectCandidate(

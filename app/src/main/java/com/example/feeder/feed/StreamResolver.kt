@@ -10,6 +10,7 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.YoutubeDLResponse
 import com.example.feeder.discovery.parseRedditEmbedPost
+import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -196,12 +197,28 @@ object StreamResolver {
     suspend fun resolve(
         pageUrl: String,
         priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream = resolveInternal(pageUrl, priority, null)
+
+    /**
+     * Resolve for a concrete [FeedItem], carrying rich discovery metadata
+     * (e.g. Shreddit selftext/score/flair/mediaUrl) into playback so thin
+     * embed-only data never overwrites it.
+     */
+    suspend fun resolve(
+        feedItem: FeedItem,
+        priority: ResolvePriority = ResolvePriority.NEXT,
+    ): ResolvedStream = resolveInternal(feedItem.pageUrl, priority, feedItem)
+
+    private suspend fun resolveInternal(
+        pageUrl: String,
+        priority: ResolvePriority,
+        feedItem: FeedItem?,
     ): ResolvedStream {
         val key = pageUrl.trim()
         require(key.isNotEmpty()) { "Page URL must not be blank" }
         val lane = ResolverLanePolicy.laneFor(key)
         val job = jobs.computeIfAbsent(key) { url ->
-            ResolveJob(scope.async { resolveOnLane(url, lane, priority) })
+            ResolveJob(scope.async { resolveOnLane(url, lane, priority, feedItem) })
         }
         job.waiters.incrementAndGet()
         val timeoutMs = ResolverLanePolicy.timeoutFor(priority)
@@ -265,7 +282,8 @@ object StreamResolver {
         pageUrl: String,
         lane: ResolverLane,
         priority: ResolvePriority,
-    ): ResolvedStream = resolveUncached(pageUrl, priority)
+        feedItem: FeedItem?,
+    ): ResolvedStream = resolveUncached(pageUrl, priority, feedItem)
 
     private suspend fun withLane(
         gate: PriorityPermitLane,
@@ -384,16 +402,17 @@ object StreamResolver {
     private suspend fun resolveUncached(
         pageUrl: String,
         priority: ResolvePriority,
+        feedItem: FeedItem? = null,
     ): ResolvedStream = withContext(Dispatchers.IO) {
         when (val reddit = RedditUrl.parse(pageUrl)) {
             is RedditUrl.Post -> try {
                 withLane(fastLane, ResolverLane.FAST, priority) {
-                    resolveRedditPost(reddit.postId, reddit.subreddit)
+                    resolveRedditPost(reddit.postId, reddit.subreddit, feedItem)
                 }
             } catch (external: RedditExternalVideoException) {
                 // Link posts (e.g. r/videos -> YouTube) resolve through the
                 // same keyless external resolver after the fast lane releases.
-                resolveUncached(external.url, priority).copy(pageUrl = pageUrl)
+                resolveUncached(external.url, priority, null).copy(pageUrl = pageUrl)
             }
             is RedditUrl.Video -> withLane(fastLane, ResolverLane.FAST, priority) {
                 resolveRedditVideo(reddit.videoId)
@@ -1116,45 +1135,101 @@ object StreamResolver {
     }
 
     // ------------------------------------------------------------------
-    // Reddit path — Arctic Shift + rxddit fallback, no authentication
+    // Reddit path — rich Shreddit metadata + official embed / rxddit
     // ------------------------------------------------------------------
 
     /**
-     * Resolve a Reddit post without reddit.com's authenticated JSON endpoint.
-     * Arctic Shift is tried first, then Reddit's official keyless embed post
-     * page (works while Arctic Shift is down), then rxddit Open Graph.
+     * Resolve a Reddit post without reddit.com's authenticated JSON endpoint:
+     * Shreddit mediaUrl when present, then the official keyless embed post
+     * page, then rxddit Open Graph.
      */
-    private suspend fun resolveRedditPost(postId: String, subreddit: String = ""): ResolvedStream {
-        try {
-            return resolveArcticShiftPost(postId)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (arcticError: Exception) {
+    private suspend fun resolveRedditPost(
+        postId: String,
+        subreddit: String = "",
+        feedItem: FeedItem? = null,
+    ): ResolvedStream {
+        val rich = feedItem?.takeIf {
+            it.source.equals("REDDIT", ignoreCase = true) && it.pageUrl.contains(postId)
+        } ?: feedItem?.takeIf { it.source.equals("REDDIT", ignoreCase = true) }
+        if (rich != null && rich.mediaUrl.isNotBlank()) {
             try {
-                return resolveRedditEmbedPost(postId, subreddit)
+                return createResolvedStream(
+                    pageUrl = rich.pageUrl,
+                    streamUrl = rich.mediaUrl,
+                    title = rich.title.ifBlank { "(untitled)" },
+                    creator = rich.creator.ifBlank { "u/?" },
+                    durationSec = rich.durationSec,
+                    httpHeaders = REDDIT_MEDIA_HEADERS,
+                    viewCount = rich.viewCount,
+                    likeCount = rich.likeCount,
+                    description = rich.description,
+                    categories = rich.categories,
+                    language = rich.videoLanguage,
+                    publishedAt = rich.publishedAt,
+                    isNsfw = rich.isNsfw,
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (external: RedditExternalVideoException) {
-                throw external
-            } catch (embedError: Exception) {
-                try {
-                    return resolveRxdditPost(postId)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (rxdditError: Exception) {
-                    rxdditError.addSuppressed(embedError)
-                    rxdditError.addSuppressed(arcticError)
-                    throw IOException(
-                        "Unable to resolve Reddit post $postId via Arctic Shift, embed or rxddit",
-                        rxdditError,
-                    )
-                }
+            } catch (_: Exception) {
+                // Fall through to embed/rxddit resolution below.
+            }
+        }
+        try {
+            return mergeRichMetadata(resolveRedditEmbedPost(postId, subreddit, rich), rich)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (external: RedditExternalVideoException) {
+            throw external
+        } catch (embedError: Exception) {
+            try {
+                return mergeRichMetadata(resolveRxdditPost(postId), rich)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (rxdditError: Exception) {
+                rxdditError.addSuppressed(embedError)
+                throw IOException(
+                    "Unable to resolve Reddit post $postId via embed or rxddit",
+                    rxdditError,
+                )
             }
         }
     }
 
+    private fun mergeRichMetadata(stream: ResolvedStream, item: FeedItem?): ResolvedStream {
+        if (item == null) return stream
+        val streamDescription = stream.description.trim()
+        val description = when {
+            item.description.isNotBlank() &&
+                (streamDescription.isBlank() ||
+                    streamDescription.equals("nsfw", ignoreCase = true)) ->
+                item.description
+            streamDescription.isNotEmpty() -> streamDescription
+            else -> item.description
+        }
+        val categories = (stream.categories + item.categories)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("nsfw", ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+        return stream.copy(
+            title = item.title.takeIf { it.isNotBlank() && it != "(Reddit video)" } ?: stream.title,
+            creator = item.creator.takeIf { it.isNotBlank() && it != "u/unknown" } ?: stream.creator,
+            durationSec = stream.durationSec.takeIf { it > 0 } ?: item.durationSec,
+            viewCount = item.viewCount.takeIf { it > 0 } ?: stream.viewCount,
+            likeCount = item.likeCount.takeIf { it > 0 } ?: stream.likeCount,
+            description = description,
+            categories = categories,
+            language = stream.language.ifBlank { item.videoLanguage },
+            publishedAt = stream.publishedAt.takeIf { it > 0L } ?: item.publishedAt,
+            isNsfw = stream.isNsfw || item.isNsfw,
+        )
+    }
+
     /** Official keyless embed page fallback for a Reddit video post. */
-    private suspend fun resolveRedditEmbedPost(postId: String, subreddit: String): ResolvedStream {
+    private suspend fun resolveRedditEmbedPost(
+        postId: String,
+        subreddit: String,
+        feedItem: FeedItem? = null,
+    ): ResolvedStream {
         val url = if (subreddit.isNotBlank()) {
             "https://embed.reddit.com/r/$subreddit/comments/$postId/?embed=true"
         } else {
@@ -1176,136 +1251,29 @@ object StreamResolver {
             throw IOException("Reddit embed post $postId exposes no player media")
         }
         val ownerSub = post.subreddit.ifBlank { subreddit }
+        val rich = feedItem?.takeIf { it.source.equals("REDDIT", ignoreCase = true) }
+        val categories = rich?.categories?.takeIf { it.isNotEmpty() }
+            ?: post.flair.trim().takeIf { it.isNotEmpty() }?.let { listOf(it.take(40)) }.orEmpty()
+        val description = rich?.description?.takeIf { it.isNotBlank() }
+            ?: post.selftext.ifBlank { if (post.nsfw) "nsfw" else "" }
         return createResolvedStream(
             pageUrl = if (ownerSub.isNotBlank()) {
                 "https://www.reddit.com/r/$ownerSub/comments/$postId/"
             } else {
-                "https://www.reddit.com/comments/$postId"
+                "https://www.reddit.com/comments/$postId/"
             },
             streamUrl = post.streamUrl,
-            title = post.title,
-            creator = "u/${post.author}",
-            durationSec = post.durationSec,
+            title = rich?.title?.takeIf { it.isNotBlank() } ?: post.title,
+            creator = rich?.creator?.takeIf { it.isNotBlank() && it != "u/unknown" } ?: "u/${post.author}",
+            durationSec = post.durationSec.takeIf { it > 0 } ?: rich?.durationSec ?: 0,
             httpHeaders = REDDIT_MEDIA_HEADERS,
-            description = if (post.nsfw) "nsfw" else "",
-            isNsfw = post.nsfw,
-        )
-    }
-
-    /**
-     * Fetch Arctic Shift's public post archive and pull out reddit_video.
-     *
-     * The archive occasionally answers HTTP 422 ("Timeout. Maybe slow down a
-     * bit") while it fetches the post from Reddit on a cache miss. A couple of
-     * short retries usually turn that into a hit without delaying the common
-     * warm-cache case.
-     */
-    private suspend fun resolveArcticShiftPost(postId: String): ResolvedStream {
-        val apiUrl =
-            "https://arctic-shift.photon-reddit.com/api/posts/ids?ids=$postId"
-        var lastError: Exception? = null
-        repeat(ARCTIC_SHIFT_ATTEMPTS) { attempt ->
-            try {
-                val body = httpGetString(
-                    url = apiUrl,
-                    accept = "application/json",
-                    connectTimeoutMs = 5_000,
-                    readTimeoutMs = 10_000,
-                )
-                return parseArcticShiftPost(postId, body)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                lastError = error
-                val message = error.message.orEmpty()
-                // Only 422/timeout are transient cache-miss behavior worth
-                // retrying; HTTP 530/403 etc fail over immediately to embed.
-                val retryable = message.contains("422") ||
-                    error is java.net.SocketTimeoutException ||
-                    message.contains("timeout", ignoreCase = true) ||
-                    message.contains("timed out", ignoreCase = true)
-                if (!retryable) throw error
-                if (attempt < ARCTIC_SHIFT_ATTEMPTS - 1) {
-                    delay(ARCTIC_SHIFT_RETRY_MS * (attempt + 1))
-                }
-            }
-        }
-        throw lastError ?: IOException("Arctic Shift returned no post for $postId")
-    }
-
-    private suspend fun parseArcticShiftPost(postId: String, body: String): ResolvedStream {
-        val post = parseFirstJsonObject(body)
-
-        val title = post.optNonEmptyString("title").ifBlank { "(untitled)" }
-        val author = post.optNonEmptyString("author").ifBlank { "?" }
-        val likeCount = post.optLong("score", 0L).takeIf { it > 0 }
-            ?: post.optLong("ups", 0L)
-        val description = post.optNonEmptyString("selftext")
-        val categories = listOfNotNull(
-            post.optNonEmptyString("link_flair_text").takeIf { it.isNotBlank() },
-        )
-        val language = post.optNonEmptyString("language")
-
-        val video = post.optJSONObject("media")?.optJSONObject("reddit_video")
-            ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
-
-        val urls = if (video != null) {
-            listOf("hls_url", "fallback_url", "dash_url")
-                .map { video.optNonEmptyString(it) }
-                .filter { it.isNotBlank() }
-                .distinct()
-        } else {
-            // PullPush/Arctic Shift occasionally store a v.redd.it post URL
-            // without inlining media.reddit_video; derive HLS/DASH directly.
-            val postUrl = post.optNonEmptyString("url")
-            val vId = Regex("""^https?://v\.redd\.it/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
-                .find(postUrl)?.groupValues?.get(1)
-            if (vId != null) {
-                listOf(
-                    "https://v.redd.it/$vId/HLSPlaylist.m3u8",
-                    "https://v.redd.it/$vId/DASH_720.mp4",
-                    "https://v.redd.it/$vId/DASH_480.mp4",
-                    "https://v.redd.it/$vId/DASH_360.mp4",
-                )
-            } else {
-                emptyList()
-            }
-        }
-        if (urls.isEmpty()) {
-            throw IOException("Arctic Shift post $postId has no media.reddit_video or v.redd.it URL")
-        }
-
-        val duration = video?.optDouble("duration", 0.0)?.toInt() ?: 0
-        val publishedAt = com.example.feeder.discovery.TimeWindowPolicy
-            .epochSecondsToMs(post.opt("created_utc"))
-        val isNsfw = post.optBoolean("over_18", false) ||
-            post.optBoolean("subreddit_over_18", false)
-
-        var lastError: Exception? = null
-        for (streamUrl in urls) {
-            try {
-                return createResolvedStream(
-                    pageUrl = "https://www.reddit.com/comments/$postId",
-                    streamUrl = streamUrl,
-                    title = title,
-                    creator = "u/$author",
-                    durationSec = duration,
-                    httpHeaders = REDDIT_MEDIA_HEADERS,
-                    viewCount = post.optLong("view_count", 0L),
-                    likeCount = likeCount,
-                    description = description,
-                    categories = categories,
-                    language = language,
-                    publishedAt = publishedAt,
-                    isNsfw = isNsfw,
-                )
-            } catch (error: Exception) {
-                lastError = error
-            }
-        }
-        throw IOException(
-            "Arctic Shift post $postId has no playable reddit_video stream",
-            lastError,
+            viewCount = rich?.viewCount ?: 0L,
+            likeCount = rich?.likeCount?.takeIf { it > 0 } ?: post.score,
+            description = description,
+            categories = categories,
+            language = rich?.videoLanguage.orEmpty(),
+            publishedAt = rich?.publishedAt ?: 0L,
+            isNsfw = post.nsfw || (rich?.isNsfw == true),
         )
     }
 
@@ -1535,24 +1503,6 @@ object StreamResolver {
         return result
     }
 
-    private fun parseFirstJsonObject(body: String): JSONObject {
-        val trimmed = body.trim()
-        return when {
-            trimmed.startsWith("[") -> {
-                JSONArray(trimmed).optJSONObject(0)
-                    ?: throw IOException("Arctic Shift returned an empty post array")
-            }
-            trimmed.startsWith("{") -> {
-                val root = JSONObject(trimmed)
-                root.optJSONArray("data")?.optJSONObject(0)
-                    ?: root.optJSONArray("posts")?.optJSONObject(0)
-                    ?: root.optJSONObject("data")
-                    ?: root
-            }
-            else -> throw IOException("Unexpected JSON response from Arctic Shift")
-        }
-    }
-
     private fun httpGetString(url: String, accept: String): String =
         httpGetString(url, accept, connectTimeoutMs = 15_000, readTimeoutMs = 15_000)
 
@@ -1732,8 +1682,6 @@ object StreamResolver {
      * playback without pulling 4K/HLS variants.
      */
     private const val X_MAX_VIDEO_DIMENSION = 1080
-    private const val ARCTIC_SHIFT_ATTEMPTS = 3
-    private const val ARCTIC_SHIFT_RETRY_MS = 1_500L
 
     /** Raw extractor metadata is bounded before it can reach storage. */
     private const val MAX_METADATA_LIST_ITEMS = 32

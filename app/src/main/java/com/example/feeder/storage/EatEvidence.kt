@@ -115,7 +115,10 @@ object EvidencePolicy {
             EatEvidence(
                 description = item.description,
                 tags = hashtags("${item.title}\n${item.description}") + tags,
-                categories = categories,
+                categories = (categories + item.categories)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() },
                 durationSec = item.durationSec,
                 language = language,
                 viewCount = item.viewCount,

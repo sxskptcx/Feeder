@@ -431,7 +431,7 @@ fun VideoFeedScreen(
     val languageCache = remember { mutableMapOf<String, String>() }
     val playedIds = remember { mutableSetOf<Long>() }
     // The language IN the video: resolver metadata first (yt-dlp language,
-    // FxTwitter lang, Arctic Shift language describe what is spoken, not where
+    // FxTwitter lang, Reddit language describe what is spoken, not where
     // it was uploaded), textual detection as the fallback.
     fun languageFor(item: FeedItem): String {
         if (item.videoLanguage.isNotBlank()) return item.videoLanguage

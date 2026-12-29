@@ -17,6 +17,7 @@ object MenuPolicy {
 
     const val MAX_TOPIC_LENGTH = 60
     const val MAX_ALIASES = 8
+    const val MAX_SUBREDDIT_QUERIES = 15
     /**
      * Auto-generated items visible before the rest collapse under "More".
      * Name kept for compatibility.
@@ -149,7 +150,7 @@ object MenuPolicy {
                 "www.instagram.com/", "instagram.com/",
                 "www.x.com/", "mobile.x.com/", "x.com/",
                 "twitter.com/", "www.twitter.com/", "mobile.twitter.com/",
-                "www.reddit.com/", "old.reddit.com/", "reddit.com/",
+                "www.reddit.com/", "reddit.com/",
             )
             for (host in hosts) {
                 if (lower.startsWith(host)) {
@@ -275,6 +276,68 @@ object MenuPolicy {
             out.putIfAbsent(query.lowercase(), ScopedTheme(query, theme.onlyThisTheme))
         }
         return out.values.toList()
+    }
+
+    /** Trims, dedupes (case-insensitive) and bounds subreddit-scoped queries. */
+    fun sanitizeSubredditQueries(raw: List<String>): List<String> {
+        val out = LinkedHashMap<String, String>()
+        for (value in raw) {
+            val query = normalizeTopic(value).take(MAX_TOPIC_LENGTH)
+            if (query.isEmpty()) continue
+            out.putIfAbsent(query.lowercase(), query)
+            if (out.size >= MAX_SUBREDDIT_QUERIES) break
+        }
+        return out.values.toList()
+    }
+
+    fun addSubredditQuery(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawQuery: String,
+    ): StoredUserProfile {
+        val query = normalizeTopic(rawQuery).take(MAX_TOPIC_LENGTH)
+        if (query.isEmpty()) return profile
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val item = profile.menuItems[index]
+        if (item.subredditQueries.any { it.equals(query, ignoreCase = true) }) return profile
+        if (item.subredditQueries.size >= MAX_SUBREDDIT_QUERIES) return profile
+        val updated = item.copy(
+            subredditQueries = sanitizeSubredditQueries(item.subredditQueries + query),
+        )
+        val list = profile.menuItems.toMutableList().also { it[index] = updated }
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
+    }
+
+    fun removeSubredditQuery(
+        profile: StoredUserProfile,
+        itemId: String,
+        rawQuery: String,
+    ): StoredUserProfile {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val item = profile.menuItems[index]
+        val filtered = item.subredditQueries.filterNot { it.equals(rawQuery.trim(), ignoreCase = true) }
+        if (filtered.size == item.subredditQueries.size) return profile
+        val list = profile.menuItems.toMutableList().also {
+            it[index] = item.copy(subredditQueries = filtered)
+        }
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
+    }
+
+    fun setSearchInSubreddits(
+        profile: StoredUserProfile,
+        itemId: String,
+        enabled: Boolean,
+    ): StoredUserProfile {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return profile
+        val item = profile.menuItems[index]
+        if (item.searchInSubreddits == enabled) return profile
+        val list = profile.menuItems.toMutableList().also {
+            it[index] = item.copy(searchInSubreddits = enabled)
+        }
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
     }
 
     /** Adds a USER Creator/Subreddit menu item with clear validation errors. */
@@ -666,6 +729,9 @@ object MenuPolicy {
                 platform = platform.takeIf { kind != MenuItemKind.TOPIC },
                 targetHandle = targetHandle.takeIf { kind != MenuItemKind.TOPIC }.orEmpty(),
                 scopedThemes = themes,
+                subredditQueries = sanitizeSubredditQueries(raw.subredditQueries),
+                searchInSubreddits = raw.searchInSubreddits &&
+                    kind == MenuItemKind.TOPIC,
             )
         }
         val sanitized = profile.copy(
@@ -784,6 +850,7 @@ object MenuPolicy {
         portion: Int,
         locked: Boolean,
         scopedThemes: List<ScopedTheme>? = null,
+        searchInSubreddits: Boolean? = null,
     ): StoredUserProfile? {
         val index = profile.menuItems.indexOfFirst { it.id == itemId }
         if (index < 0) return null
@@ -830,6 +897,7 @@ object MenuPolicy {
             portion = portion.coerceIn(MIN_PORTION, MAX_PORTION),
             locked = if (existing.source.equals("USER", ignoreCase = true)) existing.locked else locked,
             scopedThemes = if (scopedThemes != null) sanitizeScopedThemes(scopedThemes) else existing.scopedThemes,
+            searchInSubreddits = searchInSubreddits ?: existing.searchInSubreddits,
         )
         val updatedList = profile.menuItems.toMutableList()
         updatedList[index] = updatedItem

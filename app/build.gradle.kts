@@ -91,6 +91,8 @@ dependencies {
     // Phase 2: WorkManager background discovery worker
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.sqlite.bundled)
+    // Phase 6.3: non-secret Reddit session status metadata only
+    implementation(libs.androidx.datastore.preferences)
     // Phase 2: Media3 datasource for cache-aware data sources
     implementation(libs.androidx.media3.datasource)
     // Saved Videos: Coil 3 image loading (shared OkHttp network stack)

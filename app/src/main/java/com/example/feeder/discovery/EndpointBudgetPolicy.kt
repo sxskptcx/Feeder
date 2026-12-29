@@ -51,12 +51,11 @@ object EndpointBudgetPolicy {
     // YouTube endpoints (InnerTube primary, Piped/Invidious backups)
     const val YT_INNERTUBE = "innertube"
 
-    // Reddit endpoints: bundled subreddit index + Arctic Shift is primary.
-    const val REDDIT_ARCTIC_SHIFT = "arctic-shift"
-    /** Official keyless subreddit/post embed fallback while Arctic Shift is down. */
+    // Reddit endpoints: authenticated Shreddit WebView primary when connected;
+    // official keyless embed / search-engine zero-login fallbacks.
+    const val REDDIT_SHREDDIT = "shreddit-webview"
     const val REDDIT_EMBED = "reddit-embed"
-    const val REDDIT_PULLPUSH = "pullpush"
-    const val REDDIT_YAHOO_VIDEO = "yahoo-reddit"
+    const val REDDIT_SEARCH_ENGINE = "search-engine"
 
     // X query-only endpoints + separate resolver health key
     const val X_BING_NEWS = "bing-news"
@@ -204,10 +203,9 @@ object EndpointBudgetPolicy {
             Endpoint("invidious-2", "YOUTUBE", COOLDOWN_SEARCH),
         ),
         "REDDIT" to listOf(
-            Endpoint(REDDIT_ARCTIC_SHIFT, "REDDIT", COOLDOWN_SEARCH),
+            Endpoint(REDDIT_SHREDDIT, "REDDIT", COOLDOWN_SEARCH),
             Endpoint(REDDIT_EMBED, "REDDIT", COOLDOWN_SEARCH),
-            Endpoint(REDDIT_YAHOO_VIDEO, "REDDIT", COOLDOWN_SEARCH),
-            Endpoint(REDDIT_PULLPUSH, "REDDIT", COOLDOWN_SEARCH),
+            Endpoint(REDDIT_SEARCH_ENGINE, "REDDIT", COOLDOWN_SEARCH),
         ),
         "X" to listOf(
             Endpoint(X_BING_NEWS, "X", COOLDOWN_SEARCH),

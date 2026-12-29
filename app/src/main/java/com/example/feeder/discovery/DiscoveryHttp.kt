@@ -591,38 +591,6 @@ internal fun parsePipedSearch(body: String): List<FeedItem> {
 }
 
 // ----------------------------------------------------------------------
-// Reddit post-search response (PullPush /reddit/search/submission; legacy
-// Arctic Shift /api/posts/search shares the field shape):
-// { "data": [ { permalink, title, author, score, is_video, url, thumbnail,
-//               media: { reddit_video: { duration, ... } } } ] }
-// Only posts that actually carry a reddit video are kept.
-// ----------------------------------------------------------------------
-
-/**
- * Arctic Shift /api/subreddits/search response:
- * { "data": [ { "display_name": "Minecraft", "subscribers": ... } ], "error": null }
- * Returns clean, bounded, deduped subreddit names in response order.
- */
-internal fun parseArcticShiftSubreddits(body: String, limit: Int = 10): List<String> {
-    if (limit <= 0) return emptyList()
-    val root = runCatching { discoveryJson.parseToJsonElement(body).obj() }.getOrNull()
-        ?: return emptyList()
-    if (root.str("error").isNotBlank()) return emptyList()
-    val data = root["data"]?.arr() ?: return emptyList()
-    val nameRegex = Regex("^[A-Za-z0-9_]{2,32}$")
-    return data.asSequence()
-        .mapNotNull { element ->
-            val obj = element.obj() ?: return@mapNotNull null
-            obj.str("display_name")
-                .ifBlank { obj.str("subreddit") }
-                .trim()
-                .trim('/')
-                .takeIf { nameRegex.matches(it) }
-        }
-        .distinct()
-        .take(limit)
-        .toList()
-}
 
 /** Piped `/nextpage/search` cursor token from a search response, or null. */
 internal fun parsePipedNextPageToken(body: String): String? =
@@ -768,8 +736,8 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
 }
 
 /**
- * Decoded Reddit `embed.reddit.com` post metadata. Used only as a keyless
- * fallback when Arctic Shift / rxddit are unavailable (e.g. Arctic Shift 530).
+ * Decoded Reddit `embed.reddit.com` post metadata used as the keyless
+ * zero-login fallback for Reddit video playback/metadata.
  */
 internal data class RedditEmbedPost(
     val postId: String,
@@ -782,6 +750,10 @@ internal data class RedditEmbedPost(
     val nsfw: Boolean = false,
     /** External video-page URL for link posts (e.g. YouTube), resolved later. */
     val externalUrl: String = "",
+    /** Rich post metadata when the embed page exposes it. */
+    val selftext: String = "",
+    val score: Long = 0L,
+    val flair: String = "",
 )
 
 private val HTML_ENTITY_REGEX = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);""")
@@ -974,6 +946,19 @@ internal fun extractRedditExternalVideoUrl(html: String): String {
     return vendorRegex.find(decoded)?.value.orEmpty()
 }
 
+private fun regexJsonStringField(decoded: String, field: String): String {
+    val match = Regex(""""${Regex.escape(field)}"\s*:\s*"((?:\\.|[^"\\])*)"""")
+        .find(decoded) ?: return ""
+    return runCatching {
+        decodeHtmlEntities(
+            match.groupValues[1]
+                .replace("\\/", "/")
+                .replace("\\\"", "\"")
+                .replace("\\u0026", "&"),
+        )
+    }.getOrDefault("")
+}
+
 /** Parses a single `embed.reddit.com/r/<sub>/comments/<id>/?embed=true` page. */
 internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
     if (html.isBlank()) return null
@@ -1017,6 +1002,16 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
         RedditNsfwPolicy.isKnownNsfwSubreddit(subreddit)
     val poster = Regex("""\bposter="([^"]+)"""").find(html)
         ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+    val rawSelftext = regexJsonStringField(decoded, "selftext")
+    val selftext = VideoMetadata.cleanDescription(
+        stripHtmlTags(rawSelftext.replace("\\n", "\n")),
+    )
+    val score = Regex(""""score"\s*:\s*(-?\d+)""").find(decoded)
+        ?.groupValues?.getOrNull(1)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    val flair = regexJsonStringField(decoded, "link_flair_text")
+        .ifBlank { regexJsonStringField(decoded, "post_flair") }
+        .trim()
+        .take(40)
     return RedditEmbedPost(
         postId = postId,
         subreddit = subreddit,
@@ -1027,6 +1022,9 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
         thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
         nsfw = nsfw,
         externalUrl = externalUrl,
+        selftext = selftext,
+        score = score,
+        flair = flair,
     )
 }
 
@@ -1049,73 +1047,6 @@ internal fun extractRedditPostRefs(html: String, limit: Int = 20): List<Pair<Str
         if (out.size >= limit) break
     }
     return out
-}
-
-internal fun parseArcticShiftPosts(body: String): List<FeedItem> {
-    val root = discoveryJson.parseToJsonElement(body).obj() ?: return emptyList()
-    if (root["error"] != null && root["error"] !is kotlinx.serialization.json.JsonNull) return emptyList()
-    val data = root["data"]?.arr() ?: return emptyList()
-    val vReddItRegex = Regex("""^https?://v\.redd\.it/[A-Za-z0-9]+""", RegexOption.IGNORE_CASE)
-    return data.mapNotNull { el ->
-        val p = el.obj() ?: return@mapNotNull null
-        // Reject posts that were removed/deleted after archiving: they resolve
-        // to missing media and were the main source of Reddit playback errors.
-        if (p.str("removed_by_category").isNotBlank()) return@mapNotNull null
-        val title = p.str("title")
-        if (title == "[removed]" || title == "[deleted]") return@mapNotNull null
-        val redditVideo = p["media"]?.obj()?.get("reddit_video")?.obj()
-            ?: p["secure_media"]?.obj()?.get("reddit_video")?.obj()
-        val playableUrl = redditVideo?.let { rv ->
-            sequenceOf("hls_url", "fallback_url", "dash_url")
-                .map { rv.str(it) }
-                .firstOrNull { it.startsWith("http", ignoreCase = true) }
-        } ?: p.str("url").takeIf { vReddItRegex.containsMatchIn(it) }
-            ?: return@mapNotNull null
-        val permalink = p.str("permalink")
-        if (permalink.isBlank() || !permalink.startsWith("/r/")) return@mapNotNull null
-        val duration = redditVideo?.int("duration") ?: 0
-        val over18 = p.bool("over_18") ||
-            p.bool("subreddit_over_18") ||
-            RedditNsfwPolicy.isKnownNsfwSubreddit(p.str("subreddit")) ||
-            RedditNsfwPolicy.isNsfwFlair(p.str("link_flair_text")) ||
-            RedditNsfwPolicy.isNsfwFlair(title)
-        val aiFlag = p.bool("is_ai_generated") ||
-            p.bool("ai_generated") ||
-            p.bool("is_aigc") ||
-            p.bool("aigc")
-        val flairAndSelftext = listOf(p.str("selftext"), p.str("link_flair_text"))
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
-        feedItem(
-            pageUrl = "https://www.reddit.com$permalink",
-            source = "REDDIT",
-            title = title,
-            creator = "u/" + p.str("author").ifBlank { "unknown" },
-            durationSec = duration,
-            thumbnailUrl = p.str("thumbnail").takeIf { it.startsWith("http") }.orEmpty(),
-            viewCount = p.long("view_count"),
-            likeCount = p.long("score").takeIf { it > 0 } ?: p.long("ups"),
-            description = if (over18) "nsfw\n$flairAndSelftext" else flairAndSelftext,
-            publishedAt = TimeWindowPolicy.epochSecondsToMs(p["created_utc"]),
-            isNsfw = over18,
-            isAiGenerated = aiFlag,
-        )?.takeIf { playableUrl.isNotBlank() }?.let { item ->
-            val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(p.str("language"))
-            if (lang.isNotEmpty()) item.copy(videoLanguage = lang) else item
-        }
-    }
-}
-
-/** Oldest `created_utc` in an Arctic Shift posts page, for `before=` pagination. */
-internal fun oldestArcticShiftCreatedUtc(body: String): Long? {
-    val root = discoveryJson.parseToJsonElement(body).obj() ?: return null
-    val data = root["data"]?.arr() ?: return null
-    var oldest: Long? = null
-    for (el in data) {
-        val value = el.obj()?.long("created_utc") ?: 0L
-        if (value > 0 && (oldest == null || value < oldest)) oldest = value
-    }
-    return oldest
 }
 
 /** One search-engine result pointing at a Reddit post (with snippet context). */
@@ -1189,7 +1120,7 @@ internal fun parseRedditSearchHits(
     return out
 }
 
-/** Extracts deduped Reddit post IDs from search-engine HTML (for Arctic Shift lookup). */
+/** Extracts deduped Reddit post IDs from search-engine HTML. */
 internal fun extractRedditPostIds(html: String, limit: Int = 20): List<String> {
     if (limit <= 0) return emptyList()
     val normalized = runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
