@@ -13,7 +13,7 @@ package com.example.feeder.feed
 object RangeRequestPolicy {
     /**
      * Largest bounded Range request issued in one HTTP call.
-     * Live Fold 6 probe (2026-12-21): current ANDROID_VR/googlevideo URLs
+     * Live probe (2026-12-21): current ANDROID_VR/googlevideo URLs
      * return 206 for 1–3 MiB ranges but HTTP 403 for 4 MiB+ or open-ended
      * ranges. 2 MiB keeps every chunk safely below that ceiling.
      */

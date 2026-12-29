@@ -15,7 +15,6 @@ import com.example.feeder.saved.SavedLinkMetadata
 import com.example.feeder.storage.EvidencePolicy
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
-import com.example.feeder.storage.SearchIndex
 import com.example.feeder.storage.StoredAppSettings
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredSavedLink
@@ -239,14 +238,6 @@ class FeedRepository(
     suspend fun clearWatchHistory() {
         StorageBoundary.run(Unit, ::logStorageError) { storage.clearWatchHistory() }
     }
-
-    /** Prefix-AND full-text search over the merged eat log. */
-    suspend fun searchEats(query: String, limit: Int = 50): List<SearchIndex.SearchHit> =
-        StorageBoundary.run(emptyList(), ::logStorageError) { storage.searchEatEvents(query, limit) }
-
-    /** Prefix-AND full-text search over the user's menu topics. */
-    suspend fun searchMenu(query: String, limit: Int = 50): List<SearchIndex.SearchHit> =
-        StorageBoundary.run(emptyList(), ::logStorageError) { storage.searchMenu(query, limit) }
 
     // ------------------------------------------------------------------
     // Eat Events (Phase 2.5a - Eating Interaction Foundation)

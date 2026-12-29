@@ -171,8 +171,8 @@ object EatEnrichmentPolicy {
             evidence.enrichmentSource.contains(EvidencePolicy.SOURCE_RESOLVER_METADATA)
 
     /**
-     * The evidence the AI should read for [event]: embedded card, sidecar card,
-     * or both merged. Returns null when neither exists.
+     * The evidence available for [event]: embedded card, sidecar card, or both
+     * merged. Returns null when neither exists.
      */
     fun overlay(
         event: StoredEatEvent,

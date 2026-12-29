@@ -4,7 +4,7 @@ package com.example.feeder.discovery
  * Per-endpoint cooldown, health, and exponential backoff budgets.
  *
  * This is the SINGLE source of truth for active discovery endpoints across
- * all five query-only platforms (live-verified on Galaxy Z Fold 6).
+ * all five query-only platforms (live-verified on a connected test device).
  * Pure JVM and deterministic.
  */
 object EndpointBudgetPolicy {

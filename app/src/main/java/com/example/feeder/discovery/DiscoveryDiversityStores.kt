@@ -11,7 +11,7 @@ import android.content.SharedPreferences
  *  - short-lived failed/empty subreddit cooldown.
  *
  * This is discovery bookkeeping only (never preference/engagement data) and
- * lives outside the StorageIntegrity envelopes / files/models directory.
+ * lives outside the StorageIntegrity envelopes.
  */
 class SubredditDeckStore(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext

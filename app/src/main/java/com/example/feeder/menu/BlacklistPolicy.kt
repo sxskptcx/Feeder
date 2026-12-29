@@ -9,8 +9,8 @@ import kotlinx.serialization.json.jsonObject
 /**
  * Pure-JVM ownership rules for the user's blacklist.
  *
- * The blacklist lives in user_settings.json and is user-owned: a cook or any
- * AI task reads it but never writes it. Legacy builds kept the same labels in
+ * The blacklist lives in user_settings.json and is user-owned: auto-organize
+ * reads it but never writes it. Legacy builds kept the same labels in
  * the taste profile's suppression list; [migrate] folds those into the new
  * field exactly once (the settings schema gate lives in storage).
  */

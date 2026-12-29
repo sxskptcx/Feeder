@@ -1,7 +1,7 @@
 package com.example.feeder.discovery
 
 /**
- * Live-verified YouTube discovery endpoints (probed on Galaxy Z Fold 6).
+ * Live-verified YouTube discovery endpoints.
  *
  * Primary: direct keyless YouTube InnerTube WEB search
  * (`POST https://www.youtube.com/youtubei/v1/search?prettyPrint=false`).

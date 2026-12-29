@@ -916,7 +916,7 @@ object StreamResolver {
             if (!cacheDir.isNullOrBlank()) {
                 addOption("--cache-dir", cacheDir)
             }
-            // Fold 6 benchmark (yt-dlp 2026.12.12, bundled Python + QuickJS):
+            // Device benchmark (yt-dlp 2026.12.12, bundled Python + QuickJS):
             // default player clients spend ~14.5 s CPU solving the YouTube JS
             // challenge (cold resolve ~17-23 s). android_vr/ios skip that
             // challenge and return a progressive MP4 in ~3.0-3.6 s warm.

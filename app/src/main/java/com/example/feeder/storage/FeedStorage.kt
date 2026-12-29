@@ -153,7 +153,10 @@ data class StoredMenuItem(
     val topic: String,
     /** 0.0–1.0 per-item content frequency, controlled by the item slider. */
     val weight: Double = 1.0,
-    /** "USER" (added/edited by the user) or legacy "AI" rows migrated on load. */
+    /**
+     * "USER" (added/edited by the user) or "AI" (auto-organized/legacy rows;
+     * string kept for storage compatibility).
+     */
     val source: String = "USER",
     /** Other names this same interest was previously known by. */
     val aliases: List<String> = emptyList(),
@@ -165,7 +168,8 @@ data class StoredMenuItem(
      */
     val category: String = "",
     /**
-     * Who set [category]: "AI", "USER" or "" (never categorized).
+     * Who set [category]: "AI" (auto-organized/legacy), "USER" or ""
+     * (never categorized).
      */
     val categorySource: String = "",
     /** Second level under [category] (e.g. Gaming > Minecraft > parkour). */
@@ -174,7 +178,7 @@ data class StoredMenuItem(
     val support: Int = 0,
     /**
      * Portion level 1..5 for this topic (see MenuPolicy.portionInfo).
-     * Controls the target video length the model should surface for the topic.
+     * Controls the target video length surfaced for the topic.
      */
     val portion: Int = 3,
     /**
@@ -380,7 +384,7 @@ class FeedStorage private constructor(
      * Phase 2.8 - append-only journals. Writes land here as small operations;
      * [maybeCompactCandidatesUnlocked] / [maybeCompactWatchHistoryUnlocked]
      * fold them into the base document when [JournalPolicy] says so. The base
-     * documents stay the plain, AI-readable JSON contract.
+     * documents stay the plain JSON contract.
      */
     private val candidateJournal = DocumentJournal(backend, StorageFiles.CANDIDATES)
     private val watchJournal = DocumentJournal(backend, StorageFiles.WATCH_HISTORY)
@@ -405,8 +409,6 @@ class FeedStorage private constructor(
     private var eatenUrlsCache: Set<String>? = null
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
     private var tiktokGraphCache: StoredTikTokGraph? = null
-    private var eatSearchIndex: SearchIndex? = null
-    private var menuSearchIndex: SearchIndex? = null
 
     init {
         writeScope.launch {
@@ -452,7 +454,6 @@ class FeedStorage private constructor(
     private fun invalidateEatCache() {
         eatEventsCache = null
         eatenUrlsCache = null
-        eatSearchIndex = null
     }
 
     // ------------------------------------------------------------------
@@ -1039,7 +1040,6 @@ class FeedStorage private constructor(
             noveltyMix = MenuPolicy.sanitizeNoveltyMix(profile.noveltyMix),
         )
         writePayload(StorageFiles.USER_MENU, json.encodeToString(safe))
-        menuSearchIndex = null
     }
 
     /** Load the user profile from disk. */
@@ -1053,7 +1053,6 @@ class FeedStorage private constructor(
             val migrated = MenuPolicy.migrateLegacyMenu(sanitized)
             if (migrated != decoded) {
                 writePayload(StorageFiles.USER_MENU, json.encodeToString(migrated))
-                menuSearchIndex = null
                 Log.i(STORAGE_TAG, "Sanitized/migrated user profile on load")
             }
             migrated
@@ -1207,38 +1206,6 @@ class FeedStorage private constructor(
         watchHistoryCache = null
         applyWatchHistoryRetentionUnlocked(forceWrite = true)
         maybeCompactCandidatesUnlocked(force = true)
-    }
-
-    // ------------------------------------------------------------------
-    // Full-text search (Phase 2.8) over eats and menu
-    // ------------------------------------------------------------------
-
-    /** Prefix-AND search over the merged eat log (hot document + monthly shards). */
-    suspend fun searchEatEvents(query: String, limit: Int = 50): List<SearchIndex.SearchHit> = io {
-        val events = loadEatEventsUnlocked()
-        val index = eatSearchIndex ?: SearchIndex().also { idx ->
-            for (event in events) {
-                idx.add(
-                    id = EatArchivePolicy.eventKey(event),
-                    kind = "eat",
-                    text = "${event.title} ${event.creator} ${event.platform} ${event.pageUrl}",
-                )
-            }
-            eatSearchIndex = idx
-        }
-        index.search(query, limit)
-    }
-
-    /** Prefix-AND search over the user's menu topics and categories. */
-    suspend fun searchMenu(query: String, limit: Int = 50): List<SearchIndex.SearchHit> = io {
-        val profile = loadUserProfileUnlocked()
-        val index = menuSearchIndex ?: SearchIndex().also { idx ->
-            for (item in profile.menuItems) {
-                idx.add(item.id, "menu", "${item.topic} ${item.category} ${item.source}")
-            }
-            menuSearchIndex = idx
-        }
-        index.search(query, limit)
     }
 
     // ------------------------------------------------------------------
@@ -1396,8 +1363,6 @@ class FeedStorage private constructor(
         eatenUrlsCache = null
         eatEnrichmentCache = null
         tiktokGraphCache = null
-        eatSearchIndex = null
-        menuSearchIndex = null
     }
 
     companion object {

@@ -203,7 +203,7 @@ object LanguagePolicy {
     }
 
     /**
-     * Language gate for search queries / AI seeds. Unknown ("und") text still
+     * Language gate for search queries. Unknown ("und") text still
      * passes here so short topics and proper nouns ("Minecraft", "Rain World")
      * remain searchable; only confident off-language queries are dropped.
      * Feed items themselves are gated strictly by [allows].

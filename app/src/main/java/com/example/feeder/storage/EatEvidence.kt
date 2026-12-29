@@ -7,7 +7,8 @@ import java.net.URI
  * Bounded metadata snapshot of an eaten video, captured at eat time (2.9a).
  *
  * The eat event itself stays the source of truth (who ate what, when). This
- * card is the extra context the AI later uses to understand *what* was eaten:
+ * card is the extra context the graph linker and deterministic menu organizer
+ * use to understand *what* was eaten:
  * description, hashtags, duration, counts and platform identifiers. It is
  * deliberately text-only and capped - never media, never watchtime.
  *
@@ -238,8 +239,8 @@ object EvidencePolicy {
 
     /**
      * Extracts a platform-native id/context without throwing on malformed
-     * input. Unknown hosts keep the host as context so the AI still knows
-     * where the video came from.
+     * input. Unknown hosts keep the host as context so downstream consumers
+     * still know where the video came from.
      */
     fun platformIdentity(pageUrl: String): PlatformIdentity {
         val raw = pageUrl.trim()

@@ -9,9 +9,8 @@ import com.example.feeder.storage.StoredUserProfile
  * The user's evolving taste profile — what they like, learned exclusively from
  * explicit "eat" (double-tap) signals.
  *
- * This is intentionally decoupled from any ML/embedding backend so we can
- * swap in smarter implementations (local LLM, sentence embeddings, ...) without
- * touching the feed UI or discovery pipeline.
+ * This is intentionally decoupled from the scoring implementation so the feed
+ * UI and discovery pipeline depend only on this transparent contract.
  *
  * Core contract (non-negotiable, documented in README):
  *   - Learns ONLY from eat events (double-tap = "I like this").
@@ -68,19 +67,14 @@ data class MenuTopic(
     /** 0.0–1.0. Derived from eat frequency; higher = stronger preference. */
     val weight: Double,
     val eatCount: Int,
-    val source: String, // "AI" (written by a cook) or "USER" (manual)
+    val source: String, // "AI" (auto-organized/legacy marker) or "USER" (manual)
     val lastEaten: Long,
 )
 
 /**
- * Neutral baseline engine that learns from keywords extracted from eaten
- * video titles/creators. No ML, no embeddings — just transparent string
- * matching. Good enough for first-run while the local LLM/embedding backend
- * is being integrated.
- *
- * This is the implementation that ships in 2.5c. Later phases swap in
- * [EmbeddingPreferenceEngine] (all-MiniLM-L6-v2) and [LLMPreferenceEngine]
- * without changing any caller.
+ * Deterministic preference engine that scores candidates by keyword matching
+ * against the user's menu topics and categories using transparent lexical
+ * string matching.
  */
 class SimplePreferenceEngine(
     private val profile: StoredUserProfile,
@@ -98,8 +92,8 @@ class SimplePreferenceEngine(
 
     override suspend fun onEat(event: StoredEatEvent) {
         // 3.1c: an eat is evidence, not a menu edit. The menu is written only
-        // by an explicit cook or by the user; a single eat can no longer
-        // create a permanent n-gram topic ("https", "think", ...).
+        // by an explicit auto-organize run or by the user; a single eat can no
+        // longer create a permanent n-gram topic ("https", "think", ...).
         currentProfile = currentProfile.copy(
             totalEats = currentProfile.totalEats + 1,
             lastUpdated = event.timestamp,
@@ -131,27 +125,12 @@ class SimplePreferenceEngine(
 
 }
 
-/**
- * Factory: creates the right engine based on what's available on the device.
- *
- * Phase 2.5c ships SimplePreferenceEngine. Phase 3 adds EmbeddingPreferenceEngine
- * (all-MiniLM-L6-v2) and LLMPreferenceEngine (local LLM) behind this same
- * interface, so the rest of the app never changes.
- */
+/** Factory for the deterministic [SimplePreferenceEngine]. */
 object PreferenceEngineFactory {
 
-    /**
-     * Create an engine from a persisted profile + eat events.
-     * [preferEmbeddings] is reserved for Phase 3 — for now it always returns
-     * SimplePreferenceEngine until the TFLite/ONNX embedding model is bundled.
-     */
+    /** Create an engine from a persisted profile + eat events. */
     fun create(
         profile: StoredUserProfile,
         events: List<StoredEatEvent>,
-        preferEmbeddings: Boolean = false,
-    ): PreferenceEngine {
-        // Phase 3 hook: return EmbeddingPreferenceEngine when the model is bundled.
-        // For 2.5c we always use SimplePreferenceEngine (no ML).
-        return SimplePreferenceEngine(profile, events)
-    }
+    ): PreferenceEngine = SimplePreferenceEngine(profile, events)
 }

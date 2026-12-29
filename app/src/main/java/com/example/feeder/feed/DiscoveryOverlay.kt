@@ -31,7 +31,6 @@ import androidx.compose.ui.unit.sp
 import com.example.feeder.discovery.DiscoveryDiagnostics
 import com.example.feeder.discovery.DiscoveryDiagnosticsPolicy
 import com.example.feeder.discovery.EndpointRegistry
-import kotlinx.coroutines.launch
 
 /**
  * Always-on debug-build top strip: how many fetched videos are in the pool

@@ -5,7 +5,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import java.security.MessageDigest
 
 /**
@@ -47,7 +46,7 @@ object StorageIntegrity {
      * Defensive bound: a corrupted length header must never make the app
      * allocate/parse gigabytes. Real documents stay far below this - played and
      * rejected candidate rows are compacted to identity + flags (Phase 2.8),
-     * eat logs are monthly shards and embeddings are derived/prunable - so the
+     * eat logs are monthly shards and derived caches are prunable - so the
      * bound is a corruption guard, not a feed-content limit.
      */
     const val MAX_PAYLOAD_CHARS = 32 * 1024 * 1024

@@ -404,7 +404,7 @@ class StorageVault private constructor(context: Context) {
 
     /**
      * Writes a portable ZIP export: plain JSON payloads (directly readable by
-     * the user, an AI model or any script) plus a small manifest.
+     * the user or any script) plus a small manifest.
      */
     suspend fun exportZip(uri: Uri, payloads: Map<String, String>): ExportReport =
         withContext(Dispatchers.IO) {
@@ -439,8 +439,8 @@ class StorageVault private constructor(context: Context) {
 
         /**
          * Writes the portable export archive: plain JSON payloads (directly
-         * usable by the user, scripts or a future on-device LLM) plus a
-         * manifest. Pure JVM so the archive layout is unit-tested.
+         * usable by the user or scripts) plus a manifest. Pure JVM so the
+         * archive layout is unit-tested.
          */
         fun writeExportZip(output: java.io.OutputStream, payloads: Map<String, String>) {
             ZipOutputStream(output).use { zip ->

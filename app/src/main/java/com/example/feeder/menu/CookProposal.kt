@@ -1,6 +1,5 @@
 package com.example.feeder.menu
 
-import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
 import kotlinx.serialization.Serializable
 

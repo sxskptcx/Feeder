@@ -79,7 +79,7 @@ object XDiscoveryPolicy {
         vl: String = "",
     ): String = buildString {
         append("https://video.search.yahoo.com/search/video?p=")
-        // Live Fold 6 probe: "x.com <q>" yielded 0-3 tweet URLs per query while
+        // Live probe: "x.com <q>" yielded 0-3 tweet URLs per query while
         // "site:x.com <q> video" yielded ~60/page. Keep video intent sharp.
         append(("site:x.com ${videoIntentQuery(query)}").encodeQuery())
         if (offset > 1) append("&b=").append(offset)

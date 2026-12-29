@@ -8,7 +8,6 @@ import com.example.feeder.graph.JdbcSqlDriver
 import com.example.feeder.graph.SyncQuota
 import com.example.feeder.graph.sync.EntityHydrationStatus
 import com.example.feeder.graph.sync.EntitySourceAdapter
-import com.example.feeder.graph.sync.EntitySourceRegistry
 import com.example.feeder.graph.sync.EntitySyncResult
 import com.example.feeder.graph.sync.HostRateLimiter
 import com.example.feeder.graph.sync.SyncCursor

@@ -4,11 +4,7 @@ import androidx.sqlite.SQLiteException
 import com.example.feeder.graph.EntityGraphCore
 import com.example.feeder.graph.EntityKinds
 import com.example.feeder.graph.EntityRecord
-import com.example.feeder.graph.GraphSqlDriver
-import com.example.feeder.graph.GraphStatement
 import com.example.feeder.graph.JdbcSqlDriver
-import com.example.feeder.graph.SqlBinder
-import com.example.feeder.graph.SqlRow
 import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem

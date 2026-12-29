@@ -3,8 +3,8 @@ package com.example.feeder.menu
 /**
  * Phase 3.1g - menu topic naming rules.
  *
- * The model tends to name a video ("Big Bang Theory bloopers and compilation
- * scenes") instead of the interest ("Big Bang Theory"). This policy strips
+ * Raw topic names often describe a video ("Big Bang Theory bloopers and
+ * compilation scenes") instead of the interest ("Big Bang Theory"). This policy strips
  * trailing generic descriptors, the first half of the planned hierarchy
  * (category -> subcategory -> item). It never invents a name: it only removes
  * words that describe the format, never the subject.
@@ -78,7 +78,7 @@ object MenuTopicPolicy {
     }
 
     /**
-     * True when two names denote the same interest without embeddings:
+     * True when two names denote the same interest by lexical rules:
      * equal after canonicalization (including simple English singular/plural
      * and punctuation/hyphen normalization), or one contains the other as
      * whole words.

@@ -7,7 +7,6 @@ import com.example.feeder.graph.EntityLinker
 import com.example.feeder.graph.EntityQueryGuards
 import com.example.feeder.graph.LinkedEntity
 import com.example.feeder.preference.MenuMatcher
-import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile

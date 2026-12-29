@@ -415,7 +415,7 @@ data class SubredditMatchGroup(
 /**
  * Menu -> bundled subreddit matcher.
  *
- * Primary path is deterministic and works with AI/embeddings off: exact or
+ * Primary path is deterministic: exact or
  * normalized subreddit-name matches via an O(1) hash lookup, alias overlap and
  * token-overlap against an inverted index. Only a bounded candidate pool
  * (a few hundred hits, capped top ~25) is scored, so 100k+ rows stay instant.

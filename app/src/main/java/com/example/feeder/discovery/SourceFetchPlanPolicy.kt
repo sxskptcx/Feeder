@@ -63,8 +63,8 @@ object SourceFetchPlanPolicy {
     )
 
     /**
-     * Live-probed InnerTube WEB Search upload-date filter tokens (Fold 6,
-     * 2026-12-21). Do NOT use the removed Last-hour token here; the Time
+     * Live-probed InnerTube WEB Search upload-date filter tokens (connected
+     * test device, 2026-12-21). Do NOT use the removed Last-hour token here; the Time
      * Dial starts at Day.
      */
     fun youtubeUploadDateToken(range: TimeRange): String? = when (range) {

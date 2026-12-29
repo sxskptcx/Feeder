@@ -71,7 +71,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -350,7 +349,7 @@ private fun initializeRedirectCookieHandler() {
  * Compact width (phones / folded cover screen): full-screen [VerticalPager]
  * with a source badge, title overlay and tap-to-pause.
  *
- * Medium/Expanded width (e.g. Galaxy Z Fold 6 inner screen): 60/40 split —
+ * Medium/Expanded width (e.g. an unfolded foldable inner screen): 60/40 split —
  * left is the clean player, right is the info + placeholder algorithm panel
  * (the real transparency panel lands in Phase 3).
  */

@@ -9,20 +9,23 @@ import com.example.feeder.storage.TimeRange
 import java.util.UUID
 
 /**
- * Pure, JVM-testable menu rules shared by the Menu UI and the model-backed
- * menu policies. Keeps all edge-case clamping/normalization in one place so
+ * Pure, JVM-testable menu rules shared by the Menu UI and the deterministic
+ * auto-organize policies. Keeps all edge-case clamping/normalization in one place so
  * the Compose layer only renders already-valid state.
  */
 object MenuPolicy {
 
     const val MAX_TOPIC_LENGTH = 60
     const val MAX_ALIASES = 8
-    /** AI items visible before the rest collapse under "More". */
+    /**
+     * Auto-generated items visible before the rest collapse under "More".
+     * Name kept for compatibility.
+     */
     const val MAX_VISIBLE_AI_ITEMS = 40
 
     /**
-     * Contract for model-assigned categories (Phase 3): the UI ellipsizes
-     * anything longer, so this is the length the model should stay within.
+     * Contract for auto-assigned categories: the UI ellipsizes anything longer,
+     * so generated categories stay within this length.
      */
     const val MAX_CATEGORY_LENGTH = 40
     const val MIN_PORTION = 1
@@ -55,7 +58,7 @@ object MenuPolicy {
         val support: Int,
     )
 
-    /** A group of menu items sharing the same (model-assigned) category. */
+    /** A group of menu items sharing the same (assigned) category. */
     data class CategoryGroup(
         val name: String,
         val items: List<StoredMenuItem>,
@@ -381,9 +384,9 @@ object MenuPolicy {
         }
 
     /**
-     * USER and locked AI items are always visible. Unlocked AI items are sorted
-     * by support and only the first [limit] are shown; the rest collapse under
-     * "More" instead of being deleted.
+     * USER and locked legacy items are always visible. Unlocked auto-generated
+     * items are sorted by support and only the first [limit] are shown; the rest
+     * collapse under "More" instead of being deleted.
      */
     fun splitOverflow(
         items: List<StoredMenuItem>,
@@ -505,7 +508,7 @@ object MenuPolicy {
     }
 
     /**
-     * Groups items by model-assigned category. Blank categories fall into
+     * Groups items by assigned category. Blank categories fall into
      * "Uncategorized" (always sorted last). Category names are compared
      * case-insensitively so "Gaming" and "gaming" merge, keeping the first
      * display spelling. Totals stay sorted alphabetically, deterministic.
@@ -562,8 +565,8 @@ object MenuPolicy {
             }
             .sortedWith(
                 // Creator/Subreddit categories first (platform order), then
-                // USER topic groups, locked/protected groups, categorized AI,
-                // and Uncategorized last.
+                // USER topic groups, locked/protected groups, categorized
+                // auto-generated items, and Uncategorized last.
                 compareBy<Pair<CategoryGroup, Boolean>> { (group, creator) ->
                     when {
                         creator -> 0
@@ -605,7 +608,7 @@ object MenuPolicy {
             // Keep intentionally long names; the UI ellipsizes them safely.
             val category = raw.category.trim()
             // A legacy non-blank category has no provenance: treat it as the
-            // user's own so no model run silently rewrites it.
+            // user's own so no auto-organize run silently rewrites it.
             val categorySource = when {
                 category.isEmpty() -> ""
                 raw.categorySource.equals(CATEGORY_SOURCE_AI, ignoreCase = true) ->
@@ -648,8 +651,8 @@ object MenuPolicy {
                 topic = finalTopic,
                 aliases = sanitizeAliases(raw.aliases, finalTopic),
                 weight = sanitizeUnit(raw.weight, 0.0),
-                // The menu is written either by a cook (AI) or by the user.
-                // Legacy AUTO rows are AI rows.
+                // The menu is written either by auto-organize (legacy "AI"
+                // marker) or by the user. Legacy AUTO rows map to "AI".
                 source = source,
                 eatCount = raw.eatCount.coerceAtLeast(0),
                 lastEaten = raw.lastEaten.coerceAtLeast(0),
@@ -673,15 +676,16 @@ object MenuPolicy {
             popularityMix = sanitizeUnit(profile.popularityMix, DEFAULT_POPULARITY_MIX),
             noveltyMix = sanitizeNoveltyMix(profile.noveltyMix),
         )
-        // Heal legacy duplicate unlocked AI rows on load; USER/locked rows are kept.
+        // Heal legacy duplicate unlocked auto-generated rows on load; USER/locked
+        // rows are kept.
         return MenuRebuildPolicy.dedupeForSanitize(sanitized)
     }
 
     /**
-     * One-way migration for menus saved while the on-device model pipeline
-     * existed: legacy AI-authored rows (and locked rows) become ordinary
+     * One-way migration for menus saved by the retired on-device model
+     * pipeline: legacy AI-authored rows (and locked rows) become ordinary
      * protected USER rows instead of being dropped or left writable. The
-     * deterministic legacy dedupe runs first so duplicate AI rows merge once.
+     * deterministic legacy dedupe runs first so duplicate rows merge once.
      */
     fun migrateLegacyMenu(profile: StoredUserProfile): StoredUserProfile {
         val deduped = MenuRebuildPolicy.dedupeForSanitize(profile)
@@ -859,7 +863,8 @@ object MenuPolicy {
 
     /**
      * Sets one item's category. [source] is [CATEGORY_SOURCE_USER] for a manual
-     * edit or [CATEGORY_SOURCE_AI] for a model run; a blank category clears it.
+     * edit or [CATEGORY_SOURCE_AI] for an auto-organize run; a blank category
+     * clears it.
      */
     fun setCategory(
         profile: StoredUserProfile,
@@ -896,7 +901,7 @@ object MenuPolicy {
         .distinctBy { it.lowercase() }
         .sortedBy { it.lowercase() }
 
-    /** Protects/unprotects one item from AI rebuilds. */
+    /** Protects/unprotects one item from auto-organize rebuilds. */
     fun setLocked(profile: StoredUserProfile, itemId: String, locked: Boolean): StoredUserProfile {
         if (profile.menuItems.none { it.id == itemId }) return profile
         return profile.copy(

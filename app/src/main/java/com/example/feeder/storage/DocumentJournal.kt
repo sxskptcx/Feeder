@@ -23,7 +23,7 @@ import kotlinx.serialization.json.Json
  *
  * The journal is an implementation detail of the working store: it is NOT a
  * Feeder data document (never mirrored to the durable vault, never exported).
- * The base document is always the AI-readable JSON contract.
+ * The base document is always the plain JSON contract.
  *
  * Callers serialize appends and compaction (FeedStorage does it under its
  * single I/O mutex); the class itself is stateless and not thread-safe.

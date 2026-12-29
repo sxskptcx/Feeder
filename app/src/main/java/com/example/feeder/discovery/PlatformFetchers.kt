@@ -1,9 +1,7 @@
 package com.example.feeder.discovery
 
 import android.util.Log
-import com.example.feeder.feed.StreamResolver
 import com.example.feeder.storage.FeedItem
-import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -46,7 +44,7 @@ private suspend fun paceIfNeeded(
  * Strictly QUERY-ONLY platform fetchers for background discovery (zero login,
  * zero API keys, zero channel/profile/subreddit browsing).
  *
- * Live-verified surfaces (Galaxy Z Fold 6):
+ * Live-verified surfaces (connected test device):
  *  - YouTube:   direct keyless InnerTube WEB `POST /youtubei/v1/search` (+ continuations)
  *               with live Piped/Invidious fallbacks.
  *  - Reddit:    delegated to RedditDiscoveryFetchers (unique-subreddit
