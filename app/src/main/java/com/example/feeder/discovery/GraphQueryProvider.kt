@@ -220,7 +220,7 @@ class GraphQueryProvider(
                 return@withContext fallback("empty", dbOpenMs, indexEnsureMs)
             }
             val history = historyReader()
-            val initialByQuery = history.associateBy { QueryHistoryCodec.cleanQuery(it.query).lowercase() }
+            val initialByQuery = history.associateBy { QueryHistoryCodec.normalizedKey(it.query) }
             val planner = EntityGraphBatchPlanner(
                 core = core,
                 random = random,
@@ -229,9 +229,9 @@ class GraphQueryProvider(
                 historyPersister = { entries ->
                     // Persist only newly emitted/changed records; untouched
                     // legacy entries already live in QueryHistoryStore and any
-                    // fallback entries recorded this run must not be clobbered.
+                    // menu/fallback entries recorded this run must not be clobbered.
                     val changed = entries.filter { entry ->
-                        val key = QueryHistoryCodec.cleanQuery(entry.query).lowercase()
+                        val key = QueryHistoryCodec.normalizedKey(entry.query)
                         initialByQuery[key] != entry
                     }
                     if (changed.isNotEmpty()) historyAppender(changed)
@@ -272,7 +272,7 @@ class GraphQueryProvider(
     ) {
         if (candidates.isEmpty()) return
         val distinct = candidates.distinctBy {
-            QueryHistoryCodec.cleanQuery(it.query).lowercase()
+            QueryHistoryCodec.normalizedKey(it.query)
         }
         if (distinct.isEmpty()) return
         withContext(Dispatchers.IO) {

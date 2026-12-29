@@ -292,18 +292,27 @@ object SourceFetchPlanPolicy {
         } else {
             RedditSlotPlanner.ScopedPlan()
         }
-        val pairing = if (sourceUpper == "REDDIT" && menuTopics.isNotEmpty()) {
-            RedditDiscoveryPolicy.planMenuPairing(
-                menuSubreddits = emptyList(),
-                menuTopics = menuTopics,
-                maxPaired = 0,
-                maxStandaloneSubreddits = 0,
-                maxStandaloneTopics = 1,
-                random = random,
-            )
+        // Overlapping scoped work dedupe: when a topic also opts into
+        // `searchInSubreddits` and that same query is already covered by a
+        // user subreddit (explicit chip or topic injection), do not also emit
+        // a redundant standalone global search slot for it in the same Refeed.
+        val scopedSearchKeys = scopedPlan.slots
+            .filter { it.kind == RedditSlotPlanner.SLOT_SEARCH }
+            .mapTo(HashSet()) { QueryHistoryCodec.normalizedKey(it.query) }
+        val coveredTopicKeys = if (scopedSearchKeys.isEmpty()) {
+            emptySet()
         } else {
-            RedditDiscoveryPolicy.MenuPairingPlan()
+            menuTopics.asSequence()
+                .filter { it.searchInSubreddits }
+                .map { QueryHistoryCodec.normalizedKey(it.query) }
+                .filter { it in scopedSearchKeys }
+                .toSet()
         }
+        // Menu-topic queries already enter through the routed mix now; adding a
+        // separate standalone global topic slot here would re-run the same bare
+        // query on Reddit every Refeed regardless of platform rotation. Scoped
+        // subreddit searches are still supplied by RedditSlotPlanner above.
+        val pairing = RedditDiscoveryPolicy.MenuPairingPlan()
         val plannedQueries = if (sourceUpper == "REDDIT") {
             // Subreddit matching is per menu item. Preserve the comfort-driven
             // menu/free counts, but replace duplicate same-item menu queries
@@ -357,14 +366,14 @@ object SourceFetchPlanPolicy {
                 // running alongside explicit menu slots.
                 val scopedSlots = scopedPlan.slots.map { RedditSlotPlanner.toQuery(it) }
                 val maxPlanQueries = maxOf(
-                    effectiveCap,
-                    scopedSlots.size + pairing.all.size + 2,
+                    effectiveCap + scopedSlots.size + pairing.all.size,
+                    6,
                 ).coerceAtMost(8)
                 val merged = ArrayList<QueryMixPolicy.Query>(maxPlanQueries)
                 fun keyOf(q: QueryMixPolicy.Query) =
                     "${RedditDiscoveryPolicy.slotKindOf(q)}|" +
                         "${RedditDiscoveryPolicy.normalizeSubreddit(q.targetSubreddit)}|" +
-                        RedditDiscoveryPolicy.queryKey(q.text)
+                        QueryHistoryCodec.normalizedKey(q.text)
                 val usedKeys = HashSet<String>()
                 fun offer(q: QueryMixPolicy.Query): Boolean {
                     if (merged.size >= maxPlanQueries) return false
@@ -377,12 +386,39 @@ object SourceFetchPlanPolicy {
                 pairing.standaloneTopics.forEach(::offer)
                 for (q in result) {
                     if (merged.size >= maxPlanQueries) break
+                    if (q.reason == QueryMixPolicy.REASON_MENU &&
+                        QueryHistoryCodec.normalizedKey(q.text) in coveredTopicKeys
+                    ) {
+                        // Already searched inside the user's subreddit(s) this Refeed.
+                        continue
+                    }
                     val normalized = if (RedditDiscoveryPolicy.slotKindOf(q) == RedditDiscoveryPolicy.SLOT_MENU_TOPIC) {
                         q.copy(slotKind = RedditDiscoveryPolicy.SLOT_MENU_TOPIC)
                     } else {
                         q.copy(slotKind = RedditDiscoveryPolicy.SLOT_RANDOM)
                     }
                     offer(normalized)
+                }
+                // Always keep at least one free/random seed when the mix has
+                // one: it lets Reddit expand random-slot browse and top up the
+                // remaining quota after scoped/menu searches.
+                if (merged.none { RedditDiscoveryPolicy.slotKindOf(it) == RedditDiscoveryPolicy.SLOT_RANDOM }) {
+                    val freeSeed = result.firstOrNull { it.reason != QueryMixPolicy.REASON_MENU }
+                        ?: selectionPool.firstOrNull { it.reason != QueryMixPolicy.REASON_MENU }
+                    if (freeSeed != null) {
+                        val normalized = freeSeed.copy(slotKind = RedditDiscoveryPolicy.SLOT_RANDOM)
+                        if (merged.size >= maxPlanQueries && merged.isNotEmpty()) {
+                            val removeAt = merged.indexOfLast {
+                                it.reason == QueryMixPolicy.REASON_MENU &&
+                                    it.slotKind != RedditDiscoveryPolicy.SLOT_MENU_PAIRED &&
+                                    it.slotKind != RedditDiscoveryPolicy.SLOT_MENU_SUBREDDIT
+                            }.takeIf { it >= 0 } ?: merged.lastIndex
+                            merged.removeAt(removeAt)
+                            usedKeys.clear()
+                            merged.forEach { usedKeys += keyOf(it) }
+                        }
+                        offer(normalized)
+                    }
                 }
                 merged
             } else {
@@ -420,10 +456,10 @@ object SourceFetchPlanPolicy {
             plannedQueries.distinctBy {
                 "${RedditDiscoveryPolicy.slotKindOf(it)}|" +
                     "${RedditDiscoveryPolicy.normalizeSubreddit(it.targetSubreddit)}|" +
-                    it.text.trim().lowercase()
+                    QueryHistoryCodec.normalizedKey(it.text)
             }
         } else {
-            plannedQueries.distinctBy { it.text.trim().lowercase() }
+            plannedQueries.distinctBy { QueryHistoryCodec.normalizedKey(it.text) }
         }
         return SourceFetchPlan(
             source = source.uppercase(),

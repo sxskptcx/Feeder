@@ -65,7 +65,14 @@ class TopicSuffixPolicyTest {
         assertTrue(texts.any { it == "custom thing" })
         assertTrue(texts.none { it.contains("gameplay") })
         assertTrue(texts.none { it.contains("tutorial") })
-        assertTrue(texts.any { it.contains("explained") || it.contains("documentary") })
+        assertTrue(texts.any { it.startsWith("custom thing ") })
+        for (query in texts.filter { it.startsWith("custom thing ") }) {
+            val suffix = query.removePrefix("custom thing ")
+            assertTrue(
+                "unexpected open-topic suffix: $query",
+                suffix in TopicSuffixPolicy.UNIVERSAL_SUFFIXES,
+            )
+        }
     }
 
     @Test
@@ -177,9 +184,23 @@ class TopicSuffixPolicyTest {
         val lower = mix.queries.map { it.text.lowercase() }
         assertTrue(lower.none { it.contains("gameplay") })
         assertTrue(lower.none { it.contains("tutorial") })
-        assertTrue(lower.any { it.startsWith("sourdough ") && it.contains("recipe") })
-        assertTrue(lower.any { it.startsWith("badminton ") && it.contains("highlights") })
-        assertTrue(lower.any { it.startsWith("octopus ") && it.contains("behavior") })
+        // Each item gets a bounded rotating window of clean domain suffixes.
+        for ((topic, category) in listOf(
+            "sourdough" to "Cooking",
+            "badminton" to "Sports",
+            "octopus" to "Animals",
+        )) {
+            val combos = lower.filter { it.startsWith("$topic ") }
+            assertTrue("missing combos for $topic", combos.isNotEmpty())
+            val allowed = (
+                TopicSuffixPolicy.suffixesFor(category, topic) +
+                    TopicSuffixPolicy.UNIVERSAL_SUFFIXES
+                ).map { it.lowercase() }.toSet() + category.lowercase()
+            for (query in combos) {
+                val suffix = query.removePrefix("$topic ")
+                assertTrue("bad suffix $suffix for $topic", suffix in allowed)
+            }
+        }
     }
 
     @Test

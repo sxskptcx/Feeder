@@ -1,5 +1,6 @@
 package com.example.feeder.discovery.reddit
 
+import com.example.feeder.discovery.QueryHistoryCodec
 import com.example.feeder.discovery.QueryMixPolicy
 import com.example.feeder.discovery.RedditDiscoveryPolicy
 import com.example.feeder.discovery.RedditSlotPlanner
@@ -180,16 +181,28 @@ class RedditScopedQueryTest {
             menuSubreddits = subs,
             menuTopics = listOf(
                 RedditDiscoveryPolicy.MenuTopic(query = "nature", searchInSubreddits = true),
+                RedditDiscoveryPolicy.MenuTopic(query = "ocean", searchInSubreddits = false),
             ),
         )
         val kinds = plan.queries.map { it.slotKind }.toSet()
         assertTrue(RedditDiscoveryPolicy.SLOT_MENU_PAIRED in kinds)
         assertTrue(RedditDiscoveryPolicy.SLOT_MENU_SUBREDDIT in kinds)
-        assertTrue(RedditDiscoveryPolicy.SLOT_MENU_TOPIC in kinds)
         assertTrue(RedditDiscoveryPolicy.SLOT_RANDOM in kinds)
         assertTrue(plan.queries.size <= 8)
+        // "nature" is already covered inside r/videos; it must not also run as
+        // a duplicate standalone global topic slot in the same Refeed.
+        val natureScoped = plan.queries.count {
+            it.slotKind == RedditDiscoveryPolicy.SLOT_MENU_PAIRED &&
+                RedditDiscoveryPolicy.normalizeSubreddit(it.targetSubreddit) == "videos" &&
+                QueryHistoryCodec.normalizedKey(it.text) == "nature"
+        }
+        assertEquals(1, natureScoped)
+        assertTrue(plan.queries.none {
+            QueryHistoryCodec.normalizedKey(it.text) == "nature" &&
+                it.slotKind != RedditDiscoveryPolicy.SLOT_MENU_PAIRED
+        })
         val keys = plan.queries.map {
-            "${it.slotKind}|${it.targetSubreddit}|${RedditDiscoveryPolicy.queryKey(it.text)}"
+            "${it.slotKind}|${it.targetSubreddit}|${QueryHistoryCodec.normalizedKey(it.text)}"
         }
         assertEquals(keys.size, keys.distinct().size)
         assertTrue(plan.redditNextRotation != null)

@@ -17,7 +17,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -55,7 +59,8 @@ internal object RedditDiscoveryFetchers {
     private const val MAX_RANDOM_REDDIT_SLOTS = 36
     private const val MAX_MENU_CANDIDATE_VERIFICATIONS = 6
     /** Max random slots that use authenticated Shreddit per run (bounded pacing). */
-    private const val MAX_SHREDDIT_RANDOM_SLOTS = 8
+    private const val MAX_SHREDDIT_RANDOM_SLOTS = RedditFetchBudgetPolicy.MAX_SHREDDIT_RANDOM_SLOTS
+    private const val EMBED_TOPUP_CONCURRENCY = RedditFetchBudgetPolicy.EMBED_TOPUP_CONCURRENCY
 
     @Volatile
     private var appContext: Context? = null
@@ -148,7 +153,7 @@ internal object RedditDiscoveryFetchers {
     }
 
     private fun postIdOf(url: String): String =
-        Regex("""/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
+        Regex("""/comments/([a-z0-9]{4,12})""", RegexOption.IGNORE_CASE)
             .find(url)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
 
     private fun verifyMerge(candidate: FeedItem, verified: FeedItem): FeedItem =
@@ -267,6 +272,7 @@ internal object RedditDiscoveryFetchers {
         round: Int = 0,
         excludedSubreddits: Set<String> = emptySet(),
         attemptedQueries: Set<String> = emptySet(),
+        excludedUrls: Set<String> = emptySet(),
     ): RedditFetchResult {
         if (limit <= 0) return RedditFetchResult()
         hideRedditNsfwForSources = hideRedditNsfw
@@ -305,7 +311,14 @@ internal object RedditDiscoveryFetchers {
         val recentWindowExcluded = excludedSubreddits +
             persisted.cooldown +
             persisted.failedSubreddits
+        val excludedPostIds = excludedUrls
+            .asSequence()
+            .map(::postIdOf)
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val prePlanStartedMs = System.currentTimeMillis()
         try {
+            var selectRandomQueriesMs = 0L
             val slots = planSlots(
                 effective = effective,
                 quota = plan?.quota ?: limit,
@@ -315,6 +328,18 @@ internal object RedditDiscoveryFetchers {
                 random = Random.Default,
                 attemptedQueries = attemptedQueries,
                 excludedSubreddits = excludedSubreddits,
+                onSelectTiming = { selectRandomQueriesMs = it },
+            )
+            val prePlanMs = (System.currentTimeMillis() - prePlanStartedMs).coerceAtLeast(0L)
+            val searchWindowStartMs = System.currentTimeMillis()
+            val searchDeadlineAtMs = RedditFetchBudgetPolicy.searchDeadlineAt(
+                runStartedMs = searchWindowStartMs,
+                sourceDeadlineAtMs = deadlineAtMs,
+            )
+            Log.i(
+                TAG,
+                "round=$round reddit prePlanMs=$prePlanMs " +
+                    "selectRandomQueriesMs=$selectRandomQueriesMs slots=${slots.size}",
             )
             if (slots.isEmpty()) {
                 Log.i(TAG, "Reddit slot planning produced 0 slots")
@@ -328,7 +353,7 @@ internal object RedditDiscoveryFetchers {
                     "paired=${menuSlots.count { it.slotKind == RedditDiscoveryPolicy.SLOT_MENU_PAIRED }} " +
                     "menuSubreddit=${menuSlots.count { it.slotKind == RedditDiscoveryPolicy.SLOT_MENU_SUBREDDIT }} " +
                     "menuTopic=${menuSlots.count { it.slotKind == RedditDiscoveryPolicy.SLOT_MENU_TOPIC }} " +
-                    "random=${randomSlots.size}",
+                    "random=${randomSlots.size} searchBudgetMs=${searchDeadlineAtMs - searchWindowStartMs}",
             )
             for (slot in menuSlots) {
                 Log.i(
@@ -340,43 +365,76 @@ internal object RedditDiscoveryFetchers {
                 )
             }
 
-            val menuResult = if (menuSlots.isNotEmpty()) {
-                fetchMenuSlots(
-                    slots = menuSlots,
-                    limit = limit,
-                    deadlineAtMs = deadlineAtMs,
-                    cutoffEpochMs = cutoffEpochMs,
-                    telemetry = telemetry,
-                    hideRedditNsfw = hideRedditNsfw,
-                    round = round,
-                    entries = entries,
-                    deck = deck,
-                    store = store,
-                    excludedSubreddits = excludedSubreddits,
-                    executedSlotQueries = executedSlotQueries,
-                )
-            } else {
-                MenuExecutionResult(emptyList(), emptyMap(), 0, emptyMap(), 0, 0, 0, 0)
-            }
-
+            // Run scoped/global menu searches and fast random browse
+            // concurrently: scoped search gets a clean sub-budget, while
+            // browse fills the remaining quota without waiting behind search.
             val requestedQuota = (plan?.quota ?: limit).coerceAtLeast(1)
-            val primary = if (randomSlots.isNotEmpty()) {
-                fetchRedditViaBrowseChain(
-                    slots = randomSlots,
-                    limit = limit,
-                    deadlineAtMs = deadlineAtMs,
-                    telemetry = telemetry,
-                    cutoffEpochMs = cutoffEpochMs,
-                    deck = deck,
-                    store = store,
-                    hideRedditNsfw = hideRedditNsfw,
-                    round = round,
-                    excludedSubreddits = excludedSubreddits,
-                    executedSlotQueries = executedSlotQueries,
-                )
-            } else {
-                BackendResult()
+            var searchPhaseMs = 0L
+            var browsePhaseMs = 0L
+            val (menuResult, primary) = coroutineScope {
+                val menuDeferred = if (menuSlots.isNotEmpty()) {
+                    async {
+                        val phaseStart = System.currentTimeMillis()
+                        try {
+                            fetchMenuSlots(
+                            slots = menuSlots,
+                            limit = limit,
+                            deadlineAtMs = deadlineAtMs,
+                            searchDeadlineAtMs = searchDeadlineAtMs,
+                            cutoffEpochMs = cutoffEpochMs,
+                            telemetry = telemetry,
+                            hideRedditNsfw = hideRedditNsfw,
+                            round = round,
+                            entries = entries,
+                            deck = deck,
+                            store = store,
+                            excludedSubreddits = excludedSubreddits,
+                            executedSlotQueries = executedSlotQueries,
+                            excludedPostIds = excludedPostIds,
+                            )
+                        } finally {
+                            searchPhaseMs = (System.currentTimeMillis() - phaseStart).coerceAtLeast(0L)
+                        }
+                    }
+                } else {
+                    null
+                }
+                val primaryDeferred = if (randomSlots.isNotEmpty()) {
+                    async {
+                        val phaseStart = System.currentTimeMillis()
+                        try {
+                            fetchRedditViaBrowseChain(
+                            slots = randomSlots,
+                            limit = limit,
+                            deadlineAtMs = deadlineAtMs,
+                            telemetry = telemetry,
+                            cutoffEpochMs = cutoffEpochMs,
+                            deck = deck,
+                            store = store,
+                            hideRedditNsfw = hideRedditNsfw,
+                            round = round,
+                            excludedSubreddits = excludedSubreddits,
+                            executedSlotQueries = executedSlotQueries,
+                            excludedUrls = excludedUrls,
+                            )
+                        } finally {
+                            browsePhaseMs = (System.currentTimeMillis() - phaseStart).coerceAtLeast(0L)
+                        }
+                    }
+                } else {
+                    null
+                }
+                val m = menuDeferred?.await()
+                    ?: MenuExecutionResult(emptyList(), emptyMap(), 0, emptyMap(), 0, 0, 0, 0)
+                val p = primaryDeferred?.await() ?: BackendResult()
+                m to p
             }
+            Log.i(
+                TAG,
+                "round=$round reddit phases searchMs=${searchPhaseMs.coerceAtLeast(0L)} " +
+                    "browseMs=${browsePhaseMs.coerceAtLeast(0L)} " +
+                    "searchBudgetMs=${searchDeadlineAtMs - searchWindowStartMs}",
+            )
             if (randomSlots.isNotEmpty()) {
                 telemetry.endpointOutcome(EndpointBudgetPolicy.REDDIT_EMBED, primary.outcome)
                 Log.i(
@@ -393,7 +451,13 @@ internal object RedditDiscoveryFetchers {
             rawItems += menuResult.items
             rawItems += primary.items
             val preDedupeCount = rawItems.size
-            val uniqueRaw = rawItems.distinctBy { it.pageUrl }
+            val afterSeenFilter = if (excludedUrls.isEmpty()) {
+                rawItems
+            } else {
+                rawItems.filterNot { it.pageUrl in excludedUrls }
+            }
+            val seenDropped = rawItems.size - afterSeenFilter.size
+            val uniqueRaw = afterSeenFilter.distinctBy { it.pageUrl }
             val rawCount = uniqueRaw.size
             val provenance = LinkedHashMap<String, RedditDiscoveryPolicy.ItemProvenance>()
             provenance.putAll(menuResult.meta)
@@ -486,7 +550,7 @@ internal object RedditDiscoveryFetchers {
                     extraFields = "menuPaired=${menuResult.slotProduced.count { (idx, ok) -> ok && menuSlots.firstOrNull { it.index == idx }?.slotKind == RedditDiscoveryPolicy.SLOT_MENU_PAIRED }} " +
                         "pairedMiss=${menuResult.pairedMiss} " +
                         "menuWebHits=${menuResult.webHits} menuApiHits=${menuResult.apiHits} " +
-                        "menuFilteredHits=${menuResult.filteredHits}",
+                        "menuFilteredHits=${menuResult.filteredHits} seenDropped=$seenDropped",
                     queries = executedQueries,
                 ),
             )
@@ -524,7 +588,9 @@ internal object RedditDiscoveryFetchers {
         random: Random,
         attemptedQueries: Set<String>,
         excludedSubreddits: Set<String>,
+        onSelectTiming: (Long) -> Unit = {},
     ): List<RedditSlot> {
+        currentCoroutineContext().ensureActive()
         val maxSlots = if (quota >= 10) {
             minOf(quota + 6, MAX_RANDOM_REDDIT_SLOTS)
         } else {
@@ -592,7 +658,9 @@ internal object RedditDiscoveryFetchers {
         val fillRandom = freeSeeds.isNotEmpty() || menuQueries.isEmpty()
         val randomNeeded = if (fillRandom) (maxSlots - menuCount).coerceAtLeast(0) else 0
         if (randomNeeded > 0) {
+            currentCoroutineContext().ensureActive()
             val recentBlocked = menuQueries.map { it.text }
+            val selectStartedMs = System.currentTimeMillis()
             val randomQueries = RedditDiscoveryPolicy.selectRandomQueries(
                 seedQueries = freeSeeds,
                 count = randomNeeded,
@@ -601,6 +669,8 @@ internal object RedditDiscoveryFetchers {
                 recent = recentBlocked,
                 attempted = attemptedQueries,
             )
+            onSelectTiming((System.currentTimeMillis() - selectStartedMs).coerceAtLeast(0L))
+            currentCoroutineContext().ensureActive()
             val excludedLower = excludedSubreddits
                 .mapTo(HashSet()) { RedditDiscoveryPolicy.normalizeSubreddit(it) }
             val nsfwSlotIndex = if (!hideRedditNsfw && deck.hasNsfwPool) {
@@ -609,6 +679,7 @@ internal object RedditDiscoveryFetchers {
                 -1
             }
             for ((index, query) in randomQueries.withIndex()) {
+                if ((index and 0x07) == 0) currentCoroutineContext().ensureActive()
                 if (slots.size >= maxSlots) break
                 val wantNsfw = index == nsfwSlotIndex
                 val matched = matchedSubreddits(
@@ -749,6 +820,7 @@ internal object RedditDiscoveryFetchers {
         slots: List<RedditSlot>,
         limit: Int,
         deadlineAtMs: Long?,
+        searchDeadlineAtMs: Long?,
         cutoffEpochMs: Long,
         telemetry: DiscoveryTelemetrySink,
         hideRedditNsfw: Boolean,
@@ -758,6 +830,7 @@ internal object RedditDiscoveryFetchers {
         store: SubredditDeckStore?,
         excludedSubreddits: Set<String>,
         executedSlotQueries: ConcurrentHashMap<Int, String>,
+        excludedPostIds: Set<String>,
     ): MenuExecutionResult {
         val perSlot = ArrayList<Pair<RedditSlot, SlotMenuOutcome>?>(slots.size)
         repeat(slots.size) { perSlot.add(null) }
@@ -771,6 +844,7 @@ internal object RedditDiscoveryFetchers {
                                 slot = slot,
                                 limit = limit,
                                 deadlineAtMs = deadlineAtMs,
+                                searchDeadlineAtMs = searchDeadlineAtMs,
                                 cutoffEpochMs = cutoffEpochMs,
                                 telemetry = telemetry,
                                 hideRedditNsfw = hideRedditNsfw,
@@ -780,6 +854,7 @@ internal object RedditDiscoveryFetchers {
                                 store = store,
                                 excludedSubreddits = excludedSubreddits,
                                 executedSlotQueries = executedSlotQueries,
+                                excludedPostIds = excludedPostIds,
                             )
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -839,6 +914,7 @@ internal object RedditDiscoveryFetchers {
         slot: RedditSlot,
         limit: Int,
         deadlineAtMs: Long?,
+        searchDeadlineAtMs: Long?,
         cutoffEpochMs: Long,
         telemetry: DiscoveryTelemetrySink,
         hideRedditNsfw: Boolean,
@@ -848,16 +924,18 @@ internal object RedditDiscoveryFetchers {
         store: SubredditDeckStore?,
         excludedSubreddits: Set<String>,
         executedSlotQueries: ConcurrentHashMap<Int, String>,
+        excludedPostIds: Set<String>,
     ): SlotMenuOutcome = when (slot.slotKind) {
         RedditDiscoveryPolicy.SLOT_MENU_PAIRED -> executePairedSlot(
             slot = slot,
             cap = RedditDiscoveryPolicy.MAX_ITEMS_PER_MENU_SLOT.coerceAtMost(limit.coerceAtLeast(1)),
-            deadlineAtMs = deadlineAtMs,
+            searchDeadlineAtMs = searchDeadlineAtMs,
             cutoffEpochMs = cutoffEpochMs,
             telemetry = telemetry,
             hideRedditNsfw = hideRedditNsfw,
             round = round,
             executedSlotQueries = executedSlotQueries,
+            excludedPostIds = excludedPostIds,
         )
         RedditDiscoveryPolicy.SLOT_MENU_SUBREDDIT -> executeMenuSubredditSlot(
             slot = slot,
@@ -871,13 +949,14 @@ internal object RedditDiscoveryFetchers {
         RedditDiscoveryPolicy.SLOT_MENU_TOPIC -> executeMenuTopicSlot(
             slot = slot,
             cap = RedditDiscoveryPolicy.MAX_ITEMS_PER_MENU_SLOT.coerceAtMost(limit.coerceAtLeast(1)),
-            deadlineAtMs = deadlineAtMs,
+            searchDeadlineAtMs = searchDeadlineAtMs,
             cutoffEpochMs = cutoffEpochMs,
             telemetry = telemetry,
             hideRedditNsfw = hideRedditNsfw,
             round = round,
             entries = entries,
             executedSlotQueries = executedSlotQueries,
+            excludedPostIds = excludedPostIds,
         )
         else -> SlotMenuOutcome(emptyList(), emptyMap(), 0, 0, 0, 0)
     }
@@ -888,12 +967,13 @@ internal object RedditDiscoveryFetchers {
     private suspend fun executePairedSlot(
         slot: RedditSlot,
         cap: Int,
-        deadlineAtMs: Long?,
+        searchDeadlineAtMs: Long?,
         cutoffEpochMs: Long,
         telemetry: DiscoveryTelemetrySink,
         hideRedditNsfw: Boolean,
         round: Int,
         executedSlotQueries: ConcurrentHashMap<Int, String>,
+        excludedPostIds: Set<String>,
     ): SlotMenuOutcome {
         val sub = RedditDiscoveryPolicy.normalizeSubreddit(slot.targetSubreddit.orEmpty())
         val query = slot.query.text
@@ -910,8 +990,9 @@ internal object RedditDiscoveryFetchers {
             sort = "relevance",
             timeWindow = timeWindowForCutoff(cutoffEpochMs),
             limit = cap,
-            deadlineAtMs = deadlineAtMs,
+            deadlineAtMs = searchDeadlineAtMs,
             cutoffEpochMs = cutoffEpochMs,
+            excludedPostIds = excludedPostIds,
         )
         val items = LinkedHashMap<String, FeedItem>()
         val meta = LinkedHashMap<String, RedditDiscoveryPolicy.ItemProvenance>()
@@ -1092,14 +1173,16 @@ internal object RedditDiscoveryFetchers {
     private suspend fun executeMenuTopicSlot(
         slot: RedditSlot,
         cap: Int,
-        deadlineAtMs: Long?,
+        searchDeadlineAtMs: Long?,
         cutoffEpochMs: Long,
         telemetry: DiscoveryTelemetrySink,
         hideRedditNsfw: Boolean,
         round: Int,
         entries: List<SubredditEntry>,
         executedSlotQueries: ConcurrentHashMap<Int, String>,
+        excludedPostIds: Set<String>,
     ): SlotMenuOutcome {
+        val deadlineAtMs: Long? = searchDeadlineAtMs
         val query = slot.query.text
         if (query.isBlank()) return SlotMenuOutcome(emptyList(), emptyMap(), 0, 0, 0, 0)
         executedSlotQueries.putIfAbsent(slot.index, query)
@@ -1129,6 +1212,7 @@ internal object RedditDiscoveryFetchers {
             limit = cap,
             deadlineAtMs = deadlineAtMs,
             cutoffEpochMs = cutoffEpochMs,
+            excludedPostIds = excludedPostIds,
         )
         var chainHits = 0
         var webHits = 0
@@ -1512,16 +1596,28 @@ internal object RedditDiscoveryFetchers {
         round: Int,
         excludedSubreddits: Set<String>,
         executedSlotQueries: ConcurrentHashMap<Int, String>,
+        excludedUrls: Set<String>,
     ): BackendResult {
         if (slots.isEmpty() || limit <= 0) {
             return BackendResult(outcome = EndpointBudgetPolicy.Outcome.EMPTY, outcomeLabel = "EMPTY")
         }
         val shredditAvailable = shredditSource?.isAvailable() == true &&
             RedditSessionStore.isConnectedNow()
-        val shredditBudget = AtomicInteger(
-            if (shredditAvailable) minOf(slots.size, MAX_SHREDDIT_RANDOM_SLOTS) else 0,
+        val shredditSlots = if (shredditAvailable) {
+            slots.take(minOf(slots.size, MAX_SHREDDIT_RANDOM_SLOTS))
+        } else {
+            emptyList()
+        }
+        val embedOnlySlots = if (shredditAvailable) {
+            slots.drop(shredditSlots.size)
+        } else {
+            slots
+        }
+        val shredditBlocked = AtomicBoolean(false)
+        val embedSemaphore = Semaphore(
+            if (shredditSlots.isEmpty()) 3 else EMBED_TOPUP_CONCURRENCY,
         )
-        val semaphore = Semaphore(3)
+        val shredditSemaphore = Semaphore(2)
         val hadError = AtomicBoolean(false)
         val throttled = AtomicBoolean(false)
         val failureLabel = AtomicReference("")
@@ -1529,155 +1625,173 @@ internal object RedditDiscoveryFetchers {
         val slotProduced = ConcurrentHashMap<Int, Boolean>()
         val items = ArrayList<FeedItem>()
         val meta = ConcurrentHashMap<String, RedditDiscoveryPolicy.ItemProvenance>()
-        coroutineScope {
-            slots.map { slot ->
-                async {
-                    semaphore.withPermit {
-                        var sub = slot.targetSubreddit
-                        var attempt = 0
-                        var slotItems = LinkedHashMap<String, FeedItem>()
-                        while (sub != null && attempt < 3 && slotItems.isEmpty()) {
-                            attempt++
-                            if (deadlineReached(deadlineAtMs)) break
-                            val activeSub = RedditDiscoveryPolicy.normalizeSubreddit(sub)
-                            val allowedNow = shredditBudget.getAndUpdate { if (it > 0) it - 1 else 0 } > 0
-                            val chain = sourceChain(
-                                allowShreddit = allowedNow,
-                                cutoffEpochMs = cutoffEpochMs,
+
+        suspend fun runSlot(slot: RedditSlot, useShreddit: Boolean) {
+            var sub = slot.targetSubreddit
+            var attempt = 0
+            var slotItems = LinkedHashMap<String, FeedItem>()
+            val group = if (useShreddit) "shreddit" else "embedTopup"
+            while (sub != null && attempt < 3 && slotItems.isEmpty()) {
+                attempt++
+                if (deadlineReached(deadlineAtMs)) break
+                val activeSub = RedditDiscoveryPolicy.normalizeSubreddit(sub)
+                val allowNow = useShreddit && !shredditBlocked.get()
+                val chain = sourceChain(
+                    allowShreddit = allowNow,
+                    cutoffEpochMs = cutoffEpochMs,
+                )
+                executedSlotQueries.putIfAbsent(slot.index, slot.query.text)
+                val result = chain.browse(
+                    subreddit = activeSub,
+                    sort = "hot",
+                    limit = 5,
+                    deadlineAtMs = deadlineAtMs,
+                    cutoffEpochMs = cutoffEpochMs,
+                )
+                if (result.outcome == RedditFetchOutcome.THROTTLED) {
+                    throttled.set(true)
+                    telemetry.throttled("Reddit ${result.mode.name} HTTP 429")
+                }
+                val visible = if (hideRedditNsfw) {
+                    result.items.filterNot { RedditNsfwPolicy.isNsfw(it) }
+                } else {
+                    result.items
+                }
+                val unseen = if (excludedUrls.isEmpty()) {
+                    visible
+                } else {
+                    visible.filterNot { it.pageUrl.isNotBlank() && it.pageUrl in excludedUrls }
+                }
+                if (unseen.isNotEmpty()) {
+                    val backend = backendLabel(result)
+                    val picked = unseen.shuffled(Random).take(1)
+                    var added = 0
+                    for (rawItem in picked) {
+                        if (rawItem.pageUrl.isBlank()) continue
+                        val assigned = slot.assignedQuery
+                        val match = if (assigned != "-") {
+                            RedditDiscoveryPolicy.matchQuery(
+                                assigned,
+                                listOf(rawItem.title, rawItem.description).joinToString(" "),
                             )
-                            executedSlotQueries.putIfAbsent(slot.index, slot.query.text)
-                            val result = chain.browse(
-                                subreddit = activeSub,
-                                sort = "hot",
-                                limit = 5,
-                                deadlineAtMs = deadlineAtMs,
-                                cutoffEpochMs = cutoffEpochMs,
-                            )
-                            if (result.outcome == RedditFetchOutcome.THROTTLED) {
-                                throttled.set(true)
-                                telemetry.throttled("Reddit ${result.mode.name} HTTP 429")
-                            }
-                            val visible = if (hideRedditNsfw) {
-                                result.items.filterNot { RedditNsfwPolicy.isNsfw(it) }
-                            } else {
-                                result.items
-                            }
-                            if (visible.isNotEmpty()) {
-                                val backend = backendLabel(result)
-                                val picked = visible.shuffled(Random).take(1)
-                                var added = 0
-                                for (rawItem in picked) {
-                                    if (rawItem.pageUrl.isBlank()) continue
-                                    val assigned = slot.assignedQuery
-                                    val match = if (assigned != "-") {
-                                        RedditDiscoveryPolicy.matchQuery(
-                                            assigned,
-                                            listOf(rawItem.title, rawItem.description).joinToString(" "),
-                                        )
-                                    } else {
-                                        RedditDiscoveryPolicy.QueryMatch(false, emptyList(), emptyList())
-                                    }
-                                    val userFacing = if (assigned != "-" && match.matched) assigned else ""
-                                    val scope = if (userFacing.isNotEmpty()) {
-                                        RedditDiscoveryPolicy.SCOPE_SUBREDDIT_FILTERED
-                                    } else {
-                                        RedditDiscoveryPolicy.SCOPE_SUBREDDIT
-                                    }
-                                    val item = rawItem.copy(discoveryQuery = userFacing)
-                                    if (slotItems.putIfAbsent(item.pageUrl, item) == null) {
-                                        added++
-                                        meta[item.pageUrl] = RedditDiscoveryPolicy.ItemProvenance(
-                                            slot = slot.index,
-                                            backend = backend,
-                                            searchScope = scope,
-                                            wireQuery = "-",
-                                            assignedQuery = assigned,
-                                            userFacingQuery = userFacing,
-                                            targetSubreddit = activeSub,
-                                            menuTargeted = false,
-                                            slotKind = RedditDiscoveryPolicy.SLOT_RANDOM,
-                                            matchedTokens = match.matchedTokensText,
-                                        )
-                                    }
-                                }
-                                Log.i(
-                                    TAG,
-                                    "round=$round dispatch slot=${slot.index} platform=REDDIT " +
-                                        "backend=$backend mode=${result.mode.name} " +
-                                        "searchScope=subreddit targetSubreddit=r/$activeSub query=\"-\" " +
-                                        "assignedQuery=\"${slot.assignedQuery}\" " +
-                                        "route=${result.route.ifBlank { "-" }} " +
-                                        "posts=${result.totalPostsSeen} videos=${visible.size} added=$added " +
-                                        "latency=${result.latencyMs}ms",
-                                )
-                                break
-                            }
-                            if (result.outcome != RedditFetchOutcome.EMPTY) {
-                                hadError.set(true)
-                                failureLabel.compareAndSet(
-                                    "",
-                                    result.errorCode ?: result.outcome.name,
-                                )
-                            }
-                            Log.i(
-                                TAG,
-                                "round=$round dispatch slot=${slot.index} platform=REDDIT " +
-                                    "searchScope=subreddit targetSubreddit=r/$activeSub query=\"-\" " +
-                                    "assignedQuery=\"${slot.assignedQuery}\" outcome=${result.outcome.name} " +
-                                    "error=${result.errorCode ?: "-"} route=${result.route.ifBlank { "-" }} " +
-                                    "attempts=${result.attempts.joinToString(";")} latency=${result.latencyMs}ms",
-                            )
-                            if (result.mode == RedditSourceMode.AUTHENTICATED_SHREDDIT &&
-                                (result.outcome == RedditFetchOutcome.EXPIRED ||
-                                    result.outcome == RedditFetchOutcome.CHALLENGED ||
-                                    result.outcome == RedditFetchOutcome.THROTTLED)
-                            ) {
-                                // Session wall/backoff: keep remaining slots on the
-                                // zero-login chain instead of hammering Shreddit.
-                                shredditBudget.set(0)
-                            }
-                            store?.recordFailed(activeSub)
-                            slot.failedTargets += activeSub.lowercase()
-                            if (deadlineReached(deadlineAtMs)) break
-                            val replacement = deck?.drawUnique(
-                                preferred = emptyList(),
-                                wantNsfw = slot.wantNsfw,
-                                exclude = excludedSubreddits.map { RedditDiscoveryPolicy.normalizeSubreddit(it) } +
-                                    slot.failedTargets,
-                            )
-                            if (replacement != null) {
-                                val cleanReplacement = RedditDiscoveryPolicy.normalizeSubreddit(replacement)
-                                val oldAssigned = slot.assignedQuery
-                                slot.assignedQuery = "-"
-                                slot.userFacingQuery = ""
-                                Log.i(
-                                    TAG,
-                                    "round=$round dispatch slot=${slot.index} platform=REDDIT " +
-                                        "failover searchScope=subreddit " +
-                                        "oldTarget=r/$activeSub replacementTarget=r/$cleanReplacement " +
-                                        "query=\"-\" assignedQuery=\"$oldAssigned\" " +
-                                        "replacementAssignedQuery=\"-\"",
-                                )
-                                slot.targetSubreddit = cleanReplacement
-                                sub = cleanReplacement
-                            } else {
-                                sub = null
-                            }
+                        } else {
+                            RedditDiscoveryPolicy.QueryMatch(false, emptyList(), emptyList())
                         }
-                        if (slotItems.isNotEmpty()) {
-                            synchronized(items) {
-                                for ((_, item) in slotItems) {
-                                    items += item
-                                    producedTotal.incrementAndGet()
-                                    slotProduced[slot.index] = true
-                                }
-                            }
-                        } else if (slotProduced[slot.index] != true) {
-                            slotProduced[slot.index] = false
+                        val userFacing = if (assigned != "-" && match.matched) assigned else ""
+                        val scope = if (userFacing.isNotEmpty()) {
+                            RedditDiscoveryPolicy.SCOPE_SUBREDDIT_FILTERED
+                        } else {
+                            RedditDiscoveryPolicy.SCOPE_SUBREDDIT
+                        }
+                        val item = rawItem.copy(discoveryQuery = userFacing)
+                        if (slotItems.putIfAbsent(item.pageUrl, item) == null) {
+                            added++
+                            meta[item.pageUrl] = RedditDiscoveryPolicy.ItemProvenance(
+                                slot = slot.index,
+                                backend = backend,
+                                searchScope = scope,
+                                wireQuery = "-",
+                                assignedQuery = assigned,
+                                userFacingQuery = userFacing,
+                                targetSubreddit = activeSub,
+                                menuTargeted = false,
+                                slotKind = RedditDiscoveryPolicy.SLOT_RANDOM,
+                                matchedTokens = match.matchedTokensText,
+                            )
                         }
                     }
+                    Log.i(
+                        TAG,
+                        "round=$round dispatch slot=${slot.index} platform=REDDIT group=$group " +
+                            "backend=$backend mode=${result.mode.name} " +
+                            "searchScope=subreddit targetSubreddit=r/$activeSub query=\"-\" " +
+                            "assignedQuery=\"${slot.assignedQuery}\" " +
+                            "route=${result.route.ifBlank { "-" }} " +
+                            "posts=${result.totalPostsSeen} videos=${visible.size} seenSkipped=${visible.size - unseen.size} " +
+                            "added=$added latency=${result.latencyMs}ms",
+                    )
+                    break
                 }
-            }.awaitAll()
+                if (result.outcome != RedditFetchOutcome.EMPTY) {
+                    hadError.set(true)
+                    failureLabel.compareAndSet(
+                        "",
+                        result.errorCode ?: result.outcome.name,
+                    )
+                }
+                Log.i(
+                    TAG,
+                    "round=$round dispatch slot=${slot.index} platform=REDDIT group=$group " +
+                        "searchScope=subreddit targetSubreddit=r/$activeSub query=\"-\" " +
+                        "assignedQuery=\"${slot.assignedQuery}\" outcome=${result.outcome.name} " +
+                        "seenSkipped=${visible.size - unseen.size} " +
+                        "error=${result.errorCode ?: "-"} route=${result.route.ifBlank { "-" }} " +
+                        "attempts=${result.attempts.joinToString(";")} latency=${result.latencyMs}ms",
+                )
+                if (result.mode == RedditSourceMode.AUTHENTICATED_SHREDDIT &&
+                    result.errorCode != "APP_SHELL_EMPTY" &&
+                    (result.outcome == RedditFetchOutcome.EXPIRED ||
+                        result.outcome == RedditFetchOutcome.CHALLENGED ||
+                        result.outcome == RedditFetchOutcome.THROTTLED)
+                ) {
+                    // Session wall/backoff: keep remaining slots on the
+                    // zero-login chain instead of hammering Shreddit.
+                    shredditBlocked.set(true)
+                }
+                store?.recordFailed(activeSub)
+                slot.failedTargets += activeSub.lowercase()
+                if (deadlineReached(deadlineAtMs)) break
+                val replacement = deck?.drawUnique(
+                    preferred = emptyList(),
+                    wantNsfw = slot.wantNsfw,
+                    exclude = excludedSubreddits.map { RedditDiscoveryPolicy.normalizeSubreddit(it) } +
+                        slot.failedTargets,
+                )
+                if (replacement != null) {
+                    val cleanReplacement = RedditDiscoveryPolicy.normalizeSubreddit(replacement)
+                    val oldAssigned = slot.assignedQuery
+                    slot.assignedQuery = "-"
+                    slot.userFacingQuery = ""
+                    Log.i(
+                        TAG,
+                        "round=$round dispatch slot=${slot.index} platform=REDDIT " +
+                            "failover searchScope=subreddit " +
+                            "oldTarget=r/$activeSub replacementTarget=r/$cleanReplacement " +
+                            "query=\"-\" assignedQuery=\"$oldAssigned\" " +
+                            "replacementAssignedQuery=\"-\"",
+                    )
+                    slot.targetSubreddit = cleanReplacement
+                    sub = cleanReplacement
+                } else {
+                    sub = null
+                }
+            }
+            if (slotItems.isNotEmpty()) {
+                synchronized(items) {
+                    for ((_, item) in slotItems) {
+                        items += item
+                        producedTotal.incrementAndGet()
+                        slotProduced[slot.index] = true
+                    }
+                }
+            } else if (slotProduced[slot.index] != true) {
+                slotProduced[slot.index] = false
+            }
+        }
+
+        coroutineScope {
+            val jobs = ArrayList<kotlinx.coroutines.Job>()
+            for (slot in shredditSlots) {
+                jobs += launch {
+                    shredditSemaphore.withPermit { runSlot(slot, useShreddit = true) }
+                }
+            }
+            for (slot in embedOnlySlots) {
+                jobs += launch {
+                    embedSemaphore.withPermit { runSlot(slot, useShreddit = false) }
+                }
+            }
+            jobs.joinAll()
         }
         val label = when {
             producedTotal.get() > 0 -> "SUCCESS"

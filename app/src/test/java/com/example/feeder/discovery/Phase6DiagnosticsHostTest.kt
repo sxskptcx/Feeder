@@ -374,9 +374,9 @@ class Phase6DiagnosticsHostTest {
     }
 
     @Test
-    fun `reddit planning hot path timing on real subreddit asset`() {
+    fun `reddit planning hot path timing on real subreddit asset`() = runBlocking {
         val entries = loadSubredditAsset()
-        fun timed(label: String, block: () -> String) {
+        suspend fun timed(label: String, block: suspend () -> String) {
             val started = System.nanoTime()
             val detail = block()
             val ms = (System.nanoTime() - started) / 1_000_000L
@@ -414,6 +414,17 @@ class Phase6DiagnosticsHostTest {
                 random = Random(6102),
             )
             "selected=${selected.size}"
+        }
+        timed("selectRandomQueries36_cached") {
+            val selected = RedditDiscoveryPolicy.selectRandomQueries(
+                seedQueries = emptyList(),
+                count = 36,
+                formatMix = 0.5,
+                random = Random(6103),
+            )
+            "selected=${selected.size} fallbackCache=${FallbackQueryPolicy.expandedPoolCacheSize()} " +
+                "auditCache=${TopicSuffixPolicy.auditCacheSize()} " +
+                "auditedCache=${RedditDiscoveryPolicy.auditedFallbackCacheSize()}"
         }
     }
 
@@ -482,7 +493,8 @@ class Phase6DiagnosticsHostTest {
         for (run in 1..3) {
             val now = baseNow + (run - 1) * 60_000L
             clockNow = now
-            val recentQueries = history.map { it.query }.takeLast(QueryHistoryStore.COOLDOWN)
+            val recentEntries = history
+            val menuRotationOffset = run - 1
             val randomPlan = Random(seedBase + run * 13)
             val randomMix = Random(seedBase + run * 13 + 101)
             val randomRoute = Random(seedBase + run * 13 + 202)
@@ -510,16 +522,12 @@ class Phase6DiagnosticsHostTest {
                 allowedLanguages = listOf("en"),
                 popularityMix = profile.popularityMix,
                 random = randomMix,
-                recentQueries = recentQueries,
+                recentEntries = recentEntries,
+                nowMs = now,
                 graphPool = pool,
             )
-            // Mirrors DiscoveryWorker.loadSnapshot QueryHistoryStore.record(fallback).
             val fallbacks = mix.queries.filter { it.reason == QueryMixPolicy.REASON_FALLBACK }
                 .map { it.text }
-            val fallbackEntries = fallbacks.map {
-                QueryHistoryEntry(query = QueryHistoryCodec.cleanQuery(it), lastUsedAtMs = now)
-            }
-            history = QueryHistoryCodec.merge(history, fallbackEntries)
 
             val routes = SourceQueryRouter.route(
                 queries = mix.queries,
@@ -527,20 +535,42 @@ class Phase6DiagnosticsHostTest {
                 available = SourceWeightPolicy.SOURCES.toSet(),
                 allowedLanguages = listOf("en"),
                 random = randomRoute,
+                menuRotationOffset = menuRotationOffset,
+                preferDistinctVariants = true,
             ).routes
+            // Mirrors DiscoveryWorker.loadSnapshot: record routed menu/fallback
+            // queries through the rich history path, then routed graph only.
+            val dispatchedMenuFallback = routes.values.flatten()
+                .filter {
+                    it.reason == QueryMixPolicy.REASON_MENU ||
+                        it.reason == QueryMixPolicy.REASON_FALLBACK
+                }
+                .distinctBy { QueryHistoryCodec.normalizedKey(it.text) }
+                .map { query ->
+                    QueryHistoryEntry(
+                        query = QueryHistoryCodec.cleanQuery(query.text),
+                        lastUsedAtMs = now,
+                        matchedTopic = if (query.reason == QueryMixPolicy.REASON_MENU) {
+                            query.menuItem
+                        } else {
+                            ""
+                        },
+                    )
+                }
+            history = QueryHistoryCodec.merge(history, dispatchedMenuFallback)
             val candidateByText = HashMap<String, GraphQueryCandidate>()
             for (candidate in pool.candidates) {
                 candidateByText.putIfAbsent(
-                    candidate.query.trim().replace(Regex("\\s+"), " ").lowercase(),
+                    QueryHistoryCodec.normalizedKey(candidate.query),
                     candidate,
                 )
-                queryToCandidate[candidate.query.trim().lowercase()] = candidate
+                queryToCandidate[QueryHistoryCodec.normalizedKey(candidate.query)] = candidate
             }
             val dispatchedGraph = routes.values.flatten()
                 .filter { it.provenance.source == QueryMixPolicy.QueryProvenance.GRAPH }
-                .distinctBy { it.text.trim().replace(Regex("\\s+"), " ").lowercase() }
+                .distinctBy { QueryHistoryCodec.normalizedKey(it.text) }
                 .mapNotNull { query ->
-                    candidateByText[query.text.trim().replace(Regex("\\s+"), " ").lowercase()]
+                    candidateByText[QueryHistoryCodec.normalizedKey(query.text)]
                 }
             val graphInRoutes = routes.values.flatten()
                 .count { it.provenance.source == QueryMixPolicy.QueryProvenance.GRAPH }
@@ -567,13 +597,19 @@ class Phase6DiagnosticsHostTest {
                     "relaxation=${stats?.relaxationStepsUsed ?: emptyList<String>()} " +
                     "domains=${stats?.countsByDomain ?: emptyMap<String, Int>()} " +
                     "paths=${stats?.countsBySamplingPath ?: emptyMap<String, Int>()} " +
-                    "planElapsedMs=${pool.elapsedMs}",
+                    "planElapsedMs=${pool.elapsedMs} " +
+                    "menuBare=${mix.menuStats.selectedBare} menuCombos=${mix.menuStats.selectedCombos} " +
+                    "menuCooledSkipped=${mix.menuStats.cooledSkipped} " +
+                    "menuFallbackRepeats=${mix.menuStats.fallbackRepeats} " +
+                    "menuFallbackReason=\"${mix.menuStats.fallbackReason}\" " +
+                    "historyEntries=${history.size}",
             )
             val routedCounts = routes.mapValues { it.value.size }
             println("P6DIAG query_run_routes case=${case.label} run=$run routes=$routedCounts")
+            val dispatchedGraphKeys = dispatchedGraph
+                .mapTo(HashSet()) { QueryHistoryCodec.normalizedKey(it.query) }
             val unrecordedGraph = pool.candidates.filter { candidate ->
-                val key = candidate.query.trim().replace(Regex("\\s+"), " ").lowercase()
-                dispatchedGraph.none { it.query.trim().replace(Regex("\\s+"), " ").lowercase() == key }
+                QueryHistoryCodec.normalizedKey(candidate.query) !in dispatchedGraphKeys
             }
             println(
                 "P6DIAG query_run_unrecorded case=${case.label} run=$run " +
@@ -613,7 +649,7 @@ class Phase6DiagnosticsHostTest {
                 )
                 plansByText[source] = plan
                 for (q in plan.queries) {
-                    val key = q.text.trim().lowercase()
+                    val key = QueryHistoryCodec.normalizedKey(q.text)
                     val candidate = candidateByText[key] ?: queryToCandidate[key]
                     val targetId = candidate?.targetEntityId
                         ?: q.provenance.targetEntityId.takeIf { it != 0L }

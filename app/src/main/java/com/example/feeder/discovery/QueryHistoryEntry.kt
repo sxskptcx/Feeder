@@ -1,5 +1,6 @@
 package com.example.feeder.discovery
 
+import com.example.feeder.graph.QueryTextKey
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -43,6 +44,26 @@ object QueryHistoryCodec {
 
     fun cleanQuery(raw: String): String =
         raw.trim().replace(MULTI_SPACE, " ").take(QueryMixPolicy.MAX_QUERY_CHARS).trim()
+
+    /**
+     * Normalized lookup/merge key: lowercase, punctuation/whitespace
+     * normalized, and basic stemmed per token. "Fortnite edits" and
+     * "  fortnite   edit " therefore share the same key.
+     */
+    fun normalizedKey(raw: String): String {
+        val clean = cleanQuery(raw)
+        if (clean.isEmpty()) return ""
+        return QueryTextKey.of(clean).stems
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+    }
+
+    /** Newest entry matching [query] by normalized key, or null. */
+    fun find(entries: Collection<QueryHistoryEntry>, query: String): QueryHistoryEntry? {
+        val key = normalizedKey(query)
+        if (key.isEmpty()) return null
+        return entries.lastOrNull { normalizedKey(it.query) == key }
+    }
 
     fun sanitize(entry: QueryHistoryEntry): QueryHistoryEntry? {
         val clean = cleanQuery(entry.query)
@@ -89,19 +110,53 @@ object QueryHistoryCodec {
             .takeLast(limit.coerceAtLeast(1))
             .joinToString("\n") { it.query }
 
-    /** Merge new entries by case-insensitive query key (newest occurrence wins). */
+    /**
+     * Rich history entries for actually routed/dispatched menu and fallback
+     * queries only. Unrouted generated graph candidates are deliberately absent
+     * (graph candidates are persisted through GraphQueryProvider.recordDispatched).
+     */
+    fun dispatchedMenuFallbackEntries(
+        routes: Map<String, Collection<QueryMixPolicy.Query>>,
+        nowMs: Long,
+    ): List<QueryHistoryEntry> = routes.values
+        .asSequence()
+        .flatten()
+        .filter {
+            it.reason == QueryMixPolicy.REASON_MENU ||
+                it.reason == QueryMixPolicy.REASON_FALLBACK
+        }
+        .distinctBy { normalizedKey(it.text) }
+        .map { query ->
+            QueryHistoryEntry(
+                query = cleanQuery(query.text),
+                lastUsedAtMs = nowMs.coerceAtLeast(0L),
+                matchedTopic = if (query.reason == QueryMixPolicy.REASON_MENU) {
+                    query.menuItem
+                } else {
+                    ""
+                },
+            )
+        }
+        .toList()
+
+    /** Merge new entries by normalized (case/whitespace/stem) query key (newest wins), O(n). */
     fun merge(
         existing: Collection<QueryHistoryEntry>,
         incoming: Collection<QueryHistoryEntry>,
     ): List<QueryHistoryEntry> {
-        val merged = ArrayList<QueryHistoryEntry>()
-        for (entry in existing) sanitize(entry)?.let { merged += it }
+        val merged = LinkedHashMap<String, QueryHistoryEntry>()
+        for (entry in existing) {
+            val clean = sanitize(entry) ?: continue
+            val key = normalizedKey(clean.query)
+            merged.remove(key)
+            merged[key] = clean
+        }
         for (raw in incoming) {
             val entry = sanitize(raw) ?: continue
-            val key = entry.query.lowercase()
-            merged.removeAll { it.query.equals(key, ignoreCase = true) }
-            merged += entry
+            val key = normalizedKey(entry.query)
+            merged.remove(key)
+            merged[key] = entry
         }
-        return merged.takeLast(MAX_ENTRIES)
+        return merged.values.toList().takeLast(MAX_ENTRIES)
     }
 }

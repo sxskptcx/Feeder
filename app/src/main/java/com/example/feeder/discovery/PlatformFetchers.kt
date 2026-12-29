@@ -593,6 +593,7 @@ object PlatformFetchers {
         round: Int = 0,
         excludedSubreddits: Set<String> = emptySet(),
         attemptedQueries: Set<String> = emptySet(),
+        excludedUrls: Set<String> = emptySet(),
     ): List<FeedItem> = fetchRedditDetailed(
         limit = limit,
         queries = queries,
@@ -604,6 +605,7 @@ object PlatformFetchers {
         round = round,
         excludedSubreddits = excludedSubreddits,
         attemptedQueries = attemptedQueries,
+        excludedUrls = excludedUrls,
     ).items
 
     suspend fun fetchRedditDetailed(
@@ -617,6 +619,7 @@ object PlatformFetchers {
         round: Int = 0,
         excludedSubreddits: Set<String> = emptySet(),
         attemptedQueries: Set<String> = emptySet(),
+        excludedUrls: Set<String> = emptySet(),
     ): RedditFetchResult = RedditDiscoveryFetchers.fetchRedditDetailed(
         limit = limit,
         queries = queries,
@@ -628,6 +631,7 @@ object PlatformFetchers {
         round = round,
         excludedSubreddits = excludedSubreddits,
         attemptedQueries = attemptedQueries,
+        excludedUrls = excludedUrls,
     )
 
     // ------------------------------------------------------------------

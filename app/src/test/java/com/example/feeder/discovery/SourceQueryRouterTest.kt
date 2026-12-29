@@ -141,7 +141,7 @@ class SourceQueryRouterTest {
     }
 
     @Test
-    fun everySourceSlicePreservesGlobalComfortShareAndCarriesMenuIdentity() {
+    fun everySourceSliceCarriesDistinctMenuVariantsAndWeightedMenuIdentity() {
         val input = QueryMixPolicy.mix(
             menu = listOf(
                 QueryMixPolicy.MenuSeed("Minecraft", 0.8, "Gaming"),
@@ -149,27 +149,32 @@ class SourceQueryRouterTest {
             ),
             comfort = 0.5,
             formatMix = 0.5,
-                count = 100,
+            count = 100,
             random = Random(4),
         ).queries
-        val plan = SourceQueryRouter.route(input, SourceWeightPolicy.EQUAL)
+        val plan = SourceQueryRouter.route(
+            input,
+            SourceWeightPolicy.EQUAL,
+            preferDistinctVariants = true,
+        )
         val active = plan.routes.filterValues { it.isNotEmpty() }
         assertEquals(SourceWeightPolicy.SOURCES.toSet(), active.keys)
+        val menuTexts = ArrayList<String>()
         for ((source, slice) in active) {
             assertTrue("$source slice empty", slice.size >= 10)
-            val menu = slice.count { it.reason == QueryMixPolicy.REASON_MENU }
-            val free = slice.size - menu
-            assertTrue("$source menu=$menu free=$free", kotlin.math.abs(menu - free) <= 2)
+            val menu = slice.filter { it.reason == QueryMixPolicy.REASON_MENU }
+            val free = slice.size - menu.size
+            assertTrue("$source menu=${menu.size} free=$free", menu.isNotEmpty() && free > 0)
             assertEquals(slice.size, slice.distinctBy { it.text.lowercase() }.size)
-            assertTrue(slice.filter { it.reason == QueryMixPolicy.REASON_MENU }.all { it.menuItem.isNotBlank() })
-            val minecraft = slice.count {
-                it.reason == QueryMixPolicy.REASON_MENU && it.menuItem == "Minecraft"
-            }
-            val kotlin = slice.count {
-                it.reason == QueryMixPolicy.REASON_MENU && it.menuItem == "Kotlin"
-            }
-            assertTrue("$source minecraft=$minecraft kotlin=$kotlin", minecraft > kotlin)
+            assertTrue(menu.all { it.menuItem.isNotBlank() })
+            menuTexts += menu.map { QueryHistoryCodec.normalizedKey(it.text) }
         }
+        // Cross-platform variants are distributed distinctly when available.
+        assertEquals(menuTexts.size, menuTexts.toSet().size)
+        val allMenu = plan.routes.values.flatten().filter { it.reason == QueryMixPolicy.REASON_MENU }
+        val minecraft = allMenu.count { it.menuItem == "Minecraft" }
+        val kotlin = allMenu.count { it.menuItem == "Kotlin" }
+        assertTrue("minecraft=$minecraft kotlin=$kotlin", minecraft > kotlin)
     }
 
     @Test

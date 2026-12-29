@@ -18,6 +18,8 @@ package com.example.feeder.discovery
  */
 object TopicSuffixPolicy {
 
+    private val WHITESPACE = Regex("\\s+")
+
     /** Universal, domain-safe suffixes for open/unknown topics. */
     val UNIVERSAL_SUFFIXES: List<String> = listOf(
         "explained",
@@ -725,7 +727,7 @@ object TopicSuffixPolicy {
     private val CATEGORY_ALIASES: Map<String, String> = buildMap {
         CATEGORY_SUFFIXES.keys.forEach { category ->
             put(category.lowercase(), category)
-            put(category.lowercase().replace("&", "and").replace(Regex("\\s+"), " "), category)
+            put(category.lowercase().replace("&", "and").replace(WHITESPACE, " "), category)
         }
         mapOf(
             "diy" to "Craft & DIY",
@@ -832,7 +834,7 @@ object TopicSuffixPolicy {
 
     /** Resolves an explicit category/alias; null when truly unknown. */
     fun normalizeCategory(category: String): String? {
-        val clean = category.trim().lowercase().replace(Regex("\\s+"), " ")
+        val clean = category.trim().lowercase().replace(WHITESPACE, " ")
         if (clean.isEmpty()) return null
         return CATEGORY_ALIASES[clean]
     }
@@ -840,16 +842,26 @@ object TopicSuffixPolicy {
     /** Resolves category from the explicit label or the known fallback topic bank. */
     fun resolveCategory(category: String, topic: String = ""): String? {
         normalizeCategory(category)?.let { return it }
-        val cleanTopic = topic.trim().lowercase().replace(Regex("\\s+"), " ")
+        val cleanTopic = topic.trim().lowercase().replace(WHITESPACE, " ")
         if (cleanTopic.isEmpty()) return null
         return FallbackQueryPolicy.categoryOfTopic(cleanTopic)
     }
 
+    private val suffixesCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
     /** Category- and sub-topic-guarded suffixes; unknown/open topics get universal suffixes. */
     fun suffixesFor(category: String, topic: String = ""): List<String> {
-        val canonical = resolveCategory(category, topic)
+        val cleanTopic = topic.trim().lowercase().replace(WHITESPACE, " ")
+        val cacheKey = category.trim().lowercase() + "|" + cleanTopic
+        suffixesCache[cacheKey]?.let { return it }
+        val computed = suffixesForUncached(category, cleanTopic)
+        if (suffixesCache.size < 4_000) suffixesCache.putIfAbsent(cacheKey, computed)
+        return computed
+    }
+
+    private fun suffixesForUncached(category: String, key: String): List<String> {
+        val canonical = resolveCategory(category, key)
         val base = canonical?.let { CATEGORY_SUFFIXES[it] } ?: UNIVERSAL_SUFFIXES
-        val key = topic.trim().lowercase().replace(Regex("\\s+"), " ")
         if (key.isEmpty()) return base
         var suffixes = base
         TOPIC_SUFFIX_ALLOWLIST[key]?.let { allow ->
@@ -882,11 +894,13 @@ object TopicSuffixPolicy {
     }
 
     /** Longest weird modifier prefix, or null. */
+    private val WEIRD_MODIFIERS_SORTED: List<String> by lazy {
+        WEIRD_MODIFIERS.sortedByDescending { it.length }
+    }
+
     fun weirdModifierOf(text: String): String? {
         val lower = text.trim().lowercase()
-        return WEIRD_MODIFIERS
-            .sortedByDescending { it.length }
-            .firstOrNull { lower.startsWith("$it ") }
+        return WEIRD_MODIFIERS_SORTED.firstOrNull { lower.startsWith("$it ") }
     }
 
     /**
@@ -897,8 +911,22 @@ object TopicSuffixPolicy {
      * "miniature worlds", ...) are never treated as weird when the whole
      * query starts with the known clean topic.
      */
+    private val weirdCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     fun isWeirdQuery(text: String): Boolean {
-        val clean = text.trim().lowercase().replace(Regex("\\s+"), " ")
+        val clean = text.trim().lowercase().replace(WHITESPACE, " ")
+        if (clean.isEmpty()) return false
+        weirdCache[clean]?.let { return it }
+        val computed = isWeirdQueryUncached(clean)
+        if (weirdCache.size < MAX_WEIRD_CACHE_ENTRIES) {
+            weirdCache.putIfAbsent(clean, computed)
+        }
+        return computed
+    }
+
+    private const val MAX_WEIRD_CACHE_ENTRIES: Int = 24_000
+
+    private fun isWeirdQueryUncached(clean: String): Boolean {
         val modifier = weirdModifierOf(clean) ?: return false
         val fullTopic = FallbackQueryPolicy.longestTopicPrefix(clean)
         if (fullTopic != null && fullTopic.first.startsWith("$modifier ")) return false
@@ -922,9 +950,27 @@ object TopicSuffixPolicy {
      * that category. Non-fallback/menu queries are reported honestly as open
      * with their known suffix (never falsely flagged as incoherent).
      */
+    private val auditCache = java.util.concurrent.ConcurrentHashMap<String, QueryAudit>()
+
+    /** Test/diagnostic helper: number of cached audit results. */
+    internal fun auditCacheSize(): Int = auditCache.size
+
     fun audit(query: String): QueryAudit {
-        val clean = query.trim().lowercase().replace(Regex("\\s+"), " ")
+        val clean = query.trim().lowercase().replace(WHITESPACE, " ")
         if (clean.isEmpty()) return QueryAudit(query = query)
+        auditCache[clean]?.let { cached ->
+            return if (cached.query == query) cached else cached.copy(query = query)
+        }
+        val computed = auditUncached(query, clean)
+        if (auditCache.size < MAX_AUDIT_CACHE_ENTRIES) {
+            auditCache.putIfAbsent(clean, computed)
+        }
+        return computed
+    }
+
+    private const val MAX_AUDIT_CACHE_ENTRIES: Int = 24_000
+
+    private fun auditUncached(query: String, clean: String): QueryAudit {
         val modifier = weirdModifierOf(clean)
         val fullTopic = FallbackQueryPolicy.longestTopicPrefix(clean)
         // A clean seed topic that starts with a modifier-like word wins over

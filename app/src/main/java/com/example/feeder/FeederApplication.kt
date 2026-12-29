@@ -20,6 +20,7 @@ import com.example.feeder.storage.FeedStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Starts the app-scoped resolver before any feed URL can be resolved, and
@@ -60,6 +61,13 @@ class FeederApplication : Application() {
         DiscoveryLedger.init(this)
         com.example.feeder.discovery.reddit.RedditSessionStore.init(this)
         PlatformFetchers.initSubredditMatcher(this)
+        // Warm the Reddit fallback query/audit cache off the main thread so
+        // the first Refeed never pays the cold query-planning cost inline.
+        applicationScope.launch {
+            runCatching {
+                com.example.feeder.discovery.RedditDiscoveryPolicy.prewarm(0.5)
+            }
+        }
         DiscoveryWorker.enqueuePeriodic(this)
         DiscoveryWorker.enqueue(this)
         // Best-effort backfill of evidence for eats captured before 2.9a.

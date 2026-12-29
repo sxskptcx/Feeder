@@ -39,6 +39,18 @@ object QueryMixPolicy {
     const val MIN_KEYWORD_WORDS: Int = 2
     const val MAX_KEYWORD_WORDS: Int = 4
 
+    /** Persistent cooldown for dispatched menu combos (rich history window). */
+    const val MENU_COOLDOWN_MS: Long = 20L * 60L * 1000L
+
+    /** Cooldown for free fallback/graph filtering against the full 600-entry history. */
+    const val FALLBACK_COOLDOWN_MS: Long = 24L * 60L * 60L * 1000L
+
+    /** Per-run menu variant cap for a single-item menu so 3 Refeeds rotate. */
+    private const val MENU_SINGLE_ITEM_CAP: Int = 4
+
+    /** Minimum per-run menu variant budget for multi-item menus. */
+    private const val MENU_MULTI_ITEM_MIN_BUDGET: Int = 12
+
     /** Bare menu keywords get a strong boost so they are searched frequently. */
     private const val BARE_TOPIC_BOOST: Double = 4.0
 
@@ -119,9 +131,20 @@ object QueryMixPolicy {
         val menuShare: Double,
         val fallbackShare: Double = 0.0,
         val graphShare: Double = 0.0,
+        /** Cooldown/rotation diagnostics for the menu slice selected this run. */
+        val menuStats: MenuSelectionStats = MenuSelectionStats(),
     ) {
         fun byReason(reason: String): List<Query> = queries.filter { it.reason == reason }
     }
+
+    data class MenuSelectionStats(
+        val cooledSkipped: Int = 0,
+        val fallbackRepeats: Int = 0,
+        val fallbackReason: String = "",
+        val selectedBare: Int = 0,
+        val selectedCombos: Int = 0,
+        val historyEntries: Int = 0,
+    )
 
     private data class MenuEntry(
         val text: String,
@@ -155,13 +178,14 @@ object QueryMixPolicy {
         formatMix: Double,
         random: Random,
         subcategory: String = "",
+        normalizedKeys: Boolean = true,
     ): List<MenuEntry> {
         val forms = LinkedHashMap<String, MenuEntry>()
         fun add(text: String, bare: Boolean = false) {
             val clean = cleanQuery(text)
             if (!isRealQuery(clean)) return
-            val key = clean.lowercase()
-            if (key in forms) return
+            val key = if (normalizedKeys) QueryHistoryCodec.normalizedKey(clean) else clean.lowercase()
+            if (key.isEmpty() || key in forms) return
             forms[key] = MenuEntry(
                 text = clean,
                 weight = if (bare) weight * BARE_TOPIC_BOOST else weight,
@@ -342,6 +366,15 @@ object QueryMixPolicy {
         popularityMix: Double = 0.5,
         recentQueries: Collection<String> = emptyList(),
         /**
+         * Full rich history window (up to 600 entries) used for menu/free
+         * cooldown filtering. Legacy [recentQueries] remains supported.
+         */
+        recentEntries: Collection<QueryHistoryEntry> = emptyList(),
+        /** Epoch ms used to evaluate rich-history cooldowns; 0 treats entries as recent. */
+        nowMs: Long = 0L,
+        menuCooldownMs: Long = MENU_COOLDOWN_MS,
+        fallbackCooldownMs: Long = FALLBACK_COOLDOWN_MS,
+        /**
          * Optional pure graph candidate pool from [GraphQueryProvider]. Null
          * keeps the deterministic fallback-only mix and benchmark callers
          * byte-for-byte unchanged; SQLite never enters this policy.
@@ -366,17 +399,61 @@ object QueryMixPolicy {
         fun allowedLanguage(text: String): Boolean =
             languages.isEmpty() || LanguagePolicy.allowsText(text, languages)
 
+        fun activeEntry(entry: QueryHistoryEntry, windowMs: Long): Boolean {
+            val last = entry.lastUsedAtMs
+            if (last <= 0L) return true
+            if (nowMs <= 0L) return true
+            return nowMs < last + windowMs.coerceAtLeast(0L)
+        }
+
+        val menuCooldownKeys = HashSet<String>()
+        val recentFreeKeys = HashSet<String>()
+        val lastUsedByKey = HashMap<String, Long>()
+        for (entry in recentEntries) {
+            val key = QueryHistoryCodec.normalizedKey(entry.query)
+            if (key.isEmpty()) continue
+            val last = entry.lastUsedAtMs
+            if (last > 0L && (lastUsedByKey[key] == null || last > lastUsedByKey.getValue(key))) {
+                lastUsedByKey[key] = last
+            }
+            if (activeEntry(entry, menuCooldownMs)) menuCooldownKeys += key
+            if (activeEntry(entry, fallbackCooldownMs)) recentFreeKeys += key
+        }
+        for (raw in recentQueries) {
+            val key = QueryHistoryCodec.normalizedKey(raw)
+            if (key.isEmpty()) continue
+            menuCooldownKeys += key
+            recentFreeKeys += key
+        }
+
+        // Rich menu cooldown/rotation is enabled for live/worker runs (nowMs
+        // supplied or rich history present). Pure benchmark callers that pass
+        // neither preserve the captured baseline mix byte-for-byte.
+        val useRichMenu = nowMs > 0L || recentEntries.isNotEmpty() || recentQueries.isNotEmpty()
+        fun dedupeKey(text: String): String =
+            if (useRichMenu) QueryHistoryCodec.normalizedKey(text) else cleanQuery(text).lowercase()
+
         // --- Menu keyword pool (bare terms + clean 2-3 word combos) ---
-        val bareMenuPool = ArrayList<MenuEntry>()
-        val comboMenuPool = ArrayList<MenuEntry>()
+        data class MenuItemPool(
+            val topic: String,
+            val weight: Double,
+            val forms: List<MenuEntry>,
+        )
+        val menuPools = ArrayList<MenuItemPool>()
         for (seed in menu) {
             val topic = seed.topic.replace(Regex("\\s+"), " ").trim()
             if (topic.isEmpty() || !isRealQuery(topic)) continue
             val weight = seedWeight(seed)
-            for (entry in menuForms(topic, weight, seed.category, format, random, seed.subcategory)) {
-                if (!allowed(entry.text) || !allowedLanguage(entry.text)) continue
-                if (entry.bare) bareMenuPool += entry else comboMenuPool += entry
-            }
+            val forms = menuForms(
+                topic = topic,
+                weight = weight,
+                category = seed.category,
+                formatMix = format,
+                random = random,
+                subcategory = seed.subcategory,
+                normalizedKeys = useRichMenu,
+            ).filter { allowed(it.text) && allowedLanguage(it.text) }
+            if (forms.isNotEmpty()) menuPools += MenuItemPool(topic, weight, forms)
         }
 
         val targetMenuCount = (c * total).roundToInt().coerceIn(0, total)
@@ -394,8 +471,8 @@ object QueryMixPolicy {
             provenance: QueryProvenance = QueryProvenance(),
         ): Boolean {
             if (picked.size >= total) return false
-            val key = text.lowercase()
-            if (!seen.add(key)) return false
+            val key = dedupeKey(text)
+            if (key.isEmpty() || !seen.add(key)) return false
             picked += Draft(
                 text,
                 reason,
@@ -408,11 +485,19 @@ object QueryMixPolicy {
             return true
         }
 
-        // 1. Always place every allowed bare menu keyword first (sorted by item weight).
-        var menuDrawn = 0
-        if (targetMenuCount > 0) {
+        // 1-2. Rotate a bounded menu variant window per run. Bare topics stay
+        // eligible (router rotates which platform receives each bare topic),
+        // while combos honor the persistent rich-history cooldown and only
+        // fall back to the oldest cooled combo when the fresh pool is exhausted.
+        var cooledSkipped = 0
+        var fallbackRepeats = 0
+        val fallbackReasons = LinkedHashSet<String>()
+        if (targetMenuCount > 0 && menuPools.isNotEmpty() && !useRichMenu) {
+            var menuDrawnLegacy = 0
+            val bareMenuPool = menuPools.flatMap { pool -> pool.forms.filter { it.bare } }
+            val comboMenuPool = menuPools.flatMap { pool -> pool.forms.filterNot { it.bare } }
             for (entry in bareMenuPool.sortedByDescending { it.weight }) {
-                if (menuDrawn >= targetMenuCount) break
+                if (menuDrawnLegacy >= targetMenuCount) break
                 if (addDraft(
                         entry.text,
                         REASON_MENU,
@@ -423,12 +508,11 @@ object QueryMixPolicy {
                         provenance = QueryProvenance(source = QueryProvenance.MENU),
                     )
                 ) {
-                    menuDrawn++
+                    menuDrawnLegacy++
                 }
             }
-            // 2. Fill remaining menu slots with weighted clean 2-3 word combos.
             val unvisited = comboMenuPool.toMutableList()
-            while (menuDrawn < targetMenuCount && unvisited.isNotEmpty() && picked.size < total) {
+            while (menuDrawnLegacy < targetMenuCount && unvisited.isNotEmpty() && picked.size < total) {
                 val index = weightedIndex(unvisited.map { it.weight }, random)
                 val entry = unvisited.removeAt(index)
                 if (addDraft(
@@ -441,31 +525,116 @@ object QueryMixPolicy {
                         provenance = QueryProvenance(source = QueryProvenance.MENU),
                     )
                 ) {
-                    menuDrawn++
+                    menuDrawnLegacy++
                 }
             }
+        } else if (targetMenuCount > 0 && menuPools.isNotEmpty()) {
+            val itemCount = menuPools.size
+            val menuBudget = when {
+                itemCount == 1 -> minOf(targetMenuCount, MENU_SINGLE_ITEM_CAP)
+                else -> minOf(
+                    targetMenuCount,
+                    maxOf(itemCount * 4, MENU_MULTI_ITEM_MIN_BUDGET),
+                )
+            }
+            val quotas = allocateMenuQuotas(menuPools.map { it.weight }, menuBudget)
+            for ((index, pool) in menuPools.withIndex()) {
+                val quota = quotas.getOrElse(index) { 0 }.coerceAtLeast(0)
+                if (quota <= 0) continue
+                var addedForItem = 0
+                val bare = pool.forms.firstOrNull { it.bare }
+                if (bare != null && addedForItem < quota) {
+                    if (addDraft(
+                            bare.text,
+                            REASON_MENU,
+                            bare.weight / BARE_TOPIC_BOOST,
+                            bare.menuItem,
+                            bare = true,
+                            menuSubcategory = bare.menuSubcategory,
+                            provenance = QueryProvenance(source = QueryProvenance.MENU),
+                        )
+                    ) {
+                        addedForItem++
+                    }
+                }
+                val combos = pool.forms.filter { !it.bare }
+                val freshCombos = combos
+                    .filter { QueryHistoryCodec.normalizedKey(it.text) !in menuCooldownKeys }
+                    .shuffled(random)
+                val cooledCombos = combos
+                    .filter { QueryHistoryCodec.normalizedKey(it.text) in menuCooldownKeys }
+                    .sortedWith(
+                        compareBy<MenuEntry> {
+                            lastUsedByKey[QueryHistoryCodec.normalizedKey(it.text)] ?: Long.MAX_VALUE
+                        }.thenBy { it.text.lowercase() },
+                    )
+                var cooledAdded = 0
+                for (entry in freshCombos) {
+                    if (addedForItem >= quota) break
+                    if (addDraft(
+                            entry.text,
+                            REASON_MENU,
+                            entry.weight,
+                            entry.menuItem,
+                            bare = false,
+                            menuSubcategory = entry.menuSubcategory,
+                            provenance = QueryProvenance(source = QueryProvenance.MENU),
+                        )
+                    ) {
+                        addedForItem++
+                    }
+                }
+                if (addedForItem < quota) {
+                    for (entry in cooledCombos) {
+                        if (addedForItem >= quota) break
+                        if (addDraft(
+                                entry.text,
+                                REASON_MENU,
+                                entry.weight,
+                                entry.menuItem,
+                                bare = false,
+                                menuSubcategory = entry.menuSubcategory,
+                                provenance = QueryProvenance(source = QueryProvenance.MENU),
+                            )
+                        ) {
+                            addedForItem++
+                            cooledAdded++
+                            fallbackRepeats++
+                            fallbackReasons += "exhausted_menu_pool(r=${pool.topic},fresh=0)"
+                        }
+                    }
+                }
+                cooledSkipped += (cooledCombos.size - cooledAdded).coerceAtLeast(0)
+            }
         }
+        val menuDrawn = picked.size
 
-        // 3. Free share: ONLY up to targetFreeCount when menu supplied queries
-        //    (so comfort=1.0 stays 100% pure menu keywords without padding
-        //    with unrelated topics!). When menu is empty, fill up to total.
-        val freeAllowance = if (menuDrawn > 0) targetFreeCount else total
+        // 3. Free share fills all remaining slots for comfort < 1.0 (so a
+        //    capped menu variant window never shrinks the mix), or stays empty
+        //    at comfort=1.0 (pure menu mode).
+        val freeAllowance = when {
+            menuDrawn <= 0 -> total
+            !useRichMenu -> targetFreeCount
+            c >= 1.0 -> 0
+            else -> (total - menuDrawn).coerceAtLeast(0)
+        }
         var freeDrawn = 0
-        val recent = recentQueries
+        val legacyRecent = recentQueries
             .map { cleanQuery(it).lowercase() }
             .filter { it.isNotEmpty() }
             .toSet()
+        val recent = if (useRichMenu) recentFreeKeys else legacyRecent
         val graphCandidates = graphPool?.candidates.orEmpty()
         val hasGraphPool = graphCandidates.isNotEmpty()
 
         // 3a. Graph-connected candidates first; deterministic fallback pads any
         //     shortfall below so discovery never stalls on a small/empty graph.
         if (hasGraphPool && freeDrawn < freeAllowance && picked.size < total) {
-            val usedKeys = picked.mapTo(HashSet()) { it.text.lowercase() }
+            val usedKeys = picked.mapTo(HashSet()) { dedupeKey(it.text) }
             for (candidate in graphCandidates) {
                 if (freeDrawn >= freeAllowance || picked.size >= total) break
                 val text = cleanQuery(candidate.query)
-                val key = text.lowercase()
+                val key = dedupeKey(text)
                 if (key.isEmpty() || key in recent || key in usedKeys) continue
                 if (!allowed(text) || !allowedLanguage(text)) continue
                 if (addDraft(
@@ -485,15 +654,15 @@ object QueryMixPolicy {
             val fallbackAll = FallbackQueryPolicy.pool(format, random, popularityMix)
                 .filter { allowed(it) }
             val filtered = fallbackAll.filter { allowedLanguage(it) }
-            val base = filtered.ifEmpty { fallbackAll }.distinctBy { it.lowercase() }
+            val base = filtered.ifEmpty { fallbackAll }.distinctBy { dedupeKey(it) }
             val freshBase = if (recent.isEmpty()) {
                 base
             } else {
-                base.filter { it.lowercase() !in recent }.ifEmpty { base }
+                base.filter { dedupeKey(it) !in recent }.ifEmpty { base }
             }
             val fresh = if (hasGraphPool) {
-                val used = picked.mapTo(HashSet()) { it.text.lowercase() }
-                freshBase.filter { it.lowercase() !in used }.ifEmpty { freshBase }
+                val used = picked.mapTo(HashSet()) { dedupeKey(it.text) }
+                freshBase.filter { dedupeKey(it) !in used }.ifEmpty { freshBase }
             } else {
                 freshBase
             }
@@ -578,11 +747,56 @@ object QueryMixPolicy {
             menuShare = queries.filter { it.reason == REASON_MENU }.sumOf { it.weight },
             fallbackShare = queries.filter { it.reason == REASON_FALLBACK }.sumOf { it.weight },
             graphShare = queries.filter { it.reason == REASON_GRAPH }.sumOf { it.weight },
+            menuStats = MenuSelectionStats(
+                cooledSkipped = cooledSkipped,
+                fallbackRepeats = fallbackRepeats,
+                fallbackReason = if (fallbackRepeats > 0) {
+                    fallbackReasons.joinToString(";")
+                } else {
+                    ""
+                },
+                selectedBare = picked.count { it.reason == REASON_MENU && it.bare },
+                selectedCombos = picked.count { it.reason == REASON_MENU && !it.bare },
+                historyEntries = recentEntries.size,
+            ),
         )
     }
 
     private fun seedWeight(seed: MenuSeed): Double =
         if (seed.weight.isFinite()) seed.weight.coerceIn(0.05, 1.0) else 0.5
+
+    /** Weighted menu-variant budget allocation with a floor of 1 when possible. */
+    private fun allocateMenuQuotas(weights: List<Double>, total: Int): List<Int> {
+        val count = weights.size
+        if (count == 0 || total <= 0) return List(count) { 0 }
+        val clean = weights.map { if (it.isFinite() && it > 0.0) it else 0.0 }
+        val minEach = if (total >= count) 1 else 0
+        val remaining = (total - minEach * count).coerceAtLeast(0)
+        val sum = clean.sum()
+        val raw = if (sum > 0.0) {
+            clean.map { minEach + remaining.toDouble() * it / sum }
+        } else {
+            clean.map { minEach + remaining.toDouble() / count }
+        }
+        val out = raw.map { it.toInt() }.toMutableList()
+        var left = total - out.sum()
+        val order = raw.indices.sortedWith(
+            compareByDescending<Int> { raw[it] - raw[it].toInt() }
+                .thenByDescending { clean[it] }
+                .thenBy { it },
+        )
+        var cursor = 0
+        while (left > 0 && order.isNotEmpty()) {
+            val idx = order[cursor % order.size]
+            if (out[idx] < total) {
+                out[idx] = out[idx] + 1
+                left--
+            }
+            cursor++
+            if (cursor > order.size * (total + 1)) break
+        }
+        return out
+    }
 
     private fun weightedIndex(weights: List<Double>, random: Random): Int {
         if (weights.isEmpty()) return 0

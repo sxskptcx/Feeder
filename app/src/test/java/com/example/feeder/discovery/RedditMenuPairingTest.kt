@@ -109,7 +109,7 @@ class RedditMenuPairingTest {
     }
 
     @Test
-    fun `reddit plan contains paired standalone subreddit standalone topic and random slot kinds`() {
+    fun `reddit plan contains paired and standalone subreddit kinds without duplicate bare global topic`() {
         val mix = QueryMixPolicy.mix(
             menu = listOf(
                 QueryMixPolicy.MenuSeed("nature", 0.8, "Nature_&_Wildlife"),
@@ -130,11 +130,15 @@ class RedditMenuPairingTest {
         val kinds = plan.queries.map { it.slotKind }.toSet()
         assertTrue("expected MENU_PAIRED in $kinds", RedditDiscoveryPolicy.SLOT_MENU_PAIRED in kinds)
         assertTrue("expected MENU_SUBREDDIT in $kinds", RedditDiscoveryPolicy.SLOT_MENU_SUBREDDIT in kinds)
-        assertTrue("expected MENU_TOPIC in $kinds", RedditDiscoveryPolicy.SLOT_MENU_TOPIC in kinds)
         assertTrue("expected RANDOM in $kinds", RedditDiscoveryPolicy.SLOT_RANDOM in kinds)
-        // Unique query keys (slot kind + target + text) and bounded plan size.
+        // "nature" is already covered by the scoped r/videos search; no duplicate
+        // standalone global topic slot is emitted.
+        assertTrue(plan.queries.none {
+            it.slotKind == RedditDiscoveryPolicy.SLOT_MENU_TOPIC &&
+                QueryHistoryCodec.normalizedKey(it.text) == "nature"
+        })
         val keys = plan.queries.map {
-            "${it.slotKind}|${it.targetSubreddit}|${RedditDiscoveryPolicy.queryKey(it.text)}"
+            "${it.slotKind}|${it.targetSubreddit}|${QueryHistoryCodec.normalizedKey(it.text)}"
         }
         assertEquals(keys.size, keys.distinct().size)
         assertTrue(plan.queries.size <= 8)

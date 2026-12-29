@@ -17,6 +17,9 @@ object FetchBudgetPolicy {
     /** Hard cap for any source or fill round. */
     const val HARD_DEADLINE_MS: Long = 20_000L
 
+    /** Round 2+ is skipped when the remaining overall fill budget is below this. */
+    const val MIN_FETCH_BUDGET_MS: Long = 4_000L
+
     const val MAX_CONCURRENCY: Int = 4
     const val MAX_ATTEMPTS_WHEN_EMPTY: Int = 2
     const val MAX_ATTEMPTS_WHEN_UNDER_QUOTA: Int = 2

@@ -50,6 +50,8 @@ object DiscoveryFillPolicy {
         maxRounds: Int = DEFAULT_MAX_ROUNDS,
         existingUrls: Set<String> = emptySet(),
         minCommitItems: Int = DEFAULT_MIN_COMMIT_ITEMS,
+        /** Minimum remaining fill budget required to start a round beyond the first. */
+        minRoundBudgetMs: Long = FetchBudgetPolicy.MIN_FETCH_BUDGET_MS,
         nowMs: () -> Long = { System.currentTimeMillis() },
         onRound: ((round: Int, deficits: Map<String, Int>) -> Unit)? = null,
         /** Called as soon as ONE source's result is accepted (progressive commit). */
@@ -75,6 +77,12 @@ object DiscoveryFillPolicy {
             val sourcesToRun = deficits.filterValues { it > 0 }.keys.toList()
             if (sourcesToRun.isEmpty()) break
             if (nowMs() >= overallDeadlineAt) break
+            if (round > 1 &&
+                FetchBudgetPolicy.remainingMs(overallDeadlineAt, nowMs()) <
+                minRoundBudgetMs.coerceAtLeast(0L)
+            ) {
+                break
+            }
             roundsRun = round
             onRound?.invoke(round, deficits)
 

@@ -55,7 +55,9 @@ object RedditSlotPlanner {
         for (raw in explicit + topicQueries) {
             val clean = RedditDiscoveryPolicy.normalizeQuery(raw)
             if (clean.isEmpty() || !QueryMixPolicy.isRealQuery(clean)) continue
-            out.putIfAbsent(clean.lowercase(), clean)
+            val key = QueryHistoryCodec.normalizedKey(clean)
+            if (key.isEmpty()) continue
+            out.putIfAbsent(key, clean)
             if (out.size >= 15) break
         }
         return out.values.toList()

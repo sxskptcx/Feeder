@@ -62,6 +62,21 @@ interface RedditSubredditSource {
         limit: Int,
         afterCursor: String? = null,
     ): RedditFetchResult
+
+    /**
+     * Extended search carrying post ids already seen/played by the caller.
+     * Sources that resolve canonical post pages use it to skip already-seen
+     * results before spending a request; simpler sources ignore it.
+     */
+    suspend fun search(
+        subreddit: String,
+        query: String,
+        sort: String,
+        timeWindow: String,
+        limit: Int,
+        afterCursor: String?,
+        excludedPostIds: Set<String>,
+    ): RedditFetchResult = search(subreddit, query, sort, timeWindow, limit, afterCursor)
 }
 
 /** Session-health callbacks invoked by the chain when Shreddit responds. */
@@ -143,7 +158,12 @@ class RedditSourceChain(
                     runCatching { callbacks.onHealthy() }
                 }
                 RedditFetchOutcome.EXPIRED, RedditFetchOutcome.CHALLENGED -> {
-                    runCatching { callbacks.onFailure(withLatency.outcome, withLatency.errorCode) }
+                    // A single subreddit/search page returning a 200 app shell
+                    // without posts is a per-target empty/unavailable surface,
+                    // not proof the whole burner session is invalid.
+                    if (withLatency.errorCode != "APP_SHELL_EMPTY") {
+                        runCatching { callbacks.onFailure(withLatency.outcome, withLatency.errorCode) }
+                    }
                 }
                 RedditFetchOutcome.THROTTLED -> {
                     runCatching { callbacks.onThrottle(withLatency.errorCode) }
@@ -186,6 +206,7 @@ class RedditSourceChain(
         afterCursor: String? = null,
         deadlineAtMs: Long? = null,
         cutoffEpochMs: Long = 0L,
+        excludedPostIds: Set<String> = emptySet(),
     ): RedditFetchResult {
         val attempts = ArrayList<String>()
         val chain = buildList {
@@ -198,7 +219,17 @@ class RedditSourceChain(
             attempts = attempts,
             deadlineAtMs = deadlineAtMs,
             cutoffEpochMs = cutoffEpochMs,
-            call = { source -> source.search(subreddit, query, sort, timeWindow, limit, afterCursor) },
+            call = { source ->
+                source.search(
+                    subreddit,
+                    query,
+                    sort,
+                    timeWindow,
+                    limit,
+                    afterCursor,
+                    excludedPostIds,
+                )
+            },
         )
     }
 

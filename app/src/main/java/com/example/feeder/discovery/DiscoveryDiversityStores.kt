@@ -114,6 +114,33 @@ class SubredditDeckStore(context: Context) {
 }
 
 /**
+ * Persistent run counter used to rotate bare menu topic assignment across
+ * platforms between consecutive Refeeds (metadata only, no user secrets).
+ */
+class MenuRotationStore(context: Context) {
+    private val prefs: SharedPreferences = context.applicationContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Returns current offset and advances the persisted counter. */
+    @Synchronized
+    fun nextOffset(): Int {
+        val current = prefs.getInt(KEY_OFFSET, 0).coerceAtLeast(0)
+        val next = (current + 1) % MODULUS
+        prefs.edit().putInt(KEY_OFFSET, next).apply()
+        return current
+    }
+
+    /** Read-only current offset (does not advance). */
+    fun currentOffset(): Int = prefs.getInt(KEY_OFFSET, 0).coerceAtLeast(0) % MODULUS
+
+    companion object {
+        private const val PREFS = "discovery_menu_rotation"
+        private const val KEY_OFFSET = "offset"
+        private const val MODULUS = 1_000_000
+    }
+}
+
+/**
  * Rolling cooldown history for open-discovery free queries (last 150 terms).
  * Passed to [QueryMixPolicy.mix] so repeated fetches/refills never recycle the
  * same random queries until the rolling window has moved past them.

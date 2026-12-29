@@ -16,6 +16,8 @@ import kotlin.random.Random
  */
 object FallbackQueryPolicy {
 
+    private val WHITESPACE = Regex("\\s+")
+
     /** Persisted rolling cooldown window for recently used queries. */
     const val COOLDOWN_SIZE: Int = 150
 
@@ -721,6 +723,10 @@ object FallbackQueryPolicy {
             .sortedByDescending { it.first.length }
     }
 
+    private val TOPIC_ENTRIES_BY_FIRST_WORD: Map<String, List<Pair<String, String>>> by lazy {
+        TOPIC_ENTRIES_BY_LENGTH.groupBy { it.first.substringBefore(' ') }
+    }
+
     /** Category of a known fallback topic, or null for open/user topics. */
     fun categoryOfTopic(topic: String): String? =
         TOPIC_INDEX[topic.trim().lowercase().replace(Regex("\\s+"), " ")]
@@ -729,7 +735,9 @@ object FallbackQueryPolicy {
     fun longestTopicPrefix(lowerQuery: String): Pair<String, String>? {
         val clean = lowerQuery.trim().lowercase()
         if (clean.isEmpty()) return null
-        for ((topic, category) in TOPIC_ENTRIES_BY_LENGTH) {
+        val firstWord = clean.substringBefore(' ')
+        val candidates = TOPIC_ENTRIES_BY_FIRST_WORD[firstWord] ?: return null
+        for ((topic, category) in candidates) {
             if (clean == topic || clean.startsWith("$topic ")) {
                 return topic to category
             }
@@ -758,11 +766,35 @@ object FallbackQueryPolicy {
      * Several thousand distinct phrases so a shuffled-deck exhaustion cycle can
      * run without repeating any term.
      */
+    private val expandedPoolCache =
+        java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+    /** Cache key includes only inputs that can change the generated pool. */
+    private fun expandedPoolKey(format: Double, popularity: Double): String =
+        String.format(
+            java.util.Locale.US,
+            "f=%.4f|p=%.4f",
+            format,
+            if (popularity.isFinite()) popularity.coerceIn(0.0, 1.0) else 0.5,
+        )
+
+    /** Test/diagnostic helper: number of distinct cached expanded pools. */
+    internal fun expandedPoolCacheSize(): Int = expandedPoolCache.size
+
     fun expandedPool(
         formatMix: Double = 0.5,
         popularityMix: Double = 0.5,
     ): List<String> {
         val format = if (formatMix.isFinite()) formatMix.coerceIn(0.0, 1.0) else 0.5
+        val popularity = if (popularityMix.isFinite()) popularityMix.coerceIn(0.0, 1.0) else 0.5
+        val key = expandedPoolKey(format, popularity)
+        expandedPoolCache[key]?.let { return it }
+        val built = buildExpandedPool(format)
+        val existing = expandedPoolCache.putIfAbsent(key, built)
+        return existing ?: built
+    }
+
+    private fun buildExpandedPool(format: Double): List<String> {
         val base = LinkedHashSet<String>()
         for ((topic, category) in TOPIC_POOL) {
             val cleanTopic = normalize(topic)
@@ -863,33 +895,63 @@ object FallbackQueryPolicy {
         count: Int,
         random: Random = Random.Default,
         weirdShare: Double = WEIRD_SHARE,
+        /** Reddit hot-path opt-in: avoid shuffling the full multi-thousand pool. */
+        fastSample: Boolean = false,
     ): List<String> {
         if (count <= 0 || pool.isEmpty()) return emptyList()
-        val unique = pool.distinctBy { it.trim().lowercase() }
+        if (!fastSample) {
+            val unique = pool.distinctBy { it.trim().lowercase() }
+            if (unique.size <= count) return unique.shuffled(random)
+            val weird = unique.filter { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
+            val clean = unique.filterNot { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
+            val share = if (weirdShare.isFinite()) weirdShare.coerceIn(0.0, 0.45) else WEIRD_SHARE
+            val desiredWeird = (count * share).roundToInt().coerceIn(0, count)
+            val pickedWeird = ArrayList<String>(desiredWeird)
+            val pickedClean = ArrayList<String>(count - desiredWeird)
+            for (item in weird) {
+                if (pickedWeird.size >= desiredWeird) break
+                pickedWeird += item
+            }
+            val remaining = count - pickedWeird.size
+            for (item in clean) {
+                if (pickedClean.size >= remaining) break
+                pickedClean += item
+            }
+            if (pickedWeird.size + pickedClean.size < count) {
+                val used = HashSet<String>(pickedWeird.size + pickedClean.size)
+                for (item in pickedWeird) used += item.trim().lowercase()
+                for (item in pickedClean) used += item.trim().lowercase()
+                val leftovers = unique.filter { it.trim().lowercase() !in used }
+                val need = count - pickedWeird.size - pickedClean.size
+                for (item in leftovers.take(need)) {
+                    if (TopicSuffixPolicy.isWeirdQuery(item)) pickedWeird += item else pickedClean += item
+                }
+            }
+            val out = ArrayList<String>(pickedWeird.size + pickedClean.size)
+            out += pickedWeird
+            out += pickedClean
+            return out.shuffled(random)
+        }
+        val unique = if (pool.size <= 1) pool else pool.distinctBy { it.trim().lowercase() }
         if (unique.size <= count) return unique.shuffled(random)
-        val weird = unique.filter { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
-        val clean = unique.filterNot { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
+        val weird = unique.filter { TopicSuffixPolicy.isWeirdQuery(it) }
+        val clean = unique.filterNot { TopicSuffixPolicy.isWeirdQuery(it) }
         val share = if (weirdShare.isFinite()) weirdShare.coerceIn(0.0, 0.45) else WEIRD_SHARE
         val desiredWeird = (count * share).roundToInt().coerceIn(0, count)
-        val pickedWeird = ArrayList<String>(desiredWeird)
-        val pickedClean = ArrayList<String>(count - desiredWeird)
-        for (item in weird) {
-            if (pickedWeird.size >= desiredWeird) break
-            pickedWeird += item
-        }
+        val pickedWeird = sampleDistinct(weird, desiredWeird, random)
         val remaining = count - pickedWeird.size
-        for (item in clean) {
-            if (pickedClean.size >= remaining) break
-            pickedClean += item
-        }
+        val pickedClean = sampleDistinct(clean, remaining, random)
         if (pickedWeird.size + pickedClean.size < count) {
             val used = HashSet<String>(pickedWeird.size + pickedClean.size)
             for (item in pickedWeird) used += item.trim().lowercase()
             for (item in pickedClean) used += item.trim().lowercase()
-            val leftovers = unique.filter { it.trim().lowercase() !in used }
             val need = count - pickedWeird.size - pickedClean.size
-            for (item in leftovers.take(need)) {
+            var added = 0
+            for (item in unique) {
+                if (added >= need) break
+                if (item.trim().lowercase() in used) continue
                 if (TopicSuffixPolicy.isWeirdQuery(item)) pickedWeird += item else pickedClean += item
+                added++
             }
         }
         val out = ArrayList<String>(pickedWeird.size + pickedClean.size)
@@ -898,8 +960,72 @@ object FallbackQueryPolicy {
         return out.shuffled(random)
     }
 
+    /**
+     * Fast path for cached/pre-split pools (Reddit hot path): caller already
+     * knows weird/clean membership and uniqueness, so no full-pool scan runs.
+     */
+    fun mixedSelectionPrepared(
+        weirdPool: List<String>,
+        cleanPool: List<String>,
+        count: Int,
+        random: Random = Random.Default,
+        weirdShare: Double = WEIRD_SHARE,
+    ): List<String> {
+        if (count <= 0 || (weirdPool.isEmpty() && cleanPool.isEmpty())) return emptyList()
+        val share = if (weirdShare.isFinite()) weirdShare.coerceIn(0.0, 0.45) else WEIRD_SHARE
+        val desiredWeird = (count * share).roundToInt().coerceIn(0, count)
+        val pickedWeird = sampleDistinct(weirdPool, desiredWeird, random)
+        val pickedClean = sampleDistinct(cleanPool, count - pickedWeird.size, random)
+        if (pickedWeird.size + pickedClean.size < count) {
+            val used = HashSet<String>(pickedWeird.size + pickedClean.size)
+            for (item in pickedWeird) used += item.trim().lowercase()
+            for (item in pickedClean) used += item.trim().lowercase()
+            var need = count - pickedWeird.size - pickedClean.size
+            for (item in weirdPool) {
+                if (need <= 0) break
+                if (item.trim().lowercase() in used) continue
+                pickedWeird += item
+                used += item.trim().lowercase()
+                need--
+            }
+            for (item in cleanPool) {
+                if (need <= 0) break
+                if (item.trim().lowercase() in used) continue
+                pickedClean += item
+                used += item.trim().lowercase()
+                need--
+            }
+        }
+        val out = ArrayList<String>(pickedWeird.size + pickedClean.size)
+        out += pickedWeird
+        out += pickedClean
+        return out.shuffled(random)
+    }
+
+    /** Uniform index sample without shuffling/copying the full pool. */
+    private fun sampleDistinct(
+        items: List<String>,
+        count: Int,
+        random: Random,
+    ): ArrayList<String> {
+        val wanted = count.coerceAtMost(items.size).coerceAtLeast(0)
+        val out = ArrayList<String>(wanted)
+        if (wanted <= 0 || items.isEmpty()) return out
+        if (wanted >= items.size) {
+            out += items
+            out.shuffle(random)
+            return out
+        }
+        val picked = HashSet<Int>(wanted * 2 + 1)
+        while (out.size < wanted) {
+            val index = random.nextInt(items.size)
+            if (picked.add(index)) out += items[index]
+        }
+        return out
+    }
+
     private fun normalize(text: String): String =
-        text.replace(Regex("\\s+"), " ")
+        text.replace(WHITESPACE, " ")
             .trim()
             .take(QueryMixPolicy.MAX_QUERY_CHARS)
             .trim()

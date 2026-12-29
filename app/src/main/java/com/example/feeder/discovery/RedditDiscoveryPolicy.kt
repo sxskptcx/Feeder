@@ -1,6 +1,8 @@
 package com.example.feeder.discovery
 
 import com.example.feeder.storage.FeedItem
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.random.Random
 
 /**
@@ -84,12 +86,65 @@ object RedditDiscoveryPolicy {
         val reason: String = "",
     )
 
+    internal data class AuditedFallbackPool(
+        val all: List<String>,
+        val weird: List<String>,
+        val clean: List<String>,
+    )
+
+    private val auditedFallbackCache =
+        java.util.concurrent.ConcurrentHashMap<String, AuditedFallbackPool>()
+
+    /** Test/diagnostic helper: number of cached audited fallback pools. */
+    internal fun auditedFallbackCacheSize(): Int = auditedFallbackCache.size
+
+    private fun formatCacheKey(formatMix: Double): String {
+        val format = if (formatMix.isFinite()) formatMix.coerceIn(0.0, 1.0) else 0.5
+        return String.format(java.util.Locale.US, "%.4f", format)
+    }
+
+    private val fallbackBuildLock = Any()
+
+    private suspend fun auditedFallbackPool(formatMix: Double): AuditedFallbackPool {
+        val key = formatCacheKey(formatMix)
+        auditedFallbackCache[key]?.let { return it }
+        currentCoroutineContext().ensureActive()
+        val builtPool = synchronized(fallbackBuildLock) {
+            auditedFallbackCache[key]?.let { return@synchronized it }
+            val raw = FallbackQueryPolicy.expandedPool(formatMix, 0.5)
+            val built = ArrayList<String>(raw.size)
+            val weird = ArrayList<String>(raw.size / 3)
+            val clean = ArrayList<String>(raw.size)
+            val seen = HashSet<String>(raw.size * 2)
+            for (item in raw) {
+                val normalized = normalizeQuery(item)
+                if (normalized.isEmpty()) continue
+                if (!TopicSuffixPolicy.audit(normalized).coherent) continue
+                val qKey = queryKey(normalized)
+                if (qKey.isEmpty() || !seen.add(qKey)) continue
+                built += normalized
+                if (TopicSuffixPolicy.isWeirdQuery(normalized)) weird += normalized else clean += normalized
+            }
+            val computed = AuditedFallbackPool(all = built, weird = weird, clean = clean)
+            auditedFallbackCache[key] = computed
+            computed
+        }
+        currentCoroutineContext().ensureActive()
+        return builtPool
+    }
+
+    /** Background warm-up for the default format pool (called from Application onCreate). */
+    suspend fun prewarm(formatMix: Double = 0.5) {
+        auditedFallbackPool(formatMix)
+    }
+
     /**
      * Selects [count] distinct, full coherent free queries. Fresh seed queries
      * and fresh fallback-pool entries honor [recent]/[attempted] first; pool
      * entries are only reused after untried queries are genuinely exhausted.
+     * Cancellation-cooperative: every planning loop checks coroutine liveness.
      */
-    fun selectRandomQueries(
+    suspend fun selectRandomQueries(
         seedQueries: List<QueryMixPolicy.Query>,
         count: Int,
         formatMix: Double = 0.5,
@@ -98,12 +153,14 @@ object RedditDiscoveryPolicy {
         attempted: Collection<String> = emptySet(),
     ): List<QueryMixPolicy.Query> {
         if (count <= 0) return emptyList()
+        currentCoroutineContext().ensureActive()
         val blocked = (recent + attempted)
             .map { queryKey(it) }
             .filter { it.isNotEmpty() }
             .toSet()
         val seedsByKey = LinkedHashMap<String, QueryMixPolicy.Query>()
-        for (query in seedQueries) {
+        for ((index, query) in seedQueries.withIndex()) {
+            if ((index and 0x0F) == 0) currentCoroutineContext().ensureActive()
             if (query.reason == QueryMixPolicy.REASON_MENU) continue
             val clean = normalizeQuery(query.text)
             if (clean.isEmpty() || !TopicSuffixPolicy.audit(clean).coherent) continue
@@ -114,42 +171,45 @@ object RedditDiscoveryPolicy {
             .values.shuffled(random)
 
         val seedTextSet = seedsByKey.values.mapTo(HashSet()) { queryKey(it.text) }
-        val fallbackAll = FallbackQueryPolicy.expandedPool(formatMix, 0.5)
-            .asSequence()
-            .map { normalizeQuery(it) }
-            .filter { it.isNotEmpty() && TopicSuffixPolicy.audit(it).coherent }
-            .distinctBy { queryKey(it) }
-            .toList()
-        val fallbackFresh = fallbackAll
-            .filter { queryKey(it) !in blocked && queryKey(it) !in seedTextSet }
-            .shuffled(random)
+        val fallbackPool = auditedFallbackPool(formatMix)
+        val fallbackAll = fallbackPool.all
+        val weirdFresh = fallbackPool.weird.filter {
+            it.lowercase() !in blocked && it.lowercase() !in seedTextSet
+        }
+        val cleanFresh = fallbackPool.clean.filter {
+            it.lowercase() !in blocked && it.lowercase() !in seedTextSet
+        }
+        val fallbackFreshEmpty = weirdFresh.isEmpty() && cleanFresh.isEmpty()
 
-        fun buildPool(includeBlocked: Boolean): Pair<List<String>, List<String>> {
-            val seedTexts = if (includeBlocked) {
-                seedsByKey.values.map { it.text }.shuffled(random)
-            } else {
-                freshSeeds.map { it.text }
-            }
-            val fallback = if (includeBlocked) fallbackAll else fallbackFresh
-            val seeds = seedTexts
-                .map { normalizeQuery(it) }
-                .filter { it.isNotEmpty() }
-                .distinctBy { queryKey(it) }
-            val seedsKeys = seeds.mapTo(HashSet()) { queryKey(it) }
-            val filler = fallback
-                .map { normalizeQuery(it) }
-                .filter { it.isNotEmpty() && queryKey(it) !in seedsKeys }
-                .distinctBy { queryKey(it) }
-            return seeds to filler
+        fun filteredFallback(
+            weirdSource: List<String>,
+            cleanSource: List<String>,
+            seedsKeys: Set<String>,
+        ): Pair<List<String>, List<String>> {
+            if (seedsKeys.isEmpty()) return weirdSource to cleanSource
+            return weirdSource.filter { it.lowercase() !in seedsKeys } to
+                cleanSource.filter { it.lowercase() !in seedsKeys }
         }
 
-        var (seeds, filler) = buildPool(includeBlocked = false)
-        if (seeds.isEmpty() && filler.isEmpty()) {
-            val rebuilt = buildPool(includeBlocked = true)
-            seeds = rebuilt.first
-            filler = rebuilt.second
+        currentCoroutineContext().ensureActive()
+        val freshSeedsList = freshSeeds.map { it.text }
+        val freshSeedsKeys = freshSeedsList.mapTo(HashSet()) { queryKey(it) }
+        var seeds: List<String> = freshSeedsList
+        val initialFiller = filteredFallback(weirdFresh, cleanFresh, freshSeedsKeys)
+        var fillerWeird: List<String> = initialFiller.first
+        var fillerClean: List<String> = initialFiller.second
+        if (seeds.isEmpty() && fillerWeird.isEmpty() && fillerClean.isEmpty() && fallbackFreshEmpty) {
+            val allSeedsKeys = seedsByKey.values.mapTo(HashSet()) { queryKey(it.text) }
+            val filtered = filteredFallback(
+                fallbackPool.weird,
+                fallbackPool.clean,
+                allSeedsKeys,
+            )
+            seeds = seedsByKey.values.map { it.text }.shuffled(random)
+            fillerWeird = filtered.first
+            fillerClean = filtered.second
         }
-        if (seeds.isEmpty() && filler.isEmpty()) return emptyList()
+        if (seeds.isEmpty() && fillerWeird.isEmpty() && fillerClean.isEmpty()) return emptyList()
 
         val picked = ArrayList<String>(count)
         val taken = HashSet<String>()
@@ -160,20 +220,25 @@ object RedditDiscoveryPolicy {
             picked += clean
         }
         if (seeds.size <= count) {
-            for (text in seeds) offer(text)
+            for ((index, text) in seeds.withIndex()) {
+                if ((index and 0x0F) == 0) currentCoroutineContext().ensureActive()
+                offer(text)
+            }
         } else {
             for (text in FallbackQueryPolicy.mixedSelection(
                 pool = seeds,
                 count = count,
                 random = random,
                 weirdShare = FallbackQueryPolicy.WEIRD_SHARE,
+                fastSample = true,
             )) {
                 offer(text)
             }
         }
-        if (picked.size < count && filler.isNotEmpty()) {
-            for (text in FallbackQueryPolicy.mixedSelection(
-                pool = filler,
+        if (picked.size < count && (fillerWeird.isNotEmpty() || fillerClean.isNotEmpty())) {
+            for (text in FallbackQueryPolicy.mixedSelectionPrepared(
+                weirdPool = fillerWeird,
+                cleanPool = fillerClean,
                 count = count - picked.size,
                 random = random,
                 weirdShare = FallbackQueryPolicy.WEIRD_SHARE,
@@ -183,7 +248,8 @@ object RedditDiscoveryPolicy {
         }
         val used = HashSet<String>()
         val out = ArrayList<QueryMixPolicy.Query>(picked.size)
-        for (text in picked) {
+        for ((index, text) in picked.withIndex()) {
+            if ((index and 0x0F) == 0) currentCoroutineContext().ensureActive()
             val clean = normalizeQuery(text)
             val key = queryKey(clean)
             if (key.isEmpty() || !used.add(key)) continue

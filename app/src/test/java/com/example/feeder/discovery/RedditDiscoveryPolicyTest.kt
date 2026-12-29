@@ -4,6 +4,7 @@ import com.example.feeder.storage.FeedItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import kotlin.random.Random
 
@@ -118,7 +119,7 @@ class RedditDiscoveryPolicyTest {
     }
 
     @Test
-    fun `full coherent multi-word queries are selected without mid-phrase truncation`() {
+    fun `full coherent multi-word queries are selected without mid-phrase truncation`() = runBlocking {
         val full = listOf(
             "cabin build before and after",
             "crystal growing slow motion",
@@ -147,7 +148,7 @@ class RedditDiscoveryPolicyTest {
     }
 
     @Test
-    fun `cross-round random query selection advances through untried pool entries`() {
+    fun `cross-round random query selection advances through untried pool entries`() = runBlocking {
         val attempted = HashSet<String>()
         val first = RedditDiscoveryPolicy.selectRandomQueries(
             seedQueries = emptyList(),

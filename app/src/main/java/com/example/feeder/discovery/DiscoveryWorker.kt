@@ -185,6 +185,7 @@ class DiscoveryWorker(
         kotlinx.coroutines.CoroutineScope(Dispatchers.IO),
     )
     private val cooldowns = PlatformCooldowns(context)
+    private val menuRotationStore = MenuRotationStore(context)
     private val graphQueryProvider: GraphQueryProvider by lazy {
         val app = applicationContext as? com.example.feeder.FeederApplication
         if (app != null) {
@@ -267,7 +268,8 @@ class DiscoveryWorker(
         val weights = SourceWeightPolicy.sanitize(settings.sourceWeights)
         val active = SourceWeightPolicy.activeSources(weights)
         val queryHistory = QueryHistoryStore(applicationContext)
-        val recentQueries = queryHistory.recent()
+        val recentEntries = queryHistory.recentEntries()
+        val menuRotationOffset = menuRotationStore.nextOffset()
         val graphPool = graphQueryProvider.planForProfile(
             profile = profile,
             blacklist = settings.blacklistedTopics,
@@ -295,17 +297,25 @@ class DiscoveryWorker(
             allowedLanguages = allowed,
             popularityMix = profile.popularityMix,
             random = Random.Default,
-            recentQueries = recentQueries,
+            recentEntries = recentEntries,
+            nowMs = now,
             graphPool = graphPool,
         )
-        // Persist deterministic fallback queries as legacy records; graph
-        // candidates are recorded as rich cooldown entries via recordEmitted
-        // only after selection/routing below.
-        queryHistory.record(
-            mix.queries
-                .filter { it.reason == QueryMixPolicy.REASON_FALLBACK }
-                .map { it.text },
+        val menuStats = mix.menuStats
+        android.util.Log.i(
+            WORKER_TAG,
+            "menu selection history=${menuStats.historyEntries}/${QueryHistoryCodec.MAX_ENTRIES} " +
+                "bare=${menuStats.selectedBare} combos=${menuStats.selectedCombos} " +
+                "cooledSkipped=${menuStats.cooledSkipped} fallbackRepeats=${menuStats.fallbackRepeats} " +
+                "reason=${menuStats.fallbackReason.ifBlank { "-" }} rotation=$menuRotationOffset",
         )
+        if (menuStats.fallbackRepeats > 0) {
+            android.util.Log.w(
+                WORKER_TAG,
+                "menu cooldown relaxed: stage=exhausted_menu_pool repeats=${menuStats.fallbackRepeats} " +
+                    "reason=${menuStats.fallbackReason}",
+            )
+        }
         val freeMixQueries = mix.queries.filter { it.reason != QueryMixPolicy.REASON_MENU }
         val weirdFree = freeMixQueries.filter { TopicSuffixPolicy.isWeirdQuery(it.text) }
         android.util.Log.d(
@@ -331,6 +341,8 @@ class DiscoveryWorker(
             available = active,
             allowedLanguages = allowed,
             random = Random.Default,
+            menuRotationOffset = menuRotationOffset,
+            preferDistinctVariants = true,
         ).routes.also { routed ->
             android.util.Log.d(
                 WORKER_TAG,
@@ -340,21 +352,28 @@ class DiscoveryWorker(
                     " routingWeights=$routingWeights",
             )
         }
-        // recordEmitted only the graph candidates that survived into routed slices.
+        // Record every actually routed/dispatched menu and fallback query
+        // through the same rich 600-entry history path (never unrouted graph
+        // candidates). Graph candidates are recorded via recordDispatched only
+        // after they survive into routed slices below.
+        val dispatchedMenuFallback = QueryHistoryCodec.dispatchedMenuFallbackEntries(routes, now)
+        if (dispatchedMenuFallback.isNotEmpty()) {
+            queryHistory.appendEntries(dispatchedMenuFallback)
+        }
         if (graphPool.candidates.isNotEmpty()) {
-            val candidateByText = HashMap<String, com.example.feeder.graph.GraphQueryCandidate>()
+            val candidateByKey = HashMap<String, com.example.feeder.graph.GraphQueryCandidate>()
             for (candidate in graphPool.candidates) {
-                candidateByText.putIfAbsent(
-                    candidate.query.trim().replace(Regex("\\s+"), " ").lowercase(),
+                candidateByKey.putIfAbsent(
+                    QueryHistoryCodec.normalizedKey(candidate.query),
                     candidate,
                 )
             }
             val dispatched = routes.values
                 .flatten()
                 .filter { it.provenance.source == QueryMixPolicy.QueryProvenance.GRAPH }
-                .distinctBy { it.text.trim().replace(Regex("\\s+"), " ").lowercase() }
+                .distinctBy { QueryHistoryCodec.normalizedKey(it.text) }
                 .mapNotNull { query ->
-                    candidateByText[query.text.trim().replace(Regex("\\s+"), " ").lowercase()]
+                    candidateByKey[QueryHistoryCodec.normalizedKey(query.text)]
                 }
             graphQueryProvider.recordDispatched(graphPool, dispatched)
         }
@@ -1071,6 +1090,7 @@ class DiscoveryWorker(
                             round = round,
                             excludedSubreddits = excludedRedditSubreddits,
                             attemptedQueries = attemptedQueries.toSet(),
+                            excludedUrls = existingUrls,
                         )
                         redditMeta = detailed.metaByUrl
                         redditQueries = detailed.queries

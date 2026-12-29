@@ -505,7 +505,23 @@ object ShredditProtocol {
         val title: String,
         val author: String = "",
         val nsfw: Boolean = false,
+        val postType: String = "",
+        val contentUrl: String = "",
+        val isVideoHint: Boolean = false,
+        val isNonVideoHint: Boolean = false,
+        val score: Long = 0L,
     )
+
+    private val EXTERNAL_VIDEO_ANYWHERE_REGEX = Regex(
+        """(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/|vimeo\.com/\d+|streamable\.com/[A-Za-z0-9]+|dailymotion\.com/video/[A-Za-z0-9]+|clips\.twitch\.tv/[A-Za-z0-9_-]+|twitch\.tv/videos/\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val IMAGE_URL_REGEX = Regex(
+        """(?:^|/|\.)(?:i\.redd\.it|preview\.redd\.it|i\.imgur\.com|imgur\.com)/(?:[^"'\s<>]*\.(?:jpe?g|png|gif|webp|bmp)|[A-Za-z0-9]+)|\.(?:jpe?g|png|gif|webp|bmp)(?:\?|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SELF_POST_TYPES = setOf("self", "text")
+    private val IMAGE_POST_TYPES = setOf("image", "gallery")
 
     private fun jsonString(obj: JsonObject?, key: String): String {
         val v = obj?.get(key) as? JsonPrimitive ?: return ""
@@ -515,6 +531,14 @@ object ShredditProtocol {
     private fun jsonBool(obj: JsonObject?, key: String): Boolean {
         val v = obj?.get(key) as? JsonPrimitive ?: return false
         return v.booleanOrNull == true || v.contentOrNull.equals("true", ignoreCase = true)
+    }
+
+    private fun jsonFirst(obj: JsonObject?, vararg keys: String): String {
+        for (key in keys) {
+            val value = jsonString(obj, key)
+            if (value.isNotEmpty()) return value
+        }
+        return ""
     }
 
     /**
@@ -583,6 +607,58 @@ object ShredditProtocol {
             val nsfw = jsonBool(postObj, "nsfw") ||
                 RedditNsfwPolicy.isKnownNsfwSubreddit(sub) ||
                 RedditNsfwPolicy.isNsfwFlair(title.take(120))
+            val postType = jsonFirst(postObj, "type", "post_type", "postType", "post_hint")
+                .lowercase()
+            val postHint = jsonFirst(postObj, "post_hint", "postHint").lowercase()
+            val contentUrl = jsonFirst(
+                postObj,
+                "url",
+                "url_overridden_by_dest",
+                "content_url",
+                "contentUrl",
+                "media_url",
+            )
+            val selfText = jsonFirst(postObj, "selftext", "self_text")
+            val isVideoFlag = jsonBool(postObj, "is_video") ||
+                jsonBool(postObj, "isVideo") ||
+                jsonBool(postObj, "is_reddit_video")
+            val isGalleryFlag = jsonBool(postObj, "is_gallery") ||
+                jsonBool(postObj, "isGallery") ||
+                (postObj?.containsKey("gallery_data") == true) ||
+                (postObj?.containsKey("galleryData") == true)
+            val mediaBlob = listOf("media", "secure_media", "reddit_video", "preview")
+                .mapNotNull { key -> postObj?.get(key)?.toString() }
+                .joinToString(" ")
+            val lowerSlice = slice.lowercase()
+            val lowerUrl = contentUrl.lowercase()
+            val sliceHasVideo = lowerSlice.contains("v.redd.it/") ||
+                lowerSlice.contains("<shreddit-player") ||
+                lowerSlice.contains("data-testid=\"video-player") ||
+                lowerSlice.contains("post-type=\"video\"") ||
+                lowerSlice.contains("data-is-video=\"true\"")
+            val urlIsVideo = lowerUrl.contains("v.redd.it/") ||
+                mediaBlob.contains("reddit_video", ignoreCase = true) ||
+                isVideoFlag ||
+                postType == "video" ||
+                postHint.contains("video") ||
+                sliceHasVideo
+            val externalVideo = EXTERNAL_VIDEO_ANYWHERE_REGEX.containsMatchIn(contentUrl) ||
+                EXTERNAL_VIDEO_ANYWHERE_REGEX.containsMatchIn(slice)
+            val imageUrl = contentUrl.isNotEmpty() && IMAGE_URL_REGEX.containsMatchIn(contentUrl)
+            val hostedVideo = urlIsVideo && !externalVideo
+            // Search result slices contain thumbnail preview images for video
+            // posts too, so never classify from image tags inside the slice;
+            // only explicit post metadata/content URL may mark an image post.
+            val imagePost = !hostedVideo && !externalVideo &&
+                (postType in IMAGE_POST_TYPES || isGalleryFlag || imageUrl)
+            val selfPost = !hostedVideo && !externalVideo && !imagePost &&
+                (postType in SELF_POST_TYPES || selfText.isNotBlank())
+            val explicitNonVideoType = postType in SELF_POST_TYPES || postType in IMAGE_POST_TYPES
+            val videoHint = hostedVideo || externalVideo
+            val nonVideoHint = !videoHint && (
+                imagePost || selfPost || isGalleryFlag || explicitNonVideoType
+                )
+            val score = parseCount(jsonFirst(postObj, "score", "ups"))
             out += ShredditSearchHit(
                 postId = id,
                 subreddit = sub,
@@ -590,6 +666,11 @@ object ShredditProtocol {
                 title = title.take(180),
                 author = jsonString(profileObj, "name"),
                 nsfw = nsfw,
+                postType = postType,
+                contentUrl = contentUrl,
+                isVideoHint = videoHint,
+                isNonVideoHint = nonVideoHint,
+                score = score,
             )
         }
         return out
