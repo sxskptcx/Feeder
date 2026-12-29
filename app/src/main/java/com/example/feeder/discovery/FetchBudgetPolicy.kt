@@ -49,10 +49,11 @@ object FetchBudgetPolicy {
     }
 
     fun sourceDeadlineMs(source: String): Long = when (source.uppercase()) {
-        // Reddit provider chain and X video
-        // validation run concurrently with fast sources (which commit in ~3-5 s).
+        // Reddit provider chain and X video validation run concurrently with
+        // fast sources (which commit in ~3-5 s). X is kept well inside the 20 s
+        // Refeed wall with a bounded search window + right-sized resolver budget.
         "REDDIT" -> 19_000L
-        "X" -> 18_000L
+        "X" -> 13_000L
         "INSTAGRAM" -> 15_000L
         else -> 12_000L
     }

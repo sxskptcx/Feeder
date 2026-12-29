@@ -1264,13 +1264,17 @@ internal fun parseInstagramLinks(
 internal fun extractTweetUrls(html: String): List<String> {
     val cleaned = html.replace("&amp;", "&").replace("\\/", "/")
     val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
-    val regex = Regex(
-        """https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/(\d{5,25})""",
+    val candidate = Regex(
+        """(?:https?://)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/[A-Za-z0-9_/]+""",
+        RegexOption.IGNORE_CASE,
     )
     val found = LinkedHashSet<String>()
     for (source in listOf(cleaned, decoded)) {
-        regex.findAll(source).forEach {
-            found += "https://x.com/${it.groupValues[1]}/status/${it.groupValues[2]}"
+        candidate.findAll(source).forEach { match ->
+            val raw = match.value.let {
+                if (it.startsWith("http", ignoreCase = true)) it else "https://$it"
+            }
+            XResolverPolicy.canonicalStatusUrl(raw)?.let { found += it }
         }
     }
     return found.toList()
@@ -1316,17 +1320,26 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             str("created_at"),
             str("date"),
         )
+        val rawPageUrl = str("tweetURL").ifBlank { fallbackUrl }
+        val pageUrl = XResolverPolicy.canonicalStatusUrl(rawPageUrl) ?: rawPageUrl
         FeedItem(
             id = 0L,
-            pageUrl = str("tweetURL").ifBlank { fallbackUrl },
+            pageUrl = pageUrl,
             source = "X",
             title = text.take(180),
             creator = author.takeIf { it.isNotBlank() }?.let { "@${it.removePrefix("@")}" }.orEmpty(),
             durationSec = (strOf(videoExtended, "duration_millis").toLongOrNull() ?: 0L)
                 .let { (it / 1000L).toInt() },
+            // vxTwitter has no view count; keep the unknown sentinel (0) rather
+            // than fabricating zero views. Engagement fields it does expose are
+            // preserved; followers are not present on this endpoint.
+            viewCount = 0L,
+            likeCount = str("likes").toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+            commentCount = str("replies").toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             thumbnailUrl = strOf(videoExtended, "thumbnail_url")
                 .ifBlank { mediaUrl },
             description = text,
+            videoLanguage = com.example.feeder.language.LanguagePolicy.normalizeCode(str("lang")),
             publishedAt = publishedAt,
         )
     } catch (_: Exception) {
@@ -1372,6 +1385,17 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
         val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
         val text = str(tweet, "text")
         val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(str(tweet, "lang"))
+        fun longOf(obj: kotlinx.serialization.json.JsonObject, vararg keys: String): Long =
+            keys.asSequence()
+                .mapNotNull { key ->
+                    (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+                }
+                .firstOrNull()
+                ?.coerceAtLeast(0L)
+                ?: 0L
+        val views = longOf(tweet, "views", "view_count")
+        val likes = longOf(tweet, "likes", "like_count")
+        val replies = longOf(tweet, "replies", "reply_count")
         val created = firstTimestampMs(
             (tweet["created_timestamp"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
             (tweet["created_at"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
@@ -1386,6 +1410,9 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             durationSec = (video["duration"] as? kotlinx.serialization.json.JsonPrimitive)
                 ?.content?.toDoubleOrNull()?.toInt() ?: 0,
             thumbnailUrl = str(video, "thumbnail_url"),
+            viewCount = views,
+            likeCount = likes,
+            commentCount = replies,
             description = text,
             videoLanguage = lang,
             publishedAt = created,

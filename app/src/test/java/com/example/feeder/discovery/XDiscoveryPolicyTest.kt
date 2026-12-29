@@ -12,7 +12,8 @@ class XDiscoveryPolicyTest {
     fun `fx resolve budget scales with target and stays bounded`() {
         assertEquals(XDiscoveryPolicy.FX_MIN_RESOLVES, XDiscoveryPolicy.fxResolveBudget(1))
         assertEquals(XDiscoveryPolicy.FX_MIN_RESOLVES, XDiscoveryPolicy.fxResolveBudget(4))
-        assertEquals(50, XDiscoveryPolicy.fxResolveBudget(10))
+        assertEquals(25, XDiscoveryPolicy.fxResolveBudget(10))
+        assertEquals(63, XDiscoveryPolicy.fxResolveBudget(25))
         assertEquals(XDiscoveryPolicy.FX_MAX_RESOLVES, XDiscoveryPolicy.fxResolveBudget(60))
     }
 
@@ -31,8 +32,8 @@ class XDiscoveryPolicyTest {
         assertTrue(url.startsWith("https://www.bing.com/news/search?q="))
         assertTrue(url.contains("site%3Ax.com+cute+cat+video"))
         assertTrue(url.contains("first=21"))
-        assertEquals(listOf(1, 31, 61), XDiscoveryPolicy.YAHOO_PAGE_OFFSETS)
-        assertEquals(listOf(1, 11, 21), XDiscoveryPolicy.BING_PAGE_FIRSTS)
+        assertEquals(listOf(1, 31), XDiscoveryPolicy.YAHOO_PAGE_OFFSETS)
+        assertEquals(listOf(1, 11), XDiscoveryPolicy.BING_PAGE_FIRSTS)
         assertTrue(url.contains("setlang=en-US"))
     }
 

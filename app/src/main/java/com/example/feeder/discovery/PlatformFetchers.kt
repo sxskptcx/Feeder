@@ -7,7 +7,9 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -142,7 +144,7 @@ object PlatformFetchers {
 
     /** Optional persistent negative cache of known non-video X tweet IDs. */
     fun initNonVideoCache(context: android.content.Context) {
-        XNonVideoCache.init(context)
+        XResolutionCacheStore.init(context)
     }
 
     /** Loads the bundled subreddit index + deck store (no network, no login). */
@@ -651,6 +653,7 @@ object PlatformFetchers {
         excludedUrls: Set<String> = emptySet(),
         yieldScores: Map<String, Double> = emptyMap(),
     ): XFetchOutcome {
+        val startedAt = System.currentTimeMillis()
         if (limit <= 0) return XFetchOutcome()
         val planned = plan?.queries?.takeIf { it.isNotEmpty() } ?: queries
         if (planned.isEmpty()) return XFetchOutcome()
@@ -667,15 +670,20 @@ object PlatformFetchers {
         val cc = plan?.params?.get("gl") ?: "US"
         val vl = plan?.params?.get("vl").orEmpty()
         val cutoffEpochMs = plan?.cutoffEpochMs ?: 0L
+        val excludedStatusIds = excludedUrls.asSequence()
+            .mapNotNull { XResolverPolicy.statusId(it) }
+            .toSet()
         val run = XDiscoveryRun(
             limit = limit,
             queries = searchable,
             telemetry = telemetry,
             deadlineAtMs = deadlineAtMs,
             excludedUrls = excludedUrls,
+            excludedStatusIds = excludedStatusIds,
             mkt = mkt,
             cc = cc,
             vl = vl,
+            startedAtMs = startedAt,
         )
         coroutineScope {
             val jobs = order.mapIndexed { index, engineId ->
@@ -704,7 +712,7 @@ object PlatformFetchers {
                 jobs.awaitAll()
             }
         }
-        XNonVideoCache.flush()
+        XResolutionCacheStore.flush()
         val outcomes = LinkedHashMap<String, Boolean>()
         val states = LinkedHashMap<String, EndpointBudgetPolicy.Outcome>()
         val producedBySurface = run.surfaceItems
@@ -730,13 +738,21 @@ object PlatformFetchers {
                     "droppedOlder=${windowed.droppedOlder} unknownAge=${windowed.unknownAge}",
             )
         }
-        if (run.resolverThrottled) telemetry.throttled("FxTwitter HTTP 429")
+        val phaseTelemetry = run.phaseTelemetry(System.currentTimeMillis() - startedAt)
+        Log.i(TAG, phaseTelemetry.format())
+        val onlySearchThrottled = run.resolverThrottled ||
+            (states.isNotEmpty() && states.values.all { it == EndpointBudgetPolicy.Outcome.THROTTLE })
+        if (run.resolverThrottled) {
+            telemetry.throttled("FxTwitter HTTP 429")
+        } else if (onlySearchThrottled) {
+            telemetry.throttled("X search surfaces throttled")
+        }
         Log.i(
             TAG,
             "X discovered ${items.size} candidates (asked $limit, " +
                 "engines=${states.entries.joinToString(",") { "${it.key}=${it.value}" }}, " +
                 "queries=${searchable.joinToString(" | ")}, " +
-                "fx=${run.resolverRequests} req/${run.resolverOk} ok/negSkip=${run.negativeCacheSkips})",
+                "fx=${run.resolverRequests} req/${run.resolverOk} ok/negSkip=${phaseTelemetry.cachedNeg})",
         )
         return XFetchOutcome(
             items = items,
@@ -1150,23 +1166,23 @@ object PlatformFetchers {
 
 private const val X_TAG = "PlatformFetchers"
 private const val X_RESOLVER_UA = "Feeder/0.1.0 (+https://github.com/feeder)"
-private const val X_FX_GLOBAL_CONCURRENCY = 10
+private const val X_FX_GLOBAL_CONCURRENCY = 6
 private const val X_RESOLVE_CONNECT_TIMEOUT_MS = 2_500
 private const val X_RESOLVE_READ_TIMEOUT_MS = 4_500
+private const val X_VX_CONNECT_TIMEOUT_MS = 2_000
+private const val X_VX_READ_TIMEOUT_MS = 3_000
 
 /**
- * Bounded negative cache of X status IDs confirmed to contain NO video (text/photo
- * tweets or 404/410), so repeated discovery rounds and background fills never
- * waste FxTwitter calls re-checking them. Backed optionally by SharedPreferences.
+ * In-memory positive/negative X status cache plus batched persistence for
+ * definitive negative IDs (non-video / 404 / 401 private / unsupported).
+ * Positive entries are short-to-medium TTL memory-only video cards.
  */
-private object XNonVideoCache {
+private object XResolutionCacheStore {
     private const val PREFS_NAME = "x_non_video_cache"
     private const val KEY_IDS = "ids_csv"
-    private const val MAX_ENTRIES = 1_200
-    private const val TTL_MS = 24L * 60L * 60L * 1000L
     private const val PERSIST_BATCH = 25
 
-    private val entries = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    val cache = XStatusResolutionCache()
     private val pendingInserts = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
     private var prefs: android.content.SharedPreferences? = null
@@ -1177,74 +1193,66 @@ private object XNonVideoCache {
         if (initialized) return
         synchronized(this) {
             if (initialized) return
-            val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            val sp = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
             prefs = sp
             val now = System.currentTimeMillis()
             val raw = sp.getString(KEY_IDS, "").orEmpty()
-            var droppedExpired = false
+            var changed = false
             if (raw.isNotBlank()) {
                 for (token in raw.split(',')) {
-                    val sep = token.indexOf(':')
-                    if (sep <= 0) continue
-                    val id = token.substring(0, sep)
-                    val ts = token.substring(sep + 1).toLongOrNull() ?: continue
-                    if (now - ts < TTL_MS) {
-                        entries[id] = ts
-                    } else {
-                        droppedExpired = true
+                    val parts = token.split(':')
+                    if (parts.size >= 3) {
+                        val id = parts[0]
+                        val kind = runCatching {
+                            XStatusResolutionCache.NegativeKind.valueOf(parts[1])
+                        }.getOrDefault(XStatusResolutionCache.NegativeKind.NON_VIDEO)
+                        val ts = parts[2].toLongOrNull() ?: continue
+                        if (now - ts < XStatusResolutionCache.NEGATIVE_TTL_MS) {
+                            cache.restoreNegative(id, kind, ts, now)
+                        } else {
+                            changed = true
+                        }
+                    } else if (parts.size == 2) {
+                        // Legacy format from the old 24h non-video cache: id:ts
+                        val id = parts[0]
+                        val ts = parts[1].toLongOrNull() ?: continue
+                        if (now - ts < XStatusResolutionCache.NEGATIVE_TTL_MS) {
+                            cache.restoreNegative(
+                                id,
+                                XStatusResolutionCache.NegativeKind.NON_VIDEO,
+                                ts,
+                                now,
+                            )
+                        } else {
+                            changed = true
+                        }
                     }
                 }
             }
             initialized = true
-            // Prune expired entries once on init so stale IDs do not linger
-            // on disk until a later hit rewrites the whole CSV.
-            if (droppedExpired) persist()
+            if (changed) persist()
         }
     }
 
-    fun statusId(tweetUrl: String): String? =
-        Regex("""/status/(\d{5,25})""").find(tweetUrl)?.groupValues?.get(1)
-
-    fun contains(tweetUrl: String, now: Long = System.currentTimeMillis()): Boolean {
-        val id = statusId(tweetUrl) ?: return false
-        val ts = entries[id] ?: return false
-        if (now - ts >= TTL_MS) {
-            entries.remove(id)
-            return false
-        }
-        return true
-    }
-
-    fun markNonVideo(tweetUrl: String, now: Long = System.currentTimeMillis()) {
-        val id = statusId(tweetUrl) ?: return
-        entries[id] = now
-        if (entries.size > MAX_ENTRIES) {
-            val oldest = entries.entries.sortedBy { it.value }.take(entries.size - MAX_ENTRIES + 100)
-            for (e in oldest) entries.remove(e.key)
-            // Eviction is rare; persist promptly so the disk cap stays honest.
-            pendingInserts.set(0)
-            persist()
-            return
-        }
-        // Batch writes: rewriting the ~25 KB CSV on every non-video tweet
-        // caused serialization bursts during discovery.
+    fun markNegative(statusId: String, kind: XStatusResolutionCache.NegativeKind) {
+        cache.putNegative(statusId, kind, System.currentTimeMillis())
         if (pendingInserts.incrementAndGet() >= PERSIST_BATCH) {
             pendingInserts.set(0)
             persist()
         }
     }
 
-    /** Flush batched inserts at the end of a resolve run. */
+    /** Flush batched negative inserts at the end of a resolve run. */
     fun flush() {
         if (pendingInserts.getAndSet(0) > 0) persist()
     }
 
     private fun persist() {
         val sp = prefs ?: return
-        val serialized = entries.entries
-            .sortedByDescending { it.value }
-            .take(MAX_ENTRIES)
-            .joinToString(",") { "${it.key}:${it.value}" }
+        val now = System.currentTimeMillis()
+        val serialized = cache.negativeSnapshot(now)
+            .joinToString(",") { "${it.statusId}:${it.kind.name}:${it.timestampMs}" }
         sp.edit().putString(KEY_IDS, serialized).apply()
     }
 }
@@ -1255,18 +1263,35 @@ private class XDiscoveryRun(
     val telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
     val deadlineAtMs: Long? = null,
     val excludedUrls: Set<String> = emptySet(),
+    val excludedStatusIds: Set<String> = emptySet(),
     val mkt: String = "en-US",
     val cc: String = "US",
     val vl: String = "",
+    startedAtMs: Long = System.currentTimeMillis(),
 ) {
+    private val searchDeadlineAtMs: Long = minOf(
+        deadlineAtMs ?: Long.MAX_VALUE,
+        startedAtMs + XDiscoveryPolicy.SEARCH_WINDOW_MS,
+    )
+
     val items = java.util.concurrent.ConcurrentHashMap<String, FeedItem>()
-    private val attemptedTweetUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val seenStatusIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val maxResolves = XDiscoveryPolicy.fxResolveBudget(limit)
 
+    private val urlsFoundCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val dedupedCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val filteredSeenCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val cachedNegCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val cachedPosCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val resolveSlotAllocations = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverRequestsCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverOkCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverErrorsCount = java.util.concurrent.atomic.AtomicInteger(0)
-    private val negativeCacheSkipsCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val resolvedVideoCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val nonVideoSkippedCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val notFoundCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val fxTimeoutCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val vxFallbackCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val resolverThrottledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var nextFxAllowedAt: Long = 0L
@@ -1277,7 +1302,6 @@ private class XDiscoveryRun(
     val resolverRequests: Int get() = resolverRequestsCount.get()
     val resolverOk: Int get() = resolverOkCount.get()
     val resolverErrors: Int get() = resolverErrorsCount.get()
-    val negativeCacheSkips: Int get() = negativeCacheSkipsCount.get()
     val resolverThrottled: Boolean get() = resolverThrottledFlag.get()
     val surfaceItems: Map<String, Int> get() = surfaceCounts.mapValues { it.value.get() }
     private val surfaceResolveSpend =
@@ -1286,109 +1310,180 @@ private class XDiscoveryRun(
     val done: Boolean get() = items.size >= limit
     val deadlineReached: Boolean
         get() = deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs
+    private val searchDeadlineReached: Boolean
+        get() = System.currentTimeMillis() >= searchDeadlineAtMs
     val resolveImpossible: Boolean
         get() = resolverThrottled ||
-            resolverRequests >= maxResolves ||
+            resolveSlotAllocations.get() >= maxResolves ||
             deadlineReached ||
             (resolverRequests >= 6 && resolverOk == 0 && resolverErrors >= 6)
+
+    fun phaseTelemetry(elapsedMs: Long): XDiscoveryPolicy.PhaseTelemetry =
+        XDiscoveryPolicy.PhaseTelemetry(
+            asked = limit,
+            urlsFound = urlsFoundCount.get(),
+            deduped = dedupedCount.get(),
+            filteredSeen = filteredSeenCount.get(),
+            cachedNeg = cachedNegCount.get(),
+            cachedPos = cachedPosCount.get(),
+            resolveAttempted = resolverRequests,
+            resolvedVideo = resolvedVideoCount.get(),
+            nonVideoSkipped = nonVideoSkippedCount.get(),
+            notFound = notFoundCount.get(),
+            fxTimeout = fxTimeoutCount.get(),
+            vxFallback = vxFallbackCount.get(),
+            ytdlpFallback = 0,
+            elapsedMs = elapsedMs.coerceAtLeast(0L),
+        )
 
     private fun finishSurface(
         surfaceId: String,
         throttled: Boolean,
+        challenged: Boolean,
         hadError: Boolean,
+        urlsFound: Int,
+        produced: Int,
     ): Boolean {
-        val produced = surfaceCounts[surfaceId]?.get() ?: 0
         val outcome = when {
+            throttled || challenged -> EndpointBudgetPolicy.Outcome.THROTTLE
             produced > 0 -> EndpointBudgetPolicy.Outcome.SUCCESS
-            throttled -> EndpointBudgetPolicy.Outcome.THROTTLE
-            hadError -> EndpointBudgetPolicy.Outcome.NETWORK_ERROR
+            hadError && urlsFound == 0 -> EndpointBudgetPolicy.Outcome.NETWORK_ERROR
             else -> EndpointBudgetPolicy.Outcome.EMPTY
         }
         outcomes[surfaceId] = outcome
         return outcome == EndpointBudgetPolicy.Outcome.SUCCESS
     }
 
-    private data class FxResult(
+    private data class XResolveOutcome(
         val item: FeedItem? = null,
         val ok: Boolean = false,
         val throttled: Boolean = false,
         val error: Boolean = false,
         val retryAfterSec: Long = 0L,
+        val negativeKind: XStatusResolutionCache.NegativeKind? = null,
+        val fxTimedOut: Boolean = false,
+        val vxFallbackUsed: Boolean = false,
     )
 
     private fun isThrottle(error: Throwable): Boolean =
         (error as? HttpStatusException)?.status == 429 ||
             error.message?.contains("HTTP 429") == true
 
+    private fun remainingBudgetMs(): Long =
+        deadlineAtMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) } ?: Long.MAX_VALUE
+
+    private fun hasResolveBudget(): Boolean =
+        remainingBudgetMs() >= XDiscoveryPolicy.MIN_RESOLVE_BUDGET_MS
+
+    private fun resolveTimeouts(nowMs: Long): Pair<Int, Int>? {
+        if (deadlineAtMs == null) {
+            return X_RESOLVE_CONNECT_TIMEOUT_MS to X_RESOLVE_READ_TIMEOUT_MS
+        }
+        if (deadlineAtMs - nowMs < XDiscoveryPolicy.MIN_RESOLVE_BUDGET_MS) return null
+        val (connect, read) = FetchBudgetPolicy.requestTimeouts(
+            X_RESOLVE_CONNECT_TIMEOUT_MS,
+            X_RESOLVE_READ_TIMEOUT_MS,
+            deadlineAtMs,
+            nowMs,
+        )
+        return if (read <= 0) null else connect to read
+    }
+
+    private fun vxTimeouts(nowMs: Long): Pair<Int, Int>? {
+        if (deadlineAtMs == null) return X_VX_CONNECT_TIMEOUT_MS to X_VX_READ_TIMEOUT_MS
+        if (deadlineAtMs - nowMs < XResolverPolicy.MIN_VX_FALLBACK_MS) return null
+        val (connect, read) = FetchBudgetPolicy.requestTimeouts(
+            X_VX_CONNECT_TIMEOUT_MS,
+            X_VX_READ_TIMEOUT_MS,
+            deadlineAtMs,
+            nowMs,
+        )
+        return if (read <= 0) null else connect to read
+    }
+
+    private fun searchTimeouts(nowMs: Long, capConnect: Int, capRead: Int): Pair<Int, Int>? {
+        if (nowMs >= searchDeadlineAtMs) return null
+        val (connect, read) = FetchBudgetPolicy.requestTimeouts(
+            capConnect,
+            capRead,
+            searchDeadlineAtMs,
+            nowMs,
+        )
+        return if (read <= 0) null else connect to read
+    }
+
     suspend fun resolve(
         urls: List<String>,
         viaQuery: String? = null,
         surface: String = EndpointBudgetPolicy.X_BING_NEWS,
     ): Int {
-        val fresh = urls.asSequence()
-            .mapNotNull { extractTweetUrls(it).firstOrNull() ?: it.takeIf { u -> u.startsWith("https://x.com/") } }
-            .distinct()
-            .filter { url ->
-                if (url in excludedUrls) return@filter false
-                if (XNonVideoCache.contains(url)) {
-                    negativeCacheSkipsCount.incrementAndGet()
-                    return@filter false
-                }
-                attemptedTweetUrls.add(url)
-            }
-            .toList()
-        if (fresh.isEmpty()) return 0
-        val allocated = synchronized(this) {
-            val budget = (maxResolves - resolverRequestsCount.get()).coerceAtLeast(0)
-            // Reserve half the resolver budget for each search surface so one
-            // surface (e.g. Bing News) can never starve the higher-yield Yahoo
-            // Video surface of FxTwitter lookups.
-            val surfaces = EndpointBudgetPolicy.X_SEARCH_ENDPOINTS.size.coerceAtLeast(1)
-            val perSurfaceCap = (maxResolves / surfaces).coerceAtLeast(1)
-            val spend = surfaceResolveSpend.getOrPut(surface) {
-                java.util.concurrent.atomic.AtomicInteger(0)
-            }
-            val surfaceBudget = (perSurfaceCap - spend.get()).coerceAtLeast(0)
-            val take = minOf(fresh.size, budget, surfaceBudget)
-            if (take > 0) {
-                resolverRequestsCount.addAndGet(take)
-                spend.addAndGet(take)
-            }
-            fresh.take(take)
-        }
-        if (allocated.isEmpty()) return 0
+        if (urls.isEmpty()) return 0
+        val batch = XDiscoveryPolicy.prefilterStatusUrls(
+            urls = urls,
+            excludedStatusIds = excludedStatusIds,
+            excludedUrls = excludedUrls,
+            seenStatusIds = seenStatusIds,
+        )
+        dedupedCount.addAndGet(batch.deduped)
+        filteredSeenCount.addAndGet(batch.filteredSeen + batch.rejectedNonStatus)
+        if (batch.fresh.isEmpty()) return 0
+
+        val now = System.currentTimeMillis()
+        val fresh = ArrayList<XResolverPolicy.StatusRef>()
         val added = java.util.concurrent.atomic.AtomicInteger(0)
+        for (ref in batch.fresh) {
+            if (done) break
+            val negative = XResolutionCacheStore.cache.negativeKind(ref.statusId, now)
+            if (negative != null) {
+                cachedNegCount.incrementAndGet()
+                continue
+            }
+            val positive = XResolutionCacheStore.cache.getPositive(ref.statusId, now)
+            if (positive != null) {
+                cachedPosCount.incrementAndGet()
+                addResolvedItem(positive, ref, viaQuery, surface, added)
+                continue
+            }
+            fresh += ref
+        }
+        if (fresh.isEmpty() || done) return added.get()
+        val allocated = synchronized(this) {
+            val remainingNeed = (limit - items.size).coerceAtLeast(0)
+            if (remainingNeed <= 0) {
+                emptyList()
+            } else {
+                val usedSlots = resolveSlotAllocations.get()
+                val maxTotal = minOf(
+                    maxResolves,
+                    usedSlots + XDiscoveryPolicy.fxResolveCapForRemaining(remainingNeed),
+                )
+                val totalBudget = (maxTotal - usedSlots).coerceAtLeast(0)
+                val surfaces = EndpointBudgetPolicy.X_SEARCH_ENDPOINTS.size.coerceAtLeast(1)
+                val perSurfaceCap = (maxResolves / surfaces).coerceAtLeast(1)
+                val spend = surfaceResolveSpend.getOrPut(surface) {
+                    java.util.concurrent.atomic.AtomicInteger(0)
+                }
+                val surfaceBudget = (perSurfaceCap - spend.get()).coerceAtLeast(0)
+                val take = minOf(fresh.size, totalBudget, surfaceBudget)
+                if (take > 0) {
+                    resolveSlotAllocations.addAndGet(take)
+                    spend.addAndGet(take)
+                }
+                fresh.take(take)
+            }
+        }
+        if (allocated.isEmpty()) return added.get()
         coroutineScope {
-            allocated.map { url ->
+            allocated.map { ref ->
                 async {
                     fxSemaphore.withPermit {
-                        if (done || resolveImpossible) return@withPermit
-                        val result = resolveOne(url)
-                        when {
-                            result.throttled -> {
-                                resolverThrottledFlag.set(true)
-                                resolverErrorsCount.incrementAndGet()
-                                if (result.retryAfterSec > 0) {
-                                    Log.w(X_TAG, "FxTwitter Retry-After=${result.retryAfterSec}s")
-                                }
-                            }
-                            result.error -> resolverErrorsCount.incrementAndGet()
-                            result.ok -> {
-                                resolverOkCount.incrementAndGet()
-                                if (result.item == null) {
-                                    XNonVideoCache.markNonVideo(url)
-                                }
-                            }
+                        currentCoroutineContext().ensureActive()
+                        if (done || resolveImpossible || deadlineReached || !hasResolveBudget()) {
+                            return@withPermit
                         }
-                        result.item?.let { item ->
-                            val tagged = tagDiscoveryQuery(listOf(item), viaQuery).first()
-                            if (items.putIfAbsent(tagged.pageUrl, tagged) == null) {
-                                surfaceCounts.getOrPut(surface) {
-                                    java.util.concurrent.atomic.AtomicInteger(0)
-                                }.incrementAndGet()
-                                added.incrementAndGet()
-                            }
-                        }
+                        resolverRequestsCount.incrementAndGet()
+                        val outcome = resolveOne(ref)
+                        applyOutcome(outcome, ref, viaQuery, surface, added)
                     }
                 }
             }.awaitAll()
@@ -1396,115 +1491,304 @@ private class XDiscoveryRun(
         return added.get()
     }
 
-    private suspend fun resolveOne(tweetUrl: String): FxResult {
-        var retriedAfterThrottle = false
-        while (true) {
-            val waitMs = (nextFxAllowedAt - System.currentTimeMillis()).coerceAtLeast(0L)
-            if (waitMs > 0L) delay(waitMs.coerceAtMost(2_000L))
-            try {
-                val body = httpGetString(
-                    url = XDiscoveryPolicy.fxTwitterV2StatusUrl(tweetUrl),
-                    accept = "application/json",
-                    connectTimeoutMs = X_RESOLVE_CONNECT_TIMEOUT_MS,
-                    readTimeoutMs = X_RESOLVE_READ_TIMEOUT_MS,
-                    userAgent = X_RESOLVER_UA,
-                )
-                val item = parseFxTwitterPost(body, tweetUrl)
-                return FxResult(item = item, ok = true)
-            } catch (e: HttpStatusException) {
-                if (e.status == 429) {
-                    val delayMs = if (e.retryAfterSec > 0L) {
-                        (e.retryAfterSec * 1000L).coerceAtMost(2_000L)
-                    } else {
-                        1_000L
-                    }
-                    nextFxAllowedAt = maxOf(
-                        nextFxAllowedAt,
-                        System.currentTimeMillis() + delayMs,
-                    )
-                    Log.w(
-                        X_TAG,
-                        "FxTwitter rate-limited (HTTP 429, retryAfter=${e.retryAfterSec}s, " +
-                            "wait=${delayMs}ms, retry=${!retriedAfterThrottle})",
-                    )
-                    if (!retriedAfterThrottle) {
-                        retriedAfterThrottle = true
-                        delay(delayMs)
-                        continue
-                    }
-                    return FxResult(throttled = true, retryAfterSec = e.retryAfterSec)
+    private fun addResolvedItem(
+        item: FeedItem,
+        ref: XResolverPolicy.StatusRef,
+        viaQuery: String?,
+        surface: String,
+        added: java.util.concurrent.atomic.AtomicInteger,
+    ) {
+        val canonical = item.copy(pageUrl = ref.canonicalUrl)
+        val tagged = tagDiscoveryQuery(listOf(canonical), viaQuery).first()
+        if (items.putIfAbsent(tagged.pageUrl, tagged) == null) {
+            surfaceCounts.getOrPut(surface) {
+                java.util.concurrent.atomic.AtomicInteger(0)
+            }.incrementAndGet()
+            added.incrementAndGet()
+        }
+    }
+
+    private fun applyOutcome(
+        outcome: XResolveOutcome,
+        ref: XResolverPolicy.StatusRef,
+        viaQuery: String?,
+        surface: String,
+        added: java.util.concurrent.atomic.AtomicInteger,
+    ) {
+        if (outcome.fxTimedOut) fxTimeoutCount.incrementAndGet()
+        if (outcome.vxFallbackUsed) vxFallbackCount.incrementAndGet()
+        when {
+            outcome.throttled -> {
+                resolverThrottledFlag.set(true)
+                resolverErrorsCount.incrementAndGet()
+                if (outcome.retryAfterSec > 0) {
+                    Log.w(X_TAG, "FxTwitter Retry-After=${outcome.retryAfterSec}s")
                 }
-                return when (e.status) {
-                    // Deleted/tombstoned statuses are safe to negative-cache.
-                    404, 410 -> FxResult(ok = true)
-                    // 401/403 can be transient (rate wall / protected tweet):
-                    // never poison the negative cache for them.
-                    401, 403 -> FxResult(error = true)
-                    else -> tryVxFallback(tweetUrl)
+            }
+            outcome.error -> resolverErrorsCount.incrementAndGet()
+            outcome.ok -> {
+                resolverOkCount.incrementAndGet()
+                when {
+                    outcome.item != null -> {
+                        resolvedVideoCount.incrementAndGet()
+                        XResolutionCacheStore.cache.putPositive(
+                            ref.statusId,
+                            outcome.item,
+                            System.currentTimeMillis(),
+                        )
+                        if (!done) addResolvedItem(outcome.item, ref, viaQuery, surface, added)
+                    }
+                    outcome.negativeKind != null -> {
+                        XResolutionCacheStore.markNegative(ref.statusId, outcome.negativeKind)
+                        when (outcome.negativeKind) {
+                            XStatusResolutionCache.NegativeKind.NON_VIDEO ->
+                                nonVideoSkippedCount.incrementAndGet()
+                            else -> notFoundCount.incrementAndGet()
+                        }
+                    }
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                return tryVxFallback(tweetUrl)
             }
         }
     }
 
-    private suspend fun tryVxFallback(tweetUrl: String): FxResult = try {
-        val body = httpGetString(
-            url = XDiscoveryPolicy.vxTwitterApiUrl(tweetUrl),
-            accept = "application/json",
-            connectTimeoutMs = 2_500,
-            readTimeoutMs = 4_000,
-            userAgent = X_RESOLVER_UA,
-        )
-        val item = parseVxTwitterPost(body, tweetUrl)
-        FxResult(item = item, ok = true)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        FxResult(error = true)
+    private suspend fun resolveOne(ref: XResolverPolicy.StatusRef): XResolveOutcome {
+        var retriedAfterThrottle = false
+        var fxTimedOut = false
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (!hasResolveBudget()) return XResolveOutcome(fxTimedOut = fxTimedOut)
+            val waitMs = (nextFxAllowedAt - System.currentTimeMillis()).coerceAtLeast(0L)
+            if (waitMs > 0L) {
+                val sleepMs = minOf(waitMs, 2_000L, remainingBudgetMs())
+                if (sleepMs > 0L) delay(sleepMs)
+                if (!hasResolveBudget()) return XResolveOutcome(fxTimedOut = fxTimedOut)
+            }
+            val now = System.currentTimeMillis()
+            val timeouts = resolveTimeouts(now)
+                ?: return XResolveOutcome(fxTimedOut = fxTimedOut)
+            try {
+                val body = httpGetString(
+                    url = XDiscoveryPolicy.fxTwitterV2StatusUrl(ref.canonicalUrl),
+                    accept = "application/json",
+                    connectTimeoutMs = timeouts.first,
+                    readTimeoutMs = timeouts.second,
+                    userAgent = X_RESOLVER_UA,
+                )
+                currentCoroutineContext().ensureActive()
+                val item = parseFxTwitterPost(body, ref.canonicalUrl)
+                if (item != null) {
+                    return XResolveOutcome(item = item, ok = true, fxTimedOut = fxTimedOut)
+                }
+                val kind = classifyFxNoVideo(body)
+                if (kind == null) {
+                    return tryVxFallback(ref, fxTimedOut)
+                }
+                return XResolveOutcome(
+                    ok = true,
+                    negativeKind = kind,
+                    fxTimedOut = fxTimedOut,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: HttpStatusException) {
+                when (e.status) {
+                    429 -> {
+                        val delayMs = if (e.retryAfterSec > 0L) {
+                            (e.retryAfterSec * 1000L).coerceAtMost(2_000L)
+                        } else {
+                            1_000L
+                        }
+                        nextFxAllowedAt = maxOf(
+                            nextFxAllowedAt,
+                            System.currentTimeMillis() + delayMs,
+                        )
+                        Log.w(
+                            X_TAG,
+                            "FxTwitter rate-limited (HTTP 429, retryAfter=${e.retryAfterSec}s, " +
+                                "wait=${delayMs}ms, retry=${!retriedAfterThrottle})",
+                        )
+                        if (!retriedAfterThrottle && remainingBudgetMs() > delayMs + 250L) {
+                            retriedAfterThrottle = true
+                            delay(delayMs)
+                            continue
+                        }
+                        return XResolveOutcome(
+                            throttled = true,
+                            retryAfterSec = e.retryAfterSec,
+                            fxTimedOut = fxTimedOut,
+                        )
+                    }
+                    // Deleted/private/not-found single post: skip that ID only.
+                    // Never degrade the shared resolver/platform circuit.
+                    401, 403, 404, 410 -> return XResolveOutcome(
+                        ok = true,
+                        negativeKind = XResolverPolicy.negativeKindForStatus(e.status),
+                        fxTimedOut = fxTimedOut,
+                    )
+                    else -> return tryVxFallback(ref, fxTimedOut)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                if (e.isHttpTimeout() || e is java.net.SocketTimeoutException) fxTimedOut = true
+                return tryVxFallback(ref, fxTimedOut)
+            }
+        }
+    }
+
+    private fun classifyFxNoVideo(body: String): XStatusResolutionCache.NegativeKind? =
+        try {
+            val root = JSONObject(body)
+            val code = root.optInt("code", 200)
+            when {
+                code == 401 || code == 403 -> XStatusResolutionCache.NegativeKind.PRIVATE
+                code == 404 || code == 410 -> XStatusResolutionCache.NegativeKind.NOT_FOUND
+                code in 200..299 -> {
+                    if (root.has("status") || root.has("tweet")) {
+                        XStatusResolutionCache.NegativeKind.NON_VIDEO
+                    } else {
+                        XStatusResolutionCache.NegativeKind.UNSUPPORTED
+                    }
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            XStatusResolutionCache.NegativeKind.UNSUPPORTED
+        }
+
+    private fun classifyVxNoVideo(body: String): XStatusResolutionCache.NegativeKind {
+        val root = runCatching { JSONObject(body) }.getOrNull()
+            ?: return XStatusResolutionCache.NegativeKind.UNSUPPORTED
+        return if (root.has("hasMedia") || root.has("mediaURLs") || root.has("media_extended")) {
+            XStatusResolutionCache.NegativeKind.NON_VIDEO
+        } else {
+            XStatusResolutionCache.NegativeKind.UNSUPPORTED
+        }
+    }
+
+    private suspend fun tryVxFallback(
+        ref: XResolverPolicy.StatusRef,
+        fxTimedOut: Boolean,
+    ): XResolveOutcome {
+        val now = System.currentTimeMillis()
+        val timeouts = vxTimeouts(now)
+            ?: return XResolveOutcome(
+                error = true,
+                fxTimedOut = fxTimedOut,
+                vxFallbackUsed = false,
+            )
+        currentCoroutineContext().ensureActive()
+        try {
+            val body = httpGetString(
+                url = XDiscoveryPolicy.vxTwitterStatusUrl(ref.statusId),
+                accept = "application/json",
+                connectTimeoutMs = timeouts.first,
+                readTimeoutMs = timeouts.second,
+                userAgent = X_RESOLVER_UA,
+            )
+            currentCoroutineContext().ensureActive()
+            val item = parseVxTwitterPost(body, ref.canonicalUrl)
+            if (item != null) {
+                return XResolveOutcome(
+                    item = item,
+                    ok = true,
+                    fxTimedOut = fxTimedOut,
+                    vxFallbackUsed = true,
+                )
+            }
+            return XResolveOutcome(
+                ok = true,
+                negativeKind = classifyVxNoVideo(body),
+                fxTimedOut = fxTimedOut,
+                vxFallbackUsed = true,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: HttpStatusException) {
+            return when (e.status) {
+                404, 410 -> XResolveOutcome(
+                    ok = true,
+                    negativeKind = XStatusResolutionCache.NegativeKind.NOT_FOUND,
+                    fxTimedOut = fxTimedOut,
+                    vxFallbackUsed = true,
+                )
+                401, 403 -> XResolveOutcome(
+                    ok = true,
+                    negativeKind = XStatusResolutionCache.NegativeKind.PRIVATE,
+                    fxTimedOut = fxTimedOut,
+                    vxFallbackUsed = true,
+                )
+                else -> XResolveOutcome(
+                    error = true,
+                    fxTimedOut = fxTimedOut,
+                    vxFallbackUsed = true,
+                )
+            }
+        } catch (e: Exception) {
+            return XResolveOutcome(
+                error = true,
+                fxTimedOut = fxTimedOut || e.isHttpTimeout(),
+                vxFallbackUsed = true,
+            )
+        }
     }
 
     suspend fun discoverViaBing(): Boolean {
         val bingQueries = queries.take(XDiscoveryPolicy.BING_MAX_QUERIES)
-        val seenUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val pagesOk = java.util.concurrent.atomic.AtomicInteger(0)
         val urlsFound = java.util.concurrent.atomic.AtomicInteger(0)
         val errors = java.util.concurrent.atomic.AtomicInteger(0)
         val throttled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val challenged = java.util.concurrent.atomic.AtomicBoolean(false)
         val resolveJobs = java.util.Collections.synchronizedList(ArrayList<Deferred<Int>>())
 
         coroutineScope {
+            val jobScope = this
             bingQueries.chunked(4).forEach { chunk ->
-                if (done || resolveImpossible || deadlineReached || throttled.get()) return@coroutineScope
+                if (done || resolveImpossible || searchDeadlineReached || deadlineReached ||
+                    throttled.get() || challenged.get()
+                ) {
+                    return@coroutineScope
+                }
                 chunk.map { query ->
                     async {
                         for (page in 0 until XDiscoveryPolicy.BING_MAX_PAGES) {
-                            if (done || resolveImpossible || deadlineReached || throttled.get()) break
-                            val first = XDiscoveryPolicy.BING_PAGE_FIRSTS[page]
+                            if (done || resolveImpossible || searchDeadlineReached || deadlineReached ||
+                                throttled.get() || challenged.get()
+                            ) {
+                                break
+                            }
+                            currentCoroutineContext().ensureActive()
+                            val first = XDiscoveryPolicy.BING_PAGE_FIRSTS.getOrNull(page) ?: break
+                            val timeouts = searchTimeouts(System.currentTimeMillis(), 3_000, 4_500)
+                                ?: break
                             try {
                                 val html = httpGetString(
                                     url = XDiscoveryPolicy.bingNewsUrl(query, first, mkt = mkt, cc = cc),
                                     accept = "text/html",
-                                    connectTimeoutMs = 3_000,
-                                    readTimeoutMs = 4_500,
+                                    connectTimeoutMs = timeouts.first,
+                                    readTimeoutMs = timeouts.second,
                                     userAgent = DESKTOP_SEARCH_UA,
                                 )
                                 pagesOk.incrementAndGet()
                                 val urls = extractTweetUrls(html)
-                                if (urls.isEmpty()) break
-                                val fresh = urls.filter { seenUrls.add(it) }
-                                if (fresh.isEmpty()) break
-                                urlsFound.addAndGet(fresh.size)
-                                resolveJobs += async {
-                                    resolve(fresh, query, EndpointBudgetPolicy.X_BING_NEWS)
+                                if (urls.isEmpty()) {
+                                    if (XDiscoveryPolicy.isSearchChallengePage(html)) {
+                                        challenged.set(true)
+                                        Log.w(X_TAG, "X bing news challenge page \"$query\" first=$first")
+                                    }
+                                    break
+                                }
+                                urlsFound.addAndGet(urls.size)
+                                urlsFoundCount.addAndGet(urls.size)
+                                resolveJobs += jobScope.async {
+                                    resolve(urls, query, EndpointBudgetPolicy.X_BING_NEWS)
                                 }
                             } catch (e: Exception) {
                                 if (e is CancellationException) throw e
                                 if (isThrottle(e)) {
                                     throttled.set(true)
-                                    telemetry.throttled("Bing News HTTP 429")
+                                    Log.w(X_TAG, "X bing news HTTP 429 \"$query\" first=$first")
                                     break
                                 }
                                 errors.incrementAndGet()
@@ -1525,47 +1809,71 @@ private class XDiscoveryRun(
         return finishSurface(
             EndpointBudgetPolicy.X_BING_NEWS,
             throttled = throttled.get(),
+            challenged = challenged.get(),
             hadError = errors.get() > 0,
+            urlsFound = urlsFound.get(),
+            produced = items.size,
         )
     }
 
     suspend fun discoverViaYahoo(): Boolean {
         val yahooQueries = queries.take(XDiscoveryPolicy.YAHOO_MAX_QUERIES)
-        val seenUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val throttled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val challenged = java.util.concurrent.atomic.AtomicBoolean(false)
         val errors = java.util.concurrent.atomic.AtomicInteger(0)
         val pagesOk = java.util.concurrent.atomic.AtomicInteger(0)
         val urlsFound = java.util.concurrent.atomic.AtomicInteger(0)
         val resolveJobs = java.util.Collections.synchronizedList(ArrayList<Deferred<Int>>())
 
         coroutineScope {
+            val jobScope = this
             yahooQueries.chunked(3).forEach { chunk ->
-                if (done || resolveImpossible || deadlineReached || throttled.get()) return@coroutineScope
+                if (done || resolveImpossible || searchDeadlineReached || deadlineReached ||
+                    throttled.get() || challenged.get()
+                ) {
+                    return@coroutineScope
+                }
                 chunk.map { query ->
                     async {
                         for (offset in XDiscoveryPolicy.YAHOO_PAGE_OFFSETS) {
-                            if (done || resolveImpossible || deadlineReached || throttled.get()) break
+                            if (done || resolveImpossible || searchDeadlineReached || deadlineReached ||
+                                throttled.get() || challenged.get()
+                            ) {
+                                break
+                            }
+                            currentCoroutineContext().ensureActive()
+                            val timeouts = searchTimeouts(System.currentTimeMillis(), 2_500, 4_500)
+                                ?: break
                             try {
                                 val html = httpGetString(
                                     url = XDiscoveryPolicy.yahooVideoUrl(query, offset = offset, vl = vl),
                                     accept = "text/html",
-                                    connectTimeoutMs = 2_500,
-                                    readTimeoutMs = 4_500,
+                                    connectTimeoutMs = timeouts.first,
+                                    readTimeoutMs = timeouts.second,
                                     userAgent = DESKTOP_SEARCH_UA,
                                 )
                                 pagesOk.incrementAndGet()
-                                val fresh = extractTweetUrls(html).filter { seenUrls.add(it) }
+                                val urls = extractTweetUrls(html)
                                 // Do not break on an empty page: Yahoo sometimes
                                 // returns 0 at b=1 then 30-60 at b=31/61.
-                                if (fresh.isEmpty()) continue
-                                urlsFound.addAndGet(fresh.size)
-                                resolveJobs += async {
-                                    resolve(fresh, query, EndpointBudgetPolicy.X_YAHOO_VIDEO)
+                                if (urls.isEmpty()) {
+                                    if (XDiscoveryPolicy.isSearchChallengePage(html)) {
+                                        challenged.set(true)
+                                        Log.w(X_TAG, "X yahoo video challenge page \"$query\" b=$offset")
+                                        break
+                                    }
+                                    continue
+                                }
+                                urlsFound.addAndGet(urls.size)
+                                urlsFoundCount.addAndGet(urls.size)
+                                resolveJobs += jobScope.async {
+                                    resolve(urls, query, EndpointBudgetPolicy.X_YAHOO_VIDEO)
                                 }
                             } catch (e: Exception) {
                                 if (e is CancellationException) throw e
                                 if (isThrottle(e)) {
                                     throttled.set(true)
+                                    Log.w(X_TAG, "X yahoo video HTTP 429 \"$query\" b=$offset")
                                     break
                                 }
                                 errors.incrementAndGet()
@@ -1586,7 +1894,10 @@ private class XDiscoveryRun(
         return finishSurface(
             EndpointBudgetPolicy.X_YAHOO_VIDEO,
             throttled = throttled.get(),
+            challenged = challenged.get(),
             hadError = errors.get() > 0,
+            urlsFound = urlsFound.get(),
+            produced = items.size,
         )
     }
 }

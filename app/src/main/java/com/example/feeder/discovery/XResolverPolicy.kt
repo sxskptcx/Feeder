@@ -34,13 +34,91 @@ object XResolverPolicy {
     /** Official X oEmbed is display/metadata validation only. */
     fun isDisplayOnly(stage: Stage): Boolean = stage == Stage.X_OEMBED
 
-    private val STATUS_ID_REGEX = Regex(
-        """https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[A-Za-z0-9_]{1,15}/status/(\d{5,25})""",
-        RegexOption.IGNORE_CASE,
+    /** Minimum remaining resolver budget before paying for a slow yt-dlp fallback. */
+    const val MIN_YTDLP_FALLBACK_MS: Long = 4_500L
+
+    /** Minimum remaining budget for a lightweight vxTwitter HTTP fallback. */
+    const val MIN_VX_FALLBACK_MS: Long = 1_200L
+
+    data class StatusRef(
+        val statusId: String,
+        val handle: String,
+        val canonicalUrl: String,
     )
 
-    fun tweetId(tweetUrl: String): String? =
-        STATUS_ID_REGEX.find(tweetUrl)?.groupValues?.get(1)
+    private val HOST_REGEX = Regex(
+        """^(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val HANDLE_REGEX = Regex("""^[A-Za-z0-9_]{1,15}$""")
+    private val STATUS_ID_REGEX = Regex("""^\d{5,25}$""")
+    private val RESERVED_FIRST_SEGMENTS = setOf(
+        "i", "search", "hashtag", "intent", "home", "explore", "notifications",
+        "messages", "settings", "compose", "login", "signup", "tos", "privacy",
+    )
+
+    /**
+     * Normalizes x.com / twitter.com / mobile subdomain status links to one
+     * canonical numeric status id + canonical x.com URL. Rejects non-status
+     * paths (/i/, /search, /hashtag/, /intent/, bare profiles, extra path
+     * segments such as quote/photo subroutes) and non-status query-only links.
+     */
+    fun parseStatusUrl(rawUrl: String): StatusRef? {
+        val cleaned = rawUrl.trim().replace("&amp;", "&")
+        if (cleaned.isEmpty()) return null
+        val uri = runCatching { java.net.URI(cleaned) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.lowercase() ?: return null
+        if (!HOST_REGEX.matches(host)) return null
+        val segments = uri.rawPath.orEmpty()
+            .split('/')
+            .filter { it.isNotEmpty() }
+        if (segments.size != 3) return null
+        val handle = segments[0]
+        val kind = segments[1]
+        val id = segments[2]
+        if (!kind.equals("status", ignoreCase = true)) return null
+        if (handle.lowercase() in RESERVED_FIRST_SEGMENTS) return null
+        if (!HANDLE_REGEX.matches(handle)) return null
+        if (!STATUS_ID_REGEX.matches(id)) return null
+        // Reject quote-only/link-wrapper params that do not point at the
+        // canonical status itself.
+        if (uri.rawQuery.orEmpty().lowercase().contains("quote")) return null
+        return StatusRef(
+            statusId = id,
+            handle = handle,
+            canonicalUrl = "https://x.com/$handle/status/$id",
+        )
+    }
+
+    fun canonicalStatusUrl(tweetUrl: String): String? = parseStatusUrl(tweetUrl)?.canonicalUrl
+
+    fun statusId(tweetUrl: String): String? = parseStatusUrl(tweetUrl)?.statusId
+
+    fun tweetId(tweetUrl: String): String? = statusId(tweetUrl)
+
+    /**
+     * Deleted/private/not-found single posts are definitive per-ID outcomes:
+     * skip/cache that ID only and never degrade the shared resolver/platform
+     * circuit. Throttles and 5xx/timeouts remain genuine circuit signals.
+     */
+    fun affectsPlatformCircuit(status: Int): Boolean =
+        status != 401 && status != 403 && status != 404 && status != 410
+
+    fun negativeKindForStatus(status: Int): XStatusResolutionCache.NegativeKind? = when (status) {
+        401, 403 -> XStatusResolutionCache.NegativeKind.PRIVATE
+        404, 410 -> XStatusResolutionCache.NegativeKind.NOT_FOUND
+        else -> null
+    }
+
+    /** True when the remaining X budget is large enough for slow yt-dlp work. */
+    fun shouldFallbackToYtDlp(remainingBudgetMs: Long): Boolean =
+        remainingBudgetMs >= MIN_YTDLP_FALLBACK_MS
+
+    /** True when the remaining X budget is large enough for the fast vxTwitter fallback. */
+    fun shouldTryVxFallback(remainingBudgetMs: Long): Boolean =
+        remainingBudgetMs >= MIN_VX_FALLBACK_MS
 
     /**
      * Token formula used by X's syndication widget: React-style

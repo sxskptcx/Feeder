@@ -9,6 +9,8 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.YoutubeDLResponse
+import com.example.feeder.discovery.XDiscoveryPolicy
+import com.example.feeder.discovery.XResolverPolicy
 import com.example.feeder.discovery.parseRedditEmbedPost
 import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.CancellationException
@@ -743,22 +745,39 @@ object StreamResolver {
     // X path — FxTwitter metadata + progressive MP4, yt-dlp fallback
     // ------------------------------------------------------------------
 
-    /** Resolves an X/Twitter status via FxTwitter, falling back to yt-dlp. */
+    /** Resolves an X/Twitter status via FxTwitter, vxTwitter, then yt-dlp inside a bounded budget. */
     private suspend fun resolveXPost(
         pageUrl: String,
         statusId: String,
         priority: ResolvePriority = ResolvePriority.NEXT,
     ): ResolvedStream {
+        val startedAt = SystemClock.elapsedRealtime()
+        val totalBudgetMs = ResolverLanePolicy.timeoutFor(priority)
+        val deadlineAt = startedAt + totalBudgetMs
         try {
             return withLane(fastLane, ResolverLane.FAST, priority) {
-                resolveXStatus(statusId, pageUrl)
+                resolveXStatusWithFallback(statusId, pageUrl, deadlineAt)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (xError: Exception) {
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            val remaining = (totalBudgetMs - elapsed).coerceAtLeast(0L)
+            val status = Regex("""\bHTTP (\d{3})\b""")
+                .find(xError.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+            val definitiveMissing = status == 401 || status == 403 || status == 404 || status == 410
+            if (definitiveMissing || !XResolverPolicy.shouldFallbackToYtDlp(remaining)) {
+                Log.w(
+                    RESOLVER_TAG,
+                    "X yt-dlp fallback skipped for $pageUrl " +
+                        "(remaining=${remaining}ms, definitiveMissing=$definitiveMissing)",
+                )
+                throw xError
+            }
             Log.w(
                 RESOLVER_TAG,
-                "FxTwitter resolution failed for $pageUrl, falling back to yt-dlp",
+                "FxTwitter/vxTwitter resolution failed for $pageUrl, falling back to yt-dlp " +
+                    "(remaining=${remaining}ms)",
                 xError,
             )
             awaitInitialization().getOrThrow()
@@ -767,12 +786,53 @@ object StreamResolver {
         }
     }
 
-    private suspend fun resolveXStatus(statusId: String, pageUrl: String): ResolvedStream {
+    private suspend fun resolveXStatusWithFallback(
+        statusId: String,
+        pageUrl: String,
+        deadlineAtMs: Long,
+    ): ResolvedStream {
+        val fxError = try {
+            return resolveXStatus(statusId, pageUrl, deadlineAtMs)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            error
+        }
+        val status = Regex("""\bHTTP (\d{3})\b""")
+            .find(fxError.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+        val definitiveNoMedia = status == 401 || status == 403 || status == 404 || status == 410 ||
+            fxError.message?.contains("has no video", ignoreCase = true) == true ||
+            fxError.message?.contains("no progressive MP4", ignoreCase = true) == true
+        val remaining = (deadlineAtMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        if (!definitiveNoMedia && XResolverPolicy.shouldTryVxFallback(remaining)) {
+            try {
+                return resolveXStatusViaVx(statusId, pageUrl, deadlineAtMs)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (vxError: Exception) {
+                Log.w(
+                    RESOLVER_TAG,
+                    "vxTwitter fallback failed for $pageUrl (${vxError.message})",
+                )
+            }
+        }
+        throw fxError
+    }
+
+    private suspend fun resolveXStatus(
+        statusId: String,
+        pageUrl: String,
+        deadlineAtMs: Long,
+    ): ResolvedStream {
+        val now = SystemClock.elapsedRealtime()
+        val remaining = (deadlineAtMs - now).coerceIn(0L, 8_000L)
+        if (remaining <= 0L) throw IOException("X resolve budget exhausted for $pageUrl")
         val body = httpGetString(
             "https://api.fxtwitter.com/2/status/$statusId",
             accept = "application/json",
-            connectTimeoutMs = 4_000,
-            readTimeoutMs = 6_000,
+            connectTimeoutMs = minOf(4_000, remaining.toInt().coerceAtLeast(100)),
+            readTimeoutMs = minOf(6_000, remaining.toInt().coerceAtLeast(100)),
+            userAgent = X_RESOLVER_UA,
         )
         val root = try {
             JSONObject(body)
@@ -830,6 +890,92 @@ object StreamResolver {
             description = "",
             language = tweet.optNonEmptyString("lang"),
             creatorSubscribers = author?.optLong("followers", 0L) ?: 0L,
+            publishedAt = publishedAt,
+        )
+    }
+
+    /**
+     * Lightweight vxTwitter fallback (live-probed HTTP 200 JSON). vxTwitter
+     * omits view/follower counts: leave them at the unknown sentinel (0) rather
+     * than fabricating zeros.
+     */
+    private suspend fun resolveXStatusViaVx(
+        statusId: String,
+        pageUrl: String,
+        deadlineAtMs: Long,
+    ): ResolvedStream {
+        val now = SystemClock.elapsedRealtime()
+        val remaining = (deadlineAtMs - now).coerceIn(0L, 5_000L)
+        if (remaining <= 0L) throw IOException("X vxTwitter budget exhausted for $pageUrl")
+        val body = httpGetString(
+            XDiscoveryPolicy.vxTwitterStatusUrl(statusId),
+            accept = "application/json",
+            connectTimeoutMs = minOf(2_000, remaining.toInt().coerceAtLeast(100)),
+            readTimeoutMs = minOf(3_500, remaining.toInt().coerceAtLeast(100)),
+            userAgent = X_RESOLVER_UA,
+        )
+        val root = try {
+            JSONObject(body)
+        } catch (error: Exception) {
+            throw IOException("vxTwitter returned invalid JSON", error)
+        }
+        val extended = root.optJSONArray("media_extended")
+        var streamUrl = ""
+        var durationSec = 0
+        if (extended != null) {
+            for (i in 0 until extended.length()) {
+                val media = extended.optJSONObject(i) ?: continue
+                val url = media.optNonEmptyString("url")
+                val type = media.optNonEmptyString("type").lowercase()
+                if (url.isBlank()) continue
+                if (type == "video" || type == "gif" || url.contains(".mp4", true)) {
+                    streamUrl = url
+                    durationSec = (media.optLong("duration_millis", 0L) / 1000L).toInt()
+                    break
+                }
+            }
+        }
+        if (streamUrl.isBlank()) {
+            val urls = root.optJSONArray("mediaURLs")
+            if (urls != null) {
+                for (i in 0 until urls.length()) {
+                    val url = urls.optString(i).trim()
+                    if (url.startsWith("http") && (
+                            url.contains(".mp4", true) || url.contains(".m3u8", true)
+                            )
+                    ) {
+                        streamUrl = url
+                        break
+                    }
+                }
+            }
+        }
+        if (streamUrl.isBlank()) throw IOException("vxTwitter status $statusId has no video")
+        val title = root.optNonEmptyString("text")
+            .replace(TCO_URL_REGEX, "")
+            .trim()
+            .ifBlank { "(untitled)" }
+        val displayName = root.optNonEmptyString("user_name")
+        val screenName = root.optNonEmptyString("user_screen_name")
+        val creator = displayName.ifBlank {
+            screenName.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty()
+        }.ifBlank { "X" }
+        val publishedAt = com.example.feeder.discovery.TimeWindowPolicy.epochSecondsToMs(
+            root.opt("date_epoch"),
+        ).takeIf { it > 0L } ?: 0L
+        return createResolvedStream(
+            pageUrl = pageUrl,
+            streamUrl = streamUrl,
+            title = title,
+            creator = creator,
+            durationSec = durationSec,
+            httpHeaders = X_MEDIA_HEADERS,
+            // vxTwitter has no views/followers: preserve unknown (0), never fake zeros.
+            viewCount = 0L,
+            likeCount = root.optLong("likes", 0L).coerceAtLeast(0L),
+            description = "",
+            language = root.optNonEmptyString("lang"),
+            creatorSubscribers = 0L,
             publishedAt = publishedAt,
         )
     }
@@ -1711,6 +1857,7 @@ object StreamResolver {
     }
 
     private const val RESOLVER_TAG = "StreamResolver"
+    private const val X_RESOLVER_UA = "Feeder/0.1.0 (+https://github.com/feeder)"
     private const val DEFAULT_HTTP_UA =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
