@@ -15,7 +15,7 @@ import kotlin.math.log10
 
 /**
  * One bundled popular-subreddit row. The asset is generated at dev time from
- * public subreddit metadata (Arctic Shift API or an offline dump) — never
+ * public subreddit metadata (bundled offline index) — never
  * scraped from www.reddit.com on the phone.
  */
 data class SubredditEntry(
@@ -421,7 +421,13 @@ data class SubredditMatchGroup(
  * (a few hundred hits, capped top ~25) is scored, so 100k+ rows stay instant.
  * Subscriber-count ranking (`0.03 * log10(1 + subscribers)`) is folded into
  * the score and tie-breaking so canonical communities (r/cars, r/Games,
- * r/Slovakia) outrank tiny clones. Entirely deterministic and lexical.
+ * r/Slovakia) outrank tiny clones. Within the high-confidence lexical tier
+ * (exact_name / exact_alias / prefix, lexical >= 0.86) a candidate that has at
+ * least `5x` the subscribers of the best exact-name candidate receives a
+ * `+0.25` dominance bonus, so established communities with a suffix/alias
+ * (r/FortNiteBR over r/FORTnITE, r/apexlegends over r/apex,
+ * r/GlobalOffensive over r/counterstrike) win without inflating partial-token
+ * matches. Entirely deterministic and lexical.
  */
 object SubredditMatcher {
     private const val TAG = "SubredditMatcher"
@@ -429,6 +435,10 @@ object SubredditMatcher {
     const val DEFAULT_PER_ITEM: Int = 3
     const val MIN_LEXICAL_SCORE: Double = 0.45
     const val SUBSCRIBER_BOOST_SCALE: Double = 0.03
+    const val HIGH_CONFIDENCE_LEXICAL: Double = 0.86
+    const val DOMINANCE_SUBSCRIBER_RATIO: Double = 5.0
+    const val DOMINANCE_BONUS: Double = 0.25
+    private const val EXACT_NAME_LEXICAL: Double = 0.999
     const val SHORTLIST_SIZE: Int = 25
 
     private val NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
@@ -436,6 +446,8 @@ object SubredditMatcher {
     private val STOP_WORDS = setOf(
         "the", "a", "an", "of", "for", "and", "or", "in", "on", "to", "at",
         "my", "your", "our", "with", "about", "best", "video", "videos",
+        "is", "it", "be", "by", "as", "if", "no", "so", "up", "we", "he",
+        "me", "us", "do", "am",
         "clip", "clips", "short", "shorts", "compilation", "compilations",
         "highlight", "highlights", "moment", "moments", "guide", "tutorial",
         "review", "history", "gameplay", "documentary", "documentaries",
@@ -490,6 +502,7 @@ object SubredditMatcher {
         "gaming" to listOf("gaming", "games", "pcgaming", "patientgamers"),
         "minecraft" to listOf("minecraft", "minecraftbuilds", "feedthebeast"),
         "chess" to listOf("chess", "chessbeginners", "chesspuzzles", "lichess"),
+        "go" to listOf("golang", "gogame"),
     )
 
     /** Stable fast index for the current bundled list (test lists build on demand). */
@@ -639,6 +652,24 @@ object SubredditMatcher {
         return SUBSCRIBER_BOOST_SCALE * log10(1.0 + subs.toDouble())
     }
 
+    /**
+     * Ratio-gated tie-break for the high-confidence lexical tier. A candidate
+     * that is exact_alias or prefix (lexical >= 0.86 but not exact_name) and
+     * has at least `DOMINANCE_SUBSCRIBER_RATIO` (5x) the subscribers of the
+     * best exact_name candidate receives a flat `DOMINANCE_BONUS` (+0.25).
+     * Partial-token/tag/category matches (lexical <= 0.84) never receive it.
+     */
+    fun dominanceBonus(
+        lexical: Double,
+        subscribers: Long,
+        bestExactNameSubscribers: Long,
+    ): Double {
+        if (subscribers <= 0L || bestExactNameSubscribers <= 0L) return 0.0
+        if (lexical < HIGH_CONFIDENCE_LEXICAL || lexical >= EXACT_NAME_LEXICAL) return 0.0
+        val ratio = subscribers.toDouble() / bestExactNameSubscribers.toDouble()
+        return if (ratio >= DOMINANCE_SUBSCRIBER_RATIO) DOMINANCE_BONUS else 0.0
+    }
+
     private fun lexicalScore(
         profile: QueryProfile,
         entry: SubredditEntry,
@@ -665,7 +696,7 @@ object SubredditMatcher {
         var best = 0.0
         for (info in profile.formInfos) {
             val formCompact = info.compact
-            if (formCompact.isEmpty()) continue
+            if (formCompact.length < 2) continue
             if (formCompact == entryCompact ||
                 info.compact == entryLower ||
                 (!info.direct && info.canonical.isNotEmpty() &&
@@ -680,6 +711,16 @@ object SubredditMatcher {
                 else if (formCompact.startsWith(entryCompact)) best = maxOf(best, minOf(0.82, ceiling))
                 else if (entryCompact.contains(formCompact)) best = maxOf(best, minOf(0.78, ceiling))
             }
+        }
+        // 2-letter tokens may only match an exact compact name or exact alias;
+        // partial substring/tag/prefix scoring stays gated at length >= 3.
+        for (token in profile.tokens) {
+            if (token.length != 2) continue
+            val matchesEntry = token == entryLower ||
+                token == entryCompact ||
+                token == entryCanonical ||
+                nameAliases?.any { alias -> compact(alias) == token } == true
+            if (matchesEntry) best = maxOf(best, 0.84)
         }
         val queryTokens = profile.longTokens
         if (queryTokens.isNotEmpty()) {
@@ -739,7 +780,8 @@ object SubredditMatcher {
         val profile = profileOf(target)
         val index = indexFor(entries)
         val candidateIds = index.candidates(profile.forms, profile.tokens)
-        val scored = ArrayList<ScoredEntry>(candidateIds.size)
+        val prelim = ArrayList<ScoredEntry>(candidateIds.size)
+        var bestExactNameSubscribers = 0L
         for (id in candidateIds) {
             val entry = entries[id]
             if (!allowNsfw && (
@@ -755,11 +797,23 @@ object SubredditMatcher {
                 entryCompact = index.compactNameAt(id),
             )
             if (lexical <= 0.05) continue
-            scored += ScoredEntry(
+            if (lexical >= EXACT_NAME_LEXICAL && entry.subscribers > bestExactNameSubscribers) {
+                bestExactNameSubscribers = entry.subscribers
+            }
+            prelim += ScoredEntry(
                 entry = entry,
                 base = lexical,
-                combined = (lexical + subscriberBoost(entry)).coerceAtLeast(0.0),
+                combined = 0.0,
             )
+        }
+        val scored = ArrayList<ScoredEntry>(prelim.size)
+        for (item in prelim) {
+            val combined = (
+                item.base +
+                    subscriberBoost(item.entry) +
+                    dominanceBonus(item.base, item.entry.subscribers, bestExactNameSubscribers)
+                ).coerceAtLeast(0.0)
+            scored += item.copy(combined = combined)
         }
         scored.sortWith(
             compareByDescending<ScoredEntry> { it.combined }

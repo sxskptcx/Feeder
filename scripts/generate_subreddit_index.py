@@ -46,8 +46,8 @@ ARCTIC_LIMIT = 1000
 PREFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
 
 CATEGORY_RULES = [
-    ("Gaming", r"game|gaming|minecraft|fortnite|xbox|playstation|nintendo|steam|esports|speedrun|roblox|zelda|pokemon|valorant|league of legends|dota|skyrim|elden|gta|fifa|racing|forza|simulation|board game|rpg|mmo|indie game|retro game|emulator|modding|gamedev"),
-    ("Programming", r"programming|coding|developer|software|kotlin|java|python|rust|golang|javascript|typescript|c\+\+|webdev|devops|linux|opensource|open source|unix|archlinux|ubuntu|commandline|sysadmin|homelab|selfhosted|cybersecurity|netsec|hacking|reverse engineering"),
+    ("Gaming", r"game|gaming|minecraft|fortnite|apex legends|apexlegends|xbox|playstation|nintendo|steam|esports|speedrun|roblox|zelda|pokemon|valorant|league of legends|dota|skyrim|elden|gta|fifa|racing|forza|simulation|board game|rpg|mmo|indie game|retro game|emulator|modding|gamedev"),
+    ("Programming", r"programming|coding|software|kotlin|java|python|rust|golang|javascript|typescript|c\+\+|webdev|devops|linux|opensource|open source|unix|archlinux|ubuntu|commandline|sysadmin|homelab|selfhosted|cybersecurity|netsec|hacking|reverse engineering"),
     ("Tech", r"tech|technology|gadget|android|iphone|apple|windows|hardware|pc building|buildapc|phone|computer|ai|machine learning|artificial intelligence|datascience|raspberry|arduino|electronics|3dprinting|vr|virtual reality|smart home"),
     ("Science", r"science|physics|chemistry|biology|math|mathematics|neuroscience|psychology|engineering|space|astronomy|astrophysics|nasa|rocket|planet|cosmos|telescope|universe|quantum|geology|marine biology|medicine|research"),
     ("History", r"history|historical|ancient|medieval|ww1|ww2|world war|civilization|archaeology|empire|rome|vikings|egypt|revolution|military|war"),
@@ -88,10 +88,12 @@ for _category, _pattern in CATEGORY_RULES:
     _compiled = re.compile(r"(?<![a-z0-9])(?:" + "|".join(_alts) + r")(?![a-z0-9])")
     _COMPILED_CATEGORY_RULES.append((_category, _compiled))
 
-# Keep the broad topic categories ahead of generic catch-alls.
+# Keep the broad topic categories ahead of generic catch-alls. Gaming stays
+# ahead of Programming so game-subreddit context beats incidental "developer"
+# phrasing in descriptions (e.g. "developer supported, community run").
 CLASSIFY_PRIORITY = [
     "Formula 1", "Chess", "Fitness", "Food", "Travel", "Movies & TV",
-    "Science", "History", "Programming", "Gaming", "Tech", "Sports", "Cars",
+    "Science", "History", "Gaming", "Programming", "Tech", "Sports", "Cars",
     "Music", "Art", "DIY", "Nature", "Comedy", "News", "Oddities", "Lifestyle",
 ]
 _ORDERED_RULES = sorted(
@@ -105,6 +107,7 @@ CANONICAL_CATEGORY = {
     "cars": "Cars",
     "games": "Gaming",
     "gaming": "Gaming",
+    "gamedev": "Programming",
     "slovakia": "General",
     "czech": "General",
 }
@@ -119,6 +122,31 @@ def classify(name, desc):
         if compiled.search(text):
             return category
     return "General"
+
+
+def self_test():
+    """Tiny offline regression check for the classification priority fix."""
+    cases = [
+        ("FORTnITE", "The developer supported, community run subreddit dedicated to Fortnite: Save the World and Battle Royale.", "Gaming"),
+        ("FortNiteBR", "The developer supported, community run subreddit dedicated to the Fortnite: Battle Royale game.", "Gaming"),
+        ("apexlegends", "Community run, developer supported subreddit dedicated to Apex Legends.", "Gaming"),
+        ("playrust", "The largest community for the game RUST. A central place for discussion, media, news and more.", "Gaming"),
+        ("feedthebeast", "The subreddit for all things related to Modded Minecraft for Minecraft Java Edition.", "Gaming"),
+        ("programming", "Computer Programming", "Programming"),
+        ("rust", "A place for all things related to the Rust programming language.", "Programming"),
+        ("golang", "Ask questions and post articles about the Go programming language.", "Programming"),
+        ("gamedev", "The subreddit covers various game development aspects, including programming and design.", "Programming"),
+    ]
+    failures = []
+    for name, desc, expected in cases:
+        actual = classify(name, desc)
+        status = "PASS" if actual == expected else "FAIL"
+        print(f"  {status} r/{name}: expected={expected} actual={actual}")
+        if actual != expected:
+            failures.append(name)
+    if failures:
+        raise SystemExit(f"classification self-test failed for: {', '.join(failures)}")
+    print(f"  classification self-test: {len(cases)}/{len(cases)} passed")
 
 
 def clean_desc(raw, limit=120):
@@ -402,7 +430,12 @@ def main():
     parser.add_argument("--min-subscribers", type=int, default=DEFAULT_MIN_SUBSCRIBERS)
     parser.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS)
     parser.add_argument("--sleep", type=float, default=0.25, help="Delay between Arctic Shift buckets")
+    parser.add_argument("--self-test", action="store_true", help="Run classification regression checks and exit")
     args = parser.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
 
     found = {}
     if args.from_parquet:

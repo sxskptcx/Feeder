@@ -143,6 +143,152 @@ class SubredditMatcherTest {
     }
 
     @Test
+    fun `subscriber dominance in high-confidence tier prefers larger suffix or alias communities`() = runBlocking {
+        val fortnite = SubredditMatcher.match(
+            listOf(
+                SubredditEntry("FORTnITE", "Gaming", "fortnite", 675_751),
+                SubredditEntry("FortNiteBR", "Gaming", "fortnitebr", 5_552_904),
+                SubredditEntry("FortniteLeaks", "Gaming", "fortnite leaks", 464_112),
+            ),
+            SubredditMenuTarget("Fortnite"),
+            limit = 3,
+        )
+        assertEquals("FortNiteBR", fortnite.first().entry.name)
+        assertEquals(
+            0.86 + SubredditMatcher.subscriberBoost(fortnite.first().entry) +
+                SubredditMatcher.DOMINANCE_BONUS,
+            fortnite.first().score,
+            0.0001,
+        )
+
+        val apex = SubredditMatcher.match(
+            listOf(
+                SubredditEntry("apex", "General", "apex", 11_723),
+                SubredditEntry("apexlegends", "Gaming", "apex legends", 3_007_685),
+            ),
+            SubredditMenuTarget("Apex"),
+            limit = 2,
+        )
+        assertEquals("apexlegends", apex.first().entry.name)
+
+        val counterStrike = SubredditMatcher.match(
+            listOf(
+                SubredditEntry("counterstrike", "General", "counter strike", 176_497),
+                SubredditEntry("GlobalOffensive", "Gaming", "counter strike", 2_736_189),
+            ),
+            SubredditMenuTarget("Counter-Strike"),
+            limit = 2,
+        )
+        assertEquals("GlobalOffensive", counterStrike.first().entry.name)
+        assertEquals(0.95, SubredditMatcher.lexicalScore(SubredditMenuTarget("Counter-Strike"), counterStrike.first().entry), 0.0001)
+    }
+
+    @Test
+    fun `dominance requires five times subscribers and high confidence lexical tier`() {
+        assertEquals(0.0, SubredditMatcher.dominanceBonus(0.86, 499_999, 100_000), 0.0)
+        assertEquals(
+            SubredditMatcher.DOMINANCE_BONUS,
+            SubredditMatcher.dominanceBonus(0.86, 500_000, 100_000),
+            0.0,
+        )
+        assertEquals(0.0, SubredditMatcher.dominanceBonus(0.84, 10_000_000, 100_000), 0.0)
+        assertEquals(0.0, SubredditMatcher.dominanceBonus(1.0, 10_000_000, 100_000), 0.0)
+        assertEquals(0.0, SubredditMatcher.dominanceBonus(0.86, 0, 100_000), 0.0)
+        assertEquals(0.0, SubredditMatcher.dominanceBonus(0.86, 10_000_000, 0), 0.0)
+    }
+
+    @Test
+    fun `dominant exact communities stay safe for minecraft dune rust and league of legends`() = runBlocking {
+        val safetyEntries = listOf(
+            SubredditEntry("Minecraft", "Gaming", "minecraft", 8_297_968),
+            SubredditEntry("MinecraftMemes", "Gaming", "minecraft memes", 3_353_278),
+            SubredditEntry("dune", "Movies & TV", "dune", 607_346),
+            SubredditEntry("dunedin", "Travel", "dunedin", 33_917),
+            SubredditEntry("rust", "Programming", "rust language", 333_805),
+            SubredditEntry("playrust", "Gaming", "rust game", 679_597),
+            SubredditEntry("leagueoflegends", "Gaming", "league of legends", 7_974_324),
+            SubredditEntry("PremierLeague", "General", "premier league", 49_393_349),
+        )
+        assertEquals(
+            "Minecraft",
+            SubredditMatcher.match(safetyEntries, SubredditMenuTarget("Minecraft"), limit = 2).first().entry.name,
+        )
+        assertEquals(
+            "dune",
+            SubredditMatcher.match(safetyEntries, SubredditMenuTarget("Dune"), limit = 2).first().entry.name,
+        )
+        assertEquals(
+            "rust",
+            SubredditMatcher.match(safetyEntries, SubredditMenuTarget("Rust"), limit = 2).first().entry.name,
+        )
+        val league = SubredditMatcher.match(safetyEntries, SubredditMenuTarget("League of Legends"), limit = 2)
+        assertEquals("leagueoflegends", league.first().entry.name)
+        // Partial-token-only PremierLeague stays below despite its 49M subscribers.
+        assertEquals(0.675, SubredditMatcher.lexicalScore(SubredditMenuTarget("League of Legends"), safetyEntries.last()), 0.001)
+        assertEquals(0.0, SubredditMatcher.dominanceBonus(0.675, 49_393_349, 7_974_324), 0.0)
+        assertTrue(league.none { it.entry.name == "PremierLeague" && it.score >= league.first().score })
+    }
+
+    @Test
+    fun `two letter exact name and alias matching work without partial token noise`() = runBlocking {
+        val goEntries = listOf(
+            SubredditEntry("Google", "Tech", "search", 20_000_000),
+            SubredditEntry("Golang", "Programming", "go programming language", 295_891),
+            SubredditEntry("gogame", "Gaming", "go board game", 4_280),
+            SubredditEntry("Go", "Programming", "go language", 1_000),
+        )
+        assertEquals(1.0, SubredditMatcher.lexicalScore(SubredditMenuTarget("Go"), goEntries.last()), 0.0001)
+        assertEquals(0.95, SubredditMatcher.lexicalScore(SubredditMenuTarget("Go"), goEntries[1]), 0.0001)
+        assertEquals(0.0, SubredditMatcher.lexicalScore(SubredditMenuTarget("Go"), goEntries[0]), 0.0001)
+
+        val results = SubredditMatcher.match(goEntries, SubredditMenuTarget("Go"), limit = 4)
+        assertTrue(results.any { it.entry.name == "Golang" })
+        assertTrue(results.any { it.entry.name == "gogame" })
+        assertTrue(results.any { it.entry.name == "Go" })
+        assertFalse(results.any { it.entry.name == "Google" })
+
+        val noiseEntries = listOf(
+            SubredditEntry("Tomorrow", "General", "tomorrow", 100_000),
+            SubredditEntry("Inside", "General", "inside", 100_000),
+            SubredditEntry("Office", "General", "office", 100_000),
+        )
+        for (target in listOf("Go to Mars", "Life in Rome", "History of Art")) {
+            for (entry in noiseEntries) {
+                assertEquals(
+                    "short stopword tokens must not match $entry",
+                    0.0,
+                    SubredditMatcher.lexicalScore(SubredditMenuTarget(target), entry),
+                    0.0001,
+                )
+            }
+        }
+        assertTrue(SubredditMatcher.match(noiseEntries, SubredditMenuTarget("Go to Mars"), limit = 4).isEmpty())
+    }
+
+    @Test
+    fun `nsfw entries are filtered out when allowNsfw is false`() = runBlocking {
+        val withNsfw = entries + listOf(
+            SubredditEntry("MinecraftNSFW", "NSFW", "minecraft nsfw", 500_000, over18 = true),
+        )
+        val blockedExact = SubredditMatcher.match(
+            withNsfw,
+            SubredditMenuTarget("gonewild"),
+            limit = 4,
+            allowNsfw = false,
+        )
+        assertTrue(blockedExact.isEmpty())
+        val sfwOnly = SubredditMatcher.match(
+            withNsfw,
+            SubredditMenuTarget("Minecraft"),
+            limit = 4,
+            allowNsfw = false,
+        )
+        assertTrue(sfwOnly.isNotEmpty())
+        assertTrue(sfwOnly.none { it.entry.over18 })
+        assertTrue(sfwOnly.none { it.entry.name == "MinecraftNSFW" })
+    }
+
+    @Test
     fun `benchmark lookup on large synthetic index stays under 10ms after load`() = runBlocking {
         val synthetic = ArrayList<SubredditEntry>(20000)
         for (i in 0 until 20000) {
