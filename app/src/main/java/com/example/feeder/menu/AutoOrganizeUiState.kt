@@ -26,6 +26,7 @@ object AutoOrganizeLabels {
         "Knowledge graph not ready — using YAKE! + TF-IDF fallback"
     const val LAST_NEVER = "Never"
     const val NOTHING_NEW = "Nothing new to organize"
+    const val NO_CLEAR_THEMES = "No clear recurring themes yet"
     const val EMPTY_EATS = "Eat some videos first — nothing to organize yet"
     const val PENDING_WAITING = "Saved preview waiting for review"
     const val PROTECTED_NOTE =
@@ -170,9 +171,17 @@ object AutoOrganizeFormat {
                 if (d.skippedAlreadyProcessed > 0) " · ${d.skippedAlreadyProcessed} already processed" else "",
             "Duplicates merged: ${d.mergedDuplicates}",
             "Blacklist filtered: ${d.filteredBlacklistEats} eat(s) · ${d.filteredBlacklistTopics} topic(s)",
+            if (d.skippedGroundingTotal > 0) {
+                "Held until corroborated: ${d.skippedGroundingTotal} " +
+                    "(residual ${d.skippedSingleEatResidual} · description-only ${d.skippedDescriptionOnly} · " +
+                    "tag-only ${d.skippedTagOnly} · single-token ${d.skippedUncorroboratedSingleToken} · " +
+                    "generic ${d.skippedGenericPhrase})"
+            } else {
+                ""
+            },
             "Elapsed: ${d.elapsedMs} ms",
             modeLabel(d.graphAvailable),
-        )
+        ).filter { it.isNotBlank() }
     }
 
     fun protectedRowCount(proposal: CookProposal): Int =
@@ -189,6 +198,8 @@ object AutoOrganizeFormat {
             trimmed.startsWith("No new eats", ignoreCase = true) -> AutoOrganizeLabels.NOTHING_NEW
             trimmed.startsWith("Eat some videos first", ignoreCase = true) ->
                 AutoOrganizeLabels.EMPTY_EATS
+            trimmed.startsWith("No clear recurring themes", ignoreCase = true) ->
+                AutoOrganizeLabels.NO_CLEAR_THEMES
             trimmed.startsWith("No menu changes proposed", ignoreCase = true) ->
                 AutoOrganizeLabels.NOTHING_NEW
             trimmed.contains("already running", ignoreCase = true) ->
@@ -276,7 +287,7 @@ object AutoOrganizeStateReducer {
             phase = AutoOrganizePhase.REVIEW,
             proposal = proposal,
             message = if (proposal.ops.isEmpty()) {
-                AutoOrganizeLabels.NOTHING_NEW
+                AutoOrganizeLabels.NO_CLEAR_THEMES
             } else {
                 AutoOrganizeLabels.PENDING_WAITING
             },
@@ -304,7 +315,7 @@ object AutoOrganizeStateReducer {
                 busy = false,
                 proposal = proposal,
                 message = if (emptyOps) {
-                    AutoOrganizeLabels.NOTHING_NEW
+                    AutoOrganizeLabels.NO_CLEAR_THEMES
                 } else {
                     val n = proposal.ops.size
                     "Review $n proposed change${if (n == 1) "" else "s"}"

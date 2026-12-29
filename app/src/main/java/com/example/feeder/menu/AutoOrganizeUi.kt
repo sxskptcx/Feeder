@@ -491,7 +491,7 @@ private fun AutoOrganizeReviewDialog(
             ) {
                 if (proposal.ops.isEmpty()) {
                     Text(
-                        text = AutoOrganizeLabels.NOTHING_NEW,
+                        text = AutoOrganizeLabels.NO_CLEAR_THEMES,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )

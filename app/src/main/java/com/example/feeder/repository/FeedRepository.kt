@@ -277,6 +277,8 @@ class FeedRepository(
                 categories = stream?.categories.orEmpty(),
                 language = stream?.language.orEmpty(),
                 creatorSubscribers = stream?.creatorSubscribers ?: 0L,
+                chapters = stream?.chapters.orEmpty(),
+                transcriptSnippet = stream?.transcriptSnippet.orEmpty(),
             ),
         )
         // If the source-of-truth append failed, stop: the eat never happened.

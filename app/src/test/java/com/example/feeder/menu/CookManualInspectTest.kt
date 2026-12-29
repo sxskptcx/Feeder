@@ -163,6 +163,7 @@ class CookManualInspectTest {
                 linksByEntity.getOrPut(link.entityId) { ArrayList() } += event to link
             }
         }
+        val groundingByTopic = LinkedHashMap<String, String>()
         for ((index, cluster) in clustering.clusters.withIndex()) {
             val sourcesForCluster = linksByEntity
                 .filterKeys { it in cluster.matchedEntityIds }
@@ -170,12 +171,15 @@ class CookManualInspectTest {
                 .flatten()
                 .filter { pair -> pair.first.videoId in cluster.sourceEatIds }
             val fields = sourcesForCluster.map { it.second.matchSource }.distinct()
+            val grounding = ThemeGroundingPolicy.evaluate(cluster)
+            groundingByTopic.putIfAbsent(cluster.topic, grounding.reason)
             println(
                 String.format(
                     Locale.US,
                     "P6COOK CLUSTER #%d topic=\"%s\" category=\"%s\" subcategory=\"%s\" " +
                         "support=%d weight=%.3f provenance=%s aliases=%s sourceEatIds=%s " +
-                        "matchedEntityIds=%s evidenceFields=%s singleEat=%s singleField=%s",
+                        "matchedEntityIds=%s evidenceFields=%s groundingSignals=%s " +
+                        "groundingDecision=%s singleEat=%s singleField=%s",
                     index + 1,
                     cluster.topic,
                     cluster.category,
@@ -187,6 +191,8 @@ class CookManualInspectTest {
                     cluster.sourceEatIds,
                     cluster.matchedEntityIds,
                     fields.ifEmpty { listOf("<none>") },
+                    cluster.evidenceSignals.ifEmpty { listOf("<none>") },
+                    grounding.reason,
                     cluster.support == 1,
                     fields.size == 1,
                 ),
@@ -257,6 +263,57 @@ class CookManualInspectTest {
             )
         }
 
+        // Per-eat result: the exact proposed op or held/skipped reason.
+        val opByEat = HashMap<String, CookMenuOp>()
+        for (op in proposal.ops) {
+            for (eatId in op.sourceEatIds) opByEat.putIfAbsent(eatId, op)
+        }
+        for ((index, event) in events.withIndex()) {
+            val eatId = event.videoId
+            val eventClusters = clustering.clusters.filter { eatId in it.sourceEatIds }
+            val op = opByEat[eatId]
+            if (op != null) {
+                println(
+                    "P6COOK EATRESULT ${index + 1}/${events.size} id=$eatId " +
+                        "result=PROPOSED type=${op.type} topic=\"${oneLine(op.topic)}\" " +
+                        "category=\"${op.category}\" reason=${op.reason}",
+                )
+            } else if (eventClusters.isNotEmpty()) {
+                val cluster = eventClusters.first()
+                val reason = groundingByTopic[cluster.topic]
+                    ?: ThemeGroundingPolicy.evaluate(cluster).reason
+                println(
+                    "P6COOK EATRESULT ${index + 1}/${events.size} id=$eatId " +
+                        "result=SKIPPED topic=\"${oneLine(cluster.topic)}\" reason=$reason " +
+                        "provenance=${cluster.provenance} support=${cluster.support}",
+                )
+            } else {
+                val rawText = buildString {
+                    append(event.title).append(' ')
+                    append(event.evidence?.description.orEmpty()).append(' ')
+                    append(event.evidence?.tags.orEmpty().joinToString(" "))
+                }
+                val key = ThemeSignalPolicy.normalize(
+                    ThemeSignalPolicy.stripAllHashtags(ThemeSignalPolicy.stripClickbaitPhrases(rawText)),
+                )
+                val reason = if (key.isEmpty() ||
+                    key.split(' ').all {
+                        ThemeSignalPolicy.isPlatformNoiseToken(it) ||
+                            ThemeSignalPolicy.isMetaSubredditToken(it) ||
+                            it in ThemeSignalPolicy.COMMON_WORD_TOKENS
+                    }
+                ) {
+                    ThemeGroundingPolicy.SKIPPED_GENERIC_PHRASE
+                } else {
+                    "skipped_no_clean_cluster"
+                }
+                println(
+                    "P6COOK EATRESULT ${index + 1}/${events.size} id=$eatId " +
+                        "result=SKIPPED topic=\"<no cluster>\" reason=$reason",
+                )
+            }
+        }
+
         // Compact failure-mode counters for the report.
         val singleEatGraph = clustering.clusters.count {
             it.provenance == TopicClusterProvenance.GRAPH_ENTITY && it.support == 1
@@ -275,6 +332,18 @@ class CookManualInspectTest {
         val residualTopics = clustering.clusters
             .filter { it.provenance == TopicClusterProvenance.YAKE_TFIDF }
             .map { "${it.topic}(support=${it.support},source=${it.sourceEatIds})" }
+        val reasonCounts = groundingByTopic.values.groupingBy { it }.eachCount().toSortedMap()
+        println(
+            "P6COOK GROUNDING reasons=$reasonCounts skippedCounts=(" +
+                "residual=${proposal.diagnostics.skippedSingleEatResidual}," +
+                "singleToken=${proposal.diagnostics.skippedUncorroboratedSingleToken}," +
+                "descriptionOnly=${proposal.diagnostics.skippedDescriptionOnly}," +
+                "tagOnly=${proposal.diagnostics.skippedTagOnly}," +
+                "generic=${proposal.diagnostics.skippedGenericPhrase}) " +
+                "keptCounts=(multiEat=${proposal.diagnostics.keptMultiEat}," +
+                "multiField=${proposal.diagnostics.keptMultiFieldCorroborated}," +
+                "specificMultiwordTitle=${proposal.diagnostics.keptSpecificMultiwordTitle})",
+        )
         println(
             "P6COOK SUMMARY eats=${events.size} clusters=${clustering.clusters.size} " +
                 "ops=${proposal.ops.size} graphClusters=${clustering.clusters.count { it.provenance == TopicClusterProvenance.GRAPH_ENTITY }} " +

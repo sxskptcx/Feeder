@@ -57,7 +57,22 @@ data class AutoCookDiagnostics(
     val mergedDuplicates: Int = 0,
     val collapsedAliases: Int = 0,
     val tutorialEatsTagged: Int = 0,
-)
+    /** Phase 6.5 corroboration gating counters (per cluster). */
+    val keptMultiEat: Int = 0,
+    val keptMultiFieldCorroborated: Int = 0,
+    val keptSpecificMultiwordTitle: Int = 0,
+    val skippedSingleEatResidual: Int = 0,
+    val skippedUncorroboratedSingleToken: Int = 0,
+    val skippedDescriptionOnly: Int = 0,
+    val skippedTagOnly: Int = 0,
+    val skippedGenericPhrase: Int = 0,
+    /** Exact per-cluster grounding reason (topic -> why-kept/why-skipped). */
+    val groundingReasons: Map<String, String> = emptyMap(),
+) {
+    val skippedGroundingTotal: Int
+        get() = skippedSingleEatResidual + skippedUncorroboratedSingleToken +
+            skippedDescriptionOnly + skippedTagOnly + skippedGenericPhrase
+}
 
 /**
  * One finished deterministic cook, held until the user applies or reviews it.

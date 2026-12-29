@@ -360,7 +360,7 @@ class AutoOrganizeUiStateTest {
             AutoCookOutcome(proposal = emptyProposal, message = "No menu changes proposed"),
         )
         assertEquals(AutoOrganizePhase.REVIEW, emptyReview.phase)
-        assertEquals(AutoOrganizeLabels.NOTHING_NEW, emptyReview.message)
+        assertEquals(AutoOrganizeLabels.NO_CLEAR_THEMES, emptyReview.message)
 
         // Pending proposal restoration.
         val pending = AutoOrganizeStateReducer.onPendingLoaded(

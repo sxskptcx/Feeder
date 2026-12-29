@@ -231,6 +231,15 @@ class AutoCookService(
             mergedDuplicates = clusterResult.diagnostics.mergedDuplicates,
             collapsedAliases = clusterResult.diagnostics.collapsedAliases,
             tutorialEatsTagged = clusterResult.diagnostics.tutorialEatsTagged,
+            keptMultiEat = built.keptMultiEat,
+            keptMultiFieldCorroborated = built.keptMultiFieldCorroborated,
+            keptSpecificMultiwordTitle = built.keptSpecificMultiwordTitle,
+            skippedSingleEatResidual = built.skippedSingleEatResidual,
+            skippedUncorroboratedSingleToken = built.skippedUncorroboratedSingleToken,
+            skippedDescriptionOnly = built.skippedDescriptionOnly,
+            skippedTagOnly = built.skippedTagOnly,
+            skippedGenericPhrase = built.skippedGenericPhrase,
+            groundingReasons = built.groundingReasons,
         )
         val proposedCursor = CookTriggerPolicy.proposedCursor(deltaEvents, storedCursor)
         val proposal = CookProposal(
@@ -271,7 +280,7 @@ class AutoCookService(
             )
         }
         val message = if (proposal.ops.isEmpty()) {
-            "No menu changes proposed (${deltaEvents.size} eat(s) inspected)"
+            "No clear recurring themes yet (${deltaEvents.size} eat(s) inspected)"
         } else {
             "Proposal ready: ${CookReviewPolicy.summaryText(proposal)}"
         }
@@ -308,6 +317,15 @@ class AutoCookService(
         val ops: List<CookMenuOp>,
         val summary: List<String>,
         val skipped: List<String>,
+        val groundingReasons: Map<String, String> = emptyMap(),
+        val keptMultiEat: Int = 0,
+        val keptMultiFieldCorroborated: Int = 0,
+        val keptSpecificMultiwordTitle: Int = 0,
+        val skippedSingleEatResidual: Int = 0,
+        val skippedUncorroboratedSingleToken: Int = 0,
+        val skippedDescriptionOnly: Int = 0,
+        val skippedTagOnly: Int = 0,
+        val skippedGenericPhrase: Int = 0,
     )
 
     private fun buildOps(
@@ -328,6 +346,15 @@ class AutoCookService(
         val ops = ArrayList<CookMenuOp>()
         val summary = ArrayList<String>()
         val skipped = ArrayList<String>()
+        val groundingReasons = LinkedHashMap<String, String>()
+        var keptMultiEat = 0
+        var keptMultiFieldCorroborated = 0
+        var keptSpecificMultiwordTitle = 0
+        var skippedSingleEatResidual = 0
+        var skippedUncorroboratedSingleToken = 0
+        var skippedDescriptionOnly = 0
+        var skippedTagOnly = 0
+        var skippedGenericPhrase = 0
 
         // Strictly non-protected stale rows: blacklisted automatic leftovers
         // and unlocked duplicates of a protected/user row.
@@ -379,6 +406,22 @@ class AutoCookService(
             }
             if (protectedMatch != null) {
                 skipped += "Kept protected \"${protectedMatch.topic}\""
+                continue
+            }
+            val grounding = ThemeGroundingPolicy.evaluate(cluster)
+            groundingReasons.putIfAbsent(topic, grounding.reason)
+            when (grounding.reason) {
+                ThemeGroundingPolicy.MULTI_EAT -> keptMultiEat++
+                ThemeGroundingPolicy.MULTI_FIELD_CORROBORATED -> keptMultiFieldCorroborated++
+                ThemeGroundingPolicy.SPECIFIC_MULTIWORD_TITLE -> keptSpecificMultiwordTitle++
+                ThemeGroundingPolicy.SKIPPED_SINGLE_EAT_RESIDUAL -> skippedSingleEatResidual++
+                ThemeGroundingPolicy.SKIPPED_UNCORROBORATED_SINGLE_TOKEN -> skippedUncorroboratedSingleToken++
+                ThemeGroundingPolicy.SKIPPED_DESCRIPTION_ONLY -> skippedDescriptionOnly++
+                ThemeGroundingPolicy.SKIPPED_TAG_ONLY -> skippedTagOnly++
+                ThemeGroundingPolicy.SKIPPED_GENERIC_PHRASE -> skippedGenericPhrase++
+            }
+            if (!grounding.keep) {
+                skipped += "Held \"$topic\" (${grounding.reason})"
                 continue
             }
             val matches = activeUnlocked.filter { item ->
@@ -504,6 +547,15 @@ class AutoCookService(
             ops = safeOps,
             summary = summary,
             skipped = skipped.distinct(),
+            groundingReasons = groundingReasons.entries.take(64).associate { it.key to it.value },
+            keptMultiEat = keptMultiEat,
+            keptMultiFieldCorroborated = keptMultiFieldCorroborated,
+            keptSpecificMultiwordTitle = keptSpecificMultiwordTitle,
+            skippedSingleEatResidual = skippedSingleEatResidual,
+            skippedUncorroboratedSingleToken = skippedUncorroboratedSingleToken,
+            skippedDescriptionOnly = skippedDescriptionOnly,
+            skippedTagOnly = skippedTagOnly,
+            skippedGenericPhrase = skippedGenericPhrase,
         )
     }
 

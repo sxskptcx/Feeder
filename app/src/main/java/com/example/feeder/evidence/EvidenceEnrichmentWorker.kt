@@ -98,6 +98,8 @@ class EvidenceEnrichmentWorker(
                     categories = stream.categories,
                     language = stream.language,
                     creatorSubscribers = stream.creatorSubscribers,
+                    chapters = stream.chapters,
+                    transcriptSnippet = stream.transcriptSnippet,
                 )
                 storage.saveEatEnrichmentEntry(
                     StoredEnrichmentEntry(

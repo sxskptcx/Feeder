@@ -166,6 +166,8 @@ object EatEnrichmentPolicy {
     fun hasResolverMetadata(evidence: EatEvidence): Boolean =
         evidence.tags.isNotEmpty() ||
             evidence.categories.isNotEmpty() ||
+            evidence.chapters.isNotEmpty() ||
+            evidence.transcriptSnippet.isNotBlank() ||
             evidence.language.isNotBlank() ||
             evidence.creatorSubscribers > 0 ||
             evidence.enrichmentSource.contains(EvidencePolicy.SOURCE_RESOLVER_METADATA)

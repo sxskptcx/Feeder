@@ -73,6 +73,10 @@ data class ResolvedStream(
     val tags: List<String> = emptyList(),
     /** Extractor-provided categories/genres (2.9a.1). */
     val categories: List<String> = emptyList(),
+    /** Bounded meaningful chapter titles when the extractor exposes them (6.5). */
+    val chapters: List<String> = emptyList(),
+    /** Bounded clean opening caption/transcript snippet (6.5; empty = unavailable). */
+    val transcriptSnippet: String = "",
     /** Language when the extractor exposes it (empty = unknown). */
     val language: String = "",
     /** Origin/upload country code when exposed (e.g. TikWM region / TikTok locationCreated). */
@@ -975,7 +979,39 @@ object StreamResolver {
                     if (v.isNotBlank()) extractedHeaders[k] = v
                 }
             }
-            val detectedAudioLang = extractYoutubeDlLanguage(json)
+            val youtubePage = isYouTubePageUrl(pageUrl)
+            val ytdlpMetadata = if (youtubePage) {
+                YoutubeDlMetadataParser.parse(jsonLine)
+            } else {
+                null
+            }
+            val detectedAudioLang = ytdlpMetadata?.language
+                ?.ifBlank { null }
+                ?: extractYoutubeDlLanguage(json)
+            val creatorSubscribers = ytdlpMetadata?.creatorSubscribers
+                ?: json.optLong("channel_follower_count", 0L)
+            val baseResolveMs = SystemClock.elapsedRealtime() - startedAt
+            val transcriptSnippet = if (youtubePage && !ytdlpMetadata?.captionUrl.isNullOrBlank()) {
+                val captionStartedAt = SystemClock.elapsedRealtime()
+                val snippet = withTimeoutOrNull(CAPTION_FETCH_TIMEOUT_MS) {
+                    withContext(Dispatchers.IO) {
+                        CaptionSnippetPolicy.fetch(
+                            url = ytdlpMetadata!!.captionUrl,
+                            timeoutMs = CAPTION_FETCH_TIMEOUT_MS.toInt(),
+                        )
+                    }
+                }.orEmpty()
+                val captionMs = SystemClock.elapsedRealtime() - captionStartedAt
+                Log.i(
+                    RESOLVER_TAG,
+                    "yt-dlp captions $pageUrl source=${ytdlpMetadata!!.captionSource.ifBlank { "-" }} " +
+                        "lang=${ytdlpMetadata.captionLanguage.ifBlank { "und" }} " +
+                        "chars=${snippet.length} captionMs=$captionMs baseResolveMs=$baseResolveMs",
+                )
+                snippet
+            } else {
+                ""
+            }
             val publishedAt = listOf(
                 com.example.feeder.discovery.TimeWindowPolicy.epochSecondsToMs(
                     json.opt("timestamp"),
@@ -990,7 +1026,9 @@ object StreamResolver {
             Log.i(
                 RESOLVER_TAG,
                 "yt-dlp resolved $pageUrl in ${SystemClock.elapsedRealtime() - startedAt} ms " +
-                    "(lang=${detectedAudioLang.ifBlank { "und" }}, pid=$requestId)",
+                    "(lang=${detectedAudioLang.ifBlank { "und" }}, pid=$requestId, " +
+                    "subs=$creatorSubscribers, chapters=${ytdlpMetadata?.chapters?.size ?: 0}, " +
+                    "transcriptChars=${transcriptSnippet.length}, baseMs=$baseResolveMs)",
             )
             return createResolvedStream(
                 pageUrl = json.optNonEmptyString("webpage_url").ifBlank { pageUrl },
@@ -1010,7 +1048,10 @@ object StreamResolver {
                 description = json.optNonEmptyString("description"),
                 tags = json.optJSONArray("tags").optStringList(),
                 categories = json.optJSONArray("categories").optStringList(),
+                chapters = ytdlpMetadata?.chapters.orEmpty(),
+                transcriptSnippet = transcriptSnippet,
                 language = detectedAudioLang,
+                creatorSubscribers = creatorSubscribers,
                 publishedAt = publishedAt,
             ).copy(subprocessId = requestId)
         } finally {
@@ -1352,6 +1393,8 @@ object StreamResolver {
         description: String = "",
         tags: List<String> = emptyList(),
         categories: List<String> = emptyList(),
+        chapters: List<String> = emptyList(),
+        transcriptSnippet: String = "",
         language: String = "",
         region: String = "",
         creatorSubscribers: Long = 0,
@@ -1400,6 +1443,11 @@ object StreamResolver {
             tags = tags.filter { it.isNotBlank() }.distinct().take(MAX_METADATA_LIST_ITEMS),
             categories = categories.filter { it.isNotBlank() }.distinct()
                 .take(MAX_METADATA_LIST_ITEMS),
+            chapters = chapters.map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+                .take(8),
+            transcriptSnippet = transcriptSnippet.replace(Regex("\\s+"), " ").trim().take(500),
             language = language.trim().take(MAX_METADATA_LANGUAGE_CHARS),
             region = region.trim().uppercase().take(8),
             creatorSubscribers = creatorSubscribers.coerceAtLeast(0),
@@ -1667,6 +1715,7 @@ object StreamResolver {
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
     private const val YTDLP_CACHE_DIR = "yt-dlp-cache"
+    private const val CAPTION_FETCH_TIMEOUT_MS = 1_500L
     private const val EMBED_UA =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

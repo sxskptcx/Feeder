@@ -26,6 +26,10 @@ data class EatEvidence(
     val tags: List<String> = emptyList(),
     /** Platform genres/categories when a source exposes them. */
     val categories: List<String> = emptyList(),
+    /** Bounded meaningful chapter titles from the resolver (Phase 6.5, optional). */
+    val chapters: List<String> = emptyList(),
+    /** Bounded opening caption/transcript snippet from the resolver (Phase 6.5, optional). */
+    val transcriptSnippet: String = "",
     val durationSec: Int = 0,
     /** BCP-47-ish language when known (empty = unknown until 2.9a.1). */
     val language: String = "",
@@ -64,6 +68,9 @@ object EvidencePolicy {
     const val MAX_TAG_CHARS: Int = 40
     const val MAX_CATEGORIES: Int = 8
     const val MAX_CATEGORY_CHARS: Int = 40
+    const val MAX_CHAPTERS: Int = 8
+    const val MAX_CHAPTER_CHARS: Int = 80
+    const val MAX_TRANSCRIPT_CHARS: Int = 500
     const val MAX_EXTRAS: Int = 8
     const val MAX_EXTRA_KEY_CHARS: Int = 24
     const val MAX_EXTRA_VALUE_CHARS: Int = 120
@@ -107,10 +114,13 @@ object EvidencePolicy {
         categories: List<String> = emptyList(),
         language: String = "",
         creatorSubscribers: Long = 0,
+        chapters: List<String> = emptyList(),
+        transcriptSnippet: String = "",
     ): EatEvidence {
         val identity = platformIdentity(item.pageUrl)
         val hasResolverMetadata = tags.isNotEmpty() || categories.isNotEmpty() ||
-            language.isNotBlank() || creatorSubscribers > 0
+            language.isNotBlank() || creatorSubscribers > 0 ||
+            chapters.isNotEmpty() || transcriptSnippet.isNotBlank()
         return sanitize(
             EatEvidence(
                 description = item.description,
@@ -119,6 +129,8 @@ object EvidencePolicy {
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
                     .distinctBy { it.lowercase() },
+                chapters = chapters,
+                transcriptSnippet = transcriptSnippet,
                 durationSec = item.durationSec,
                 language = language,
                 viewCount = item.viewCount,
@@ -155,6 +167,12 @@ object EvidencePolicy {
                 },
                 tags = base.tags + overlay.tags,
                 categories = base.categories + overlay.categories,
+                chapters = base.chapters + overlay.chapters,
+                transcriptSnippet = if (overlay.transcriptSnippet.length >= base.transcriptSnippet.length) {
+                    overlay.transcriptSnippet
+                } else {
+                    base.transcriptSnippet
+                },
                 durationSec = overlay.durationSec.takeIf { it > 0 } ?: base.durationSec,
                 language = overlay.language.ifBlank { base.language },
                 viewCount = overlay.viewCount.takeIf { it > 0 } ?: base.viewCount,
@@ -186,6 +204,8 @@ object EvidencePolicy {
             description = cleanMultiline(raw.description, MAX_DESCRIPTION_CHARS),
             tags = sanitizeTags(raw.tags),
             categories = sanitizeList(raw.categories, MAX_CATEGORIES, MAX_CATEGORY_CHARS),
+            chapters = sanitizeList(raw.chapters, MAX_CHAPTERS, MAX_CHAPTER_CHARS),
+            transcriptSnippet = cleanSingleLine(raw.transcriptSnippet, MAX_TRANSCRIPT_CHARS),
             durationSec = raw.durationSec.coerceAtLeast(0),
             language = cleanSingleLine(raw.language, MAX_LANGUAGE_CHARS),
             viewCount = raw.viewCount.coerceAtLeast(0),
@@ -204,6 +224,16 @@ object EvidencePolicy {
                     .toList()
                     .dropLast(1)
                     .associate { it.key to it.value },
+            )
+        }
+        while (evidence.chapters.isNotEmpty() && totalChars(evidence) > MAX_TOTAL_CHARS) {
+            evidence = evidence.copy(chapters = evidence.chapters.dropLast(1))
+        }
+        if (evidence.transcriptSnippet.isNotEmpty() && totalChars(evidence) > MAX_TOTAL_CHARS) {
+            val withoutTranscript = totalChars(evidence) - evidence.transcriptSnippet.length
+            val allowed = (MAX_TOTAL_CHARS - withoutTranscript).coerceAtLeast(0)
+            evidence = evidence.copy(
+                transcriptSnippet = bound(evidence.transcriptSnippet, allowed),
             )
         }
         while (evidence.categories.isNotEmpty() && totalChars(evidence) > MAX_TOTAL_CHARS) {
@@ -225,6 +255,8 @@ object EvidencePolicy {
         evidence.description.length +
             evidence.tags.sumOf { it.length } +
             evidence.categories.sumOf { it.length } +
+            evidence.chapters.sumOf { it.length } +
+            evidence.transcriptSnippet.length +
             evidence.language.length +
             evidence.platformId.length +
             evidence.platformContext.length +

@@ -2,6 +2,7 @@ package com.example.feeder.graph
 
 import androidx.sqlite.SQLiteException
 import com.example.feeder.discovery.QueryMixPolicy
+import com.example.feeder.menu.ThemeSignalPolicy
 import com.example.feeder.preference.MenuMatcher
 import com.example.feeder.storage.EatEvidence
 import com.example.feeder.storage.EvidencePolicy
@@ -16,6 +17,8 @@ object EntityLinkSources {
     const val SUBREDDIT = "subreddit"
     const val TAG = "tag"
     const val DESCRIPTION = "description"
+    const val CHAPTERS = "chapters"
+    const val TRANSCRIPT = "transcript"
 }
 
 /** How strongly a linked entity's surface span matched its graph record. */
@@ -44,6 +47,8 @@ data class EntityLinkInput(
     val tags: List<String> = emptyList(),
     val description: String = "",
     val snippet: String = "",
+    val chapters: List<String> = emptyList(),
+    val transcriptSnippet: String = "",
     val categories: List<String> = emptyList(),
     val evidence: EatEvidence? = null,
     val pageUrl: String = "",
@@ -72,6 +77,8 @@ data class EntityLinkInput(
                 hashtags = hashtags,
                 tags = evidence?.tags.orEmpty(),
                 description = evidence?.description.orEmpty(),
+                chapters = evidence?.chapters.orEmpty(),
+                transcriptSnippet = evidence?.transcriptSnippet.orEmpty(),
                 categories = evidence?.categories.orEmpty(),
                 evidence = evidence,
                 pageUrl = event.pageUrl,
@@ -101,7 +108,7 @@ data class LinkedEntity(
 /** Threshold and bound knobs for [EntityLinker]. */
 data class EntityLinkerConfig(
     val minConfidence: Double = 0.45,
-    val singleTokenMinConfidence: Double = 0.56,
+    val singleTokenMinConfidence: Double = 0.60,
     val maxResultsPerInput: Int = 8,
     val maxSpansPerInput: Int = 128,
     val exactLookupLimit: Int = 32,
@@ -200,10 +207,18 @@ class EntityLinker(
         val accumulators = LinkedHashMap<Long, EntityAccumulator>()
 
         for (span in spans) {
-            // Descriptions/snippets are a fallback enrichment source: once the title,
-            // tags, creator or subreddit produced a grounded link we skip the extra
-            // FTS lookups (context cues from the description were already applied).
-            if (span.source == EntityLinkSources.DESCRIPTION && accumulators.isNotEmpty()) continue
+            // Descriptions/snippets/transcripts are a fallback enrichment source:
+            // once the title, tags, chapters, creator or subreddit produced a
+            // grounded link we skip these extra FTS lookups (their context cues
+            // were already applied), so description-only clauses can never
+            // replace a valid title topic.
+            if (
+                (span.source == EntityLinkSources.DESCRIPTION ||
+                    span.source == EntityLinkSources.TRANSCRIPT) &&
+                accumulators.isNotEmpty()
+            ) {
+                continue
+            }
             val key = SegmentKey(span.chunkIndex, span.segmentIndex)
             val range = span.start until span.endExclusive
             val ranges = covered[key]
@@ -255,12 +270,19 @@ class EntityLinker(
     ): List<ScoredHit> {
         val phrase = span.phrase
         val single = span.tokens.size == 1
+        if (ThemeSignalPolicy.isClickbaitPhrase(phrase) ||
+            ThemeSignalPolicy.isGenericThemePhrase(phrase)
+        ) {
+            return emptyList()
+        }
         val exact = lookupExact(cache, phrase)
         val hits = ArrayList<ScoredHit>()
+        val ambiguityKinds = exact.mapTo(HashSet()) { it.kind }
 
         if (exact.isNotEmpty()) {
             for (entity in exact) {
                 if (!isLinkableEntity(entity)) continue
+                if (repeatsPartialSpan(span.tokens, entity, cache)) continue
                 scoreHit(
                     entity = entity,
                     span = span,
@@ -270,6 +292,7 @@ class EntityLinker(
                     context = context,
                     noisyInput = noisyInput,
                     minConfidence = minConfidence,
+                    ambiguityKinds = ambiguityKinds,
                 )?.let { hits += it }
             }
             if (hits.isNotEmpty() || exact.isNotEmpty()) return hits
@@ -281,11 +304,21 @@ class EntityLinker(
         // "blade of"/"the outer"/"new map" into accidental entity titles, so skip them.
         if (!single && span.tokens.first() in DANGLING_EDGE_TOKENS) return emptyList()
         if (!single && span.tokens.last() in DANGLING_EDGE_TOKENS) return emptyList()
+        // Generic/clickbait title phrases must never trigger FTS phrase collisions;
+        // with a strong domain context a specific multi-word entity such as
+        // "Go Programming" stays linkable.
+        if (ThemeSignalPolicy.isCommonPhraseForFts(span.tokens) &&
+            context.kindScores.isEmpty()
+        ) {
+            return emptyList()
+        }
 
         val ftsMatches = lookupFts(cache, phrase)
+        val ftsKinds = ftsMatches.mapTo(HashSet()) { it.entity.kind }
         for (match in ftsMatches) {
             val entity = match.entity
             if (!isLinkableEntity(entity)) continue
+            if (repeatsPartialSpan(span.tokens, entity, cache)) continue
             val aliasPhrases = cache.aliasPhrases(entity)
             val exactAlias = aliasPhrases.any { it == phrase }
             val matchType: String
@@ -316,9 +349,26 @@ class EntityLinker(
                 context = context,
                 noisyInput = noisyInput,
                 minConfidence = minConfidence,
+                ambiguityKinds = ftsKinds,
             )?.let { hits += it }
         }
         return hits
+    }
+
+    /**
+     * Guards partial repeated-syllable collisions such as span "ga ga" matching
+     * the five-token album name "Ga Ga Ga Ga Ga".
+     */
+    private fun repeatsPartialSpan(
+        tokens: List<String>,
+        entity: EntityRecord,
+        cache: LookupCache,
+    ): Boolean {
+        if (tokens.size < 2 || tokens.distinct().size != 1) return false
+        val entityTokens = cache.nameTokens(entity)
+        return entityTokens.size > tokens.size &&
+            entityTokens.distinct().size == 1 &&
+            entityTokens.firstOrNull() == tokens.first()
     }
 
     private fun scoreHit(
@@ -330,6 +380,7 @@ class EntityLinker(
         context: ContextSignals,
         noisyInput: Boolean,
         minConfidence: Double,
+        ambiguityKinds: Set<String>,
     ): ScoredHit? {
         val single = span.tokens.size == 1
         if (single && matchType !in setOf(
@@ -340,6 +391,16 @@ class EntityLinker(
             return null
         }
         if (noisyInput && matchType == EntityLinkMatchTypes.FTS_TOKENS) return null
+        if (single &&
+            entity.kind == EntityKinds.CREATOR &&
+            ThemeSignalPolicy.isGenericActivityEntity(entity.name)
+        ) {
+            return null
+        }
+        // Creator handling is a disambiguation/secondary cue, never a blind menu source.
+        if (matchSource == EntityLinkSources.CREATOR && entity.kind !in CREATOR_MATCH_KINDS) {
+            return null
+        }
 
         val base = when (matchType) {
             EntityLinkMatchTypes.EXACT_NAME -> if (single) 0.42 else 0.58
@@ -350,27 +411,47 @@ class EntityLinker(
         val sourceBonus = when (matchSource) {
             EntityLinkSources.TITLE -> 0.16
             EntityLinkSources.TAG -> 0.12
+            EntityLinkSources.CHAPTERS -> 0.12
             EntityLinkSources.EVIDENCE -> 0.10
             EntityLinkSources.CREATOR -> 0.08
             EntityLinkSources.SUBREDDIT -> 0.07
             EntityLinkSources.DESCRIPTION -> 0.06
+            EntityLinkSources.TRANSCRIPT -> 0.06
             else -> 0.05
         }
         val popularity = entity.popularity.coerceIn(0.0, 1.0) * 0.10
         val specificity = if (single) 0.0 else (span.tokens.size - 1).coerceAtMost(4) * 0.015
         val cueScore = context.scoreFor(entity.kind)
         val hasContext = context.kindScores.isNotEmpty()
-        if (matchSource == EntityLinkSources.CREATOR && entity.kind !in CREATOR_MATCH_KINDS) {
+        val domainCorroborated = cueScore > 0.0
+        val creatorMatch = context.creatorKey.isNotEmpty() && (
+            entity.normalizedName == context.creatorKey ||
+                context.creatorKey.startsWith("${entity.normalizedName} ")
+            )
+        val yearMatch = entity.releaseYear != null && entity.releaseYear in context.titleYears
+        val domainConflict = context.subreddits.any { subreddit ->
+            ThemeSignalPolicy.subredditKindConflict(subreddit, entity.kind)
+        }
+        val commonSingle = single && ThemeSignalPolicy.isCommonWordToken(span.phrase)
+        val tagCorroborated = single && run {
+            val key = ThemeSignalPolicy.normalize(span.phrase)
+            key.isNotEmpty() && key in context.tagKeys
+        }
+        if (commonSingle && !domainCorroborated && !creatorMatch && !yearMatch) {
             return null
         }
-        // Metadata/evidence/description spans are only trusted when they either agree with
-        // an existing kind context or there is no context at all (a terse title fallback).
-        if (
-            hasContext &&
-            cueScore <= 0.0 &&
-            matchSource != EntityLinkSources.TITLE &&
-            matchSource != EntityLinkSources.CREATOR
-        ) {
+        // A common single word buried inside a longer phrase ("Animal Well",
+        // "Minecraft Castle ...") must not match a random standalone entity
+        // unless it is also corroborated by an exact tag.
+        if (commonSingle && !span.standalone && !tagCorroborated) {
+            return null
+        }
+        // Hashtag-only entity matches must never create themes on their own.
+        if (matchSource == EntityLinkSources.TAG && single && commonSingle) return null
+
+        // With an established domain context, an entity kind that conflicts
+        // with it ("Battle Royale" film inside a gaming video) is rejected.
+        if (hasContext && cueScore <= 0.0) {
             return null
         }
         val contextBonus = if (cueScore > 0.0) (cueScore * 0.06).coerceAtMost(0.12) else 0.0
@@ -386,6 +467,18 @@ class EntityLinker(
         } else {
             0.0
         }
+        val creatorBonus = if (creatorMatch && matchSource != EntityLinkSources.CREATOR) 0.05 else 0.0
+        val yearBonus = if (yearMatch) 0.05 else 0.0
+        val ambiguityPenalty = if (
+            single &&
+            ambiguityKinds.size >= 2 &&
+            !domainCorroborated
+        ) {
+            -0.03
+        } else {
+            0.0
+        }
+        val domainConflictPenalty = if (domainConflict) -0.10 else 0.0
         val bm25Contribution = if (
             matchType == EntityLinkMatchTypes.FTS_PHRASE ||
             matchType == EntityLinkMatchTypes.FTS_TOKENS
@@ -396,7 +489,8 @@ class EntityLinker(
         }
         val noisyPenalty = if (noisyInput) -0.06 else 0.0
         val raw = base + sourceBonus + popularity + specificity + contextBonus +
-            contextMismatch + bm25Contribution + noisyPenalty
+            contextMismatch + creatorBonus + yearBonus + ambiguityPenalty +
+            domainConflictPenalty + bm25Contribution + noisyPenalty
         val confidence = raw.coerceIn(0.0, 0.99)
 
         val effectiveMin = maxOf(
@@ -404,9 +498,11 @@ class EntityLinker(
             if (single) config.singleTokenMinConfidence else minConfidence,
             if (matchType == EntityLinkMatchTypes.FTS_TOKENS) 0.50 else 0.0,
             if (noisyInput) minConfidence + 0.08 else 0.0,
+            if (single && commonSingle) config.singleTokenMinConfidence + 0.02 else 0.0,
         )
         if (confidence < effectiveMin) return null
         if (single && entity.popularity < 0.08 && contextBonus <= 0.0) return null
+        if (single && domainConflict && !creatorMatch && !yearMatch) return null
 
         val breakdown = LinkedHashMap<String, Double>()
         breakdown["base"] = base
@@ -415,6 +511,10 @@ class EntityLinker(
         if (specificity != 0.0) breakdown["specificity"] = specificity
         if (contextBonus != 0.0) breakdown["context"] = contextBonus
         if (contextMismatch != 0.0) breakdown["contextMismatch"] = contextMismatch
+        if (creatorBonus != 0.0) breakdown["creatorMatch"] = creatorBonus
+        if (yearBonus != 0.0) breakdown["yearMatch"] = yearBonus
+        if (ambiguityPenalty != 0.0) breakdown["ambiguity"] = ambiguityPenalty
+        if (domainConflictPenalty != 0.0) breakdown["domainConflict"] = domainConflictPenalty
         if (bm25Contribution != 0.0) breakdown["bm25"] = bm25Contribution
         if (noisyPenalty != 0.0) breakdown["noisySource"] = noisyPenalty
 
@@ -443,6 +543,11 @@ class EntityLinker(
         val words = EntityQueryGuards.wordCount(phrase)
         if (words <= 0 || words > MAX_LINKABLE_ENTITY_WORDS) return false
         if (!QueryMixPolicy.isPlausibleQuery(phrase)) return false
+        if (entity.kind == EntityKinds.CREATOR &&
+            ThemeSignalPolicy.isGenericActivityEntity(entity.name)
+        ) {
+            return false
+        }
         return true
     }
 
@@ -479,12 +584,13 @@ class EntityLinker(
             if (text.isNotBlank()) chunks += TextChunk(source, text, maxSpans, mode, minWords)
         }
 
-        add(EntityLinkSources.TITLE, input.title, TITLE_SPAN_CAP)
+        add(EntityLinkSources.TITLE, ThemeSignalPolicy.stripAllHashtags(input.title), TITLE_SPAN_CAP)
 
         val seenTags = HashSet<String>()
         fun addTag(raw: String) {
             val cleaned = raw.trim().removePrefix("#").trim()
             if (cleaned.isEmpty()) return
+            if (ThemeSignalPolicy.isLowSignalTag(cleaned)) return
             val key = EntityTextPolicy.normalizeName(cleaned)
             if (key.isNotEmpty() && seenTags.add(key)) {
                 add(EntityLinkSources.TAG, cleaned, TAG_SPAN_CAP, SpanMode.FULL_ONLY)
@@ -494,9 +600,11 @@ class EntityLinker(
         input.hashtags.forEach(::addTag)
         input.evidence?.tags.orEmpty().forEach(::addTag)
 
-        add(EntityLinkSources.CREATOR, input.creator, CREATOR_SPAN_CAP, SpanMode.FULL_ONLY, 2)
-        if (distinctNormalizedText(input.channel, input.creator)) {
-            add(EntityLinkSources.CREATOR, input.channel, CREATOR_SPAN_CAP, SpanMode.FULL_ONLY, 2)
+        val cleanedCreator = ThemeSignalPolicy.cleanCreatorName(input.creator)
+        add(EntityLinkSources.CREATOR, cleanedCreator, CREATOR_SPAN_CAP, SpanMode.FULL_ONLY, 2)
+        val cleanedChannel = ThemeSignalPolicy.cleanCreatorName(input.channel)
+        if (distinctNormalizedText(cleanedChannel, cleanedCreator)) {
+            add(EntityLinkSources.CREATOR, cleanedChannel, CREATOR_SPAN_CAP, SpanMode.FULL_ONLY, 2)
         }
 
         val identityContext = runCatching {
@@ -508,6 +616,7 @@ class EntityLinker(
             if (trimmed.isEmpty()) return
             val cleaned = trimmed.removePrefix("r/").removePrefix("R/").trim()
             if (cleaned.isEmpty()) return
+            if (ThemeSignalPolicy.isMetaSubreddit(cleaned)) return
             val key = EntityTextPolicy.normalizeName(cleaned)
             if (key.isNotEmpty() && seenSubreddits.add(key)) {
                 add(EntityLinkSources.SUBREDDIT, cleaned, SUBREDDIT_SPAN_CAP, SpanMode.FULL_ONLY)
@@ -522,23 +631,42 @@ class EntityLinker(
         val evidenceContext = input.evidence?.platformContext.orEmpty()
         if (evidenceContext.startsWith("r/", ignoreCase = true)) addSubreddit(evidenceContext)
 
+        val chapters = (input.chapters + input.evidence?.chapters.orEmpty())
+            .map { ThemeSignalPolicy.stripAllHashtags(it) }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        if (chapters.isNotEmpty()) {
+            add(
+                EntityLinkSources.CHAPTERS,
+                chapters.joinToString("\n"),
+                CHAPTERS_SPAN_CAP,
+                SpanMode.NGRAMS,
+                minWords = 1,
+            )
+        }
+
         val seenDescription = HashSet<String>()
-        fun addDescription(raw: String) {
+        fun addDescription(source: String, raw: String) {
             if (raw.isBlank()) return
-            val key = EntityTextPolicy.normalizeName(raw.take(600))
+            val cleaned = ThemeSignalPolicy.stripAllHashtags(raw)
+            val key = EntityTextPolicy.normalizeName(cleaned.take(600))
             if (key.isNotEmpty() && seenDescription.add(key)) {
                 add(
-                    EntityLinkSources.DESCRIPTION,
-                    raw,
+                    source,
+                    cleaned,
                     DESCRIPTION_SPAN_CAP,
                     SpanMode.NGRAMS,
                     minWords = 2,
                 )
             }
         }
-        addDescription(input.description)
-        addDescription(input.snippet)
-        addDescription(input.evidence?.description.orEmpty())
+        addDescription(EntityLinkSources.DESCRIPTION, input.description)
+        addDescription(EntityLinkSources.DESCRIPTION, input.snippet)
+        addDescription(EntityLinkSources.DESCRIPTION, input.evidence?.description.orEmpty())
+        addDescription(
+            EntityLinkSources.TRANSCRIPT,
+            (input.transcriptSnippet.ifBlank { input.evidence?.transcriptSnippet.orEmpty() }).take(600),
+        )
 
         val evidence = input.evidence
         if (evidence != null) {
@@ -581,6 +709,7 @@ class EntityLinker(
         val start: Int,
         val endExclusive: Int,
         val wordCount: Int,
+        val standalone: Boolean,
     )
 
     private data class SegmentKey(val chunkIndex: Int, val segmentIndex: Int)
@@ -613,6 +742,7 @@ class EntityLinker(
                                 start = 0,
                                 endExclusive = tokens.size,
                                 wordCount = tokens.size,
+                                standalone = isStandaloneToken(tokens, 0),
                             )
                         }
                     }
@@ -635,6 +765,7 @@ class EntityLinker(
                             start = start,
                             endExclusive = end,
                             wordCount = length,
+                            standalone = length == 1 && isStandaloneToken(tokens, start),
                         )
                     }
                 }
@@ -659,6 +790,19 @@ class EntityLinker(
         )
     }
 
+    private fun isStandaloneToken(tokens: List<String>, index: Int): Boolean {
+        fun isContent(token: String?): Boolean {
+            if (token == null) return false
+            if (token in NOISE_TOKENS || token in DANGLING_EDGE_TOKENS) return false
+            if (token.all { it.isDigit() }) return false
+            if (ThemeSignalPolicy.isPlatformNoiseToken(token)) return false
+            return true
+        }
+        val previous = tokens.getOrNull(index - 1)
+        val next = tokens.getOrNull(index + 1)
+        return !isContent(previous) && !isContent(next)
+    }
+
     private fun isCandidateSpan(tokens: List<String>, phrase: String): Boolean {
         if (phrase.isEmpty() || phrase.length > EntityTextPolicy.MAX_NAME_CHARS) return false
         if (EntityQueryGuards.isUrlOrDomain(phrase)) return false
@@ -666,7 +810,11 @@ class EntityLinker(
         if (tokens.size == 1) {
             val token = tokens[0]
             if (token.length < 3) return false
-            if (token in GENERIC_SINGLE_TOKENS) return false
+            // Pure function/format words are hard noise; other common words stay
+            // candidate spans so the grounded single-token scorer can accept
+            // contextual cases ("Drive (2011)", "Rust in 100 Seconds", "Queen")
+            // while rejecting uncorroborated collisions.
+            if (token in NOISE_TOKENS) return false
             if (token.any { it.isDigit() } && token.any { it.isLetter() }) return false
             if (token.none { it.isLetter() }) return false
             return QueryMixPolicy.isPlausibleQuery(phrase)
@@ -683,7 +831,13 @@ class EntityLinker(
     // Context cues (kind disambiguation only; never invents links)
     // ------------------------------------------------------------------
 
-    private data class ContextSignals(val kindScores: Map<String, Double>) {
+    private data class ContextSignals(
+        val kindScores: Map<String, Double>,
+        val titleYears: Set<Int> = emptySet(),
+        val creatorKey: String = "",
+        val subreddits: List<String> = emptyList(),
+        val tagKeys: Set<String> = emptySet(),
+    ) {
         fun scoreFor(kind: String): Double = kindScores[kind] ?: 0.0
     }
 
@@ -716,17 +870,55 @@ class EntityLinker(
                         boost(EntityKinds.BOOK, CATEGORY_WEIGHT)
                 }
             }
+            for (kind in ALL_KINDS) {
+                if (ThemeSignalPolicy.categoryAlignsWithKind(category, kind)) {
+                    boost(kind, CATEGORY_WEIGHT * 0.8)
+                }
+            }
+        }
+
+        val rawSubreddits = buildList {
+            if (input.subreddit.isNotBlank()) add(input.subreddit)
+            if (input.container.isNotBlank()) add(input.container)
+            input.evidence?.platformContext?.takeIf { it.isNotBlank() }?.let(::add)
+            val identityContext = runCatching {
+                EvidencePolicy.platformIdentity(input.pageUrl).context
+            }.getOrNull().orEmpty()
+            if (identityContext.isNotBlank()) add(identityContext)
+        }
+        val subreddits = rawSubreddits
+            .map { ThemeSignalPolicy.normalizeSubreddit(it) }
+            .filter { it.isNotBlank() && !ThemeSignalPolicy.isMetaSubreddit(it) }
+            .distinctBy { it.lowercase() }
+
+        val nonSpamTags = buildList {
+            input.tags.forEach { if (!ThemeSignalPolicy.isPlatformSpamTag(it)) add(it) }
+            input.hashtags.forEach { if (!ThemeSignalPolicy.isPlatformSpamTag(it)) add(it) }
+            input.evidence?.tags.orEmpty().forEach {
+                if (!ThemeSignalPolicy.isPlatformSpamTag(it)) add(it)
+            }
         }
 
         val text = buildString {
-            append(input.title).append(' ')
-            append(input.description).append(' ')
-            append(input.snippet).append(' ')
-            input.tags.forEach { append(it).append(' ') }
-            input.hashtags.forEach { append(it).append(' ') }
-            append(input.subreddit).append(' ')
-            append(input.container).append(' ')
-            input.evidence?.description?.let { append(it).append(' ') }
+            append(ThemeSignalPolicy.stripAllHashtags(input.title)).append(' ')
+            append(ThemeSignalPolicy.stripAllHashtags(input.description)).append(' ')
+            append(ThemeSignalPolicy.stripAllHashtags(input.snippet)).append(' ')
+            append(ThemeSignalPolicy.stripAllHashtags(input.chapters.joinToString(" "))).append(' ')
+            append(
+                ThemeSignalPolicy.stripAllHashtags(
+                    input.transcriptSnippet.ifBlank {
+                        input.evidence?.transcriptSnippet.orEmpty()
+                    },
+                ),
+            ).append(' ')
+            nonSpamTags.forEach { append(it).append(' ') }
+            subreddits.forEach { append(it).append(' ') }
+            input.evidence?.description?.let {
+                append(ThemeSignalPolicy.stripAllHashtags(it)).append(' ')
+            }
+            input.evidence?.chapters.orEmpty().forEach {
+                append(ThemeSignalPolicy.stripAllHashtags(it)).append(' ')
+            }
             input.evidence?.platformContext?.let { append(it).append(' ') }
             input.evidence?.platformExtras?.values?.forEach { append(it).append(' ') }
         }.lowercase()
@@ -737,13 +929,8 @@ class EntityLinker(
             }
         }
 
-        val subreddits = buildList {
-            if (input.subreddit.isNotBlank()) add(input.subreddit)
-            if (input.container.isNotBlank()) add(input.container)
-            input.evidence?.platformContext?.takeIf { it.isNotBlank() }?.let(::add)
-        }
-        for (raw in subreddits) {
-            val lower = raw.lowercase()
+        for (subreddit in subreddits) {
+            val lower = subreddit.lowercase()
             for ((kind, cues) in SUBREDDIT_CUES) {
                 if (cues.any { cue -> MenuMatcher.containsWord(lower, cue) || lower.contains(cue) }) {
                     boost(kind, SUBREDDIT_CUE_WEIGHT)
@@ -751,7 +938,24 @@ class EntityLinker(
             }
         }
 
-        return ContextSignals(scores)
+        val titleYears = TITLE_YEAR_REGEX.findAll(input.title)
+            .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+            .toSet()
+        val creatorKey = EntityTextPolicy.normalizeName(
+            ThemeSignalPolicy.cleanCreatorName(input.creator),
+        )
+        val tagKeys = (input.tags + input.hashtags + input.evidence?.tags.orEmpty())
+            .asSequence()
+            .map { ThemeSignalPolicy.normalize(it.removePrefix("#")) }
+            .filter { it.isNotEmpty() && !ThemeSignalPolicy.isPlatformSpamTag(it) }
+            .toSet()
+        return ContextSignals(
+            kindScores = scores,
+            titleYears = titleYears,
+            creatorKey = creatorKey,
+            subreddits = subreddits,
+            tagKeys = tagKeys,
+        )
     }
 
     // ------------------------------------------------------------------
@@ -862,6 +1066,16 @@ class EntityLinker(
         const val SUBREDDIT_SPAN_CAP: Int = 8
         const val DESCRIPTION_SPAN_CAP: Int = 36
         const val EVIDENCE_SPAN_CAP: Int = 12
+        const val CHAPTERS_SPAN_CAP: Int = 24
+        const val TRANSCRIPT_SPAN_CAP: Int = 24
+
+        val TITLE_YEAR_REGEX = Regex("(?<!\\d)((?:19|20)\\d{2})(?!\\d)")
+        val ALL_KINDS: List<String> = listOf(
+            EntityKinds.GAME, EntityKinds.MUSIC_ARTIST, EntityKinds.ALBUM,
+            EntityKinds.TV_SHOW, EntityKinds.FILM, EntityKinds.ANIME, EntityKinds.BOOK,
+            EntityKinds.ATHLETE, EntityKinds.TEAM, EntityKinds.CREATOR, EntityKinds.TECH,
+            EntityKinds.SCIENCE, EntityKinds.HISTORY, EntityKinds.PLACE, EntityKinds.TOPIC,
+        )
 
         const val CATEGORY_WEIGHT: Double = 1.0
         const val KEYWORD_CUE_WEIGHT: Double = 0.7
@@ -879,11 +1093,13 @@ class EntityLinker(
         fun sourcePriority(source: String): Int = when (source) {
             EntityLinkSources.TITLE -> 0
             EntityLinkSources.TAG -> 1
-            EntityLinkSources.EVIDENCE -> 2
-            EntityLinkSources.CREATOR -> 3
-            EntityLinkSources.SUBREDDIT -> 4
-            EntityLinkSources.DESCRIPTION -> 5
-            else -> 6
+            EntityLinkSources.CHAPTERS -> 2
+            EntityLinkSources.EVIDENCE -> 3
+            EntityLinkSources.CREATOR -> 4
+            EntityLinkSources.SUBREDDIT -> 5
+            EntityLinkSources.DESCRIPTION -> 6
+            EntityLinkSources.TRANSCRIPT -> 7
+            else -> 8
         }
 
         fun matchTypePriority(matchType: String): Int = when (matchType) {
@@ -1017,6 +1233,7 @@ class EntityLinker(
             "tribute", "edition", "liveversion", "acoustic", "piano", "guitar", "remake",
             "original", "classic", "classics", "new", "update", "version", "mix", "dj",
             "set", "session", "radio", "edit", "extended", "short", "clip",
+            "ambient",
             // Domain/URL fragments.
             "http", "https", "www", "com", "org", "net", "io", "dev", "app", "ai", "co",
             "tv", "me", "gg", "info", "edu", "gov", "uk", "de", "fr", "jp", "ru", "pl",
@@ -1154,6 +1371,19 @@ class EntityLinker(
             EntityKinds.TECH to listOf("technology", "programming", "linux", "rust",
                 "coding", "python", "sqlite", "compsci"),
             EntityKinds.HISTORY to listOf("history", "ancient", "historymemes"),
+            EntityKinds.ATHLETE to listOf(
+                "bouldering", "climbing", "climbharder", "running", "fitness",
+                "bodybuilding", "weightroom", "swimming", "cycling", "sports",
+            ),
+            EntityKinds.TEAM to listOf(
+                "soccer", "football", "nba", "nfl", "baseball", "hockey", "tennis",
+                "formula1", "sports", "premierleague",
+            ),
+            EntityKinds.TOPIC to listOf(
+                "painting", "drawing", "sketch", "watercolor", "art", "artists",
+                "illustration", "sculpture", "crafts", "woodworking", "knitting",
+                "pottery", "origami", "bookbinding",
+            ),
         )
     }
 }

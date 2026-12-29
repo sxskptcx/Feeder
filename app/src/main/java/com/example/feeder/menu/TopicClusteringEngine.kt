@@ -7,6 +7,7 @@ import com.example.feeder.graph.EntityLinker
 import com.example.feeder.graph.EntityQueryGuards
 import com.example.feeder.graph.LinkedEntity
 import com.example.feeder.preference.MenuMatcher
+import com.example.feeder.storage.EvidencePolicy
 import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredUserProfile
@@ -67,6 +68,14 @@ data class TopicClusterResult(
     val sourceEatIds: List<String>,
     val provenance: String,
     val protectedMatch: Boolean,
+    /** Independent fields this cluster's topic/entity was observed in (Phase 6.5). */
+    val evidenceSignals: List<String> = emptyList(),
+    /** Entity kinds linked in this cluster (empty for residual/Tier-2). */
+    val entityKinds: List<String> = emptyList(),
+    /** True when a single-eat title contains a specific unambiguous multi-word entity. */
+    val specificMultiWordTitle: Boolean = false,
+    /** True when the platform/subreddit domain conflicts with the linked entity kind. */
+    val domainConflict: Boolean = false,
 )
 
 /** Batch clustering output: ranked clusters plus diagnostics. */
@@ -676,9 +685,10 @@ private class ClusterRun(
         val tokens = ArrayList<String>()
         fun addText(text: String) {
             if (text.isBlank()) return
-            val words = normalizeKey(text)
+            val words = normalizeKey(ThemeSignalPolicy.stripAllHashtags(text))
                 .split(' ')
                 .filter { it.isNotEmpty() && it !in STOP_WORDS && it !in FORMAT_NOISE }
+                .filter { !ThemeSignalPolicy.isPlatformNoiseToken(it) && !ThemeSignalPolicy.isMetaSubredditToken(it) }
             for (word in words) tokens += "u:$word"
             for (index in 0 until words.size - 1) {
                 tokens += "b:${words[index]} ${words[index + 1]}"
@@ -884,10 +894,22 @@ private class ClusterRun(
             val tokensA = keyA.split(' ')
             val tokensB = keyB.split(' ')
             val minTokens = minOf(tokensA.size, tokensB.size)
-            if (minTokens >= 2) return true
+            if (minTokens >= 2 && meaningfulResidualTokens(a).any { it in meaningfulResidualTokens(b) }) {
+                return true
+            }
         }
         return false
     }
+
+    private fun meaningfulResidualTokens(raw: String): Set<String> =
+        normalizeKey(raw).split(' ')
+            .filter { it.length >= 3 }
+            .filter { it !in STOP_WORDS && it !in FORMAT_NOISE }
+            .filter { !it.all { ch -> ch.isDigit() } }
+            .filter { !ThemeSignalPolicy.isCommonWordToken(it) }
+            .filter { !ThemeSignalPolicy.isPlatformNoiseToken(it) }
+            .filter { !ThemeSignalPolicy.isMetaSubredditToken(it) }
+            .toSet()
 
     private fun residualPhrasesForUnit(unit: EvidenceUnit, linked: Boolean): List<ResidualSignal> {
         val candidates = ArrayList<ResidualCandidate>()
@@ -1026,6 +1048,9 @@ private class ClusterRun(
             if (tokenPrefixMatch(tokensA, tokensB) || tokenPrefixMatch(tokensB, tokensA)) return true
             return MenuMatcher.containsWord(keyA, keyB) || MenuMatcher.containsWord(keyB, keyA)
         }
+        // Never fold a residual/keyphrase cluster into a linked graph entity
+        // (or vice versa): unrelated thin eats must stay held/separate.
+        if (a.includesGraphEntity != b.includesGraphEntity) return false
         val syntheticA = a.toSyntheticItem("merge_a")
         val syntheticB = b.toSyntheticItem("merge_b")
         val matched = MenuRebuildPolicy.matches(syntheticA, b.topic, "") ||
@@ -1239,6 +1264,7 @@ private class ClusterRun(
         }
         val matchedEntityIds = cluster.allLinks().map { it.entityId }.distinct().sorted()
         val sourceEatIds = cluster.sourceEatIds()
+        val assessment = assessCluster(cluster, baseTopic)
         return TopicClusterResult(
             topic = baseTopic,
             normalizedTopic = LabelPolicy.canonicalLabel(baseTopic),
@@ -1251,6 +1277,166 @@ private class ClusterRun(
             sourceEatIds = sourceEatIds,
             provenance = resolveFinalProvenance(cluster),
             protectedMatch = protected != null,
+            evidenceSignals = assessment.signals,
+            entityKinds = assessment.kinds,
+            specificMultiWordTitle = assessment.specificMultiWordTitle,
+            domainConflict = assessment.domainConflict,
+        )
+    }
+
+    private class ClusterAssessment(
+        val signals: List<String>,
+        val kinds: List<String>,
+        val specificMultiWordTitle: Boolean,
+        val domainConflict: Boolean,
+    )
+
+    private fun assessCluster(cluster: RawCluster, baseTopic: String): ClusterAssessment {
+        val links = cluster.allLinks()
+        val kinds = links.map { it.kind }.distinct().sorted()
+        val targets = LinkedHashSet<String>()
+        fun addTarget(raw: String) {
+            val key = normalizeKey(raw)
+            if (key.isNotEmpty()) targets += key
+        }
+        addTarget(baseTopic)
+        for (link in links) {
+            addTarget(link.name)
+            addTarget(link.matchedSpan)
+            addTarget(link.normalizedName)
+        }
+        val targetTokenLists = targets.map { it.split(' ').filter { token -> token.isNotEmpty() } }
+            .filter { it.isNotEmpty() }
+        val targetCompact = targets.map { it.replace(" ", "") }
+            .filter { it.length >= 3 }
+
+        fun matchesText(normalizedText: String): Boolean {
+            if (normalizedText.isEmpty()) return false
+            val textTokens = normalizedText.split(' ').filter { it.isNotEmpty() }
+            if (textTokens.isEmpty()) return false
+            for (needle in targetTokenLists) {
+                if (ThemeSignalPolicy.containsPhraseTokens(textTokens, needle)) return true
+            }
+            return false
+        }
+
+        fun matchesCompact(raw: String): Boolean {
+            val compact = normalizeKey(raw).replace(" ", "")
+            if (compact.length < 3) return false
+            return targetCompact.any { target ->
+                compact == target || compact.contains(target)
+            }
+        }
+
+        var titleSignal = false
+        var descriptionSignal = false
+        var chaptersSignal = false
+        var transcriptSignal = false
+        var tagsSignal = false
+        var subredditSignal = false
+        var creatorSignal = false
+        var categorySignal = false
+        val subreddits = LinkedHashSet<String>()
+
+        for (unit in cluster.units.values) {
+            for (prepared in unit.items) {
+                val event = prepared.event
+                val evidence = event.evidence
+                val titleNorm = normalizeKey(ThemeSignalPolicy.stripAllHashtags(event.title))
+                if (!titleSignal && matchesText(titleNorm)) titleSignal = true
+
+                val descText = ThemeSignalPolicy.stripAllHashtags(evidence?.description.orEmpty())
+                val descNorm = normalizeKey(descText)
+                if (!descriptionSignal && descNorm.isNotEmpty() && descNorm != titleNorm &&
+                    matchesText(descNorm)
+                ) {
+                    descriptionSignal = true
+                }
+
+                val chaptersText = evidence?.chapters.orEmpty().joinToString(" ")
+                val chaptersNorm = normalizeKey(ThemeSignalPolicy.stripAllHashtags(chaptersText))
+                if (!chaptersSignal && chaptersNorm.isNotEmpty() && matchesText(chaptersNorm)) {
+                    chaptersSignal = true
+                }
+
+                val transcriptNorm = normalizeKey(
+                    ThemeSignalPolicy.stripAllHashtags(evidence?.transcriptSnippet.orEmpty()),
+                )
+                if (!transcriptSignal && transcriptNorm.isNotEmpty() &&
+                    transcriptNorm != titleNorm && transcriptNorm != descNorm &&
+                    matchesText(transcriptNorm)
+                ) {
+                    transcriptSignal = true
+                }
+
+                if (!tagsSignal) {
+                    val tagValues = LinkedHashSet<String>()
+                    evidence?.tags.orEmpty().forEach {
+                        if (!ThemeSignalPolicy.isLowSignalTag(it)) tagValues += it
+                    }
+                    ThemeSignalPolicy.extractMeaningfulHashtags(event.title)
+                        .forEach { tagValues += it }
+                    ThemeSignalPolicy.extractMeaningfulHashtags(evidence?.description.orEmpty())
+                        .forEach { tagValues += it }
+                    if (tagValues.any { tag -> matchesCompact(tag) }) tagsSignal = true
+                }
+
+                if (!creatorSignal) {
+                    val creator = ThemeSignalPolicy.cleanCreatorName(event.creator)
+                    val creatorNorm = normalizeKey(creator)
+                    if (creatorNorm.isNotEmpty() &&
+                        (matchesText(creatorNorm) || matchesCompact(creator))
+                    ) {
+                        creatorSignal = true
+                    }
+                }
+
+                val context = evidence?.platformContext?.takeIf { it.isNotBlank() }
+                    ?: EvidencePolicy.platformIdentity(event.pageUrl).context
+                if (context.startsWith("r/", ignoreCase = true)) {
+                    val sub = ThemeSignalPolicy.normalizeSubreddit(context)
+                    if (sub.isNotEmpty() && !ThemeSignalPolicy.isMetaSubreddit(sub)) {
+                        subreddits += sub
+                        if (!subredditSignal && matchesCompact(sub)) subredditSignal = true
+                    }
+                }
+
+                if (!categorySignal && kinds.isNotEmpty()) {
+                    val categories = evidence?.categories.orEmpty()
+                    if (categories.any { raw ->
+                            kinds.any { kind -> ThemeSignalPolicy.categoryAlignsWithKind(raw, kind) }
+                        }
+                    ) {
+                        categorySignal = true
+                    }
+                }
+            }
+        }
+
+        val signals = ArrayList<String>(8)
+        if (titleSignal) signals += "title"
+        if (descriptionSignal) signals += "description"
+        if (chaptersSignal) signals += "chapters"
+        if (transcriptSignal) signals += "transcript"
+        if (tagsSignal) signals += "tags"
+        if (subredditSignal) signals += "subreddit"
+        if (creatorSignal) signals += "creator"
+        if (categorySignal) signals += "category"
+
+        val domainConflict = kinds.any { kind ->
+            subreddits.any { sub -> ThemeSignalPolicy.subredditKindConflict(sub, kind) }
+        }
+        val topicTokens = normalizeKey(cluster.topic).split(' ').filter { it.isNotEmpty() }
+        val specificMultiWordTitle = titleSignal && topicTokens.size >= 2 &&
+            topicTokens.any { it.length >= 4 } &&
+            !ThemeSignalPolicy.isGenericThemePhrase(cluster.topic) &&
+            !domainConflict
+
+        return ClusterAssessment(
+            signals = signals,
+            kinds = kinds,
+            specificMultiWordTitle = specificMultiWordTitle,
+            domainConflict = domainConflict,
         )
     }
 
@@ -1384,6 +1570,11 @@ private class ClusterRun(
         EntityKinds.HISTORY -> "History"
         EntityKinds.PLACE -> "Travel & Places"
         EntityKinds.CREATOR -> link.domain
+        EntityKinds.TOPIC -> if (link.source.equals("open_library", ignoreCase = true)) {
+            "Topics"
+        } else {
+            link.domain
+        }
         else -> link.domain
     }
 
@@ -1527,6 +1718,8 @@ private class ClusterRun(
         val tokens = normalizeKey(raw).split(' ').filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return false
         if (tokens.any { it in STRICT_RESIDUAL_REJECT_TOKENS }) return false
+        if (ThemeSignalPolicy.isGenericResidualPhrase(raw)) return false
+        if (tokens.any { ThemeSignalPolicy.isPlatformNoiseToken(it) }) return false
         return true
     }
 
@@ -1538,6 +1731,7 @@ private class ClusterRun(
         if (EntityQueryGuards.looksLikeBareYearOrCode(clean)) return false
         if (EntityQueryGuards.hasPunctuationSpam(clean)) return false
         if (!QueryMixPolicy.isPlausibleQuery(clean)) return false
+        if (ThemeSignalPolicy.isGenericThemePhrase(clean)) return false
         val key = normalizeKey(clean)
         val tokens = key.split(' ').filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return false

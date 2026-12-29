@@ -135,25 +135,46 @@ class YakeKeyphraseExtractor(
         container: String = "",
     ): List<ExtractedKeyphrase> {
         val evidence = event.evidence
-        val title = event.title.trim()
-        val description = evidence?.description.orEmpty().trim()
+        fun cleanEatText(raw: String): String =
+            ThemeSignalPolicy.stripPromoBoilerplate(
+                ThemeSignalPolicy.stripClickbaitPhrases(
+                    ThemeSignalPolicy.stripAllHashtags(raw),
+                ),
+            )
+        val title = cleanEatText(event.title).trim()
+        val description = cleanEatText(evidence?.description.orEmpty()).trim()
+        val chapters = evidence?.chapters.orEmpty()
+            .map { cleanEatText(it).trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+        val transcript = cleanEatText(evidence?.transcriptSnippet.orEmpty()).trim()
         val tags = LinkedHashSet<String>()
-        evidence?.tags.orEmpty().forEach { addTag(tags, it) }
-        EvidencePolicy.hashtags("$title\n$description").forEach { addTag(tags, it) }
+        fun addMeaningfulTag(raw: String) {
+            val cleaned = raw.trim().removePrefix("#").trim()
+            if (cleaned.isEmpty() || ThemeSignalPolicy.isLowSignalTag(cleaned)) return
+            addTag(tags, cleaned)
+        }
+        evidence?.tags.orEmpty().forEach(::addMeaningfulTag)
+        ThemeSignalPolicy.extractMeaningfulHashtags(event.title)
+            .forEach(::addMeaningfulTag)
+        ThemeSignalPolicy.extractMeaningfulHashtags(evidence?.description.orEmpty())
+            .forEach(::addMeaningfulTag)
         val resolvedContainer = resolveContainer(event, container)
 
-        val parts = ArrayList<String>(4)
+        val parts = ArrayList<String>(6)
         if (title.isNotEmpty()) parts += title
-        // Tags sit right after the title so high-signal keywords are not
-        // position-penalized as if they were trailing description text.
+        if (chapters.isNotEmpty()) parts += chapters.joinToString(" | ")
+        if (transcript.isNotEmpty()) parts += transcript
+        if (description.isNotEmpty()) parts += description
+        if (resolvedContainer.isNotEmpty()) parts += resolvedContainer
+        // Raw hashtags sit last and spam/broad tags were filtered above so they
+        // can never dominate keyphrase ranking.
         if (tags.isNotEmpty()) {
             parts += tags.take(config.maxTagsPerEat.coerceAtLeast(0)).joinToString(" | ")
         }
-        if (description.isNotEmpty()) parts += description
-        if (resolvedContainer.isNotEmpty()) parts += resolvedContainer
 
         val languageHint = config.languageCode.ifBlank { evidence?.language.orEmpty() }
-        return extractInternal(parts.joinToString("\n"), languageHint)
+        return extractInternal(parts.joinToString("\n"), languageHint, filterPlatformNoise = true)
     }
 
     /** Batch helper; preserves input order and shares no mutable state. */
@@ -171,11 +192,15 @@ class YakeKeyphraseExtractor(
     // Main pipeline
     // ------------------------------------------------------------------
 
-    private fun extractInternal(rawText: String, languageOverride: String): List<ExtractedKeyphrase> {
+    private fun extractInternal(
+        rawText: String,
+        languageOverride: String,
+        filterPlatformNoise: Boolean = false,
+    ): List<ExtractedKeyphrase> {
         if (rawText.isBlank()) return emptyList()
         val language = resolveLanguage(rawText, languageOverride)
         val stopwords = STOPWORDS[language].orEmpty()
-        val sentences = prepareSentences(rawText, stopwords)
+        val sentences = prepareSentences(rawText, stopwords, filterPlatformNoise)
         if (sentences.isEmpty()) return emptyList()
 
         val totalSentences = sentences.size
@@ -280,23 +305,26 @@ class YakeKeyphraseExtractor(
     }
 
     private fun resolveContainer(event: StoredEatEvent, explicit: String): String {
-        if (explicit.isNotBlank()) {
-            return explicit.trim().removePrefix("r/").removePrefix("R/").trim()
+        fun cleanContainer(raw: String): String {
+            val name = raw.trim().removePrefix("r/").removePrefix("R/").trim()
+            if (name.isEmpty() || ThemeSignalPolicy.isMetaSubreddit(name)) return ""
+            return name
         }
+        if (explicit.isNotBlank()) return cleanContainer(explicit)
         val evidence = event.evidence
         val context = evidence?.platformContext?.trim().orEmpty()
         if (context.startsWith("r/", ignoreCase = true)) {
-            return context.drop(2).trim()
+            return cleanContainer(context.drop(2))
         }
         if (event.platform.equals("REDDIT", ignoreCase = true) && SUBREDDIT_NAME.matches(context)) {
-            return context
+            return cleanContainer(context)
         }
         val extra = evidence?.platformExtras.orEmpty().entries
             .firstOrNull { it.key.equals("subreddit", ignoreCase = true) }
             ?.value
             ?.trim()
             .orEmpty()
-        return extra.removePrefix("r/").removePrefix("R/").trim()
+        return cleanContainer(extra)
     }
 
     // ------------------------------------------------------------------
@@ -322,7 +350,11 @@ class YakeKeyphraseExtractor(
         val tokens: List<Token>,
     )
 
-    private fun prepareSentences(rawText: String, stopwords: Set<String>): List<Sentence> {
+    private fun prepareSentences(
+        rawText: String,
+        stopwords: Set<String>,
+        filterPlatformNoise: Boolean = false,
+    ): List<Sentence> {
         val cleaned = preClean(rawText)
         val sentenceStrings = splitSentences(cleaned)
         val sentences = ArrayList<Sentence>(sentenceStrings.size)
@@ -331,6 +363,7 @@ class YakeKeyphraseExtractor(
             if (rawTokens.isEmpty()) continue
             val collapsed = ArrayList<RawToken>(rawTokens.size)
             for (raw in rawTokens) {
+                if (filterPlatformNoise && isPlatformNoiseToken(raw.normalized)) continue
                 if (collapsed.lastOrNull()?.normalized != raw.normalized) collapsed += raw
             }
             if (collapsed.isEmpty()) continue
@@ -347,6 +380,11 @@ class YakeKeyphraseExtractor(
         }
         return sentences
     }
+
+    private fun isPlatformNoiseToken(normalized: String): Boolean =
+        ThemeSignalPolicy.isPlatformNoiseToken(normalized) ||
+            ThemeSignalPolicy.isMetaSubredditToken(normalized) ||
+            normalized in CTA_NOISE_TOKENS
 
     private fun preClean(raw: String): String {
         var text = raw.replace("\r\n", "\n").replace('\r', '\n')
@@ -884,6 +922,12 @@ class YakeKeyphraseExtractor(
         )
 
         private val SUBREDDIT_NAME = Regex("^[A-Za-z0-9_]{2,32}$")
+        private val CTA_NOISE_TOKENS: Set<String> = setOf(
+            "subscribe", "subscribed", "giveaway", "promocode", "sponsored",
+            "patreon", "notifications", "clickbait", "notclickbait", "fyp",
+            "foryou", "foryoupage", "viral", "slay", "fr", "frfr", "pov", "til",
+            "shorts", "reels", "trending", "explore",
+        )
         private val BARE_NUMBER_REGEX = Regex("^[0-9]+(?:[.,:/-][0-9]+)*$")
         private val EMPTY_EDGE_TOKENS = setOf("_", "+", "#", "-", ".", "'")
 
