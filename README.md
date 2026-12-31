@@ -1,5 +1,7 @@
 # Feeder
 
+Hi.
+
 Feeder is a local-first Android video discovery app (`com.example.feeder`, version **0.1.0**, versionCode **3**) that combines **YouTube, Reddit, X (Twitter), Instagram, and TikTok** into one vertical feed. It learns only from explicit double-tap **Eat** signals — never watch time, completion rate, scroll depth, or other hidden engagement metrics. Discovery and menu organization are deterministic, on-device Kotlin policies; there is no runtime LLM, ONNX, embedding model, or model-download stack.
 
 > **AI filter note:** The optional **Hide AI-generated** setting (default off) is a deterministic metadata/hashtag/text filter, not a model. **Hide NSFW (Reddit only)** is default on.
