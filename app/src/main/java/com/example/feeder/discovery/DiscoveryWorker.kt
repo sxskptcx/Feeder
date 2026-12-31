@@ -947,20 +947,19 @@ class DiscoveryWorker(
                     val hardBlockedForStaging = HashSet(existingUrls).apply {
                         addAll(committedSeenUrls)
                     }
-                    val recycleCandidates = SeenUrlGate.selectForStaging(
-                        items = rawResult.items,
-                        hardBlocked = hardBlockedForStaging,
-                        staleEligible = staleEligible,
-                        remaining = quota,
-                    )
-                    val staged = DiscoveryStagingPolicy.stageBalancedByMenuItem(
+                    // Balance the full fetched pool per menu item before applying
+                    // the quota, fresh-first/stale-fallback, or deficit backfill.
+                    val staged = DiscoveryStagingPolicy.stageBalancedSelection(
                         source = upper,
-                        items = recycleCandidates,
+                        items = rawResult.items,
                         remainingSlots = quota,
                         menuItems = activeMenuLabels,
                         menuItemOf = ::menuLabelOf,
+                        hardBlocked = hardBlockedForStaging,
+                        staleEligible = staleEligible,
                         random = Random.Default,
                     )
+                    val staleRecycled = staged.count { it.pageUrl in staleEligible }
                     val queryItems = rawResult.queries.mapNotNull { query ->
                         menuLabelOfQuery(query).takeIf { it.isNotBlank() }
                     }
@@ -974,6 +973,7 @@ class DiscoveryWorker(
                             "queryOrder=${queryItems.distinct()} " +
                             "stagedByItem=${stagedItems.groupingBy { it }.eachCount()} " +
                             "stagedOrder=${stagedItems.distinct()} " +
+                            "staleRecycled=$staleRecycled " +
                             "freeQueries=${rawResult.queries.size - queryItems.size} " +
                             "freeStaged=${staged.size - stagedItems.size}",
                     )

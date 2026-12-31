@@ -3,6 +3,7 @@ package com.example.feeder.discovery
 import com.example.feeder.storage.FeedItem
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -153,6 +154,65 @@ class SeenUrlPolicyTest {
             remaining = 10,
         )
         assertEquals(listOf(stale), selected.map { it.pageUrl })
+    }
+
+    @Test
+    fun staleWindowIsFifteenMinutesWithExactBoundary() {
+        assertEquals(15L * 60L * 1000L, SeenUrlPolicy.STALE_RECYCLE_AGE_MS)
+        assertEquals(
+            SeenUrlPolicy.STALE_RECYCLE_AGE_MS,
+            45 * RefeedCooldownPolicy.MIN_INTERVAL_MS,
+        )
+        val fiveMinUrl = "https://www.youtube.com/watch?v=five"
+        val boundaryUrl = "https://www.youtube.com/watch?v=boundary"
+        val youngerUrl = "https://www.youtube.com/watch?v=younger"
+        val olderUrl = "https://www.youtube.com/watch?v=older"
+        val entries = listOf(
+            SeenUrlEntry(fiveMinUrl, now - 5 * 60_000L, "YOUTUBE"),
+            SeenUrlEntry(boundaryUrl, now - SeenUrlPolicy.STALE_RECYCLE_AGE_MS, "YOUTUBE"),
+            SeenUrlEntry(youngerUrl, now - SeenUrlPolicy.STALE_RECYCLE_AGE_MS + 1, "YOUTUBE"),
+            SeenUrlEntry(olderUrl, now - SeenUrlPolicy.STALE_RECYCLE_AGE_MS - 1, "YOUTUBE"),
+        )
+        val recent = SeenUrlPolicy.recentSeenUrls(entries, now)
+        assertTrue(fiveMinUrl in recent)
+        assertTrue(youngerUrl in recent)
+        assertFalse(boundaryUrl in recent)
+        assertFalse(olderUrl in recent)
+
+        val stale = SeenUrlPolicy.staleEligible(entries, "YOUTUBE", now, emptySet())
+        assertFalse(fiveMinUrl in stale)
+        assertFalse(youngerUrl in stale)
+        assertTrue(boundaryUrl in stale)
+        assertTrue(olderUrl in stale)
+    }
+
+    @Test
+    fun staleFallbackOnlyOnDeficitOldestFirstAndPrioritizedScopeStaysPrimary() {
+        val fresh = "https://www.youtube.com/watch?v=fresh"
+        val staleOld = "https://www.youtube.com/watch?v=stale-old"
+        val staleNew = "https://www.youtube.com/watch?v=stale-new"
+        val creatorStale = "https://www.youtube.com/watch?v=creator-stale"
+        val entries = listOf(
+            SeenUrlEntry(staleOld, now - 20 * 60_000L, "YOUTUBE"),
+            SeenUrlEntry(staleNew, now - 16 * 60_000L, "YOUTUBE"),
+            SeenUrlEntry(creatorStale, now - 20 * 60_000L, "YOUTUBE"),
+        )
+        val stale = SeenUrlPolicy.staleEligible(entries, "YOUTUBE", now, emptySet())
+        val items = listOf(
+            item(staleNew),
+            item(fresh),
+            item(staleOld),
+            item(creatorStale).copy(sourceLabel = "@creator · Topic"),
+        )
+        val partition = SeenUrlGate.partitionForStaging(items, emptySet(), stale)
+        assertEquals(listOf(fresh, creatorStale), partition.primary.map { it.pageUrl })
+        assertEquals(listOf(staleNew, staleOld), partition.staleFallback.map { it.pageUrl })
+
+        val freshEnough = SeenUrlGate.selectForStaging(items, emptySet(), stale, remaining = 2)
+        assertEquals(listOf(fresh, creatorStale), freshEnough.map { it.pageUrl })
+
+        val deficit = SeenUrlGate.selectForStaging(items, emptySet(), stale, remaining = 3)
+        assertEquals(listOf(fresh, creatorStale, staleOld), deficit.map { it.pageUrl })
     }
 
     @Test

@@ -225,6 +225,163 @@ class MenuDistributionTest {
     }
 
     @Test
+    fun `mixed three item menu balances full YouTube pool before quota truncation`() {
+        val menu = listOf("nature", "Minecraft", "cooking")
+        fun itemFor(topic: String, index: Int) = feedItem(
+            "YOUTUBE",
+            topic,
+            "https://example.com/$topic/$index",
+        ).copy(title = "$topic video $index", creator = "creator")
+        // Early raw slice is Minecraft-heavy after filtering/exclusion, while
+        // later candidates still contain the remaining nature/cooking pool.
+        val early = (1..7).map { itemFor("Minecraft", it) } +
+            (1..2).map { itemFor("nature", it) } +
+            (1..1).map { itemFor("cooking", it) }
+        val later = (8..10).map { itemFor("Minecraft", it) } +
+            (3..10).map { itemFor("nature", it) } +
+            (2..10).map { itemFor("cooking", it) }
+        val raw = early + later
+
+        val oldPool = SeenUrlGate.selectForStaging(raw, emptySet(), emptyMap(), remaining = 10)
+        val oldStaged = DiscoveryStagingPolicy.stageBalancedByMenuItem(
+            source = "YOUTUBE",
+            items = oldPool,
+            remainingSlots = 10,
+            menuItems = menu,
+            menuItemOf = { it.discoveryQuery },
+            random = Random(7),
+        )
+        assertEquals(
+            mapOf("Minecraft" to 7, "nature" to 2, "cooking" to 1),
+            oldStaged.groupingBy { it.discoveryQuery }.eachCount(),
+        )
+
+        val staged = DiscoveryStagingPolicy.stageBalancedSelection(
+            source = "YOUTUBE",
+            items = raw,
+            remainingSlots = 10,
+            menuItems = menu,
+            menuItemOf = { it.discoveryQuery },
+            hardBlocked = emptySet(),
+            staleEligible = emptyMap(),
+            random = Random(7),
+        )
+        assertEquals(10, staged.size)
+        assertEquals(10, staged.map { it.pageUrl }.distinct().size)
+        val counts = staged.groupingBy { it.discoveryQuery }.eachCount()
+        assertEquals(setOf("nature", "Minecraft", "cooking"), counts.keys)
+        assertBalanced("mixed youtube", counts, 3)
+    }
+
+    @Test
+    fun `mixed three item menu deficit backfills after each item fair share`() {
+        val menu = listOf("nature", "Minecraft", "cooking")
+        val raw = (1..10).map { feedItem("YOUTUBE", "Minecraft", "https://example.com/m/$it") } +
+            listOf(feedItem("YOUTUBE", "nature", "https://example.com/n/1")) +
+            listOf(feedItem("YOUTUBE", "cooking", "https://example.com/c/1"))
+        val staged = DiscoveryStagingPolicy.stageBalancedSelection(
+            source = "YOUTUBE",
+            items = raw,
+            remainingSlots = 10,
+            menuItems = menu,
+            menuItemOf = { it.discoveryQuery },
+            hardBlocked = emptySet(),
+            staleEligible = emptyMap(),
+            random = Random(11),
+        )
+        assertEquals(
+            mapOf("Minecraft" to 8, "nature" to 1, "cooking" to 1),
+            staged.groupingBy { it.discoveryQuery }.eachCount(),
+        )
+    }
+
+    @Test
+    fun `narrow one item menu and repeated mixed runs stay balanced`() {
+        val single = (1..10).map {
+            feedItem("YOUTUBE", "Minecraft", "https://example.com/single/$it")
+        }
+        val narrow = DiscoveryStagingPolicy.stageBalancedSelection(
+            source = "YOUTUBE",
+            items = single,
+            remainingSlots = 10,
+            menuItems = listOf("Minecraft"),
+            menuItemOf = { it.discoveryQuery },
+            hardBlocked = emptySet(),
+            staleEligible = emptyMap(),
+            random = Random(3),
+        )
+        assertEquals(10, narrow.size)
+        assertTrue(narrow.all { it.discoveryQuery == "Minecraft" })
+
+        val menu = listOf("nature", "Minecraft", "cooking")
+        for (seed in 1..12) {
+            val raw = menu.flatMap { topic ->
+                (1..10).map { feedItem("YOUTUBE", topic, "https://example.com/$topic/$seed/$it") }
+            }.shuffled(Random(seed))
+            val staged = DiscoveryStagingPolicy.stageBalancedSelection(
+                source = "YOUTUBE",
+                items = raw,
+                remainingSlots = 10,
+                menuItems = menu,
+                menuItemOf = { it.discoveryQuery },
+                hardBlocked = emptySet(),
+                staleEligible = emptyMap(),
+                random = Random(100 + seed),
+            )
+            val counts = staged.groupingBy { it.discoveryQuery }.eachCount()
+            assertEquals(10, staged.size)
+            assertEquals(setOf("nature", "Minecraft", "cooking"), counts.keys)
+            assertBalanced("repeat seed=$seed", counts, 3)
+        }
+    }
+
+    @Test
+    fun `stale fallback fills only remaining deficit oldest first stays balanced`() {
+        val now = 10_000_000L
+        val stale = mapOf(
+            "https://example.com/stale-old" to now - 30 * 60_000L,
+            "https://example.com/stale-new" to now - 20 * 60_000L,
+        )
+        val items = listOf(
+            feedItem("YOUTUBE", "nature", "https://example.com/fresh-nature"),
+        ) + listOf(
+            feedItem("YOUTUBE", "Minecraft", "https://example.com/stale-new"),
+            feedItem("YOUTUBE", "Minecraft", "https://example.com/stale-old"),
+        )
+        val freshEnough = DiscoveryStagingPolicy.stageBalancedSelection(
+            source = "YOUTUBE",
+            items = items,
+            remainingSlots = 1,
+            menuItems = listOf("nature", "Minecraft"),
+            menuItemOf = { it.discoveryQuery },
+            hardBlocked = emptySet(),
+            staleEligible = stale,
+            random = Random(5),
+        )
+        assertEquals(listOf("https://example.com/fresh-nature"), freshEnough.map { it.pageUrl })
+
+        val withStale = DiscoveryStagingPolicy.stageBalancedSelection(
+            source = "YOUTUBE",
+            items = items,
+            remainingSlots = 3,
+            menuItems = listOf("nature", "Minecraft"),
+            menuItemOf = { it.discoveryQuery },
+            hardBlocked = emptySet(),
+            staleEligible = stale,
+            random = Random(5),
+        )
+        assertEquals(3, withStale.size)
+        assertEquals(
+            listOf(
+                "https://example.com/fresh-nature",
+                "https://example.com/stale-old",
+                "https://example.com/stale-new",
+            ),
+            withStale.map { it.pageUrl },
+        )
+    }
+
+    @Test
     fun `single item menu still fills full 50 pool with unique urls`() = runBlocking {
         val allOn = SourceWeightPolicy.sanitize(emptyMap())
         val mix = QueryMixPolicy.mix(

@@ -269,7 +269,14 @@ private data class LegacySeenUrl(val url: String, val seenAtMs: Long)
 object SeenUrlPolicy {
     const val MAX_URLS: Int = 3000
     const val TTL_MS: Long = 7L * 24L * 60L * 60L * 1000L
-    const val STALE_RECYCLE_AGE_MS: Long = 5L * 60L * 1000L
+
+    /**
+     * Stale entries older than this may be recycled on a source deficit.
+     * 15 min equals ~45 coalesced Refeed cycles (20 s each) and avoids the
+     * premature 5-minute reuse/stale flashes on typical sessions while still
+     * bounding narrow-topic deficits well inside the 7-day TTL.
+     */
+    const val STALE_RECYCLE_AGE_MS: Long = 15L * 60L * 1000L
 
     fun normalizeSource(source: String): String = when (source.trim().uppercase()) {
         "YOUTUBE", "YT" -> "YOUTUBE"
@@ -482,6 +489,40 @@ object SeenUrlGate {
         item.pageUrl.isNotBlank() && item.pageUrl !in seenUrls
     }
 
+    data class StagingPartition(
+        /** Unseen candidates plus explicitly prioritized stale scope items. */
+        val primary: List<FeedItem>,
+        /** Non-prioritized stale candidates eligible only for deficit backfill. */
+        val staleFallback: List<FeedItem>,
+    )
+
+    /**
+     * Splits hard-blocked-filtered candidates without truncating them first, so
+     * a caller can balance the full pool per menu item before applying a quota
+     * or stale fallback. Truncating in fetch order before balancing lets an
+     * early, over-represented item fill the whole quota.
+     */
+    fun partitionForStaging(
+        items: List<FeedItem>,
+        hardBlocked: Set<String>,
+        staleEligible: Map<String, Long>,
+        prioritize: (FeedItem) -> Boolean = { it.sourceLabel.isNotBlank() },
+    ): StagingPartition {
+        val primary = ArrayList<FeedItem>(items.size)
+        val staleFallback = ArrayList<FeedItem>()
+        for (item in items) {
+            val url = item.pageUrl
+            if (url.isBlank() || url in hardBlocked) continue
+            val stale = url in staleEligible
+            if (stale && !prioritize(item)) {
+                staleFallback += item
+            } else {
+                primary += item
+            }
+        }
+        return StagingPartition(primary = primary, staleFallback = staleFallback)
+    }
+
     /**
      * Fresh (unseen) items first, then eligible stale-seen items oldest-first to
      * fill any remaining deficit. Hard-blocked URLs (active pool / rejected /
@@ -495,22 +536,18 @@ object SeenUrlGate {
         prioritize: (FeedItem) -> Boolean = { it.sourceLabel.isNotBlank() },
     ): List<FeedItem> {
         if (remaining <= 0) return emptyList()
+        val partition = partitionForStaging(items, hardBlocked, staleEligible, prioritize)
         val result = ArrayList<FeedItem>(remaining)
         val used = HashSet<String>()
         // Pass 1: unseen candidates + explicitly prioritized scope items
         // (creator/subreddit rows keep provenance even if historically seen).
-        for (item in items) {
+        for (item in partition.primary) {
             if (result.size >= remaining) break
-            val url = item.pageUrl
-            if (url.isBlank() || url in hardBlocked) continue
-            val stale = url in staleEligible
-            if (stale && !prioritize(item)) continue
-            if (used.add(url)) result += item
+            if (used.add(item.pageUrl)) result += item
         }
         // Pass 2: stale-seen fallback only when the source still has deficit.
-        if (result.size < remaining && staleEligible.isNotEmpty()) {
-            val stale = items
-                .filter { it.pageUrl.isNotBlank() && it.pageUrl !in hardBlocked && it.pageUrl in staleEligible }
+        if (result.size < remaining && partition.staleFallback.isNotEmpty()) {
+            val stale = partition.staleFallback
                 .sortedBy { staleEligible[it.pageUrl] ?: Long.MAX_VALUE }
             for (item in stale) {
                 if (result.size >= remaining) break

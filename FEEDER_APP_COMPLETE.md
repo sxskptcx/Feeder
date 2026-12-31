@@ -31,9 +31,9 @@
 | Host toolchain | OpenJDK `25.0.5.1`; Gradle wrapper `9.6.0` (Kotlin daemon embeds 2.3.21) |
 | Device | Samsung `SM-F956B`, Android 17 (API 37), `arm64-v8a`; installed with `adb install -r` only; real Reddit/Instagram sessions preserved (never uninstalled / `pm clear`) |
 | Runtime engines | Bundled `yt-dlp 2026.12.12` (`res/raw/ytdlp`, 3,080,686 B, prefs verified), Python/FFmpeg/QuickJS payload. yt-dlp is **excluded for TikTok** (TikTok uses TikWM/video-page/embed). Single shared ExoPlayer with buffer/memory caps. |
-| Code size | **201** Kotlin files / **76,610** lines in `app/src/main/java`; **15** debug-only Kotlin files / **6,373** lines in `app/src/debug/java`; **176** JVM test files / **44,664** lines / **1,148** `@Test` methods in `app/src/test/java`; 3 instrumented test files in `app/src/androidTest/java` |
+| Code size | **201** Kotlin files / **76,699** lines in `app/src/main/java`; **15** debug-only Kotlin files / **6,373** lines in `app/src/debug/java`; **176** JVM test files / **44,881** lines / **1,154** `@Test` methods in `app/src/test/java`; 3 instrumented test files in `app/src/androidTest/java` |
 | Build gate | `./gradlew compileDebugKotlin compileDebugUnitTestKotlin testDebugUnitTest assembleDebug compileReleaseKotlin assembleRelease lint --console=plain` — **PASS (exit 0; sequential compileDebugKotlin, compileDebugUnitTestKotlin, testDebugUnitTest, assembleDebug, compileReleaseKotlin, assembleRelease, lint)** |
-| Unit tests | **PASS: 172 test classes, 1148 tests, 0 failures, 0 errors, 0 skipped** (`app/build/test-results/testDebugUnitTest`; detail §3.4) |
+| Unit tests | **PASS: 172 test classes, 1154 tests, 0 failures, 0 errors, 0 skipped** (`app/build/test-results/testDebugUnitTest`; detail §3.4) |
 | APK / lint | debug APK **`app/build/outputs/apk/debug/app-debug.apk` (111,303,582 B, SHA-256 `db3e289e272f…`)**; signed release APK **`app/build/outputs/apk/release/app-release.apk` (86,279,502 B, SHA-256 `ceed9d6d0aa5b5647ed5439c50fe6c006cd858d2fafe5e9d79bc0ecab26b403e`, signing cert SHA-256 `11c05fa2b09b6d29b4310f405f2412991554f51dfd8d1ed828fd199b330462fb`)**; lint **PASS (0 errors, 103 warnings, 11 hints)** |
 | Device smoke | `scripts/smoke_test_device.sh` — **PASS 13/13** after final restore (versionName/code, yt-dlp `2026.12.12`, pool counts, log markers `ENGINE_SCOPE`/`ENGINE_FUNNEL`/`open discovery pool`/`Fill finished`/`PLAYING pageUrl=`, zero raw cookie/header leakage, zero FATAL/OOM) |
 | Device restoration | Local untracked backup restored byte-for-byte (7 storage files + 13 prefs verified SHA-256); session files verified unchanged; test-created files/prefs removed; baseline `debugMode=true` preserved from user settings (fresh default is `false`, unit-tested) |
@@ -43,7 +43,7 @@
 
 **v0.1.0 READY** — all code/test/build/device gates pass, with explicit honest limits recorded in §1.3/§10:
 - The reliability overhaul landed: seen-URL v2 policy with stale recycle, Refeed coalescing, Instagram GraphQL recovery + debug-only stale fault hook, Reddit open pool safety/quality/category balance (495 subs live), YouTube duration filter enum fix + telemetry, X quote-tweet text + strict metadata relevance + 60 s VX circuit, TikTok parser hardening + no fabricated titles + over-fetch, TikTok yt-dlp exclusion intact.
-- Cleanup/isolation landed: legacy Query Lab/graph planner/legacy query mix/routing/fetch-plan helpers moved to `app/src/debug/java` (release bridge via reflection in `settings/QueryLabHost.kt`); `RedditDiscoveryFetchers.kt` deleted entirely; dead symbols (`fetchRedditSubreddit`, `SubredditMatcher.matchMenu`, `GraphQueryProvider.recordDispatched`, `menuRotationOffset`/`MenuRotationStore`, dead worker snapshot fields, `INSTAGRAM_PAUSED_LABEL`, legacy Reddit pairing/audit helpers) removed; main source shrank to 201 files / 76,610 lines from 207 / 82,874 at the prior snapshot; debug-only legacy stack is 15 files / 6,373 lines.
+- Cleanup/isolation landed: legacy Query Lab/graph planner/legacy query mix/routing/fetch-plan helpers moved to `app/src/debug/java` (release bridge via reflection in `settings/QueryLabHost.kt`); `RedditDiscoveryFetchers.kt` deleted entirely; dead symbols (`fetchRedditSubreddit`, `SubredditMatcher.matchMenu`, `GraphQueryProvider.recordDispatched`, `menuRotationOffset`/`MenuRotationStore`, dead worker snapshot fields, `INSTAGRAM_PAUSED_LABEL`, legacy Reddit pairing/audit helpers) removed; main source shrank to 201 files / 76,699 lines from 207 / 82,874 at the prior snapshot; debug-only legacy stack is 15 files / 6,373 lines.
 - UI/release hardening landed: accessibility semantics/content descriptions across feed/menu/settings/saved/auto-organize; Auto-organize honest auto-run hint and full `Skip selected (mark reviewed)` label; debugMode toggle verified live; release compiles/lints; no runtime AI/model stack.
 - Device verification caught and fixed two real bugs during this pass: (1) `TopicMemoryStore` / `QueryRotationStore` concurrent-write `ConcurrentModificationException` (now synchronized, covered by `DynamicStoreConcurrencyTest`), and (2) offline mid-stream retry was unreachable inside `repeatOnLifecycle` (fixed and live-verified automatic replay after reconnect). `EnginePlatformAdapters` now logs `yt_duration` for live filter proof.
 
@@ -100,7 +100,7 @@ DiscoveryWorker.doWork
  │    Instagram: authenticated GraphQL search; recovered doc_id invalidation; per-term fairness
  │    TikTok: Yahoo/Bing SERP + JSON-LD/alternate metadata parser; tag embed single-token only
  │    X: Bing News + Yahoo Video + FxTwitter/vx/syndication quote text, strict metadata relevance
- ├─ SeenVideoUrlStore v2 (seen_urls_v2): recent/active/rejected hard block; stale (>5 min) recycle
+ ├─ SeenVideoUrlStore v2 (seen_urls_v2): recent/active/rejected hard block; stale (>15 min) recycle
  │    only on source deficit; legacy v1 migrated
  ├─ filters: language, time cutoff, NSFW (Reddit), AI-generated, relevance, dedupe, menu balance
  ├─ progressive per-source commit (Refeed generation bump; prefetch buffer)
@@ -153,7 +153,7 @@ DiscoveryWorker.doWork
 | `discovery/DiscoveryHttp.kt` | 2230 | DISCOVERY_UA, DESKTOP_SEARCH_UA, FEEDER_HTTP_USER_AGENT, discoveryJson, GOOGLE_NEWS_LINK_REGEX, GOOGLE_NEWS_ARTICLE_ID_REGEX, GOOGLE_NEWS_SIGNATURE_REGEX, GOOGLE_NEWS_TIMESTAMP_REGE… | HTTP + JSON/HTML parsing layer for platform discovery. Everything here is unauthenticated and key-free. The parse functions are pure (Str… |
 | `discovery/DiscoveryHttpCache.kt` | 54 | DiscoveryHttpCache | C6 - shared bounded TTL cache for discovery GET responses. Discovery requests are idempotent reads, and several paths repeat the exact sa… |
 | `discovery/DiscoveryLedger.kt` | 399 | SurfaceYieldEntry, DiscoveryLedgerState, DiscoveryLedger | Small runtime discovery ledger persisted in its own SharedPreferences file (`discovery_state`). It is never a StorageIntegrity document:… |
-| `discovery/DiscoveryPolicy.kt` | 213 | DiscoveryPolicy, DiscoveryStagingPolicy | Pool sizing compatibility constants for the discovery worker/UI. Live quota math lives in [PoolQuotaPolicy]. / |
+| `discovery/DiscoveryPolicy.kt` | 265 | DiscoveryPolicy, DiscoveryStagingPolicy | Pool sizing compatibility constants for the discovery worker/UI. Live quota math lives in [PoolQuotaPolicy]. / |
 | `discovery/DiscoveryRefeedPolicy.kt` | 48 | DiscoveryRefeedPolicy | Pure-JVM helpers for Refeed pool retention. A strict single-source Refeed replaces that source's unplayed generation; its own unplayed UR… |
 | `discovery/DiscoveryRelevancePolicy.kt` | 143 | TIKTOK_GENERIC_TITLE_REGEX, DiscoveryRelevancePolicy | Pure-JVM relevance gate for menu-share results. Menu-derived queries promise videos about the selected menu topic. Search engines and arc… |
 | `discovery/DiscoverySources.kt` | 14 | DiscoverySources | Live-verified YouTube discovery endpoint. Primary: direct keyless YouTube InnerTube WEB search (`POST https://www.youtube.com/youtubei/v1… |
@@ -166,7 +166,7 @@ DiscoveryWorker.doWork
 | `discovery/FetchResult.kt` | 39 | FetchResult | Structured result of one source fetch, used by worker telemetry, the discovery ledger and pure-JVM policy tests. / |
 | `discovery/GoogleNewsDecodeCache.kt` | 44 | GoogleNewsDecodeCache | Process-wide cache of decoded Google News article ids -> original X status URL. Google News RSS repeats the same top items across runs; c… |
 | `discovery/MenuBalancePolicy.kt` | 111 | MenuBalancePolicy | Pure shuffled-balanced distribution helpers shared by the query mix, per-platform routing and per-menu-item staging. Every helper uses a… |
-| `discovery/MenuStateStores.kt` | 542 | MenuTopicTombstones, normalizeMenuTopic, MenuMutationStore, MenuRecoveryPolicy, StoredTombstone, MenuTopicTombstoneStore, SeenUrlEntry, LegacySeenUrl … | MenuTopicTombstones is shared by discovery/graph/fallback policies. |
+| `discovery/MenuStateStores.kt` | 579 | MenuTopicTombstones, normalizeMenuTopic, MenuMutationStore, MenuRecoveryPolicy, StoredTombstone, MenuTopicTombstoneStore, SeenUrlEntry, LegacySeenUrl … | MenuTopicTombstones is shared by discovery/graph/fallback policies. |
 | `discovery/PlatformFetchers.kt` | 1559 | XFetchOutcome, paceIfNeeded, PlatformFetchers, X_TAG, X_FX_GLOBAL_CONCURRENCY, X_RESOLVE_CONNECT_TIMEOUT_MS, X_RESOLVE_READ_TIMEOUT_MS … | Result of one query-only X discovery run, including real endpoint health. |
 | `discovery/PlatformQueryHygiene.kt` | 40 | PlatformQueryHygiene | Platform-specific query normalization shared by routing, planning and fetchers. User menu items may use Reddit's `r/name` syntax; non-Red… |
 | `discovery/PoolQuotaPolicy.kt` | 152 | PoolQuotaPolicy | Pure-JVM quota contract for the discovery pool. The pool target is [TOTAL] unplayed candidates distributed across the ENABLED sources usi… |
@@ -396,7 +396,7 @@ DiscoveryWorker.doWork
 
 ### 3.4 Test suite groups (`app/src/test/java` + `androidTest`)
 
-Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** (up from 168/44,046/1,123 before the overhaul additions). Instrumented tests (`app/src/androidTest/java`, 3 files / 370 lines / 3 `@Test`): `ExampleInstrumentedTest.kt`, `feed/FullscreenZoomInstrumentedTest.kt`, `graph/EntityGraphSeedInstrumentedTest.kt`. Fixture resources live under `app/src/test/resources/graph/fixtures/` and deterministic benchmark fixtures under `app/src/test/resources/benchmarks/`.
+Test source totals: **176 Kotlin files / 44,881 lines / 1,154 `@Test` methods** (up from 168/44,046/1,123 before the overhaul additions). Instrumented tests (`app/src/androidTest/java`, 3 files / 370 lines / 3 `@Test`): `ExampleInstrumentedTest.kt`, `feed/FullscreenZoomInstrumentedTest.kt`, `graph/EntityGraphSeedInstrumentedTest.kt`. Fixture resources live under `app/src/test/resources/graph/fixtures/` and deterministic benchmark fixtures under `app/src/test/resources/benchmarks/`.
 
 | Test group | Files | Lines | @Test | Representative files |
 |---|---:|---:|---:|---|
@@ -418,7 +418,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 | `settings` | 1 | 419 | 8 | `KnowledgeDatabaseStateTest.kt` |
 | `storage` | 18 | 2206 | 126 | `BackupArchiveTest.kt`, `CandidateJournalTest.kt`, `CandidatePoolPolicyTest.kt`, `DiscoverySettingsCompatTest.kt`, `DocumentJournalTest.kt`, `EatArchivePolicyTest.kt`, `EvidenceMetadata65Test.kt` … |
 
-**Final JVM result:** PASS: 172 test classes, 1148 tests, 0 failures, 0 errors, 0 skipped
+**Final JVM result:** PASS: 172 test classes, 1154 tests, 0 failures, 0 errors, 0 skipped
 **New/updated coverage highlights:** `SeenUrlPolicyTest`, `SubredditOpenPoolTest`, `InstagramShapeAndRecoveryTest`, `InstagramRecoveryDiagnosticsTest`, `XQuoteRelevanceTest`, `CreatorFirstMergeTest`, `DynamicStoreConcurrencyTest`, `StoredMenuItemWeightCompatTest`, plus existing discovery/feed/graph/storage/UI suites.
 
 ---
@@ -432,7 +432,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 | Pool total / low watermark | 50 / 45 | `PoolQuotaPolicy.TOTAL=50`, `LOW_WATER_MARK=45` |
 | Fixed source quotas | YouTube 10 · Reddit 13 · X 9 · Instagram 9 · TikTok 9 | strict single-source mode assigns 50 to that source; disabled source = 0 |
 | Refeed coalescing | 20,000 ms | `RefeedCooldownPolicy.MIN_INTERVAL_MS`; persisted in `discovery_refeed_cooldown`; UI toast on blocked request |
-| Seen URLs | 3,000 max / 7 days / stale recycle >5 min | `SeenUrlPolicy`; v2 store `seen_urls_v2` in `discovery_seen_urls`; legacy `seen_urls_v1` migrated; recent/active/rejected hard blocked |
+| Seen URLs | 3,000 max / 7 days / stale recycle >15 min (~45 coalesced 20 s Refeed cycles) | `SeenUrlPolicy`; v2 store `seen_urls_v2` in `discovery_seen_urls`; legacy `seen_urls_v1` migrated; recent/active/rejected hard blocked; `staleRecycled=` logged per menu distribution |
 | Fetch budgets | connect 3.5 s / read 7 s; source deadlines YT 10 s, RD 12 s, X 13 s, IG 8 s, TT 15 s (unknown sources 8 s); hard 20 s; Refeed source deadlines YT 6 s, RD 8 s, X 9 s, TT 8 s, IG 6 s (unknown 6 s) under Refeed hard 9 s | `FetchBudgetPolicy`; see §4.2 for exact constants |
 | Defaults | Time `YEAR`, comfort 0.6, format 0.4, popularity 0.5, novelty 0.5, hideRedditNsfw true, hideAiGenerated false, debugMode false fresh install | device baseline preserves user `debugMode=true`; `comfortMix=1.0` in backup user menu |
 | Reddit open pool | 495 safe/quality video-tagged SFW subs; per-category cap 60; wanted draw `maxOf(limit+11,22).coerceAtMost(28)` | safety allowlist includes `EarthPorn`/`ArtifactPorn`; low-quality/piracy filters; rotation draws 21/20/21 live |
@@ -489,7 +489,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 | `discovery/DiscoveryPolicy.kt` | 12 | `HIGH_WATER_MARK` | `PoolQuotaPolicy.TOTAL` |
 | `discovery/DiscoveryPolicy.kt` | 13 | `BATCH_SIZE` | `PoolQuotaPolicy.TOTAL` |
 | `discovery/DiscoveryPolicy.kt` | 20 | `MAX_VIDEOS_PER_QUERY` | `12` |
-| `discovery/DiscoveryPolicy.kt` | 195 | `OTHER_BUCKET` | `"__other__"` |
+| `discovery/DiscoveryPolicy.kt` | 247 | `OTHER_BUCKET` | `"__other__"` |
 | `discovery/DiscoveryTelemetry.kt` | 22 | `PREFS_NAME` | `"discovery_diagnostics"` |
 | `discovery/DiscoveryTelemetry.kt` | 23 | `KEY_SNAPSHOT` | `"snapshot"` |
 | `discovery/DiscoveryWorker.kt` | 50 | `LOW_WATER_MARK` | `DiscoveryPolicy.LOW_WATER_MARK` |
@@ -546,13 +546,13 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 | `discovery/MenuStateStores.kt` | 241 | `TTL_MS` | `30L * 24L * 60L * 60L * 1000L` |
 | `discovery/MenuStateStores.kt` | 270 | `MAX_URLS` | `3000` |
 | `discovery/MenuStateStores.kt` | 271 | `TTL_MS` | `7L * 24L * 60L * 60L * 1000L` |
-| `discovery/MenuStateStores.kt` | 272 | `STALE_RECYCLE_AGE_MS` | `5L * 60L * 1000L` |
-| `discovery/MenuStateStores.kt` | 460 | `PREFS` | `"discovery_seen_urls"` |
-| `discovery/MenuStateStores.kt` | 461 | `KEY_DATA_V2` | `"seen_urls_v2"` |
-| `discovery/MenuStateStores.kt` | 462 | `KEY_LEGACY_V1` | `"seen_urls_v1"` |
-| `discovery/MenuStateStores.kt` | 463 | `MAX_URLS` | `SeenUrlPolicy.MAX_URLS` |
-| `discovery/MenuStateStores.kt` | 464 | `TTL_MS` | `SeenUrlPolicy.TTL_MS` |
-| `discovery/MenuStateStores.kt` | 465 | `STALE_RECYCLE_AGE_MS` | `SeenUrlPolicy.STALE_RECYCLE_AGE_MS` |
+| `discovery/MenuStateStores.kt` | 279 | `STALE_RECYCLE_AGE_MS` | `15L * 60L * 1000L` |
+| `discovery/MenuStateStores.kt` | 467 | `PREFS` | `"discovery_seen_urls"` |
+| `discovery/MenuStateStores.kt` | 468 | `KEY_DATA_V2` | `"seen_urls_v2"` |
+| `discovery/MenuStateStores.kt` | 469 | `KEY_LEGACY_V1` | `"seen_urls_v1"` |
+| `discovery/MenuStateStores.kt` | 470 | `MAX_URLS` | `SeenUrlPolicy.MAX_URLS` |
+| `discovery/MenuStateStores.kt` | 471 | `TTL_MS` | `SeenUrlPolicy.TTL_MS` |
+| `discovery/MenuStateStores.kt` | 472 | `STALE_RECYCLE_AGE_MS` | `SeenUrlPolicy.STALE_RECYCLE_AGE_MS` |
 | `discovery/PlatformFetchers.kt` | 60 | `TAG` | `"PlatformFetchers"` |
 | `discovery/PlatformFetchers.kt` | 61 | `INNERTUBE_CLIENT_VERSION` | `"2.20250101.00.00"` |
 | `discovery/PlatformFetchers.kt` | 743 | `X_TAG` | `"PlatformFetchers"` |
@@ -1250,7 +1250,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 - No Reddit post-search: `SearchEngineRedditSource`/`searchRoutes`/`has_video:1` absent; tests guard absence. Explicit `r/sub` uses authenticated Shreddit WebView (`browseSubreddit`) then embed fallback; `r/LSD` returns `APP_SHELL_NO_POSTS` gracefully and embed staged 2.
 - `u/user`: only `RedditEngine.browseUser` (authenticated Shreddit `/<user>/submitted/`); worker no longer routes `u/` to `CreatorFetcher`. Live: `u/frankiemacdonald1984` posts=9 items=1 staged, `u/reddit` posts=10 items=0 (no video posts) — session hashes unchanged.
 - Open discovery: `SubredditDeckPolicy.openPool` video-tagged SFW bank after safety/quality/category caps: **495 subs live**; `OPEN_CATEGORY_CAP=60`; safety allowlist `RedditNsfwPolicy.KNOWN_SFW_EDGE_NAMES` includes `EarthPorn`/`ArtifactPorn`; expanded unsafe/low-quality/piracy/war/profanity filters; `SubredditYieldStore` in-memory cache/index; draws `maxOf(limit+11,22)≤28` (21/20/21 live, rotation see §10). Live empty-menu Refeed fills 42/50 + 50/50 follow-up, `open discovery pool=495`.
-- `SeenUrlPolicy` v2 hard-blocks active/rejected/recent seen and recycles only stale >5 min on deficit; fixed 1-topic repeats (nature pool 47→42→44, active overlap 0).
+- `SeenUrlPolicy` v2 hard-blocks active/rejected/recent seen and recycles only stale >15 min on deficit; fixed 1-topic repeats (nature pool 47→42→44, active overlap 0).
 
 ### 6.3 TikTok
 - yt-dlp excluded; TikWM → video-page resolver → official embed fallback; engine over-fetches `maxOf(quota*3,12)≤30`; Yahoo Video primary + Bing backup; hardened parsers read alternate attributes, JSON-LD, embedded JSON, entity decoding; `tagEmbedSlug` accepts only single-token `[a-z0-9]+` labels; metadata-less URLs dropped (never fabricates `"TikTok: <query>"` titles; legacy placeholder rejected).
@@ -1319,7 +1319,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 | `graph/EntityGraphGuards.kt`, `graph/QueryTextKey.kt` | Kept/added in main | Shared live graph guards/policy utilities (`EntityQueryGuards`, `EntityDomainPolicy`, query text key) |
 | Other audit-period dead code (pre-v0.1.0) | Previously removed | See git history; current dead-code scan shows no unreferenced main Kotlin files |
 
-**Main source delta vs base snapshot:** 207 → **201** Kotlin files, 82,874 → **76,610** lines (net −6,264 lines; deletions 11 files, additions 5 main files including `RefeedCooldown.kt`, `InstagramDebugHooks.kt`, `EntityGraphGuards.kt`, `QueryTextKey.kt`, `QueryLabHost.kt`; debug source set adds 15 files/6,373 lines isolated from release). Production behavior retained: EntityGraphCore/SeedImporter/SyncCoordinator/adapters/EntityLinker/EntityAutocomplete; `FallbackQueryPolicy.expandedPool`; category-free `DiscoveryMenuProjection`; no Reddit post-search; `u/user` only `browseUser`; `QueryMixPolicy.Query` + `SourceQueryRouter.MAX_PER_SOURCE`; yt-dlp excluded for TikTok; single ExoPlayer/buffer caps; lazy `SubredditIndex`/`FastSubredditIndex`.
+**Main source delta vs base snapshot:** 207 → **201** Kotlin files, 82,874 → **76,699** lines (net −6,175 lines; deletions 11 files, additions 5 main files including `RefeedCooldown.kt`, `InstagramDebugHooks.kt`, `EntityGraphGuards.kt`, `QueryTextKey.kt`, `QueryLabHost.kt`; debug source set adds 15 files/6,373 lines isolated from release). Production behavior retained: EntityGraphCore/SeedImporter/SyncCoordinator/adapters/EntityLinker/EntityAutocomplete; `FallbackQueryPolicy.expandedPool`; category-free `DiscoveryMenuProjection`; no Reddit post-search; `u/user` only `browseUser`; `QueryMixPolicy.Query` + `SourceQueryRouter.MAX_PER_SOURCE`; yt-dlp excluded for TikTok; single ExoPlayer/buffer caps; lazy `SubredditIndex`/`FastSubredditIndex`.
 
 ### 9.2 Remaining symbols classification
 
@@ -1362,7 +1362,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 | Memory trim / background / offline | **LIVE** | `am send-trim-memory RUNNING_CRITICAL` reduced PSS 527→414 MB (native 192.8→78.8 MB), no crash/UI loss; Home→resume same PID, playback resumed; WiFi+data off mid-stream → `Offline during playback; will retry`, 0 quarantine; network restore → automatic replay and `PLAYING` (after fixing repeatOnLifecycle bug) |
 | UI/fullscreen/saved/debug | **LIVE** | Fullscreen entered (system bars hidden) / Back exited; action sheet Save → Saved Videos 1 row → Remove → empty state/Undo; Settings debugMode toggle off (overlay hidden/toast) and on; Auto-organize hint & category label visible in UI dump; accessibility contentDescriptions present |
 | Thread safety of query stores | **UNIT + LIVE regression** | `DynamicStoreConcurrencyTest` parallel `markUsed`/`recordSuggestions`; live `priroda` rerun 0 `ConcurrentModificationException` after patch |
-| Build / tests / release / smoke | **UNIT + BUILD** | **PASS (exit 0; sequential compileDebugKotlin, compileDebugUnitTestKotlin, testDebugUnitTest, assembleDebug, compileReleaseKotlin, assembleRelease, lint)**; **PASS: 172 test classes, 1148 tests, 0 failures, 0 errors, 0 skipped**; lint **PASS (0 errors, 103 warnings, 11 hints)**; smoke **PASS 13/13** |
+| Build / tests / release / smoke | **UNIT + BUILD** | **PASS (exit 0; sequential compileDebugKotlin, compileDebugUnitTestKotlin, testDebugUnitTest, assembleDebug, compileReleaseKotlin, assembleRelease, lint)**; **PASS: 172 test classes, 1154 tests, 0 failures, 0 errors, 0 skipped**; lint **PASS (0 errors, 103 warnings, 11 hints)**; smoke **PASS 13/13** |
 | Device restore | **LIVE** | Backup files/prefs SHA-256 match local backup; sessions unchanged hashes; test artifacts/caches cleaned; baseline debugMode true preserved |
 
 ### 10.2 Remaining follow-ups (not release blockers for v0.1.0)
@@ -1371,7 +1371,7 @@ Test source totals: **176 Kotlin files / 44,664 lines / 1,148 `@Test` methods** 
 2. **X captionless/short tweets** are still dropped by strict metadata gate; consider accepting strongly search-matched visual-only tweets or richer quote/alt text extraction while monitoring relevance. X search remains SERP-dependent (Bing News + Yahoo Video).
 3. **TikTok SERP resilience** — Yahoo/Bing markup changes can reduce yield; parser hardening covers alternate attrs/JSON-LD, tag embed only single-token captionless fallback. Monitor non-English queries/yield.
 4. **YouTube wire sort** not wired (client-side sort retained); `medium` duration enum exists/tested but production format dial maps mid-range to `any` — decide product mapping if medium filter is desired.
-5. **Mixed-menu skew** — 3-topic `Minecraft` got 7/10 YouTube items in one run; review per-item YouTube quota fairness if seen in daily use.
+5. **Mixed-menu skew** — 3-topic `Minecraft` got 7/10 YouTube items in one run; fixed in v0.1.1 tuning: the worker now balances the full filtered candidate pool per menu item before quota/fresh-stale/deficit backfill (`DiscoveryStagingPolicy.stageBalancedSelection`), covered by deterministic 3-item, narrow 1-item and repeated-run JVM tests. Live device re-check remains optional.
 6. **Reddit open pool/content balance** — 495 pool with category cap 60; review rotation diversity periodically; `r/videos` link-only external resolution depends on external hosts.
 7. **Orphan/compat runtime prefs** — legacy `reddit_scoped_rotation.xml`, `ai_dev.xml`, `ai_update_state.xml`, `subreddit_match_cache.xml` remain harmless on the device; clean in a future migration if desired. Runtime cache prefs (`engine_*_v2`, `x_non_video_cache`) are bounded and regenerable.
 8. **Release APK size/signing** — debug APK is large due to debug/WebView/yt-dlp; release signing is wired via untracked `keystore.properties` or `FEEDER_*` env vars, and the signed release APK is verified with `apksigner` (APK Signature Scheme v2, RSA 4096); Play Store/store packaging remains out of scope.
@@ -1410,7 +1410,7 @@ bash scripts/smoke_test_device.sh               # read-only smoke checks; PASS 1
 - Before mutating tests: back up `files/feeder_storage/*` (menu/settings/eat/watch/feed candidates) and `shared_prefs/*` (state/seen/cooldowns/diagnostics/deck/prefetch/menu state/tombstones/funnels/feed debug) to an untracked local directory outside the repo (`<local-backup-dir>`).
 - After mutating tests: force-stop app; restore the local backup via `run-as com.example.feeder cp`/`adb push`; delete test-created journals/caches (`ig_debug.xml`, `discovery_refeed_cooldown.xml`, `saved_links.json`, runtime caches); verify SHA-256 of restored files/prefs and confirm session files are unchanged; do not dump/print raw cookie/header values.
 - Device menu test helper: local-only helper scripts kept outside the repo (`<local-tools-dir>`, for baseline restore / menu apply) are not committed; `discovery_menu_tombstones.xml` can silently hide topics, so tests clear tombstones when applying a test menu and restore the backup at the end.
-- Log inspection: clear before run (`adb logcat -c`), then grep tags `DiscoveryWorker`, `RedditEngine`, `PlatformFetchers`, `InstagramAuth`, `StreamResolver`, `FeederFeed`, `FeederPlayback`; useful markers `ENGINE_SCOPE`, `ENGINE_FUNNEL`, `open discovery pool`, `Refeed finished progressively`, `Fill finished progressively`, `PLAYING pageUrl=`, `QUARANTINE`, `Offline during playback`.
+- Log inspection: clear before run (`adb logcat -c`), then grep tags `DiscoveryWorker`, `RedditEngine`, `PlatformFetchers`, `InstagramAuth`, `StreamResolver`, `FeederFeed`, `FeederPlayback`; useful markers `ENGINE_SCOPE`, `ENGINE_FUNNEL`, `open discovery pool`, `Refeed finished progressively`, `Fill finished progressively`, `staleRecycled=`, `PLAYING pageUrl=`, `QUARANTINE`, `Offline during playback`.
 - Debug hooks: only build `debug`; `ig_debug.xml` `force_stale_graphql_once=true` triggers one synthetic stale GraphQL 200 response then self-clears; inert in release (`FLAG_DEBUGGABLE` check). Never add debug hooks to release behavior.
 
 ### 11.3 Git / branch / tag

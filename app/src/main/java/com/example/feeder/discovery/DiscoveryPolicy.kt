@@ -95,6 +95,7 @@ object DiscoveryStagingPolicy {
         menuItems: Collection<String>,
         menuItemOf: (com.example.feeder.storage.FeedItem) -> String,
         random: kotlin.random.Random = kotlin.random.Random.Default,
+        preserveOrder: Boolean = false,
     ): List<com.example.feeder.storage.FeedItem> {
         if (remainingSlots <= 0 || items.isEmpty()) return emptyList()
         val uniqueItems = ArrayList<com.example.feeder.storage.FeedItem>(items.size)
@@ -142,9 +143,9 @@ object DiscoveryStagingPolicy {
             val cap = adaptivePerQueryCap(slots, queryKeys.size)
             val lists = LinkedHashMap<String, List<com.example.feeder.storage.FeedItem>>()
             for ((key, raw) in byQuery) {
-                lists[key] = raw.shuffled(random).take(cap)
+                lists[key] = if (preserveOrder) raw.take(cap) else raw.shuffled(random).take(cap)
             }
-            val order = queryKeys.shuffled(random)
+            val order = if (preserveOrder) queryKeys else queryKeys.shuffled(random)
             val merged = com.example.feeder.discovery.MenuBalancePolicy.interleave(
                 lists,
                 order,
@@ -152,7 +153,11 @@ object DiscoveryStagingPolicy {
             )
             return ArrayDeque(merged)
         }
-        val activeKeys = buckets.keys.toList().shuffled(random)
+        val activeKeys = if (preserveOrder) {
+            buckets.keys.toList()
+        } else {
+            buckets.keys.toList().shuffled(random)
+        }
         val queues = ArrayList<ArrayDeque<com.example.feeder.storage.FeedItem>>()
         for (key in activeKeys) {
             val raw = buckets.getValue(key)
@@ -190,6 +195,53 @@ object DiscoveryStagingPolicy {
             out += refill
         }
         return out
+    }
+
+    /**
+     * Worker entry point: balance the full hard-blocked-filtered candidate pool
+     * per menu item, then use prioritized/fresh candidates first and recycle
+     * non-prioritized stale candidates oldest-first only for remaining deficit.
+     */
+    fun stageBalancedSelection(
+        source: String,
+        items: List<com.example.feeder.storage.FeedItem>,
+        remainingSlots: Int,
+        menuItems: Collection<String>,
+        menuItemOf: (com.example.feeder.storage.FeedItem) -> String,
+        hardBlocked: Set<String>,
+        staleEligible: Map<String, Long>,
+        random: kotlin.random.Random = kotlin.random.Random.Default,
+    ): List<com.example.feeder.storage.FeedItem> {
+        if (remainingSlots <= 0 || items.isEmpty()) return emptyList()
+        val partition = SeenUrlGate.partitionForStaging(
+            items = items,
+            hardBlocked = hardBlocked,
+            staleEligible = staleEligible,
+        )
+        val primary = stageBalancedByMenuItem(
+            source = source,
+            items = partition.primary,
+            remainingSlots = remainingSlots,
+            menuItems = menuItems,
+            menuItemOf = menuItemOf,
+            random = random,
+        )
+        val deficit = remainingSlots - primary.size
+        if (deficit <= 0 || partition.staleFallback.isEmpty()) return primary
+        val used = primary.mapTo(HashSet()) { it.pageUrl }
+        val orderedStale = partition.staleFallback
+            .filter { it.pageUrl !in used }
+            .sortedBy { staleEligible[it.pageUrl] ?: Long.MAX_VALUE }
+        val stale = stageBalancedByMenuItem(
+            source = source,
+            items = orderedStale,
+            remainingSlots = deficit,
+            menuItems = menuItems,
+            menuItemOf = menuItemOf,
+            random = random,
+            preserveOrder = true,
+        )
+        return primary + stale
     }
 
     private const val OTHER_BUCKET = "__other__"

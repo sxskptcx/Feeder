@@ -6,7 +6,7 @@ Feeder is a local-first Android video discovery app (`com.example.feeder`, versi
 
 ## Features
 
-- **Five-source feed with fixed 50-slot quotas:** YouTube 10 · Reddit 13 · X 9 · Instagram 9 · TikTok 9. Strict single-source mode gives all 50 slots to the enabled source. Progressive per-source Refeed keeps the current video playing; rapid Refeed taps are coalesced for 20 seconds. A persisted seen-URL v2 history blocks recent/active/rejected URLs and recycles only stale entries (>5 min) when a source has a deficit.
+- **Five-source feed with fixed 50-slot quotas:** YouTube 10 · Reddit 13 · X 9 · Instagram 9 · TikTok 9. Strict single-source mode gives all 50 slots to the enabled source. Progressive per-source Refeed keeps the current video playing; rapid Refeed taps are coalesced for 20 seconds. A persisted seen-URL v2 history blocks recent/active/rejected URLs and recycles only stale entries (>15 min) when a source has a deficit.
 - **Resilient platform discovery:** YouTube InnerTube search with combined upload-date + duration filter tokens (short/long live-verified; sort applied client-side by rounds); Reddit Shreddit/embed with open pool of 495 safe video-tagged subreddits and `u/user` only through authenticated `browseUser` (no Reddit post-search); Instagram authenticated GraphQL search with shape diagnostics, endpoint invalidation/recapture, per-term fairness, pacing, and 429 cooldown; TikTok SERP + hardened metadata parsers with TikTok excluded from yt-dlp; X FxTwitter/vxTwitter + quote-tweet text extraction and a strict metadata relevance gate.
 - **On-device knowledge graph + deterministic Auto-organize:** bundled seed of 444,482 entities and 458,253 relations imported into SQLite (FTS5/BM25, WAL); 12-hour bounded delta sync; `EntityLinker` → YAKE!/TF-IDF fallback → `AutoCookService` propose/review/apply/undo; manual review shows single-video suggestions with `From 1 video` unchecked by default.
 - **Menu & dials:** Comfort, Format, Popularity, Novelty, Time, Languages, Sources, blacklist, categories (UI-only metadata, never affects discovery), weight compatibility, and an honest Auto-organize hint.
@@ -43,8 +43,8 @@ python3 scripts/enrich_subreddit_index.py
 
 | Area | Result |
 |---|---|
-| Source size | **201** Kotlin files / **76,610** lines in `app/src/main/java`; **15** debug-only files / **6,373** lines in `app/src/debug/java`; **176** test files / **44,664** lines / **1,148** `@Test` in `app/src/test/java` |
-| Unit tests | **PASS: 172 test classes, 1148 tests, 0 failures, 0 errors, 0 skipped** |
+| Source size | **201** Kotlin files / **76,699** lines in `app/src/main/java`; **15** debug-only files / **6,373** lines in `app/src/debug/java`; **176** test files / **44,881** lines / **1,154** `@Test` in `app/src/test/java` |
+| Unit tests | **PASS: 172 test classes, 1154 tests, 0 failures, 0 errors, 0 skipped** |
 | Build / lint | debug APK **`app/build/outputs/apk/debug/app-debug.apk` (111,303,582 B, SHA-256 `db3e289e272f…`)**; signed release APK **`app/build/outputs/apk/release/app-release.apk` (86,279,502 B, SHA-256 `ceed9d6d0aa5b5647ed5439c50fe6c006cd858d2fafe5e9d79bc0ecab26b403e`, signing cert SHA-256 `11c05fa2b09b6d29b4310f405f2412991554f51dfd8d1ed828fd199b330462fb`)**; lint **PASS (0 errors, 103 warnings, 11 hints)** |
 | Device | Samsung SM-F956B, Android 17 (API 37); `versionName=0.1.0`, `versionCode=3`; bundled yt-dlp `2026.12.12`; smoke **PASS 13/13** |
 | Live verification | Empty-menu Refeed + follow-up 50/50; open Reddit pool 495; Refeed 20 s coalescing; 1-topic `nature` repeats zero drift/overlap; mixed 3-topic 49/50 in 7.6 s; explicit `r/videos`, `r/LSD`, `u/user`, `@FifqoYT`, `FiFqo`/`Slovakia`, `priroda`/`košice`; YouTube short/any/long filters; Instagram stale-200 recapture + 23 fetched; TikTok live playback; X strict relevance + 60 s VX circuit; 60 fast swipes 0 FATAL/ANR/OOM/quarantine; trim PSS 527→414 MB; background/offline recovery; fullscreen/saved/debugMode UI checks |
