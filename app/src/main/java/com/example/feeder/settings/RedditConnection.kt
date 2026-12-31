@@ -101,15 +101,17 @@ fun RedditConnectionCard(modifier: Modifier = Modifier) {
         warning -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.outline
     }
+    val reason = session.lastErrorCode?.takeIf { it.isNotBlank() } ?: "unknown"
     val title = when {
-        connected -> "Reddit connected"
-        warning -> "Reconnect Reddit"
-        else -> "Connect Reddit (optional)"
+        connected -> "Reddit: Connected"
+        session.health == RedditSessionHealth.CHALLENGED -> "Reddit: Challenged — $reason"
+        session.health == RedditSessionHealth.EXPIRED -> "Reddit: Challenged — expired ($reason)"
+        else -> "Reddit: Logged out"
     }
     val subtitle = when {
-        connected -> "Real subreddit search & richer metadata active"
-        warning -> "Session ${session.health.name.lowercase()} — zero-login fallback active"
-        else -> "Enables real subreddit search & richer video info"
+        connected -> "Active mode: shreddit_auth (authenticated WebView) · real scoped search & browse"
+        warning -> "Active mode: embed_fallback (zero-login) · session rejected: $reason"
+        else -> "Active mode: embed_fallback (zero-login) · sign in for authenticated Shreddit"
     }
     Card(
         modifier = modifier
@@ -159,7 +161,7 @@ fun RedditConnectionCard(modifier: Modifier = Modifier) {
                     },
                 ) { Text("Disconnect") }
             } else if (warning) {
-                TextButton(onClick = { showConnect = true }) { Text("Reconnect") }
+                TextButton(onClick = { showConnect = true }) { Text("Sign in again") }
                 TextButton(
                     onClick = {
                         scope.launch {
@@ -168,6 +170,8 @@ fun RedditConnectionCard(modifier: Modifier = Modifier) {
                         }
                     },
                 ) { Text("Disconnect") }
+            } else {
+                TextButton(onClick = { showConnect = true }) { Text("Sign in") }
             }
         }
     }
@@ -234,11 +238,16 @@ fun RedditConnectScreen(
             if (!connectedHandled) {
                 val cookie = withContext(Dispatchers.Main.immediate) {
                     runCatching {
-                        CookieManager.getInstance().getCookie(ShredditProtocol.COOKIE_URL)
+                        val manager = CookieManager.getInstance()
+                        manager.getCookie(ShredditProtocol.COOKIE_URL).orEmpty() + ";" +
+                            manager.getCookie("https://reddit.com/").orEmpty()
                     }.getOrNull().orEmpty()
                 }
-                val onLoginOrRegister = ShredditProtocol.isLoginOrRegisterUrl(currentUrl)
-                val hasSessionCookie = cookie.contains("${ShredditProtocol.SESSION_COOKIE_NAME}=")
+                val onLoginOrRegister = ShredditProtocol.isLoginOrRegisterUrl(currentUrl) ||
+                    currentUrl.contains("/challenge", ignoreCase = true)
+                val hasSessionCookie = Regex(
+                    """(?:^|;\s*)${Regex.escape(ShredditProtocol.SESSION_COOKIE_NAME)}=[^;\s]+""",
+                ).containsMatchIn(cookie)
                 if (hasSessionCookie && !onLoginOrRegister && currentUrl.isNotBlank()) {
                     connectedHandled = true
                     withContext(Dispatchers.Main.immediate) {
@@ -373,7 +382,7 @@ fun RedditConnectScreen(
                             // Keep the standard Android Chromium WebView UA.
                             val cookies = CookieManager.getInstance()
                             cookies.setAcceptCookie(true)
-                            cookies.setAcceptThirdPartyCookies(this, false)
+                            cookies.setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView, url: String?) {
                                     if (!url.isNullOrBlank()) {

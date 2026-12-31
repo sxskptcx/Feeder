@@ -1,12 +1,14 @@
 package com.example.feeder.discovery.reddit
 
 import android.content.Context
+import android.util.Log
 import android.webkit.CookieManager
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.feeder.discovery.PrefetchBufferStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,6 +44,42 @@ private val Context.redditSessionDataStore by preferencesDataStore(
     name = "reddit_session_status",
 )
 
+private const val SESSION_TAG = "RedditSession"
+private const val AUTH_FAILURE_THRESHOLD = 3
+private const val AUTH_FAILURE_WINDOW_MS = 180_000L
+
+/**
+ * Pure consecutive-failure gate for Reddit auth signals. A single per-target
+ * 401/403/redirect/shell anomaly never flips the global session; repeated
+ * explicit failures within a short window do.
+ */
+internal class RedditAuthFailureGate(
+    private val threshold: Int = AUTH_FAILURE_THRESHOLD,
+    private val windowMs: Long = AUTH_FAILURE_WINDOW_MS,
+) {
+    private var count: Int = 0
+    private var firstAtMs: Long = 0L
+
+    @Synchronized
+    fun recordFailure(nowMs: Long): Boolean {
+        if (firstAtMs == 0L || nowMs - firstAtMs > windowMs) {
+            firstAtMs = nowMs
+            count = 0
+        }
+        count += 1
+        return count >= threshold
+    }
+
+    @Synchronized
+    fun reset() {
+        count = 0
+        firstAtMs = 0L
+    }
+
+    @Synchronized
+    fun count(): Int = count
+}
+
 /**
  * Jetpack DataStore-backed session status. The in-memory [state] mirrors
  * DataStore for synchronous worker/UI checks; DataStore remains the only
@@ -52,6 +90,7 @@ object RedditSessionStore {
     private val started = AtomicBoolean(false)
     private val _state = MutableStateFlow(RedditSessionMetadata())
     val state: StateFlow<RedditSessionMetadata> = _state.asStateFlow()
+    private val authFailureGate = RedditAuthFailureGate()
 
     @Volatile
     private var appContext: Context? = null
@@ -101,6 +140,8 @@ object RedditSessionStore {
                 lastVerifiedAtMs = prefs[KEY_LAST_VERIFIED] ?: 0L,
                 lastErrorCode = prefs[KEY_LAST_ERROR]?.takeIf { it.isNotBlank() },
             )
+        }.onFailure {
+            Log.w(SESSION_TAG, "Reddit session DataStore read failed: ${it.javaClass.simpleName}")
         }
     }
 
@@ -113,6 +154,7 @@ object RedditSessionStore {
 
     suspend fun markConnected(context: Context) {
         init(context)
+        authFailureGate.reset()
         val now = System.currentTimeMillis()
         val meta = RedditSessionMetadata(
             isConnected = true,
@@ -121,12 +163,21 @@ object RedditSessionStore {
             lastErrorCode = null,
         )
         _state.value = meta
+        // Persist WebView cookies across app restarts before dropping the
+        // login WebView. CookieManager.flush() must run on the main thread.
+        withContext(Dispatchers.Main) {
+            runCatching { CookieManager.getInstance().flush() }
+        }
         runCatching { write(meta) }
+            .onFailure { Log.w(SESSION_TAG, "Reddit session save failed: ${it.javaClass.simpleName}") }
+        Log.i(SESSION_TAG, "Reddit session connected; activeSource=shreddit_auth")
     }
 
     suspend fun markHealthy(context: Context) {
         init(context)
+        authFailureGate.reset()
         val now = System.currentTimeMillis()
+        val previous = _state.value
         val meta = RedditSessionMetadata(
             isConnected = true,
             health = RedditSessionHealth.CONNECTED,
@@ -134,7 +185,12 @@ object RedditSessionStore {
             lastErrorCode = null,
         )
         _state.value = meta
-        runCatching { write(meta) }
+        if (!previous.isConnected || previous.health != RedditSessionHealth.CONNECTED ||
+            now - previous.lastVerifiedAtMs >= 30_000L
+        ) {
+            runCatching { write(meta) }
+                .onFailure { Log.w(SESSION_TAG, "Reddit session save failed: ${it.javaClass.simpleName}") }
+        }
     }
 
     suspend fun markFailure(
@@ -143,10 +199,21 @@ object RedditSessionStore {
         errorCode: String?,
     ) {
         init(context)
-        val health = when (outcome) {
-            RedditFetchOutcome.CHALLENGED -> RedditSessionHealth.CHALLENGED
-            RedditFetchOutcome.EXPIRED -> RedditSessionHealth.EXPIRED
-            else -> RedditSessionHealth.EXPIRED
+        if (outcome != RedditFetchOutcome.EXPIRED && outcome != RedditFetchOutcome.CHALLENGED) return
+        val now = System.currentTimeMillis()
+        val trip = authFailureGate.recordFailure(now)
+        if (!trip) {
+            Log.i(
+                SESSION_TAG,
+                "Reddit auth signal deferred count=${authFailureGate.count()} " +
+                    "outcome=${outcome.name} reason=${errorCode?.take(48) ?: "-"}",
+            )
+            return
+        }
+        val health = if (outcome == RedditFetchOutcome.CHALLENGED) {
+            RedditSessionHealth.CHALLENGED
+        } else {
+            RedditSessionHealth.EXPIRED
         }
         val previous = _state.value
         val meta = previous.copy(
@@ -156,6 +223,12 @@ object RedditSessionStore {
         )
         _state.value = meta
         runCatching { write(meta) }
+            .onFailure { Log.w(SESSION_TAG, "Reddit session save failed: ${it.javaClass.simpleName}") }
+        Log.w(
+            SESSION_TAG,
+            "Reddit session degraded health=${health.name} reason=${meta.lastErrorCode ?: "-"} " +
+                "activeSource=embed_fallback",
+        )
     }
 
     suspend fun disconnect(context: Context) {
@@ -170,6 +243,7 @@ object RedditSessionStore {
         )
         _state.value = meta
         runCatching { write(meta) }
+        runCatching { PrefetchBufferStore.invalidate(context.applicationContext, "reddit_disconnect") }
     }
 
     private suspend fun write(meta: RedditSessionMetadata) {
@@ -192,6 +266,9 @@ object RedditSessionStore {
                 val urls = listOf(
                     "https://www.reddit.com",
                     "https://www.reddit.com/",
+                    "https://reddit.com",
+                    "https://m.reddit.com",
+                    "https://old.reddit.com",
                     "https://embed.reddit.com",
                 )
                 val names = LinkedHashSet<String>().apply {
@@ -214,6 +291,7 @@ object RedditSessionStore {
                 for (name in names) {
                     for (url in urls) {
                         manager.setCookie(url, "$name=; $expired; Path=/")
+                        manager.setCookie(url, "$name=; $expired; Path=/; Domain=.reddit.com")
                     }
                 }
                 manager.flush()

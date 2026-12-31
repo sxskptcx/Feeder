@@ -190,7 +190,7 @@ class EntityHttpClientTest {
                 assertEquals(0L, success.retryAfterMs)
 
                 val request = server.requests.single()
-                assertEquals(ENTITY_HTTP_USER_AGENT, request.headers["user-agent"])
+                assertEquals(com.example.feeder.discovery.FEEDER_HTTP_USER_AGENT, request.headers["user-agent"])
                 val accept = request.headers["accept"].orEmpty()
                 assertTrue("Accept must include text/javascript: $accept", accept.contains("text/javascript"))
                 assertTrue("Accept must include application/json: $accept", accept.contains("application/json"))

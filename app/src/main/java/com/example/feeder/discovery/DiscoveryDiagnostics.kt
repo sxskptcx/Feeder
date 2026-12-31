@@ -63,7 +63,15 @@ data class DiscoveryDiagnostics(
     val languageFilter: List<String> = emptyList(),
     val quarantine: Map<String, SourceQuarantine> = emptyMap(),
     val runtimeErrors: Map<String, String> = emptyMap(),
+    /** Wall-clock timestamps of runtime rejections (diagnostics only). */
+    val runtimeErrorAt: Map<String, Long> = emptyMap(),
     val lastWorkerError: String? = null,
+    /**
+     * Legacy persisted field (kept only for backwards-compatible decode).
+     * Instagram is never automatically paused or quota-zeroed; bad individual
+     * posts are quarantined without disabling the platform.
+     */
+    val instagramPaused: Boolean = false,
 )
 
 /** Fetchers report the queries they actually send and any failure into a run sink. */
@@ -149,6 +157,42 @@ object DiscoveryDiagnosticsPolicy {
             }
         if (parts.isEmpty()) return null
         return "Updating feed · " + parts.joinToString(" · ")
+    }
+
+    /** Remaining Instagram 429 cooldown derived from the last diagnostics snapshot. */
+    fun instagramCooldownRemainingMs(
+        state: DiscoveryDiagnostics,
+        nowMs: Long,
+    ): Long {
+        val p = state.platforms["INSTAGRAM"] ?: return 0L
+        if (p.cooldownRemainingMs <= 0L) return 0L
+        val elapsed = (nowMs - p.updatedAt).coerceAtLeast(0L)
+        return (p.cooldownRemainingMs - elapsed).coerceAtLeast(0L)
+    }
+
+    fun instagramStatusLine(
+        sessionState: String?,
+        lastErrorCode: String?,
+        cooldownRemainingMs: Long,
+    ): String {
+        if (cooldownRemainingMs > 0L) {
+            val sec = (cooldownRemainingMs + 999L) / 1000L
+            return "Rate-limited (429) — retry in ${sec}s"
+        }
+        return when (sessionState?.uppercase()) {
+            "CONNECTED" -> "Connected (opt-in WebView session)"
+            "EXPIRED_OR_CHALLENGED" -> when (lastErrorCode?.uppercase()) {
+                "COOKIES_MISSING" -> "Session cookies incomplete — reconnect required"
+                "LOGIN_REQUIRED", "LOGIN_REDIRECT" ->
+                    "Instagram login required — reconnect required"
+                "CHALLENGE_REDIRECT", "CHALLENGE_REQUIRED" ->
+                    "Instagram checkpoint challenge — reconnect required"
+                "HTTP_401", "HTTP_403" -> "Session rejected (401/403) — reconnect required"
+                else -> "Session expired or challenged — reconnect required"
+            }
+            "LOGGED_OUT" -> "Logged out — opt-in login required"
+            else -> "Status unknown — refresh or reconnect"
+        }
     }
 
     fun empty(): DiscoveryDiagnostics = ensurePlatforms(DiscoveryDiagnostics())
@@ -284,6 +328,7 @@ object DiscoveryDiagnosticsPolicy {
         elapsedMs: Long = 0,
         endpointsUsed: List<String> = emptyList(),
         skipReason: String? = null,
+        cooldownMs: Long = 0L,
     ): DiscoveryDiagnostics = updatePlatform(state, source) { p ->
         val nextState = when {
             throttled -> PlatformState.THROTTLED
@@ -291,16 +336,22 @@ object DiscoveryDiagnosticsPolicy {
             error != null -> PlatformState.ERROR
             else -> PlatformState.DONE
         }
+        val cooldown = if (throttled) cooldownMs.coerceAtLeast(0L) else 0L
+        val throttleLabel = if (cooldown > 0L) {
+            "Rate-limited (429) · retry in ${(cooldown + 999) / 1000}s"
+        } else {
+            "throttled"
+        }
         p.copy(
             state = nextState,
-            cooldownRemainingMs = 0,
+            cooldownRemainingMs = cooldown,
             queries = queries.distinct().take(20),
             fetched = fetched.coerceAtLeast(0),
             inserted = inserted.coerceAtLeast(0),
             filteredOut = filteredOut.coerceAtLeast(0),
             languageHistogram = languageHistogram.toMap(),
             lastError = error?.trim()?.take(160)?.ifEmpty { null }
-                ?: if (throttled) "throttled" else null,
+                ?: if (throttled) throttleLabel else null,
             updatedAt = now,
             quota = quota.coerceAtLeast(0),
             current = current.coerceAtLeast(0),
@@ -405,7 +456,53 @@ object DiscoveryDiagnosticsPolicy {
         quarantine[key] = (quarantine[key] ?: SourceQuarantine(source = key)).copy(
             lastError = message,
         )
-        return base.copy(runtimeErrors = errors, quarantine = quarantine, lastRunAt = state.lastRunAt)
+        return base.copy(
+            runtimeErrors = errors,
+            runtimeErrorAt = base.runtimeErrorAt + (key to now.coerceAtLeast(0L)),
+            quarantine = quarantine,
+            lastRunAt = state.lastRunAt,
+            instagramPaused = false,
+        )
+    }
+
+    fun clearRuntimeError(
+        state: DiscoveryDiagnostics,
+        source: String,
+    ): DiscoveryDiagnostics {
+        val key = source.trim().uppercase()
+        if (key !in state.runtimeErrors && key !in state.runtimeErrorAt) {
+            return if (key == "INSTAGRAM" && state.instagramPaused) {
+                state.copy(instagramPaused = false)
+            } else {
+                state
+            }
+        }
+        val quarantine = state.quarantine.toMutableMap()
+        quarantine[key] = (quarantine[key] ?: SourceQuarantine(source = key)).copy(lastError = null)
+        return state.copy(
+            runtimeErrors = state.runtimeErrors - key,
+            runtimeErrorAt = state.runtimeErrorAt - key,
+            quarantine = quarantine,
+            instagramPaused = false,
+        )
+    }
+
+    /**
+     * Explicit manual "Retry probe" (Bug 4): lifts the pause for exactly one
+     * probe run. No automatic timer calls this.
+     */
+    fun requestInstagramProbe(
+        state: DiscoveryDiagnostics,
+    ): DiscoveryDiagnostics {
+        val quarantine = state.quarantine.toMutableMap()
+        quarantine["INSTAGRAM"] = (quarantine["INSTAGRAM"] ?: SourceQuarantine(source = "INSTAGRAM"))
+            .copy(lastError = null)
+        return state.copy(
+            runtimeErrors = state.runtimeErrors - "INSTAGRAM",
+            runtimeErrorAt = state.runtimeErrorAt - "INSTAGRAM",
+            quarantine = quarantine,
+            instagramPaused = false,
+        )
     }
 
     /**

@@ -54,7 +54,7 @@ class EmbedRedditSource(
         return try {
             val html = fetch(url, "text/html", 3_000, 5_000)
             val items = parseRedditEmbedFeed(html, sub).take(limit.coerceAtLeast(1))
-            val postBlocks = Regex("""data-postdata=""").findAll(html).count()
+            val postBlocks = countMarker(html)
             val outcome = when {
                 items.isNotEmpty() -> RedditFetchOutcome.SUCCESS
                 postBlocks > 0 -> RedditFetchOutcome.EMPTY
@@ -78,6 +78,7 @@ class EmbedRedditSource(
         }
     }
 
+    // Post search removed: embed source only browses subreddit feeds.
     override suspend fun search(
         subreddit: String,
         query: String,
@@ -85,47 +86,33 @@ class EmbedRedditSource(
         timeWindow: String,
         limit: Int,
         afterCursor: String?,
-    ): RedditFetchResult {
-        val sub = ShredditProtocol.normalizeSubreddit(subreddit)
-        val cleanQuery = RedditDiscoveryPolicy.normalizeQuery(query)
-        if (cleanQuery.isEmpty() || limit <= 0) {
-            return RedditFetchResult(mode = mode, outcome = RedditFetchOutcome.EMPTY)
-        }
-        // Embed search is subreddit-scoped only; global topic search uses
-        // SearchEngine / Shreddit and the matcher fallback in the fetcher.
-        if (sub.isEmpty()) {
-            return RedditFetchResult(
-                mode = mode,
-                outcome = RedditFetchOutcome.UNAVAILABLE,
-                errorCode = "SUBREDDIT_REQUIRED",
-            )
-        }
-        val url = "https://embed.reddit.com/r/$sub/?embed=true"
-        val started = clockMs()
-        return try {
-            val html = fetch(url, "text/html", 3_000, 5_000)
-            val feedItems = parseRedditEmbedFeed(html, sub)
-            val matched = feedItems.asSequence()
-                .filter { item ->
-                    val text = listOf(item.title, item.description, "r/$sub").joinToString(" ")
-                    RedditDiscoveryPolicy.matchQuery(cleanQuery, text).matched
-                }
-                .take(limit.coerceAtLeast(1))
-                .toList()
-            val postBlocks = Regex("""data-postdata=""").findAll(html).count()
-            RedditFetchResult(
-                items = matched,
-                mode = mode,
-                outcome = if (matched.isNotEmpty()) RedditFetchOutcome.SUCCESS else RedditFetchOutcome.EMPTY,
-                statusCode = 200,
-                route = url,
-                latencyMs = (clockMs() - started).coerceAtLeast(0L),
-                totalPostsSeen = postBlocks,
-            )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            failureResult(error, url, started)
+    ): RedditFetchResult = RedditFetchResult(
+        mode = mode,
+        outcome = RedditFetchOutcome.UNAVAILABLE,
+        errorCode = "POST_SEARCH_REMOVED",
+    )
+
+    companion object {
+        /**
+         * Subreddit-scoped embed search URL. Keeps the query explicit
+         * (`/r/{sub}/search/?q=...&restrict_sr=1`) instead of silently
+         * browsing the bare subreddit feed.
+         */
+        fun scopedSearchUrl(
+            subreddit: String,
+            query: String,
+            sort: String = "relevance",
+            timeWindow: String = "year",
+            limit: Int = 25,
+        ): String {
+            val sub = ShredditProtocol.normalizeSubreddit(subreddit)
+            val cleanQuery = RedditDiscoveryPolicy.normalizeQuery(query)
+            val q = ShredditProtocol.encode(cleanQuery)
+            val s = ShredditProtocol.normalizeSort(sort)
+            val t = ShredditProtocol.normalizeTimeWindow(timeWindow)
+            val lim = limit.coerceIn(1, 100)
+            return "https://embed.reddit.com/r/$sub/search/?q=$q&restrict_sr=1" +
+                "&sort=$s&t=$t&limit=$lim&embed=true"
         }
     }
 
@@ -146,5 +133,16 @@ class EmbedRedditSource(
             route = url,
             latencyMs = (clockMs() - started).coerceAtLeast(0L),
         )
+    }
+}
+
+private fun countMarker(text: String): Int {
+    var count = 0
+    var from = 0
+    while (true) {
+        val idx = text.indexOf("data-postdata=\"", from)
+        if (idx < 0) return count
+        count++
+        from = idx + 14
     }
 }

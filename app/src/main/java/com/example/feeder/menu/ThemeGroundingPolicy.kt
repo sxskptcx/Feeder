@@ -81,4 +81,25 @@ object ThemeGroundingPolicy {
             reason == SKIPPED_DESCRIPTION_ONLY ||
             reason == SKIPPED_TAG_ONLY ||
             reason == SKIPPED_GENERIC_PHRASE
+
+    /**
+     * True when a cluster was held back (not a kept reason and not genuine
+     * junk). Held-back clusters become reviewable "From 1 video" ops so the
+     * user decides (Bug 2) instead of being silently dropped.
+     */
+    fun isHeldReason(reason: String): Boolean =
+        reason == SKIPPED_SINGLE_EAT_RESIDUAL ||
+            reason == SKIPPED_UNCORROBORATED_SINGLE_TOKEN ||
+            reason == SKIPPED_DESCRIPTION_ONLY ||
+            reason == SKIPPED_TAG_ONLY
+
+    /**
+     * Builds a default-checked review op for a held-back (single-eat) cluster.
+     * Same shape as a kept ADD/REINFORCE op but tagged with the held reason so
+     * the dialog can group it under "From 1 video" and Apply treats it as an
+     * ordinary user-checked op.
+     */
+    fun heldOp(base: CookMenuOp): CookMenuOp = base.copy(
+        groundingReason = SKIPPED_SINGLE_EAT_RESIDUAL,
+    )
 }

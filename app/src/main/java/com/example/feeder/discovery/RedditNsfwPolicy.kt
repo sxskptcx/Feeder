@@ -47,10 +47,36 @@ object RedditNsfwPolicy {
     fun subredditOf(pageUrl: String): String =
         SUBREDDIT_URL_REGEX.find(pageUrl)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
 
+    private val NSFW_NAME_PATTERN = Regex(
+        """(porn|nsfw|gonewild|onlyfans|hentai|incest|3some|threesome|rule34|xxx|milf)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Curated SFW "Porn network" communities (Reddit slang for high-quality
+     * images/video, not adult content). Kept explicit so safe curated anchors
+     * like r/EarthPorn or r/ArtifactPorn are not misclassified by the broad
+     * `porn` substring guard, while explicit adult names remain blocked.
+     */
+    val KNOWN_SFW_EDGE_NAMES: Set<String> = setOf(
+        "spaceporn", "engineeringporn", "machineporn", "unixporn",
+        "earthporn", "mapporn", "cityporn", "architectureporn",
+        "abandonedporn", "infrastructureporn", "historyporn",
+        "artifactporn", "foodporn",
+    )
+
+    /** True when [name] is a known SFW "Porn network" edge case name. */
+    fun isKnownSfwEdgeName(name: String): Boolean {
+        val clean = name.trim().removePrefix("r/").removePrefix("/r/").lowercase()
+        return clean in KNOWN_SFW_EDGE_NAMES
+    }
+
     /** True when [name] is a known NSFW community (case/`r/` insensitive). */
     fun isKnownNsfwSubreddit(name: String): Boolean {
         val clean = name.trim().removePrefix("r/").removePrefix("/r/").lowercase()
-        return clean in KNOWN_NSFW_SUBREDDITS
+        if (clean in KNOWN_NSFW_SUBREDDITS) return true
+        if (clean in KNOWN_SFW_EDGE_NAMES) return false
+        return NSFW_NAME_PATTERN.containsMatchIn(clean)
     }
 
     /** True when [raw] contains a NSFW flair/tag token at a word boundary. */

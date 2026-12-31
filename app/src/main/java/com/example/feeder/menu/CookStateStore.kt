@@ -138,6 +138,17 @@ object CookStateCodec {
         decode(raw) { json.decodeFromString(ListSerializer(String.serializer()), it) }
             .orEmpty()
 
+    fun encodeProcessedEats(keys: Collection<String>): String =
+        json.encodeToString(ListSerializer(String.serializer()), keys.toList())
+
+    fun decodeProcessedEats(raw: String?): List<String> =
+        decode(raw) { json.decodeFromString(ListSerializer(String.serializer()), it) }
+            .orEmpty()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(CookProcessedEatsPolicy.MAX_PROCESSED_KEYS)
+
     private inline fun <T> decode(raw: String?, parse: (String) -> T): T? {
         if (raw.isNullOrBlank()) return null
         return try {
@@ -248,6 +259,40 @@ class CookStateStore(
             .filter { it.isNotEmpty() }
             .toSet()
 
+    /** Persisted per-eat processed ledger (Bug 1): only eats the user organized. */
+    fun readProcessedEatKeys(): Set<String> =
+        CookStateCodec.decodeProcessedEats(keyValue.readString(KEY_PROCESSED_EATS)).toSet()
+
+    fun writeProcessedEatKeys(keys: Collection<String>) {
+        keyValue.commit(
+            strings = mapOf(
+                KEY_PROCESSED_EATS to CookStateCodec.encodeProcessedEats(
+                    CookProcessedEatsPolicy.sanitize(keys),
+                ),
+            ),
+        )
+    }
+
+    /**
+     * Flags-only reset so eats burned by earlier blanket cursors become
+     * reviewable again. Clears the cursor, per-eat ledger and the applied /
+     * pending proposal guards (otherwise the identical re-proposal would be
+     * rejected as "already applied"); never touches menu, change log or eats.
+     */
+    fun resetOrganizedEats() {
+        keyValue.commit(
+            strings = mapOf(
+                KEY_CURSOR to null,
+                KEY_PROCESSED_EATS to null,
+                KEY_LEGACY_EAT_COUNT to null,
+                KEY_APPLIED_PROPOSALS to null,
+                KEY_PENDING_PROPOSAL to null,
+                KEY_CHECKPOINT to null,
+            ),
+            longs = mapOf(KEY_LEGACY_EAT_COUNT to 0L),
+        )
+    }
+
     /** Persists a pending proposal + checkpoint + cooldown timestamp atomically. */
     fun recordProposal(
         proposal: CookProposal,
@@ -265,12 +310,14 @@ class CookStateStore(
 
     /**
      * Atomically advances the committed cursor, appends the change-log entry,
-     * remembers the applied proposal id and clears pending/checkpoint state.
+     * remembers the applied proposal id, persists the per-eat processed ledger
+     * delta and clears pending/checkpoint state.
      */
     fun recordApplied(
         cursor: CookCursor?,
         change: MenuChange,
         proposalId: String,
+        processedEatKeys: Collection<String> = emptyList(),
     ) {
         val updatedLog = MenuChangeLogPolicy.append(readMenuChangeLog(), change)
         val applied = (readAppliedProposalIds() + proposalId.trim())
@@ -284,6 +331,9 @@ class CookStateStore(
                 KEY_CHECKPOINT to null,
                 KEY_MENU_CHANGE_LOG to CookStateCodec.encodeMenuChangeLog(updatedLog),
                 KEY_APPLIED_PROPOSALS to CookStateCodec.encodeAppliedIds(applied),
+                KEY_PROCESSED_EATS to CookStateCodec.encodeProcessedEats(
+                    CookProcessedEatsPolicy.sanitize(processedEatKeys),
+                ),
             ),
         )
     }
@@ -292,11 +342,15 @@ class CookStateStore(
     fun recordUndo(
         cursor: CookCursor?,
         log: MenuChangeLog,
+        processedEatKeys: Collection<String> = emptyList(),
     ) {
         keyValue.commit(
             strings = mapOf(
                 KEY_CURSOR to cursor?.encode(),
                 KEY_MENU_CHANGE_LOG to CookStateCodec.encodeMenuChangeLog(log),
+                KEY_PROCESSED_EATS to CookStateCodec.encodeProcessedEats(
+                    CookProcessedEatsPolicy.sanitize(processedEatKeys),
+                ),
             ),
         )
     }
@@ -340,6 +394,7 @@ class CookStateStore(
         const val KEY_MENU_CHANGE_LOG = "menu_change_log"
         const val KEY_APPLIED_PROPOSALS = "applied_proposal_ids"
         const val KEY_LEGACY_EAT_COUNT = "last_cooked_eat_count"
+        const val KEY_PROCESSED_EATS = "processed_eat_keys"
         private const val MAX_APPLIED_IDS = 64
     }
 }

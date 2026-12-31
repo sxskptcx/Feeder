@@ -149,4 +149,43 @@ class SubredditDeckPolicyTest {
         assertNotNull(allowed.firstOrNull { it.entry.over18 })
         assertTrue(entries.any { it.over18 })
     }
+
+    @Test
+    fun `open pool prefers video-tagged sfw communities across categories`() {
+        val entries = listOf(
+            SubredditEntry("NatureIsFuckingLit", "Nature", "nature,video,awesome", 1_500_000),
+            SubredditEntry("TextOnlyNature", "Nature", "nature,text", 1_500_000),
+            SubredditEntry("GamingClips", "Gaming", "gaming,clips,video", 500_000),
+            SubredditEntry("CookingGifs", "Food", "food,video,gif", 300_000),
+            SubredditEntry("NSFWVideo", "NSFW", "nsfw,video", 2_000_000, over18 = true),
+        )
+        val pool = SubredditDeckPolicy.openPool(entries)
+        val names = pool.map { it.name.lowercase() }
+        assertTrue(names.contains("natureisfuckinglit"))
+        assertTrue(names.contains("gamingclips"))
+        assertTrue(names.contains("cookinggifs"))
+        assertFalse(names.contains("textonlynature"))
+        assertFalse(names.contains("nsfwvideo"))
+        assertTrue(pool.all { !it.over18 })
+    }
+
+    @Test
+    fun `open pool draws rotate through cooldown without immediate replay`() {
+        val entries = (1..40).map {
+            SubredditEntry("video$it", if (it % 2 == 0) "Nature" else "Gaming", "video", 50_000)
+        }
+        val pool = SubredditDeckPolicy.openPool(entries)
+        val first = SubredditDeckPolicy.Deck(sfwPool = pool, random = Random(9))
+        val drawn1 = SubredditDeckPolicy.drawDirectBrowse(first, 10)
+        assertEquals(10, drawn1.distinct().size)
+        val second = SubredditDeckPolicy.Deck(
+            sfwPool = pool,
+            cooldown = drawn1,
+            random = Random(10),
+            remainingSfw = first.remainingSfwNames,
+        )
+        val drawn2 = SubredditDeckPolicy.drawDirectBrowse(second, 10, exclude = drawn1.toSet())
+        assertEquals(10, drawn2.distinct().size)
+        assertTrue(drawn2.none { it in drawn1 })
+    }
 }

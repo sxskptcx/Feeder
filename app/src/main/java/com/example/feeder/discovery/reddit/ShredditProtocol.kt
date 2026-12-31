@@ -212,43 +212,6 @@ object ShredditProtocol {
     // ---- Route builders (isolated here; verified live on device) ----
 
     /**
-     * Scoped subreddit search routes in priority order:
-     *  1. /svc/shreddit/r/{sub}/search/ (partial HTML with <shreddit-post>)
-     *  2. /svc/shreddit/search (global partial with subreddit scope params)
-     *  3. /r/{sub}/search/ HTML fallback
-     * When [subreddit] is empty the global search routes are used.
-     */
-    fun searchRoutes(
-        subreddit: String,
-        query: String,
-        sort: String,
-        timeWindow: String,
-        limit: Int,
-        afterCursor: String? = null,
-    ): List<String> {
-        val sub = normalizeSubreddit(subreddit)
-        val s = normalizeSort(sort)
-        val t = normalizeTimeWindow(timeWindow)
-        val q = encode(query)
-        val lim = limit.coerceIn(1, 100)
-        val after = afterCursor?.takeIf { it.isNotBlank() }?.let { "&after=${encode(it)}" }.orEmpty()
-        val routes = ArrayList<String>(3)
-        // LIVE-VERIFIED (authenticated WebView): Reddit's /svc/shreddit search
-        // routes currently return the full app shell with zero <shreddit-post>
-        // elements. The /r/{sub}/search/ HTML route returns server-rendered
-        // search result units; canonical post pages carry <shreddit-post>.
-        if (sub.isNotEmpty()) {
-            routes += "$ORIGIN/r/$sub/search/?q=$q&restrict_sr=on&sort=$s&t=$t&limit=$lim$after"
-            routes += "$ORIGIN/svc/shreddit/r/$sub/search/?q=$q&restrict_sr=on&sort=$s&t=$t&limit=$lim$after"
-            routes += "$ORIGIN$SEARCH_SVC_GLOBAL?q=$q&subreddit=$sub&restrict_sr=on&sort=$s&t=$t&limit=$lim$after"
-        } else {
-            routes += "$ORIGIN/search/?q=$q&sort=$s&t=$t&limit=$lim$after"
-            routes += "$ORIGIN$SEARCH_SVC_GLOBAL?q=$q&sort=$s&t=$t&limit=$lim$after"
-        }
-        return routes
-    }
-
-    /**
      * Browse routes:
      *  1. /svc/shreddit/community-more-posts/{sort}/ partial
      *  2. /r/{sub}/{sort}/ HTML fallback
@@ -258,6 +221,7 @@ object ShredditProtocol {
         sort: String,
         limit: Int,
         afterCursor: String? = null,
+        timeWindow: String = "day",
     ): List<String> {
         val sub = normalizeSubreddit(subreddit)
         val s = if (normalizeSort(sort) in setOf("hot", "new", "top", "rising")) {
@@ -265,14 +229,14 @@ object ShredditProtocol {
         } else {
             "hot"
         }
+        val t = if (s == "top") normalizeTimeWindow(timeWindow).uppercase() else "DAY"
         val lim = limit.coerceIn(1, 100)
         val after = afterCursor?.takeIf { it.isNotBlank() }?.let { "&after=${encode(it)}" }.orEmpty()
         // LIVE-VERIFIED (authenticated WebView): the partial route requires
-        // `name={subreddit}&t=DAY` (not `subreddit=`); after-cursor comes from
-        // faceplate-partial[slot="load-after"] src.
+        // `name={subreddit}`; top uses the requested time window, hot/new stay DAY.
         return listOf(
-            "$ORIGIN/svc/shreddit/community-more-posts/$s/?name=${encode(sub)}&t=DAY&limit=$lim$after",
-            "$ORIGIN/r/$sub/$s/?limit=$lim$after",
+            "$ORIGIN/svc/shreddit/community-more-posts/$s/?name=${encode(sub)}&t=$t&limit=$lim$after",
+            "$ORIGIN/r/$sub/$s/?t=$t&limit=$lim$after",
         )
     }
 

@@ -4,8 +4,8 @@ package com.example.feeder.discovery
  * Per-platform DISCOVERY SOURCE TOGGLES (not sliders).
  *
  * The 1.0.0 per-platform slider shares were retired: discovery now uses the
- * fixed 100-slot quota table in [SourceFetchPlanPolicy.FIXED_QUOTAS]
- * (YouTube 31 / Reddit 30 / X 13 / Instagram 13 / TikTok 13). A source is
+ * fixed 50-slot quota table in [SourceFetchPlanPolicy.FIXED_QUOTAS]
+ * (Reddit 13 / YouTube 10 / X 9 / Instagram 9 / TikTok 9). A source is
  * either enabled (1.0) or muted (0.0). Legacy fractional prefs saved by 1.0.0
  * are interpreted safely: any finite value > 0 means enabled, <= 0 means
  * muted, and missing/empty/all-zero falls back to all five enabled.

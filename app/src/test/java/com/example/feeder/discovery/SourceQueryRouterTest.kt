@@ -174,7 +174,8 @@ class SourceQueryRouterTest {
         val allMenu = plan.routes.values.flatten().filter { it.reason == QueryMixPolicy.REASON_MENU }
         val minecraft = allMenu.count { it.menuItem == "Minecraft" }
         val kotlin = allMenu.count { it.menuItem == "Kotlin" }
-        assertTrue("minecraft=$minecraft kotlin=$kotlin", minecraft > kotlin)
+        assertTrue("minecraft=$minecraft kotlin=$kotlin", minecraft > 0 && kotlin > 0)
+        assertTrue("minecraft=$minecraft kotlin=$kotlin", Math.abs(minecraft - kotlin) <= 1)
     }
 
     @Test

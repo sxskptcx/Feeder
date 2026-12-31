@@ -1,6 +1,7 @@
 package com.example.feeder.discovery
 
 import com.example.feeder.graph.QueryTextKey
+import com.example.feeder.storage.StorageIntegrity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -20,6 +21,20 @@ data class QueryHistoryEntry(
     val targetEntityId: Long = 0L,
     val matchedTopic: String = "",
     val domain: String = "",
+    /** Normalized stem lookup key for this wire query. */
+    val normalizedKey: String = "",
+    /** Exact query/target actually sent over the wire on the platform. */
+    val wireQuery: String = "",
+    /** Platform that dispatched this entry (YOUTUBE, REDDIT, X, ...). */
+    val platform: String = "",
+    /** Reddit target subreddit slug when this entry came from a Reddit slot. */
+    val subreddit: String = "",
+    /** Normalized entity/topic name used for cross-ID cooldown. */
+    val normalizedEntityName: String = "",
+    /** Menu / graph / fallback / reddit_browse / ... */
+    val origin: String = "",
+    /** Result page URLs returned for this dispatched query/subreddit. */
+    val resultUrls: List<String> = emptyList(),
 )
 
 /**
@@ -32,7 +47,13 @@ data class QueryHistoryEntry(
  */
 object QueryHistoryCodec {
     /** Rich metadata history cap (larger than the legacy 150-term rolling query window). */
-    const val MAX_ENTRIES: Int = 600
+    const val MAX_ENTRIES: Int = 2000
+
+    /** Wire-history TTL window retained by [QueryHistoryStore]. */
+    const val TTL_MS: Long = 48L * 60L * 60L * 1000L
+
+    /** QueryHistory cooldown for repeated menu/scoped searches. */
+    const val MENU_COOLDOWN_MS: Long = 20L * 60L * 1000L
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -43,7 +64,9 @@ object QueryHistoryCodec {
     private val MULTI_SPACE = Regex("\\s+")
 
     fun cleanQuery(raw: String): String =
-        raw.trim().replace(MULTI_SPACE, " ").take(QueryMixPolicy.MAX_QUERY_CHARS).trim()
+        StorageIntegrity.sanitizeUnicode(
+            raw.trim().replace(MULTI_SPACE, " ").take(QueryMixPolicy.MAX_QUERY_CHARS).trim(),
+        )
 
     /**
      * Normalized lookup/merge key: lowercase, punctuation/whitespace
@@ -59,10 +82,14 @@ object QueryHistoryCodec {
     }
 
     /** Newest entry matching [query] by normalized key, or null. */
+    /** Stored normalized key when present (wire entries always carry it). */
+    fun entryKey(entry: QueryHistoryEntry): String =
+        entry.normalizedKey.ifBlank { normalizedKey(entry.query) }
+
     fun find(entries: Collection<QueryHistoryEntry>, query: String): QueryHistoryEntry? {
         val key = normalizedKey(query)
         if (key.isEmpty()) return null
-        return entries.lastOrNull { normalizedKey(it.query) == key }
+        return entries.lastOrNull { entryKey(it) == key }
     }
 
     fun sanitize(entry: QueryHistoryEntry): QueryHistoryEntry? {
@@ -73,10 +100,96 @@ object QueryHistoryCodec {
             lastUsedAtMs = entry.lastUsedAtMs.coerceAtLeast(0L),
             seedEntityId = entry.seedEntityId.coerceAtLeast(0L),
             targetEntityId = entry.targetEntityId.coerceAtLeast(0L),
-            matchedTopic = entry.matchedTopic.trim().replace(MULTI_SPACE, " "),
+            matchedTopic = StorageIntegrity.sanitizeUnicode(
+                entry.matchedTopic.trim().replace(MULTI_SPACE, " "),
+            ),
             domain = entry.domain.trim(),
+            normalizedKey = entry.normalizedKey.trim().take(160),
+            wireQuery = if (entry.wireQuery.isBlank()) "" else cleanQuery(entry.wireQuery),
+            platform = entry.platform.trim().uppercase(),
+            subreddit = entry.subreddit.trim().lowercase().removePrefix("r/"),
+            normalizedEntityName = entry.normalizedEntityName.trim().lowercase(),
+            origin = entry.origin.trim().lowercase(),
+            resultUrls = entry.resultUrls.asSequence()
+                .map { StorageIntegrity.sanitizeUnicode(it.trim()) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(40)
+                .toList(),
         )
     }
+
+    /**
+     * Drops legacy entries without timestamps and entries outside the 48h TTL
+     * so old history can never block discovery permanently.
+     */
+    fun prune(
+        entries: Collection<QueryHistoryEntry>,
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = TTL_MS,
+    ): List<QueryHistoryEntry> {
+        if (nowMs <= 0L) return entries.mapNotNull(::sanitize)
+        val safeTtl = ttlMs.coerceAtLeast(0L)
+        return entries.asSequence()
+            .mapNotNull(::sanitize)
+            .filter { entry ->
+                val stamp = entry.lastUsedAtMs
+                stamp > 0L && nowMs < stamp + safeTtl
+            }
+            .toList()
+    }
+
+    /**
+     * Newest distinct Reddit target subreddits still live at [nowMs], bounded
+     * to [window] (default 180): a rolling exclusion window much larger than
+     * the 60-name deck cooldown so consecutive Refeeds do not repeat targets
+     * while the 400-subreddit curated pool is never permanently exhausted.
+     * Sorted by timestamp, never by raw storage order.
+     */
+    fun subredditHistory(
+        entries: Collection<QueryHistoryEntry>,
+        nowMs: Long = System.currentTimeMillis(),
+        window: Int = 120,
+        ttlMs: Long = TTL_MS,
+    ): Set<String> {
+        if (window <= 0) return emptySet()
+        val safeTtl = ttlMs.coerceAtLeast(0L)
+        return entries.asSequence()
+            .mapNotNull(::sanitize)
+            .filter {
+                it.platform.equals("REDDIT", ignoreCase = true) &&
+                    it.subreddit.isNotBlank() &&
+                    (nowMs <= 0L || (it.lastUsedAtMs > 0L && nowMs < it.lastUsedAtMs + safeTtl))
+            }
+            .sortedByDescending { it.lastUsedAtMs }
+            .map { it.subreddit.lowercase() }
+            .distinct()
+            .take(window)
+            .toCollection(LinkedHashSet())
+    }
+
+    /** Normalized keys of entries still inside [windowMs] at [nowMs]. */
+    fun activeCooldownKeys(
+        entries: Collection<QueryHistoryEntry>,
+        windowMs: Long,
+        nowMs: Long,
+    ): Set<String> {
+        if (nowMs <= 0L || windowMs <= 0L) return emptySet()
+        val out = HashSet<String>()
+        for (entry in entries) {
+            val stamp = entry.lastUsedAtMs
+            if (stamp <= 0L || nowMs >= stamp + windowMs) continue
+            val key = entryKey(entry)
+            if (key.isNotEmpty()) out += key
+        }
+        return out
+    }
+
+    fun activeMenuCooldownKeys(
+        entries: Collection<QueryHistoryEntry>,
+        nowMs: Long,
+        windowMs: Long = MENU_COOLDOWN_MS,
+    ): Set<String> = activeCooldownKeys(entries, windowMs, nowMs)
 
     fun decodeLegacy(raw: String?): List<QueryHistoryEntry> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -112,8 +225,7 @@ object QueryHistoryCodec {
 
     /**
      * Rich history entries for actually routed/dispatched menu and fallback
-     * queries only. Unrouted generated graph candidates are deliberately absent
-     * (graph candidates are persisted through GraphQueryProvider.recordDispatched).
+     * queries only. Unrouted generated candidates are deliberately absent.
      */
     fun dispatchedMenuFallbackEntries(
         routes: Map<String, Collection<QueryMixPolicy.Query>>,
@@ -139,24 +251,66 @@ object QueryHistoryCodec {
         }
         .toList()
 
+    /** Fast merge when existing entries are already sanitized (store cache path). */
+    fun mergeSanitized(
+        existing: Collection<QueryHistoryEntry>,
+        incoming: Collection<QueryHistoryEntry>,
+        maxEntries: Int = MAX_ENTRIES,
+    ): List<QueryHistoryEntry> {
+        val merged = LinkedHashMap<String, QueryHistoryEntry>()
+        for (entry in existing) {
+            val key = entryKey(entry)
+            merged.remove(key)
+            merged[key] = entry
+        }
+        for (raw in incoming) {
+            val entry = sanitize(raw) ?: continue
+            val key = entryKey(entry)
+            merged.remove(key)
+            merged[key] = entry
+        }
+        return merged.values.toList().takeLast(maxEntries.coerceAtLeast(1))
+    }
+
+    /** Prune when every entry is already sanitized (no re-sanitization copies). */
+    fun pruneSanitized(
+        entries: Collection<QueryHistoryEntry>,
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = TTL_MS,
+    ): List<QueryHistoryEntry> {
+        if (nowMs <= 0L) return entries.toList()
+        val safeTtl = ttlMs.coerceAtLeast(0L)
+        return entries.filter { entry ->
+            val stamp = entry.lastUsedAtMs
+            stamp > 0L && nowMs < stamp + safeTtl
+        }
+    }
+
+    fun encodeSanitized(entries: Collection<QueryHistoryEntry>): String =
+        json.encodeToString(entries.toList().takeLast(MAX_ENTRIES))
+
+    fun legacyQueriesSanitized(entries: Collection<QueryHistoryEntry>, limit: Int): String =
+        entries.toList().takeLast(limit.coerceAtLeast(1)).joinToString("\n") { it.query }
+
     /** Merge new entries by normalized (case/whitespace/stem) query key (newest wins), O(n). */
     fun merge(
         existing: Collection<QueryHistoryEntry>,
         incoming: Collection<QueryHistoryEntry>,
+        maxEntries: Int = MAX_ENTRIES,
     ): List<QueryHistoryEntry> {
         val merged = LinkedHashMap<String, QueryHistoryEntry>()
         for (entry in existing) {
             val clean = sanitize(entry) ?: continue
-            val key = normalizedKey(clean.query)
+            val key = entryKey(clean)
             merged.remove(key)
             merged[key] = clean
         }
         for (raw in incoming) {
             val entry = sanitize(raw) ?: continue
-            val key = normalizedKey(entry.query)
+            val key = entryKey(entry)
             merged.remove(key)
             merged[key] = entry
         }
-        return merged.values.toList().takeLast(MAX_ENTRIES)
+        return merged.values.toList().takeLast(maxEntries.coerceAtLeast(1))
     }
 }

@@ -1,5 +1,6 @@
 package com.example.feeder.menu
 
+import com.example.feeder.storage.StoredEatEvent
 import com.example.feeder.storage.StoredUserProfile
 import kotlinx.serialization.Serializable
 
@@ -40,9 +41,16 @@ data class CookMenuOp(
     val sourceEatIds: List<String> = emptyList(),
     val reason: String = "",
     val protectedRow: Boolean = false,
+    /** Why this op is suggested (kept topic) or surfaced for review (held-back reason). */
+    val groundingReason: String = "",
 ) {
     val kind: CookOpType get() = type
     val newTopic: String get() = topic
+
+    /** True when a single distinct video produced this suggestion (not corroborated). */
+    val fromSingleEat: Boolean
+        get() = sourceEatIds.distinct().size <= 1 &&
+            ThemeGroundingPolicy.isHeldReason(groundingReason)
 }
 
 /** Diagnostics from deterministic clustering + AutoCook delta/readiness. */
@@ -66,6 +74,8 @@ data class AutoCookDiagnostics(
     val skippedDescriptionOnly: Int = 0,
     val skippedTagOnly: Int = 0,
     val skippedGenericPhrase: Int = 0,
+    /** Held-back single-eat clusters surfaced for manual review (Bug 2). */
+    val heldReviewOpCount: Int = 0,
     /** Exact per-cluster grounding reason (topic -> why-kept/why-skipped). */
     val groundingReasons: Map<String, String> = emptyMap(),
 ) {
@@ -79,7 +89,8 @@ data class AutoCookDiagnostics(
  * Nothing in the menu changes and the committed cursor does not move while it
  * is pending. [baseMenuHash] + [baseMenu] make apply conflict-safe; [ops] are
  * structured typed edits; [proposedCursor] covers every inspected delta eat
- * (including duplicates, tutorials and blacklisted eats).
+ * (including duplicates, tutorials and blacklisted eats) but per-eat pending
+ * state ([inspectedEatEvents]/[processedEatKeys]) decides what actually burns.
  */
 @Serializable
 data class CookProposal(
@@ -94,6 +105,12 @@ data class CookProposal(
     val baseMenu: StoredUserProfile = StoredUserProfile(),
     val proposedCursor: CookCursor? = null,
     val protectedItemIds: List<String> = emptyList(),
+    /** The exact delta eats this proposal inspected (per-eat pending state, Bug 1). */
+    val inspectedEatEvents: List<StoredEatEvent> = emptyList(),
+    /** Eat keys already processed by earlier applies/acknowledgements. */
+    val processedEatKeys: List<String> = emptyList(),
+    /** Eat keys filtered as genuine junk (blacklist noise) — burned on Apply. */
+    val junkEatKeys: List<String> = emptyList(),
 ) {
     val menuBefore: StoredUserProfile get() = baseMenu
     val cursor: CookCursor? get() = proposedCursor
@@ -102,9 +119,25 @@ data class CookProposal(
     val eats: Int get() = diagnostics.deltaEatCount
     val hasChanges: Boolean get() = ops.isNotEmpty()
     val millis: Long get() = diagnostics.elapsedMs
+
+    /** Eats this proposal still leaves pending (unchecked/unproposed, never burned). */
+    val pendingEatCount: Int
+        get() {
+            val processed = processedEatKeys.toSet()
+            return inspectedEatEvents.count { event ->
+                CookTriggerPolicy.eventKey(event) !in processed
+            }
+        }
+
+    /** How many eats the dialog should surface as silently filtered junk. */
+    val filteredJunkEatCount: Int
+        get() = (diagnostics.filteredBlacklistEats + junkEatKeys.size).coerceAtLeast(0)
 }
 
-/** What the user chose in review. Null acceptedTopics accepts every op. */
+/**
+ * What the user chose in review. Null acceptedTopics accepts every op except
+ * REMOVE_STALE, which is always applied (stale rows are pure leftovers).
+ */
 data class CookReview(
     val acceptedTopics: Set<String>? = null,
     val categoryOverrides: Map<String, String> = emptyMap(),
@@ -173,6 +206,8 @@ data class CookApplyResult(
     val merged: Int = 0,
     val removed: Int = 0,
     val skipped: List<String> = emptyList(),
+    /** Eats intentionally left pending by this apply (unchecked/unproposed). */
+    val pendingEats: Int = 0,
 )
 
 /** Typed result of undoing the newest applied menu change. */
@@ -200,6 +235,12 @@ data class MenuChange(
     val appliedCursor: CookCursor? = null,
     val proposalId: String = "",
     val resultingMenuHash: String = "",
+    /** Item ids whose presence/content changed in this apply token. */
+    val mutatedItemIds: List<String> = emptyList(),
+    /** Item ids present immediately after apply (for detecting later deletions). */
+    val appliedItemIds: List<String> = emptyList(),
+    /** Eat keys marked processed by this apply (undo removes them again, Bug 1). */
+    val processedEatKeysAdded: List<String> = emptyList(),
     val undone: Boolean = false,
     val undoneAt: Long = 0,
 )

@@ -26,6 +26,8 @@ data class FetchResult(
     val relevanceFiltered: Int = 0,
     /** Actual queries sent by the fetcher (for worker telemetry). */
     val queries: List<String> = emptyList(),
+    /** Normalized query text -> originating menu item for this plan. */
+    val menuItemByQuery: Map<String, String> = emptyMap(),
     /** Detected-language histogram of fetched candidates. */
     val languageHistogram: Map<String, Int> = emptyMap(),
     /** Endpoint ids actually used by this attempt. */

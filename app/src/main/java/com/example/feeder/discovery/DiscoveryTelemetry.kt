@@ -91,6 +91,7 @@ object DiscoveryTelemetry {
         elapsedMs: Long = 0,
         endpointsUsed: List<String> = emptyList(),
         skipReason: String? = null,
+        cooldownMs: Long = 0,
     ) {
         update {
             DiscoveryDiagnosticsPolicy.platformFinished(
@@ -111,6 +112,7 @@ object DiscoveryTelemetry {
                 elapsedMs = elapsedMs,
                 endpointsUsed = endpointsUsed,
                 skipReason = skipReason,
+                cooldownMs = cooldownMs,
             )
         }
     }
@@ -157,8 +159,35 @@ object DiscoveryTelemetry {
         update { DiscoveryDiagnosticsPolicy.recordRuntimeError(it, source, reason, now) }
     }
 
+    fun clearRuntimeError(source: String) {
+        update { DiscoveryDiagnosticsPolicy.clearRuntimeError(it, source) }
+    }
+
+    /**
+     * Explicit manual "Retry probe" for Instagram (Bug 4): unpauses IG for one
+     * probe run and clears the recorded wall reason. No automatic timer calls this.
+     */
+    fun requestInstagramProbe(context: Context) {
+        init(context)
+        update { DiscoveryDiagnosticsPolicy.requestInstagramProbe(it) }
+    }
+
     fun refreshQuarantine(candidates: List<FeedItem>) {
         update { DiscoveryDiagnosticsPolicy.refreshQuarantine(it, candidates) }
+    }
+
+    /** Drops stale diagnostic query labels that match a deleted menu topic. */
+    fun purgeQueries(matches: (String) -> Boolean) {
+        synchronized(lock) {
+            val current = _state.value
+            val platforms = current.platforms.mapValues { (_, platform) ->
+                val kept = platform.queries.filterNot(matches)
+                if (kept.size == platform.queries.size) platform else platform.copy(queries = kept)
+            }
+            val next = current.copy(platforms = platforms)
+            _state.value = next
+            prefs?.edit()?.putString(KEY_SNAPSHOT, json.encodeToString(next))?.apply()
+        }
     }
 
     fun clear(context: Context) {

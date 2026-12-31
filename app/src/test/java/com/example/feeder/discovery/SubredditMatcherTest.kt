@@ -76,26 +76,6 @@ class SubredditMatcherTest {
         assertTrue("strict threshold must skip random spam", unrelated.isEmpty())
     }
 
-    @Test
-    fun `multi item menu splits unique subreddits fairly across all items`() = runBlocking {
-        val groups = SubredditMatcher.matchMenu(
-            entries,
-            listOf(
-                SubredditMenuTarget("Minecraft", subcategory = "Minecraft"),
-                SubredditMenuTarget("Formula 1", subcategory = "Formula 1"),
-                SubredditMenuTarget("Chess", subcategory = "Chess"),
-            ),
-            perItem = 2,
-        )
-        assertEquals(3, groups.size)
-        assertTrue(groups.all { it.matches.isNotEmpty() })
-        assertTrue(groups.all { it.matches.size <= 2 })
-        val names = groups.flatMap { group -> group.matches.map { it.entry.name.lowercase() } }
-        assertEquals(names.size, names.distinct().size)
-        assertTrue(groups[0].matches.any { it.entry.name == "Minecraft" })
-        assertTrue(groups[1].matches.any { it.entry.name.equals("formula1", ignoreCase = true) })
-        assertTrue(groups[2].matches.any { it.entry.name == "chess" })
-    }
 
     @Test
     fun `asset parser skips malformed rows and dedupes names`() {

@@ -4,6 +4,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import java.io.File
+import kotlin.concurrent.withLock
 
 /** Broad entity types stored in the on-device graph. */
 object EntityKinds {
@@ -31,6 +32,10 @@ interface GraphSqlDriver {
     fun execute(sql: String, bind: (SqlBinder) -> Unit)
     fun query(sql: String, bind: (SqlBinder) -> Unit = {}, read: (SqlRow) -> Unit)
     fun prepare(sql: String): GraphStatement
+
+    /** Optional serialization for drivers that share one non-thread-safe connection. */
+    fun lockExclusive() {}
+    fun unlockExclusive() {}
 }
 
 /** Reusable prepared statement (bind indices 1-based, column reads 0-based). */
@@ -296,11 +301,26 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
     var lastIndexEnsureMs: Long = 0L
         private set
 
+    /** Process-wide bucket counts (invalidated on any entity write/import reset). */
+    private val bucketCountCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Drops process-wide bucket-count cache on memory pressure. */
+    fun clearMemoryCaches() {
+        bucketCountCache.clear()
+    }
+
     fun initialize() {
+        bucketCountCache.clear()
         val startedAt = System.nanoTime()
         var indexNanos = 0L
         db.exec("PRAGMA foreign_keys = ON")
         db.exec("PRAGMA journal_mode = WAL")
+        // Phase 8.0a: bound the connection's RAM footprint at runtime.
+        // The importer temporarily raises cache_size/temp_store/WAL for a fast
+        // cold import and restores these runtime values afterwards.
+        db.exec("PRAGMA cache_size = -8000")
+        db.exec("PRAGMA mmap_size = 0")
+        db.exec("PRAGMA temp_store = FILE")
         for (statement in EntityGraphSchema.STATEMENTS) {
             val statementStart = System.nanoTime()
             db.exec(statement)
@@ -397,6 +417,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
                 it.text(2, normalized)
             },
         ) { row -> id = row.long(0) }
+        bucketCountCache.clear()
         return id
     }
 
@@ -414,8 +435,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         if (normalized.isEmpty()) return emptyList()
         val out = ArrayList<EntityRecord>()
         db.query(
-            "$ENTITY_SELECT WHERE normalized_name = ? " +
-                "ORDER BY popularity DESC, kind ASC, id ASC LIMIT ?",
+            normalizedNameLookupSql(),
             {
                 it.text(1, normalized)
                 it.long(2, limit.coerceIn(1, 200).toLong())
@@ -426,6 +446,22 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         return out
     }
 
+    private fun normalizedNameLookupSql(): String =
+        "$ENTITY_SELECT WHERE normalized_name = ? " +
+            "ORDER BY popularity DESC, kind ASC, id ASC LIMIT ?"
+
+    /** `EXPLAIN QUERY PLAN` diagnostics for the exact normalized-name lookup query. */
+    fun explainNormalizedNameLookupPlan(rawName: String = "minecraft"): List<String> {
+        val plan = ArrayList<String>()
+        db.query("EXPLAIN QUERY PLAN ${normalizedNameLookupSql()}", {
+            it.text(1, EntityTextPolicy.normalizeName(rawName))
+            it.long(2, 8L)
+        }) { row ->
+            plan += row.text(3)
+        }
+        return plan
+    }
+
     /** Outgoing relations from [entityId] (subject -> object) over optional predicates. */
     fun outgoingNeighbors(
         entityId: Long,
@@ -433,22 +469,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         predicates: Collection<String> = emptyList(),
     ): List<EntityNeighbor> {
         val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-        val predicateClause = if (cleanPredicates.isEmpty()) {
-            ""
-        } else {
-            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
-        }
-        val sql = """
-            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
-                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
-                   e.start_year, e.extra, e.last_synced,
-                   r.predicate, r.weight
-            FROM relations r INDEXED BY idx_relations_subject_predicate
-            JOIN entities e ON e.id = r.object_id
-            WHERE r.subject_id = ?$predicateClause
-            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
-            LIMIT ?
-        """.trimIndent()
+        val sql = outgoingNeighborsSql(cleanPredicates)
         val out = ArrayList<EntityNeighbor>()
         db.query(sql, { bind ->
             bind.long(1, entityId)
@@ -465,6 +486,42 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         return out
     }
 
+    private fun outgoingNeighborsSql(cleanPredicates: List<String>): String {
+        val predicateClause = if (cleanPredicates.isEmpty()) {
+            ""
+        } else {
+            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
+        }
+        return """
+            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
+                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
+                   e.start_year, e.extra, e.last_synced,
+                   r.predicate, r.weight
+            FROM relations r INDEXED BY idx_relations_subject_predicate
+            JOIN entities e ON e.id = r.object_id
+            WHERE r.subject_id = ?$predicateClause
+            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
+            LIMIT ?
+        """.trimIndent()
+    }
+
+    /** `EXPLAIN QUERY PLAN` diagnostics for the exact outgoing relation traversal. */
+    fun explainOutgoingNeighborPlan(
+        predicates: Collection<String> = listOf("genre", "developer"),
+    ): List<String> {
+        val clean = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val plan = ArrayList<String>()
+        db.query("EXPLAIN QUERY PLAN ${outgoingNeighborsSql(clean)}", { bind ->
+            bind.long(1, 1L)
+            var index = 2
+            for (predicate in clean) bind.text(index++, predicate)
+            bind.long(index, 8L)
+        }) { row ->
+            plan += row.text(3)
+        }
+        return plan
+    }
+
     /**
      * Reverse traversal: entities whose relation points at [hubId] (object_id = hub).
      * Uses idx_relations_object_predicate so hub expansion stays bounded and fast.
@@ -478,27 +535,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
     ): List<EntityNeighbor> {
         val cleanKinds = kinds.map { it.trim() }.filter { it.isNotEmpty() }
         val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-        val kindClause = if (cleanKinds.isEmpty()) {
-            ""
-        } else {
-            " AND e.kind IN (${cleanKinds.joinToString(",") { "?" }})"
-        }
-        val predicateClause = if (cleanPredicates.isEmpty()) {
-            ""
-        } else {
-            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
-        }
-        val sql = """
-            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
-                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
-                   e.start_year, e.extra, e.last_synced,
-                   r.predicate, r.weight
-            FROM relations r INDEXED BY idx_relations_object_predicate
-            JOIN entities e ON e.id = r.subject_id
-            WHERE r.object_id = ? AND r.subject_id != ?$kindClause$predicateClause
-            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
-            LIMIT ?
-        """.trimIndent()
+        val sql = siblingsByObjectSql(cleanKinds, cleanPredicates)
         val out = ArrayList<EntityNeighbor>()
         db.query(sql, { bind ->
             bind.long(1, hubId)
@@ -515,6 +552,57 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
             )
         }
         return out
+    }
+
+    private fun siblingsByObjectSql(
+        cleanKinds: List<String>,
+        cleanPredicates: List<String>,
+    ): String {
+        val kindClause = if (cleanKinds.isEmpty()) {
+            ""
+        } else {
+            " AND e.kind IN (${cleanKinds.joinToString(",") { "?" }})"
+        }
+        val predicateClause = if (cleanPredicates.isEmpty()) {
+            ""
+        } else {
+            " AND r.predicate IN (${cleanPredicates.joinToString(",") { "?" }})"
+        }
+        return """
+            SELECT e.id, e.source, e.source_id, e.name, e.normalized_name, e.kind,
+                   e.categories, e.tags, e.aliases, e.popularity, e.release_year,
+                   e.start_year, e.extra, e.last_synced,
+                   r.predicate, r.weight
+            FROM relations r INDEXED BY idx_relations_object_predicate
+            JOIN entities e ON e.id = r.subject_id
+            WHERE r.object_id = ? AND r.subject_id != ?$kindClause$predicateClause
+            ORDER BY r.weight DESC, e.popularity DESC, e.name COLLATE NOCASE ASC, e.id ASC
+            LIMIT ?
+        """.trimIndent()
+    }
+
+    /** `EXPLAIN QUERY PLAN` diagnostics for the exact sibling/object traversal. */
+    fun explainSiblingByObjectPlan(
+        kinds: Collection<String> = listOf(EntityKinds.GAME),
+        predicates: Collection<String> = listOf("genre"),
+    ): List<String> {
+        val cleanKinds = kinds.map { it.trim() }.filter { it.isNotEmpty() }
+        val cleanPredicates = predicates.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val plan = ArrayList<String>()
+        db.query(
+            "EXPLAIN QUERY PLAN ${siblingsByObjectSql(cleanKinds, cleanPredicates)}",
+            { bind ->
+                bind.long(1, 2L)
+                bind.long(2, 1L)
+                var index = 3
+                for (kind in cleanKinds) bind.text(index++, kind)
+                for (predicate in cleanPredicates) bind.text(index++, predicate)
+                bind.long(index, 8L)
+            },
+        ) { row ->
+            plan += row.text(3)
+        }
+        return plan
     }
 
     /** Incoming relation count for a hub (uses idx_relations_object_predicate). */
@@ -762,12 +850,41 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
      * Single-kind queries use `idx_entities_kind_popularity_year`; multi/unfiltered-kind queries
      * use `idx_entities_popularity_year`, so 402k-row samples never fall back to a full scan.
      */
+    /** Diagnostics: cumulative bucket-count/sample SQL calls and wall time. */
+    @Volatile var bucketCountQueries: Long = 0L
+        private set
+    @Volatile var bucketSampleQueries: Long = 0L
+        private set
+    @Volatile var bucketCountNanos: Long = 0L
+        private set
+    @Volatile var bucketSampleNanos: Long = 0L
+        private set
+
     fun countEntitiesInBucket(query: EntityBucketQuery): Long {
         val bucket = normalizeBucket(query) ?: return 0L
+        val sql = bucketCountSql(bucket)
+        val cacheKey = buildString {
+            append(sql)
+            append('|'); append(bucket.kinds.joinToString(","))
+            append('|'); append(bucket.minPopularity)
+            append('|'); append(bucket.maxPopularity)
+            append('|'); append(bucket.maxPopularityInclusive)
+            append('|'); append(bucket.minReleaseYear)
+            append('|'); append(bucket.maxReleaseYear)
+            append('|'); append(bucket.requireNullReleaseYear)
+        }
+        bucketCountCache[cacheKey]?.let {
+            bucketCountQueries++
+            return it
+        }
+        val started = System.nanoTime()
         var count = 0L
-        db.query(bucketCountSql(bucket), { bind -> bindBucketWhere(bind, bucket, 1) }) { row ->
+        db.query(sql, { bind -> bindBucketWhere(bind, bucket, 1) }) { row ->
             count = row.long(0)
         }
+        bucketCountQueries++
+        bucketCountNanos += (System.nanoTime() - started).coerceAtLeast(0L)
+        if (bucketCountCache.size < 512) bucketCountCache[cacheKey] = count
         return count
     }
 
@@ -781,6 +898,7 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         val cap = limit.coerceIn(1, 500)
         val start = offset.coerceAtLeast(0L)
         val out = ArrayList<EntityRecord>(cap)
+        val started = System.nanoTime()
         db.query(bucketSampleSql(bucket), { bind ->
             val next = bindBucketWhere(bind, bucket, 1)
             bind.long(next, cap.toLong())
@@ -788,6 +906,8 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         }) { row ->
             out += readEntity(row, 0)
         }
+        bucketSampleQueries++
+        bucketSampleNanos += (System.nanoTime() - started).coerceAtLeast(0L)
         return out
     }
 
@@ -799,6 +919,18 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
             val next = bindBucketWhere(bind, bucket, 1)
             bind.long(next, 8L)
             bind.long(next + 1, 0L)
+        }) { row ->
+            plan += row.text(3)
+        }
+        return plan
+    }
+
+    /** `EXPLAIN QUERY PLAN` diagnostics for the indexed bucket-count query. */
+    fun explainBucketCountPlan(query: EntityBucketQuery): List<String> {
+        val bucket = normalizeBucket(query) ?: return emptyList()
+        val plan = ArrayList<String>()
+        db.query("EXPLAIN QUERY PLAN ${bucketCountSql(bucket)}", { bind ->
+            bindBucketWhere(bind, bucket, 1)
         }) { row ->
             plan += row.text(3)
         }
@@ -861,14 +993,21 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
         return clauses.joinToString(" AND ")
     }
 
+    private fun bucketCountIndexName(bucket: NormalizedBucket): String =
+        if (bucket.kinds.isEmpty()) {
+            "idx_entities_popularity_year"
+        } else {
+            "idx_entities_kind_popularity_year"
+        }
+
     private fun bucketCountSql(bucket: NormalizedBucket): String =
-        "SELECT COUNT(*) FROM entities INDEXED BY ${bucketIndexName(bucket)} " +
+        "SELECT COUNT(*) FROM entities INDEXED BY ${bucketCountIndexName(bucket)} " +
             "WHERE ${bucketWhereSql(bucket)}"
 
     private fun bucketSampleSql(bucket: NormalizedBucket): String =
         "$ENTITY_SELECT INDEXED BY ${bucketIndexName(bucket)} " +
             "WHERE ${bucketWhereSql(bucket)} " +
-            "ORDER BY popularity, release_year, id LIMIT ? OFFSET ?"
+            "ORDER BY popularity, release_year LIMIT ? OFFSET ?"
 
     private fun bindBucketWhere(bind: SqlBinder, bucket: NormalizedBucket, startIndex: Int): Int {
         var index = startIndex
@@ -884,9 +1023,11 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
 
     fun deleteEntity(id: Long) {
         db.execute("DELETE FROM entities WHERE id = ?") { it.long(1, id) }
+        bucketCountCache.clear()
     }
 
     fun clearAll() {
+        bucketCountCache.clear()
         db.exec("DELETE FROM relations")
         db.exec("DELETE FROM entities")
         db.exec("DELETE FROM sync_state")
@@ -907,18 +1048,23 @@ class EntityGraphCore(private val db: GraphSqlDriver) {
 
     /** Runs [block] inside a SQLite transaction, rolling back on failure. */
     fun <T> transaction(block: () -> T): T {
-        db.exec("BEGIN IMMEDIATE")
-        return try {
-            val result = block()
-            db.exec("COMMIT")
-            result
-        } catch (error: Throwable) {
-            try {
-                db.exec("ROLLBACK")
-            } catch (_: Throwable) {
-                // Original failure wins.
+        db.lockExclusive()
+        try {
+            db.exec("BEGIN IMMEDIATE")
+            return try {
+                val result = block()
+                db.exec("COMMIT")
+                result
+            } catch (error: Throwable) {
+                try {
+                    db.exec("ROLLBACK")
+                } catch (_: Throwable) {
+                    // Original failure wins.
+                }
+                throw error
             }
-            throw error
+        } finally {
+            db.unlockExclusive()
         }
     }
 
@@ -996,7 +1142,12 @@ class EntityGraphDatabase private constructor(
 }
 
 private class BundledConnectionDriver(private val connection: SQLiteConnection) : GraphSqlDriver {
-    override fun exec(sql: String) {
+    private val lock = java.util.concurrent.locks.ReentrantLock()
+
+    override fun lockExclusive() = lock.lock()
+    override fun unlockExclusive() = lock.unlock()
+
+    override fun exec(sql: String): Unit = lock.withLock {
         val statement = connection.prepare(sql)
         try {
             statement.step()
@@ -1005,7 +1156,7 @@ private class BundledConnectionDriver(private val connection: SQLiteConnection) 
         }
     }
 
-    override fun execute(sql: String, bind: (SqlBinder) -> Unit) {
+    override fun execute(sql: String, bind: (SqlBinder) -> Unit): Unit = lock.withLock {
         val statement = connection.prepare(sql)
         try {
             bind(BundledBinder(statement))
@@ -1015,7 +1166,7 @@ private class BundledConnectionDriver(private val connection: SQLiteConnection) 
         }
     }
 
-    override fun query(sql: String, bind: (SqlBinder) -> Unit, read: (SqlRow) -> Unit) {
+    override fun query(sql: String, bind: (SqlBinder) -> Unit, read: (SqlRow) -> Unit): Unit = lock.withLock {
         val statement = connection.prepare(sql)
         try {
             bind(BundledBinder(statement))
@@ -1027,32 +1178,48 @@ private class BundledConnectionDriver(private val connection: SQLiteConnection) 
         }
     }
 
-    override fun prepare(sql: String): GraphStatement =
-        BundledGraphStatement(connection.prepare(sql))
+    override fun prepare(sql: String): GraphStatement = lock.withLock {
+        BundledGraphStatement(connection.prepare(sql), lock)
+    }
 }
 
-private class BundledGraphStatement(private val statement: SQLiteStatement) : GraphStatement {
-    override fun reset() = statement.reset()
-    override fun clearBindings() = statement.clearBindings()
+private class BundledGraphStatement(
+    private val statement: SQLiteStatement,
+    private val lock: java.util.concurrent.locks.ReentrantLock,
+) : GraphStatement {
+    private inline fun <T> locked(block: () -> T): T {
+        lock.lock()
+        try {
+            return block()
+        } finally {
+            lock.unlock()
+        }
+    }
 
-    override fun bindText(index: Int, value: String?) {
+    override fun reset() = locked { statement.reset() }
+    override fun clearBindings() = locked { statement.clearBindings() }
+
+    override fun bindText(index: Int, value: String?) = locked {
         if (value == null) statement.bindNull(index) else statement.bindText(index, value)
     }
 
-    override fun bindLong(index: Int, value: Long) = statement.bindLong(index, value)
-    override fun bindDouble(index: Int, value: Double) = statement.bindDouble(index, value)
-    override fun bindNull(index: Int) = statement.bindNull(index)
+    override fun bindLong(index: Int, value: Long) = locked { statement.bindLong(index, value) }
+    override fun bindDouble(index: Int, value: Double) = locked { statement.bindDouble(index, value) }
+    override fun bindNull(index: Int) = locked { statement.bindNull(index) }
 
-    override fun step(): Boolean = statement.step()
-    override fun isNull(column: Int): Boolean = statement.isNull(column)
-    override fun getText(column: Int): String =
+    override fun step(): Boolean = locked { statement.step() }
+    override fun isNull(column: Int): Boolean = locked { statement.isNull(column) }
+    override fun getText(column: Int): String = locked {
         if (statement.isNull(column)) "" else statement.getText(column)
-    override fun getLong(column: Int): Long =
+    }
+    override fun getLong(column: Int): Long = locked {
         if (statement.isNull(column)) 0L else statement.getLong(column)
-    override fun getDouble(column: Int): Double =
+    }
+    override fun getDouble(column: Int): Double = locked {
         if (statement.isNull(column)) 0.0 else statement.getDouble(column)
+    }
 
-    override fun close() = statement.close()
+    override fun close() = locked { statement.close() }
 }
 
 private class BundledBinder(private val statement: SQLiteStatement) : SqlBinder {

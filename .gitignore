@@ -13,3 +13,10 @@
 scripts/.seed_cache/
 .cxx
 local.properties
+
+# Release signing secrets — never commit
+*.jks
+*.keystore
+keystore.properties
+
+.kotlin/

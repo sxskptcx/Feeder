@@ -2,6 +2,8 @@ package com.example.feeder.benchmark
 
 import com.example.feeder.discovery.FallbackQueryPolicy
 import com.example.feeder.discovery.QueryMixPolicy
+import com.example.feeder.discovery.mix
+import com.example.feeder.discovery.route
 import com.example.feeder.discovery.SourceQueryRouter
 import com.example.feeder.discovery.SourceWeightPolicy
 import kotlinx.serialization.json.Json
@@ -191,6 +193,7 @@ object QueryBenchmarkHarness {
             allowedLanguages = emptyList(),
             popularityMix = profile.popularityMix,
             recentQueries = emptyList(),
+            legacyFlatMenuMix = true,
         )
         val routing = SourceQueryRouter.route(
             queries = mix.queries,
@@ -199,6 +202,7 @@ object QueryBenchmarkHarness {
             maxPerSource = SourceQueryRouter.MAX_PER_SOURCE,
             allowedLanguages = emptyList(),
             random = Random(profile.seed + 17),
+            legacyWeightedMenuSplit = true,
         )
         val sourceByText = HashMap<String, MutableList<String>>()
         for (source in SourceWeightPolicy.SOURCES) {

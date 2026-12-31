@@ -20,12 +20,12 @@ import org.junit.Test
 /**
  * Phase 4.7 real-seed Before/After Cook benchmark.
  *
- * Reads `docs/benchmarks/cook_before.json` read-only, imports the 402k seed
+ * Reads `app/src/test/resources/benchmarks/cook_before.json` read-only, imports the 402k seed
  * once into a temporary host sqlite-jdbc database, executes the deterministic
  * Phase 4 graph pipeline (baseline legacy-migrated menu + clean empty menu) and
  * the no-graph YAKE!/TF-IDF fallback, asserts the benchmark invariants, and
  * (when `-Dfeeder.cookafter.out=...` is supplied) writes
- * `docs/benchmarks/cook_after.json`.
+ * `cook_after.json` (output via `-Dfeeder.cookafter.out=...`).
  */
 class CookComparisonRealSeedTest {
 
@@ -328,7 +328,7 @@ class CookComparisonRealSeedTest {
 
         // ----- Fixture read-only check --------------------------------------
         assertTrue(
-            "docs/benchmarks/cook_before.json must stay byte-identical",
+            "app/src/test/resources/benchmarks/cook_before.json must stay byte-identical",
             fixtureBytesBefore.contentEquals(fixtureFile.readBytes()),
         )
 

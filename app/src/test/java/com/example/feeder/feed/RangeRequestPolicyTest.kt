@@ -27,9 +27,32 @@ class RangeRequestPolicyTest {
     }
 
     @Test
+    fun `full file probe targets the last declared byte`() {
+        assertEquals(
+            "37499140-37499140",
+            RangeRequestPolicy.fullFileProbeRange("itag=136&clen=37499141&dur=514.0"),
+        )
+        assertEquals(
+            "99-99",
+            RangeRequestPolicy.fullFileProbeRange("foo=1&CLEN=100"),
+        )
+    }
+
+    @Test
+    fun `full file probe ignores missing or unusable lengths`() {
+        assertNull(RangeRequestPolicy.fullFileProbeRange(null))
+        assertNull(RangeRequestPolicy.fullFileProbeRange(""))
+        assertNull(RangeRequestPolicy.fullFileProbeRange("itag=136"))
+        assertNull(RangeRequestPolicy.fullFileProbeRange("clen="))
+        assertNull(RangeRequestPolicy.fullFileProbeRange("clen=abc"))
+        assertNull(RangeRequestPolicy.fullFileProbeRange("clen=0"))
+        assertNull(RangeRequestPolicy.fullFileProbeRange("clen=1"))
+    }
+
+    @Test
     fun `chunk length respects unknown remaining and caps at chunk size`() {
-        assertEquals(2L * 1024 * 1024, RangeRequestPolicy.chunkLength(-1L))
-        assertEquals(2L * 1024 * 1024, RangeRequestPolicy.chunkLength(Long.MAX_VALUE))
+        assertEquals(256L * 1024, RangeRequestPolicy.chunkLength(-1L))
+        assertEquals(256L * 1024, RangeRequestPolicy.chunkLength(Long.MAX_VALUE))
         assertEquals(1234L, RangeRequestPolicy.chunkLength(1234L))
         assertEquals(0L, RangeRequestPolicy.chunkLength(0L))
         assertEquals(512L, RangeRequestPolicy.chunkLength(12345L, chunkBytes = 512L))

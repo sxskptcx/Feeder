@@ -10,6 +10,23 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 
+private val YT_CHANNEL_ID_REGEX = Regex("^UC[A-Za-z0-9_-]{22}$")
+private val YT_CHANNEL_HTML_REGEXES = listOf(
+    Regex(""""externalId":"(UC[A-Za-z0-9_-]{22})""""),
+    Regex(""""channelId":"(UC[A-Za-z0-9_-]{22})""""),
+    Regex(""""browseId":"(UC[A-Za-z0-9_-]{22})""""),
+)
+private val VIEW_COUNT_REGEX = Regex("""(\d+(?:\.\d+)?)\s*([kmb])?""")
+private val YT_RSS_ENTRY_REGEX = Regex("""<entry>(.*?)</entry>""", RegexOption.DOT_MATCHES_ALL)
+private val YT_RSS_VIDEO_ID_REGEX = Regex("""<yt:videoId>([^<]+)</yt:videoId>""")
+private val YT_RSS_TITLE_REGEX = Regex("""<title>(.*?)</title>""", RegexOption.DOT_MATCHES_ALL)
+private val YT_RSS_PUBLISHED_REGEX = Regex("""<published>([^<]+)</published>""")
+private val YT_RSS_DESCRIPTION_REGEX = Regex("""<media:description>(.*?)</media:description>""", RegexOption.DOT_MATCHES_ALL)
+private val YT_RSS_THUMB_REGEX = Regex("""<media:thumbnail url="([^"]+)"""")
+private val YT_RSS_VIEWS_REGEX = Regex("""<media:statistics views="(\d+)"""")
+private val YT_RSS_LIKES_REGEX = Regex("""<media:starRating count="(\d+)"""")
+private val LOCKUP_DURATION_REGEX = Regex(""""text":"(\d{1,2}:\d{2}(?::\d{2})?)"""")
+
 /** Pure parsers for direct Creator / Subreddit fetching (JVM-testable). */
 
 internal fun JsonObject.jStr(key: String): String =
@@ -35,7 +52,7 @@ internal fun parseYouTubeChannelIdFromSearch(body: String, handle: String): Stri
                 val cr = el["channelRenderer"] as? JsonObject
                 if (cr != null) {
                     val id = cr.jStr("channelId")
-                    if (Regex("^UC[A-Za-z0-9_-]{22}$").matches(id)) {
+                    if (YT_CHANNEL_ID_REGEX.matches(id)) {
                         val label = (cr.jStr("canonicalBaseUrl") + " " +
                             (cr["title"] as? JsonObject)?.jStr("simpleText").orEmpty()).lowercase()
                         if (wanted.isEmpty() || label.contains(wanted)) candidates.add(0, id) else candidates.add(id)
@@ -52,12 +69,7 @@ internal fun parseYouTubeChannelIdFromSearch(body: String, handle: String): Stri
 }
 
 internal fun parseYouTubeChannelIdFromHtml(html: String): String? {
-    val regexes = listOf(
-        Regex(""""externalId":"(UC[A-Za-z0-9_-]{22})""""),
-        Regex(""""channelId":"(UC[A-Za-z0-9_-]{22})""""),
-        Regex(""""browseId":"(UC[A-Za-z0-9_-]{22})""""),
-    )
-    for (regex in regexes) {
+    for (regex in YT_CHANNEL_HTML_REGEXES) {
         val id = regex.find(html)?.groupValues?.get(1)
         if (!id.isNullOrBlank()) return id
     }
@@ -77,7 +89,7 @@ private fun parseYouTubeDuration(raw: String): Int {
 
 private fun parseYouTubeViewCount(raw: String): Long {
     val lower = raw.lowercase().replace(",", "").trim()
-    val match = Regex("""(\d+(?:\.\d+)?)\s*([kmb])?""").find(lower) ?: return 0L
+    val match = VIEW_COUNT_REGEX.find(lower) ?: return 0L
     val num = match.groupValues[1].toDoubleOrNull() ?: return 0L
     val mult = when (match.groupValues[2]) {
         "k" -> 1_000.0
@@ -96,22 +108,22 @@ internal fun parseYouTubeRssFeed(
     nowMs: Long = System.currentTimeMillis(),
 ): List<FeedItem> {
     if (body.isBlank()) return emptyList()
-    val entries = Regex("""<entry>(.*?)</entry>""", RegexOption.DOT_MATCHES_ALL)
+    val entries = YT_RSS_ENTRY_REGEX
         .findAll(body).map { it.groupValues[1] }.toList()
     val out = ArrayList<FeedItem>()
     for (entry in entries) {
-        val videoId = Regex("""<yt:videoId>([^<]+)</yt:videoId>""").find(entry)
+        val videoId = YT_RSS_VIDEO_ID_REGEX.find(entry)
             ?.groupValues?.get(1)?.trim().orEmpty()
         if (videoId.isBlank()) continue
-        val title = Regex("""<title>(.*?)</title>""", RegexOption.DOT_MATCHES_ALL)
+        val title = YT_RSS_TITLE_REGEX
             .find(entry)?.groupValues?.get(1)?.let(::decodeHtmlEntities)?.trim().orEmpty()
-        val publishedRaw = Regex("""<published>([^<]+)</published>""").find(entry)
+        val publishedRaw = YT_RSS_PUBLISHED_REGEX.find(entry)
             ?.groupValues?.get(1)?.trim().orEmpty()
-        val descriptionRaw = Regex("""<media:description>(.*?)</media:description>""", RegexOption.DOT_MATCHES_ALL)
+        val descriptionRaw = YT_RSS_DESCRIPTION_REGEX
             .find(entry)?.groupValues?.get(1)?.let(::decodeHtmlEntities).orEmpty()
-        val thumb = Regex("""<media:thumbnail url="([^"]+)"""").find(entry)?.groupValues?.get(1).orEmpty()
-        val views = Regex("""<media:statistics views="(\d+)"""").find(entry)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-        val likes = Regex("""<media:starRating count="(\d+)"""").find(entry)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val thumb = YT_RSS_THUMB_REGEX.find(entry)?.groupValues?.get(1).orEmpty()
+        val views = YT_RSS_VIEWS_REGEX.find(entry)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val likes = YT_RSS_LIKES_REGEX.find(entry)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
         val publishedAt = TimeWindowPolicy.parseIso8601Ms(publishedRaw)
             ?: TimeWindowPolicy.parseRelativeAgeMs(publishedRaw, nowMs)
             ?: 0L
@@ -216,7 +228,7 @@ internal fun parseYouTubeChannelVideosHtml(
             ?.get("image").asObj()
             ?.get("sources").asArr()?.firstOrNull().asObj()
             ?.jStr("url").orEmpty()
-        val durationText = Regex(""""text":"(\d{1,2}:\d{2}(?::\d{2})?)"""")
+        val durationText = LOCKUP_DURATION_REGEX
             .find(lockup.toString())?.groupValues?.get(1).orEmpty()
         val item = feedItem(
             pageUrl = "https://www.youtube.com/watch?v=$id",
@@ -266,7 +278,7 @@ internal fun parseYouTubeContinuationPage(
             ?.let(::parseYouTubeViewCount) ?: 0L
         val ageText = parts.firstOrNull { it.contains("ago", ignoreCase = true) }.orEmpty()
         val publishedAt = TimeWindowPolicy.parseRelativeAgeMs(ageText, nowMs) ?: 0L
-        val durationText = Regex(""""text":"(\d{1,2}:\d{2}(?::\d{2})?)"""")
+        val durationText = LOCKUP_DURATION_REGEX
             .find(lockup.toString())?.groupValues?.get(1).orEmpty()
         val item = feedItem(
             pageUrl = "https://www.youtube.com/watch?v=$id",

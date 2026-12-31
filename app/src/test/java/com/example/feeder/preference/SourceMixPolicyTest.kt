@@ -37,15 +37,15 @@ class SourceMixPolicyTest {
     }
 
     @Test
-    fun `empty weights default to fixed 31 30 13 13 13 mix`() {
+    fun `empty weights default to fixed 10 13 9 9 9 mix`() {
         val input = pool(perSource = 60)
         val mixed = SourceMixPolicy.mix(input, emptyMap()) { it.source }
-        val counts = sourcesOf(mixed.take(100)).groupingBy { it }.eachCount()
-        assertEquals(31, counts["YOUTUBE"])
-        assertEquals(30, counts["REDDIT"])
-        assertEquals(13, counts["X"])
-        assertEquals(13, counts["INSTAGRAM"])
-        assertEquals(13, counts["TIKTOK"])
+        val counts = sourcesOf(mixed.take(50)).groupingBy { it }.eachCount()
+        assertEquals(10, counts["YOUTUBE"])
+        assertEquals(13, counts["REDDIT"])
+        assertEquals(9, counts["X"])
+        assertEquals(9, counts["INSTAGRAM"])
+        assertEquals(9, counts["TIKTOK"])
     }
 
     @Test
@@ -127,8 +127,8 @@ class SourceMixPolicyTest {
                 scheduled[key] = (scheduled[key] ?: 0) + 1
             }
         }
-        val firstFive = picked.take(5).map { it.source }.toSet()
-        assertTrue("first5=$firstFive", firstFive.containsAll(SourceWeightPolicy.SOURCES))
+        val firstCycle = picked.take(10).map { it.source }.toSet()
+        assertTrue("first10=$firstCycle", firstCycle.containsAll(SourceWeightPolicy.SOURCES))
         val counts = picked.groupingBy { it.source }.eachCount()
         SourceWeightPolicy.SOURCES.forEach { source ->
             assertTrue("source=$source counts=$counts", (counts[source] ?: 0) >= 1)

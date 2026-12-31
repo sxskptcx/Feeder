@@ -14,6 +14,10 @@ import kotlin.math.roundToLong
  */
 object VideoMetadata {
 
+    private val TAB_FORMFEED = Regex("[\\t\\u000B\\u000C]+")
+    private val SPACES_AROUND_NEWLINE = Regex(" *\\n *")
+    private val MANY_NEWLINES = Regex("\\n{3,}")
+
     /** Longest description kept in memory/storage (UI can still expand it). */
     const val MAX_DESCRIPTION_CHARS = 4_000
 
@@ -28,9 +32,9 @@ object VideoMetadata {
             .replace("\r\n", "\n")
             .replace('\r', '\n')
             .filter { it == '\n' || (it.code >= 0x20 && it.code != 0x7F) }
-        text = text.replace(Regex("[\\t\\u000B\\u000C]+"), " ")
-        text = text.replace(Regex(" *\\n *"), "\n")
-        text = text.replace(Regex("\\n{3,}"), "\n\n")
+        text = text.replace(TAB_FORMFEED, " ")
+        text = text.replace(SPACES_AROUND_NEWLINE, "\n")
+        text = text.replace(MANY_NEWLINES, "\n\n")
         text = text.trim()
         // Archived posts often keep a "[deleted]" selftext even when the post
         // itself is still playable; never show that as a description.
@@ -97,7 +101,7 @@ object VideoMetadata {
 
     /** Bottom discovery query line; "" when the query is blank so UI omits it. */
     fun discoveryQueryLine(query: String): String {
-        val clean = query.replace(Regex("\\s+"), " ").trim()
+        val clean = com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(query).trim()
         if (clean.isEmpty()) return ""
         return "🔍 $clean"
     }

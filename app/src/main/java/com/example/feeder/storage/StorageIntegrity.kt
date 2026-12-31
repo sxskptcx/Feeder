@@ -93,6 +93,52 @@ object StorageIntegrity {
         encodeDefaults = true
     }
 
+    /**
+     * Replaces unpaired UTF-16 surrogates with U+FFFD so UTF-8 disk writes and
+     * checksum verification stay deterministic (a title truncated at an emoji
+     * boundary must never make a document unverifiable).
+     */
+    fun sanitizeUnicode(text: String): String {
+        var needsFix = false
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+                    i += 2
+                    continue
+                }
+                needsFix = true
+                break
+            }
+            if (Character.isLowSurrogate(c)) {
+                needsFix = true
+                break
+            }
+            i++
+        }
+        if (!needsFix) return text
+        val sb = StringBuilder(text.length)
+        i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (Character.isHighSurrogate(c) &&
+                i + 1 < text.length &&
+                Character.isLowSurrogate(text[i + 1])
+            ) {
+                sb.append(c).append(text[i + 1])
+                i += 2
+            } else if (Character.isSurrogate(c)) {
+                sb.append('\uFFFD')
+                i++
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
     /** Stable SHA-256 hex digest used to detect truncation/bit rot. */
     fun sha256(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256")

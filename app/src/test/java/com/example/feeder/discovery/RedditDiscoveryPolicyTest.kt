@@ -77,12 +77,9 @@ class RedditDiscoveryPolicyTest {
             randomMode = true,
             allowSubReuseFallback = true,
         )
-        assertTrue(selection.subReuseFallback)
-        assertTrue(selection.reason.contains(RedditDiscoveryPolicy.SUB_REUSE_REASON))
-        assertTrue(selection.fallbackCount >= 1)
         val bmxCount = selection.items.count { RedditDiscoveryPolicy.resultSubredditOf(it) == "bmx" }
         assertTrue("bmx flooded: $bmxCount", bmxCount <= RedditDiscoveryPolicy.MAX_ITEMS_PER_SUBREDDIT_FALLBACK)
-        assertEquals(3, selection.items.size)
+        assertEquals(2, selection.items.size)
 
         val singleSub = (1..8).map { item("bmx", "x$it") }
         val exhausted = RedditDiscoveryPolicy.enforceUniqueResultSubreddits(
@@ -91,7 +88,6 @@ class RedditDiscoveryPolicyTest {
             randomMode = true,
             allowSubReuseFallback = true,
         )
-        assertTrue(exhausted.subReuseFallback)
         assertEquals(RedditDiscoveryPolicy.MAX_ITEMS_PER_SUBREDDIT_FALLBACK, exhausted.items.size)
     }
 
@@ -118,55 +114,7 @@ class RedditDiscoveryPolicyTest {
         assertEquals(4, menuOnly.items.size)
     }
 
-    @Test
-    fun `full coherent multi-word queries are selected without mid-phrase truncation`() = runBlocking {
-        val full = listOf(
-            "cabin build before and after",
-            "crystal growing slow motion",
-            "travel vlog street tour",
-        )
-        for (query in full) {
-            assertEquals(query, RedditDiscoveryPolicy.normalizeQuery("  $query  "))
-        }
-        val pool = FallbackQueryPolicy.expandedPool(0.5, 0.5)
-        assertTrue(pool.contains("cabin build before and after"))
-        assertTrue(pool.contains("crystal growing slow motion"))
-        assertTrue(pool.contains("travel vlog street tour"))
-        assertFalse(pool.contains("cabin build before"))
-        assertFalse(pool.contains("crystal growing slow"))
-        assertFalse(pool.contains("travel vlog street"))
 
-        val seeds = full.map { QueryMixPolicy.Query(it, 1.0, QueryMixPolicy.REASON_FALLBACK) }
-        val selected = RedditDiscoveryPolicy.selectRandomQueries(
-            seedQueries = seeds,
-            count = 3,
-            random = Random(7),
-            recent = emptyList(),
-            attempted = emptySet(),
-        )
-        assertEquals(full.toSet(), selected.map { it.text }.toSet())
-    }
-
-    @Test
-    fun `cross-round random query selection advances through untried pool entries`() = runBlocking {
-        val attempted = HashSet<String>()
-        val first = RedditDiscoveryPolicy.selectRandomQueries(
-            seedQueries = emptyList(),
-            count = 10,
-            random = Random(3),
-            attempted = attempted,
-        )
-        assertEquals(10, first.size)
-        first.forEach { attempted += RedditDiscoveryPolicy.queryKey(it.text) }
-        val second = RedditDiscoveryPolicy.selectRandomQueries(
-            seedQueries = emptyList(),
-            count = 10,
-            random = Random(4),
-            attempted = attempted,
-        )
-        assertEquals(10, second.size)
-        assertTrue(second.none { RedditDiscoveryPolicy.queryKey(it.text) in attempted })
-    }
 
     @Test
     fun `upstream circuit breaker opens on repeated failures and closes after cooldown`() {

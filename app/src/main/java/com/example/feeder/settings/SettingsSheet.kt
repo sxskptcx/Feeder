@@ -57,11 +57,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.feeder.FeederApplication
+import com.example.feeder.discovery.DiscoveryTelemetry
+import com.example.feeder.discovery.DiscoveryWorker
+import com.example.feeder.discovery.SourceHealthPolicy
 import com.example.feeder.feed.FeedDebug
 import com.example.feeder.graph.sync.EntityHydrationStatus
 import com.example.feeder.graph.sync.EntitySyncWorker
@@ -104,6 +111,7 @@ fun SettingsSheet(
     onClose: () -> Unit,
     onDiscoveryFiltersChanged: () -> Unit = {},
     onDebugModeChanged: (Boolean) -> Unit = {},
+    onMenuMutated: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -115,6 +123,7 @@ fun SettingsSheet(
         app?.entitySync?.status ?: MutableStateFlow<EntityHydrationStatus>(EntityHydrationStatus.Idle)
     }
     val hydrationStatus by hydrationStatusFlow.collectAsState()
+    val discoveryDiagnostics by DiscoveryTelemetry.state.collectAsState()
 
     var stats by remember { mutableStateOf<StorageStats?>(null) }
     var appSettings by remember { mutableStateOf<StoredAppSettings?>(null) }
@@ -126,11 +135,7 @@ fun SettingsSheet(
     var forceTikTokEmbed by remember { mutableStateOf(FeedDebug.forceTikTokEmbed(context)) }
     var forceTikTokPage by remember { mutableStateOf(FeedDebug.forceTikTokPage(context)) }
     var devOverlay by remember { mutableStateOf(FeedDebug.devOverlay(context)) }
-    // Query Lab: inspect the weighted mix instead of scrolling.
-    var queryLabText by remember { mutableStateOf("") }
-    var queryLabComparison by remember { mutableStateOf("") }
-    var queryLabSeed by remember { mutableStateOf("1") }
-    var queryLabBusy by remember { mutableStateOf(false) }
+    val queryLabHost = remember { QueryLabRegistry.hostOrNull() }
 
     // Which action the next folder pick feeds into.
     var pickMode by remember { mutableStateOf(FolderMode.SET) }
@@ -571,6 +576,57 @@ fun SettingsSheet(
                 item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
                 item {
                     Text(
+                        "Instagram Account",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    InstagramConnectionCard()
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
+                        "Sources",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                item {
+                    val pausedLine = SourceHealthPolicy.pausedLabel(discoveryDiagnostics)
+                    if (pausedLine != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = pausedLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    DiscoveryTelemetry.requestInstagramProbe(context)
+                                    DiscoveryWorker.enqueueImmediate(context)
+                                    notify("Probing Instagram…")
+                                },
+                            ) {
+                                Text("Retry probe")
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "All enabled sources available",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                item { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+                item {
+                    Text(
                         "Menu",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
@@ -582,11 +638,14 @@ fun SettingsSheet(
                         eatEventsReader = { storage.loadEatEvents() },
                         onMenuChanged = { updated ->
                             scope.launch {
-                                try {
+                                val saved = try {
                                     repository.updateUserMenu(updated)
+                                    true
                                 } catch (error: Exception) {
                                     Log.w(SETTINGS_TAG, "Failed to sync organized menu", error)
+                                    false
                                 }
+                                if (saved) onMenuMutated()
                             }
                         },
                         compact = true,
@@ -686,111 +745,8 @@ fun SettingsSheet(
                             },
                         )
                     }
-                    item {
-                        QueryLabCard(
-                            text = queryLabText,
-                            seed = queryLabSeed,
-                            busy = queryLabBusy,
-                            onSeedChange = { queryLabSeed = it },
-                            comparisonText = queryLabComparison,
-                            onPreview = {
-                                scope.launch {
-                                    queryLabBusy = true
-                                    try {
-                                        val menu = repository.getUserProfile()
-                                        val allowedLanguages = repository.languageFilter()
-                                        val mix = com.example.feeder.discovery.QueryMixPolicy.mix(
-                                            menu = menu.menuItems.map {
-                                                com.example.feeder.discovery.QueryMixPolicy.MenuSeed(
-                                                    topic = it.topic,
-                                                    weight = it.weight,
-                                                    category = it.category,
-                                                    subcategory = it.subcategory,
-                                                )
-                                            },
-                                            comfort = menu.comfortMix,
-                                            formatMix = menu.formatMix,
-                                            blacklist = repository.getBlacklistedTopics(),
-                                            popularityMix = menu.popularityMix,
-                                            random = kotlin.random.Random(
-                                                queryLabSeed.toIntOrNull() ?: 1,
-                                            ),
-                                            allowedLanguages = allowedLanguages,
-                                        )
-                                        val plan =
-                                            com.example.feeder.discovery.SourceQueryRouter.route(
-                                                mix.queries,
-                                                repository.sourceWeights(),
-                                                allowedLanguages = allowedLanguages,
-                                            )
-                                        queryLabText =
-                                            com.example.feeder.discovery.QueryLabReport.of(
-                                                mix = mix,
-                                                routing = plan,
-                                                allowedLanguages = allowedLanguages,
-                                            ).text
-                                    } finally {
-                                        queryLabBusy = false
-                                    }
-                                }
-                            },
-                            onCompareGraph = {
-                                scope.launch {
-                                    queryLabBusy = true
-                                    try {
-                                        queryLabComparison = withContext(Dispatchers.IO) {
-                                            val menu = repository.getUserProfile()
-                                            val blacklist = repository.getBlacklistedTopics()
-                                            val weights = repository.sourceWeights()
-                                            val seed = queryLabSeed.toIntOrNull() ?: 1
-                                            val holder = app?.entityGraph
-                                            val pool = if (holder == null) {
-                                                com.example.feeder.discovery.GraphQueryPool(
-                                                    fallbackReason = "missing",
-                                                )
-                                            } else {
-                                                com.example.feeder.discovery.GraphQueryProvider(
-                                                    openCore = { holder.existingOrNull()?.core },
-                                                    historyReader = { emptyList() },
-                                                    clock = { System.currentTimeMillis() },
-                                                ).planForProfile(
-                                                    profile = menu,
-                                                    blacklist = blacklist,
-                                                    targetCount =
-                                                        com.example.feeder.discovery.QueryMixPolicy.MAX_QUERIES,
-                                                    noveltyMix = menu.noveltyMix,
-                                                    nowMs = 0L,
-                                                    random = kotlin.random.Random(seed),
-                                                )
-                                            }
-                                            com.example.feeder.discovery.QueryLabComparison.compare(
-                                                menu = menu.menuItems.map {
-                                                    com.example.feeder.discovery.QueryMixPolicy.MenuSeed(
-                                                        topic = it.topic,
-                                                        weight = it.weight,
-                                                        category = it.category,
-                                                        subcategory = it.subcategory,
-                                                    )
-                                                },
-                                                comfort = menu.comfortMix,
-                                                formatMix = menu.formatMix,
-                                                blacklist = blacklist,
-                                                popularityMix = menu.popularityMix,
-                                                seed = seed,
-                                                graphPool = pool,
-                                                sourceWeights = weights,
-                                            ).text
-                                        }
-                                    } catch (error: Exception) {
-                                        Log.w(SETTINGS_TAG, "Query comparison failed", error)
-                                        queryLabComparison =
-                                            "Comparison failed: ${error.javaClass.simpleName}"
-                                    } finally {
-                                        queryLabBusy = false
-                                    }
-                                }
-                            },
-                        )
+                    queryLabHost?.let { host ->
+                        item { host.QueryLabCard(repository, app) }
                     }
                 }
             }
@@ -1000,8 +956,12 @@ private fun DebugModeCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = busy == null) {
+                .clickable(enabled = busy == null, onClickLabel = "Toggle debug mode") {
                     onDebugModeChange(!debugMode)
+                }
+                .semantics {
+                    role = Role.Switch
+                    stateDescription = if (debugMode) "On" else "Off"
                 }
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1054,8 +1014,12 @@ private fun DiscoveryFilterCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = busy == null) {
+                    .clickable(enabled = busy == null, onClickLabel = "Toggle hide Reddit NSFW") {
                         onHideRedditNsfwChange(!hideRedditNsfw)
+                    }
+                    .semantics {
+                        role = Role.Switch
+                        stateDescription = if (hideRedditNsfw) "On" else "Off"
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1090,8 +1054,12 @@ private fun DiscoveryFilterCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = busy == null) {
+                    .clickable(enabled = busy == null, onClickLabel = "Toggle hide AI-generated") {
                         onHideAiGeneratedChange(!hideAiGenerated)
+                    }
+                    .semantics {
+                        role = Role.Switch
+                        stateDescription = if (hideAiGenerated) "On" else "Off"
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {

@@ -131,81 +131,73 @@ class Phase64QueryDedupeTest {
     }
 
     @Test
-    fun `single item menu rotates combos and bare platform across three consecutive refeeds`() {
-        val (runs, history) = simulate(listOf("Fortnite"), runs = 3)
-        val comboRuns = runs.map { run ->
-            menuSlots(run)
-                .filter { !it.second.text.equals("Fortnite", ignoreCase = true) }
-                .map { QueryHistoryCodec.normalizedKey(it.second.text) }
-                .toSet()
+    fun `single item menu cools bare and combos across consecutive refeeds without repeats`() {
+        val (runs, history) = simulate(listOf("Fortnite"), runs = 4)
+        val menuKeysByRun = runs.map { run ->
+            menuSlots(run).mapTo(HashSet()) { QueryHistoryCodec.normalizedKey(it.second.text) }
         }
         for (run in runs) {
             assertEquals(0, run.mix.menuStats.fallbackRepeats)
-            assertTrue(run.mix.menuStats.selectedCombos > 0)
         }
-        for (i in comboRuns.indices) {
-            for (j in i + 1 until comboRuns.size) {
+        assertTrue(
+            "run1 must include bare Fortnite",
+            menuKeysByRun.first().contains(QueryHistoryCodec.normalizedKey("Fortnite")),
+        )
+        // Bare topic is cooled after wire dispatch and never re-dispatched.
+        for (run in runs.drop(1)) {
+            assertFalse(
+                "bare Fortnite repeated in run ${run.run}",
+                menuKeysByRun[run.run - 1].contains(QueryHistoryCodec.normalizedKey("Fortnite")),
+            )
+        }
+        for (i in menuKeysByRun.indices) {
+            for (j in i + 1 until menuKeysByRun.size) {
                 assertTrue(
-                    "combo overlap runs ${i + 1}/${j + 1}: ${comboRuns[i] intersect comboRuns[j]}",
-                    (comboRuns[i] intersect comboRuns[j]).isEmpty(),
+                    "menu overlap runs ${i + 1}/${j + 1}: ${menuKeysByRun[i] intersect menuKeysByRun[j]}",
+                    (menuKeysByRun[i] intersect menuKeysByRun[j]).isEmpty(),
                 )
             }
         }
-        val barePlatformByRun = runs.map { run ->
-            val bare = menuSlots(run).filter { it.second.text.equals("Fortnite", ignoreCase = true) }
-            assertEquals(1, bare.size)
-            bare.single().first
-        }
-        assertEquals(3, barePlatformByRun.toSet().size)
         // No cross-run same-platform menu repeat at all.
         val perPlatform = runs.flatMap { run ->
             menuSlots(run).map { (source, q) -> source to QueryHistoryCodec.normalizedKey(q.text) }
         }
         assertEquals(perPlatform.size, perPlatform.distinct().size)
         assertTrue(history.any { it.query.equals("Fortnite", ignoreCase = true) })
-        assertTrue(history.size > 10)
-
-        // Fourth Refeed exhausts the fresh 10-combo pool and logs the unavoidable repeat.
-        val (fourth, _) = simulate(listOf("Fortnite"), runs = 4)
-        assertTrue(fourth[3].mix.menuStats.fallbackRepeats > 0)
-        assertTrue(fourth[3].mix.menuStats.fallbackReason.contains("exhausted_menu_pool"))
+        // Exhaustion is surfaced clearly instead of silently re-adding cooled combos.
+        assertTrue(
+            "expected exhausted menu pool telemetry",
+            runs.any {
+                it.mix.menuStats.menuExhausted > 0 ||
+                    it.mix.menuStats.fallbackReason.contains("exhausted_menu_pool")
+            },
+        )
     }
 
     @Test
-    fun `three item menu rotates bare platforms and keeps combination cooldown across refeeds`() {
+    fun `three item menu cools bare topics and keeps combination cooldown across refeeds`() {
         val topics = listOf("Fortnite", "Minecraft", "Dune")
         val (runs, history) = simulate(topics, runs = 3)
-        val comboRuns = runs.map { run ->
-            menuSlots(run)
-                .filter { (_, q) -> topics.none { q.text.equals(it, ignoreCase = true) } }
-                .map { QueryHistoryCodec.normalizedKey(it.second.text) }
-                .toSet()
+        val menuKeysByRun = runs.map { run ->
+            menuSlots(run).mapTo(HashSet()) { QueryHistoryCodec.normalizedKey(it.second.text) }
         }
         for (run in runs) {
             assertEquals(0, run.mix.menuStats.fallbackRepeats)
         }
-        for (i in comboRuns.indices) {
-            for (j in i + 1 until comboRuns.size) {
+        for (i in menuKeysByRun.indices) {
+            for (j in i + 1 until menuKeysByRun.size) {
                 assertTrue(
-                    "combo overlap runs ${i + 1}/${j + 1}",
-                    (comboRuns[i] intersect comboRuns[j]).isEmpty(),
+                    "menu overlap runs ${i + 1}/${j + 1}",
+                    (menuKeysByRun[i] intersect menuKeysByRun[j]).isEmpty(),
                 )
             }
         }
-        val bareMappings = runs.map { run ->
-            topics.associateWith { topic ->
-                val bare = menuSlots(run).filter { it.second.text.equals(topic, ignoreCase = true) }
-                assertEquals("$topic bare slots in run ${run.run}", 1, bare.size)
-                bare.single().first
-            }
-        }
-        for (mapping in bareMappings) {
-            // Distinct platforms within one run: no multi-platform bare duplicates.
-            assertEquals(topics.size, mapping.values.toSet().size)
-        }
+        // All topics appear on the first run, then rotate through fresh combos.
         for (topic in topics) {
-            val platforms = bareMappings.map { it.getValue(topic) }
-            assertEquals(3, platforms.toSet().size)
+            assertTrue(
+                "missing topic $topic in run1 menu",
+                menuSlots(runs.first()).any { it.second.menuItem == topic },
+            )
         }
         val menuByPlatform = runs.flatMap { run ->
             menuSlots(run).map { (source, q) -> source to QueryHistoryCodec.normalizedKey(q.text) }
@@ -291,7 +283,7 @@ class Phase64QueryDedupeTest {
         assertEquals(400L, merged.last().lastUsedAtMs)
         assertEquals("Fortnite", merged.last().matchedTopic)
         assertEquals(merged.last(), QueryHistoryCodec.find(merged, "fortnite edits"))
-        assertEquals(600, QueryHistoryCodec.MAX_ENTRIES)
+        assertEquals(2000, QueryHistoryCodec.MAX_ENTRIES)
     }
 
     @Test
@@ -300,44 +292,14 @@ class Phase64QueryDedupeTest {
         val second = FallbackQueryPolicy.expandedPool(0.5, 0.5)
         assertSame(first, second)
         assertEquals(first, second)
-        val audit1 = TopicSuffixPolicy.audit("crystal growing slow motion")
-        val audit2 = TopicSuffixPolicy.audit("crystal growing slow motion")
-        assertSame(audit1, audit2)
         val started = System.nanoTime()
         repeat(100) {
             FallbackQueryPolicy.expandedPool(0.5, 0.5)
-            TopicSuffixPolicy.audit("crystal growing slow motion")
         }
         val elapsedMs = (System.nanoTime() - started) / 1_000_000L
         assertTrue("cached calls took ${elapsedMs}ms", elapsedMs < 100L)
     }
 
-    @Test
-    fun `cached reddit random query selection is fast and cancellation-aware entry point works`() = runBlocking {
-        val warm = RedditDiscoveryPolicy.selectRandomQueries(
-            seedQueries = emptyList(),
-            count = 3,
-            formatMix = 0.5,
-            random = Random(5),
-        )
-        assertEquals(3, warm.size)
-        val fallbackCacheBefore = FallbackQueryPolicy.expandedPoolCacheSize()
-        val auditedCacheBefore = RedditDiscoveryPolicy.auditedFallbackCacheSize()
-        assertTrue(fallbackCacheBefore >= 1)
-        assertTrue(auditedCacheBefore >= 1)
-        val started = System.nanoTime()
-        val again = RedditDiscoveryPolicy.selectRandomQueries(
-            seedQueries = emptyList(),
-            count = 3,
-            formatMix = 0.5,
-            random = Random(6),
-        )
-        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
-        assertEquals(3, again.size)
-        assertTrue("cached selectRandomQueries took ${elapsedMs}ms", elapsedMs < 100L)
-        assertEquals(fallbackCacheBefore, FallbackQueryPolicy.expandedPoolCacheSize())
-        assertEquals(auditedCacheBefore, RedditDiscoveryPolicy.auditedFallbackCacheSize())
-    }
 
     @Test
     fun `round two is skipped when remaining fill budget is below minimal fetch threshold`() = runBlocking {

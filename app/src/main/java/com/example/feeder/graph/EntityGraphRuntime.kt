@@ -71,6 +71,11 @@ class EntityGraphDatabaseHolder(
         )
     }
 
+    /** Drops in-memory planner/bucket caches without closing the DB or touching disk. */
+    fun dropMemoryCaches() {
+        opened?.core?.clearMemoryCaches()
+    }
+
     /** Best-effort close for tests/process teardown; production keeps the singleton open. */
     suspend fun close() {
         openLock.withLock {

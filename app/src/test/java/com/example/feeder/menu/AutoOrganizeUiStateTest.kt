@@ -493,7 +493,7 @@ class AutoOrganizeUiStateTest {
             "app/src/main/java/com/example/feeder/menu/MenuScreen.kt",
         ).readText()
         assertTrue(menu.contains("AutoOrganizeCard"))
-        assertTrue(menu.contains("AutoOrganizeRowBadges"))
+        assertTrue(menu.contains("DiscoveryMenuProjection"))
         // AiContentFilterPolicy remains available and independent.
         assertNotNull(AiContentFilterPolicy)
         assertTrue(
@@ -507,5 +507,16 @@ class AutoOrganizeUiStateTest {
             "app/src/main/java/com/example/feeder/discovery/AiContentFilterPolicy.kt",
         ).readText()
         assertTrue(policySource.contains("isAiGenerated"))
+    }
+
+    @Test
+    fun `auto-organize hint documents automatic threshold and immediate manual suggestions`() {
+        val hint = AutoOrganizeLabels.AUTO_RUN_HINT
+        assertTrue(hint.contains(CookTriggerPolicy.MIN_NEW_EATS.toString()))
+        assertTrue(hint.contains("From 1 video"))
+        assertTrue(hint.contains("unchecked by default"))
+        assertEquals("Skip selected (mark reviewed)", AutoOrganizeLabels.ACTION_MARK_REVIEWED)
+        assertEquals("Discard preview", AutoOrganizeLabels.ACTION_DISCARD)
+        assertEquals("Undo", AutoOrganizeLabels.ACTION_UNDO)
     }
 }

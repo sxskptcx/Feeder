@@ -18,7 +18,21 @@ object AutoOrganizeLabels {
     const val ACTION_CANCEL = "Cancel"
     const val ACTION_UNDO = "Undo"
     const val ACTION_DISCARD = "Discard preview"
+    const val ACTION_RESCAN = "Re-scan all eats"
+    const val ACTION_SELECT_ALL = "Select all"
+    const val ACTION_SELECT_NONE = "Select none"
+    const val ACTION_MARK_REVIEWED = "Skip selected (mark reviewed)"
+    const val GROUP_SUGGESTED = "Suggested topics"
+    const val GROUP_FROM_ONE = "From 1 video"
+    const val SOURCE_VIDEO_LABEL = "From video:"
+    const val FILTERED_LINE = "filtered: blacklist/noise"
+    const val RESCAN_NOTE =
+        "Resets only organized flags — your menu and eat history are never touched"
     const val MODE_ON_DEVICE = "Deterministic · on-device"
+    val AUTO_RUN_HINT =
+        "Automatic runs wait for ${CookTriggerPolicy.MIN_NEW_EATS} new eats. " +
+            "Manual Preview / Auto-organize shows suggestions immediately, including " +
+            "\"From 1 video\" (unchecked by default)."
     const val MODE_NO_AI = "On-device · No AI"
     const val MODE_GRAPH = "Graph + keyword rules"
     const val MODE_FALLBACK = "YAKE! + TF-IDF fallback"
@@ -75,8 +89,87 @@ data class AutoOrganizeUiState(
     val busy: Boolean = false,
     val lastApply: CookApplyResult? = null,
     val lastUndo: CookUndoResult? = null,
+    /** Per-op checkbox selection in the review dialog (canonical topic keys). */
+    val selection: Set<String> = emptySet(),
 ) {
     val showReview: Boolean get() = phase == AutoOrganizePhase.REVIEW && proposal != null
+}
+
+/**
+ * Pure per-item review-selection rules (Bug 1 + Bug 2): default-checked strong
+ * ops, unchecked held-back single-video ops, Select all/none, source video
+ * titles under each suggestion, and the compact filtered-count line.
+ */
+object CookReviewSelectionPolicy {
+
+    /** Stable selection key for one reviewable op row. */
+    fun keyOf(op: CookMenuOp): String =
+        LabelPolicy.canonicalLabel(op.topic) + "|" + op.itemId
+
+    /** Default selection: strong/recurring ops checked; held-back single-eat ops unchecked. */
+    fun initialSelection(proposal: CookProposal): Set<String> =
+        proposal.ops
+            .filter { it.type != CookOpType.REMOVE_STALE && it.topic.isNotBlank() }
+            .filter { !ThemeGroundingPolicy.isHeldReason(it.groundingReason) }
+            .map(::keyOf)
+            .toSet()
+
+    fun selectAll(proposal: CookProposal): Set<String> =
+        proposal.ops
+            .filter { it.type != CookOpType.REMOVE_STALE && it.topic.isNotBlank() }
+            .map(::keyOf)
+            .toSet()
+
+    fun selectNone(): Set<String> = emptySet()
+
+    fun toggle(selection: Set<String>, op: CookMenuOp): Set<String> {
+        val key = keyOf(op)
+        return if (key in selection) selection - key else selection + key
+    }
+
+    /** Ops actually applied by the current selection. */
+    fun checkedOps(proposal: CookProposal, selection: Set<String>): List<CookMenuOp> =
+        proposal.ops.filter { op ->
+            op.type == CookOpType.REMOVE_STALE || keyOf(op) in selection
+        }
+
+    /** Strongly corroborated / recurring suggestions (checked by default). */
+    fun suggestedOps(proposal: CookProposal): List<CookMenuOp> =
+        proposal.ops.filter { op ->
+            op.type != CookOpType.REMOVE_STALE &&
+                !ThemeGroundingPolicy.isHeldReason(op.groundingReason)
+        }
+
+    /** Clean single-video suggestions the user can add with one tap (Bug 2). */
+    fun fromOneVideoOps(proposal: CookProposal): List<CookMenuOp> =
+        proposal.ops.filter { op ->
+            op.type != CookOpType.REMOVE_STALE &&
+                ThemeGroundingPolicy.isHeldReason(op.groundingReason)
+        }
+
+    /** Titles of the eaten videos that produced a suggestion. */
+    fun sourceVideoTitles(op: CookMenuOp, proposal: CookProposal): List<String> =
+        op.sourceEatIds.mapNotNull { videoId ->
+            proposal.inspectedEatEvents
+                .firstOrNull { it.videoId == videoId }
+                ?.title
+                ?.takeIf { it.isNotBlank() }
+        }.distinct().take(3)
+
+    /** Compact honest line for silently filtered junk, e.g. "3 filtered: blacklist/noise". */
+    fun filteredLine(proposal: CookProposal): String? {
+        val count = proposal.filteredJunkEatCount
+        return if (count > 0) "$count ${AutoOrganizeLabels.FILTERED_LINE}" else null
+    }
+
+    /** The CookReview passed to applyProposal for the current selection. */
+    fun reviewFor(proposal: CookProposal, selection: Set<String>): CookReview =
+        CookReview(
+            acceptedTopics = checkedOps(proposal, selection)
+                .filter { it.type != CookOpType.REMOVE_STALE }
+                .map { LabelPolicy.canonicalLabel(it.topic) }
+                .toSet(),
+        )
 }
 
 /** Honest row badge mapping for menu cards (no AI badges on menu rows). */
@@ -286,6 +379,7 @@ object AutoOrganizeStateReducer {
         return base.copy(
             phase = AutoOrganizePhase.REVIEW,
             proposal = proposal,
+            selection = CookReviewSelectionPolicy.initialSelection(proposal),
             message = if (proposal.ops.isEmpty()) {
                 AutoOrganizeLabels.NO_CLEAR_THEMES
             } else {
@@ -310,15 +404,22 @@ object AutoOrganizeStateReducer {
         val proposal = outcome.proposal
         if (proposal != null) {
             val emptyOps = proposal.ops.isEmpty()
+            val suggested = CookReviewSelectionPolicy.suggestedOps(proposal).size
+            val fromOne = CookReviewSelectionPolicy.fromOneVideoOps(proposal).size
             return state.copy(
                 phase = AutoOrganizePhase.REVIEW,
                 busy = false,
                 proposal = proposal,
-                message = if (emptyOps) {
-                    AutoOrganizeLabels.NO_CLEAR_THEMES
-                } else {
-                    val n = proposal.ops.size
-                    "Review $n proposed change${if (n == 1) "" else "s"}"
+                selection = CookReviewSelectionPolicy.initialSelection(proposal),
+                message = when {
+                    emptyOps -> AutoOrganizeLabels.NO_CLEAR_THEMES
+                    fromOne > 0 && suggested == 0 ->
+                        "Review $fromOne topic${if (fromOne == 1) "" else "s"} from 1 video"
+                    else -> {
+                        val n = proposal.ops.size
+                        "Review $n proposed change${if (n == 1) "" else "s"}" +
+                            if (fromOne > 0) " ($fromOne from 1 video)" else ""
+                    }
                 },
                 error = false,
             )
@@ -350,9 +451,28 @@ object AutoOrganizeStateReducer {
         phase = AutoOrganizePhase.IDLE,
         busy = false,
         proposal = null,
+        selection = emptySet(),
         message = "",
         error = false,
     )
+
+    /** Select-all / select-none / single toggle in the review dialog. */
+    fun onSelectionChange(
+        state: AutoOrganizeUiState,
+        selection: Set<String>,
+    ): AutoOrganizeUiState = state.copy(selection = selection)
+
+    /** Re-scan finished: flags-only reset, eats are reviewable again. */
+    fun onRescanDone(state: AutoOrganizeUiState, pendingEats: Int): AutoOrganizeUiState =
+        state.copy(
+            busy = false,
+            message = if (pendingEats > 0) {
+                "Re-scan ready · ${pendingEats} eat(s) to review"
+            } else {
+                "Re-scan ready · nothing new to review"
+            },
+            error = false,
+        )
 
     fun applyStarted(state: AutoOrganizeUiState): AutoOrganizeUiState =
         state.copy(busy = true, error = false)

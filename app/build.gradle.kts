@@ -1,10 +1,47 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlinSerialization)
 }
 
+val keystoreProperties = Properties().apply {
+    val propertiesFile = rootProject.file("keystore.properties")
+    if (propertiesFile.exists()) {
+        propertiesFile.inputStream().use { load(it) }
+    }
+}
+
+fun releaseSigningValue(key: String, env: String): String? =
+    keystoreProperties.getProperty(key)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(env)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFilePath = releaseSigningValue("storeFile", "FEEDER_KEYSTORE_PATH")
+val releaseStorePassword = releaseSigningValue("storePassword", "FEEDER_KEYSTORE_PASSWORD")
+val releaseKeyAlias = releaseSigningValue("keyAlias", "FEEDER_KEY_ALIAS")
+val releaseKeyPassword = releaseSigningValue("keyPassword", "FEEDER_KEY_PASSWORD")
+val hasReleaseSigning = listOf(
+    releaseStoreFilePath,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { it != null }
+
+fun expandUserHome(path: String): String =
+    if (path.startsWith("~/")) System.getProperty("user.home") + path.substring(1) else path
+
 android {
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(expandUserHome(releaseStoreFilePath!!))
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
     namespace = "com.example.feeder"
     compileSdk {
         // Coil 3.7.0 requires compiling against android-37.1+ APIs.
@@ -15,8 +52,8 @@ android {
         applicationId = "com.example.feeder"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -47,6 +84,9 @@ android {
 
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
@@ -93,6 +133,8 @@ dependencies {
     implementation(libs.androidx.sqlite.bundled)
     // Phase 6.3: non-secret Reddit session status metadata only
     implementation(libs.androidx.datastore.preferences)
+    // Instagram same-origin WebView read-only document-start fetch hook
+    implementation(libs.androidx.webkit)
     // Phase 2: Media3 datasource for cache-aware data sources
     implementation(libs.androidx.media3.datasource)
     // Saved Videos: Coil 3 image loading (shared OkHttp network stack)

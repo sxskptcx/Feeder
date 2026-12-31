@@ -374,7 +374,7 @@ class YakeKeyphraseExtractorTest {
 }
 
 /**
- * Read-only smoke test over the fixed 30-eat Cook fixture (`docs/benchmarks/cook_before.json`).
+ * Read-only smoke test over the fixed 30-eat Cook fixture (`app/src/test/resources/benchmarks/cook_before.json`).
  * Prints top keyphrases per eat plus total batch latency and asserts no crashes/junk and
  * latency well under 200 ms for the 30-eat batch.
  */
@@ -556,6 +556,6 @@ class YakeKeyphraseExtractorFixtureTest {
         }
 
         private fun fixtureFile(): File =
-            File(repoRoot(), "docs/benchmarks/cook_before.json")
+            File(repoRoot(), "app/src/test/resources/benchmarks/cook_before.json")
     }
 }

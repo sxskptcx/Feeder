@@ -22,9 +22,77 @@ import kotlin.random.Random
  */
 object SubredditDeckPolicy {
 
-    const val SFW_POOL_SIZE: Int = 400
+    const val SFW_POOL_SIZE: Int = 1200
+
+    /** SFW tag tokens that strongly indicate video/clip communities in the bundled index. */
+    private val VIDEO_TAG_TOKENS: Set<String> = setOf(
+        "video", "videos", "vid", "vids", "clip", "clips", "footage", "gifs", "gif",
+        "highlight", "highlights", "movies", "movie", "animation", "anime", "dashcam",
+        "drone", "timelapse", "combatfootage", "mechanical_gifs", "mp4", "gifv",
+    )
+
+    private fun isVideoTagged(entry: SubredditEntry): Boolean =
+        entry.keywords.substringBefore(' ')
+            .lowercase()
+            .split(',')
+            .any { it.trim() in VIDEO_TAG_TOKENS }
+
+    private val SFW_EXTRA_BLOCKLIST: List<String> = listOf(
+        "porn", "nsfw", "gonewild", "onlyfans", "hentai", "sex", "sexy", "nude", "naked",
+        "boobs", "tits", "titties", "ass", "milf", "upskirt", "lingerie", "bikini", "celebs",
+        "celebrity", "curvy", "thick", "ebony", "femboy", "transfem", "bbw", "jerk",
+        "cum", "fetish", "bdsm", "escort", "stripper", "camgirl", "fap", "butt", "booty",
+        "thigh", "babe",
+        // Obvious NSFW/edge tokens that some public bank rows are missing
+        // over_18 flags for (default open discovery must stay safe).
+        "incest", "3some", "threesome", "cuckold", "swinger", "orgy", "rape",
+        "gore", "guro", "beheading", "disturbing", "yogapants", "fnia",
+        "loli", "shota", "pedo", "leak",
+        // Profanity / war-gore / personal dump community names observed in
+        // the open pool audit (not suitable for default open discovery).
+        "fuckyou", "combatfootage", "ukraine", "warporn", "liveleak",
+    )
+
+    /**
+     * Piracy / link-dump / directory / low-quality community names excluded
+     * from the default open-discovery pool (never from explicit user scopes).
+     */
+    private val LOW_QUALITY_NAME_REGEX = Regex(
+        """(?i)(fullmovies?|fullmovieson|watchmovies?|moviesonline|movieonline|fullmovieswatchonline|123movies|fmovies|soap2day|""" +
+            """fullmoviesonsockshare|freemoviesonline|moviestream|dvdcollection|fullmoviegifs|fulllengthfilms|""" +
+            """animepiracy|digitalpiracy|gamepiracy|piracy|torrents?|warez|keygen|opendirectories|""" +
+            """linkdump|wallpaperdump|tiktokdump|movieleaks|tvleaks|leaks?$|""" +
+            """bestoftheinternet|best_favs|my_best_favs|favsdump)""",
+    )
+
+    private val OF_SUFFIX_REGEX = Regex(""".*[a-z]OF$""")
+
+    /** Per-category ceiling for open-pool balance (General/Movies & TV no longer dominate). */
+    const val OPEN_CATEGORY_CAP: Int = 60
+
+    internal fun isUnsafeName(name: String): Boolean {
+        val lower = name.lowercase()
+        if (RedditNsfwPolicy.isKnownSfwEdgeName(name)) return false
+        if (OF_SUFFIX_REGEX.matches(name)) return true
+        return SFW_EXTRA_BLOCKLIST.any { token ->
+            if (token == "ass") {
+                lower == "ass" || lower.startsWith("ass") && !lower.startsWith("assass") ||
+                    lower.endsWith("ass") || lower.contains("_ass")
+            } else {
+                lower.contains(token)
+            }
+        }
+    }
+
+    internal fun isLowQualityCommunity(name: String): Boolean =
+        LOW_QUALITY_NAME_REGEX.containsMatchIn(name)
+
+    private fun isSafeAndQuality(entry: SubredditEntry): Boolean =
+        !isUnsafeName(entry.name) && !isLowQualityCommunity(entry.name) && !entry.over18
     const val NSFW_POOL_SIZE: Int = 80
     const val SFW_MIN_SUBSCRIBERS: Long = 10_000L
+    /** Minimum video-first pool size before falling back to generic SFW rows. */
+    private const val MIN_OPEN_POOL: Int = 120
     const val NSFW_MIN_SUBSCRIBERS: Long = 10_000L
 
     /** Rolling cooldown window persisted across fetches (40-60 recently used). */
@@ -172,13 +240,30 @@ object SubredditDeckPolicy {
             val lower = name.lowercase()
             if (lower.contains('?')) continue
             if (!seen.add(lower)) continue
-            if (lower in nsfwNames || RedditNsfwPolicy.isKnownNsfwSubreddit(name)) continue
+            if (lower in nsfwNames || RedditNsfwPolicy.isKnownNsfwSubreddit(name) || isUnsafeName(name)) continue
             val metadata = byName[lower]
             if (metadata != null && metadata.over18) continue
             out += metadata ?: SubredditEntry(name = name, category = "Curated", over18 = false)
         }
-        // Augment with the highest-subscriber SFW rows from the bundled index
-        // (useful for custom/test indices and keeps the pool at SFW_POOL_SIZE).
+        // Augment with video-tagged SFW communities from the bundled index
+        // (larger fresh pool keeps long-lived seen-URL dedupe from starving the
+        // curated 400-subreddit set), then fill any remaining slots with top
+        // SFW communities.
+        if (entries.isNotEmpty()) {
+            val extras = topBySubscribers(
+                entries = entries,
+                limit = (SFW_POOL_SIZE - out.size).coerceAtLeast(0),
+                predicate = { entry ->
+                    val lower = entry.name.lowercase()
+                    lower !in seen && lower !in nsfwNames &&
+                        entry.subscribers >= SFW_MIN_SUBSCRIBERS &&
+                        !entry.over18 && !RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name) &&
+                        !isUnsafeName(entry.name) && isVideoTagged(entry)
+                },
+            )
+            out += extras
+            for (e in extras) seen += e.name.lowercase()
+        }
         if (out.size < SFW_POOL_SIZE && entries.isNotEmpty()) {
             val extras = topBySubscribers(
                 entries = entries,
@@ -187,10 +272,101 @@ object SubredditDeckPolicy {
                     val lower = entry.name.lowercase()
                     lower !in seen && lower !in nsfwNames &&
                         entry.subscribers >= SFW_MIN_SUBSCRIBERS &&
-                        !entry.over18 && !RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name)
+                        !entry.over18 && !RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name) &&
+                        !isUnsafeName(entry.name)
                 },
             )
             out += extras
+        }
+        return out
+    }
+
+    /**
+     * Video-first SFW pool for empty-menu open Reddit discovery:
+     *  - curated SFW communities that are video-tagged in the bundled index,
+     *  - plus video-tagged SFW communities from the full bundled bank, capped
+     *    per category so one huge category (e.g. Movies & TV) cannot dominate,
+     *  - plus curated entries missing from the index / not yet tagged, then a
+     *    top-SFW fallback only if the pool would otherwise be too small.
+     * Every row is SFW; NSFW stays in its own opt-in pool.
+     */
+    fun openPool(entries: List<SubredditEntry> = emptyList()): List<SubredditEntry> {
+        if (entries.isEmpty()) return sfwPool(emptyList())
+        val byName = entries.associateBy { it.name.lowercase() }
+        val nsfwNames = CURATED_NSFW_SUBREDDITS.mapTo(HashSet()) { it.lowercase() }
+        val seen = HashSet<String>()
+        val out = ArrayList<SubredditEntry>(SFW_POOL_SIZE)
+        val perCategory = HashMap<String, Int>()
+        fun safe(entry: SubredditEntry): Boolean {
+            val lower = entry.name.lowercase()
+            return lower !in nsfwNames &&
+                !RedditNsfwPolicy.isKnownNsfwSubreddit(entry.name) &&
+                isSafeAndQuality(entry)
+        }
+        fun add(entry: SubredditEntry, categoryCap: Int = OPEN_CATEGORY_CAP): Boolean {
+            if (out.size >= SFW_POOL_SIZE) return false
+            val lower = entry.name.lowercase()
+            if (lower in seen) return false
+            val category = entry.category.ifBlank { "General" }
+            val count = perCategory[category] ?: 0
+            // Curated anchors missing from a sparse bank are not bank rows and
+            // stay exempt from the per-category bank cap.
+            if (categoryCap > 0 && category != "Curated" && count >= categoryCap) return false
+            seen += lower
+            out += entry
+            perCategory[category] = count + 1
+            return true
+        }
+        // 1. Curated video-tagged communities (orthogonal curated domains).
+        for (name in CURATED_SFW_SUBREDDITS) {
+            val lower = name.lowercase()
+            val metadata = byName[lower]
+            if (metadata != null) {
+                if (safe(metadata) && isVideoTagged(metadata)) add(metadata)
+            } else if (safe(SubredditEntry(name = name, category = "Curated"))) {
+                // Missing from the bank: keep curated anchor with a video tag.
+                add(
+                    SubredditEntry(
+                        name = name,
+                        category = "Curated",
+                        keywords = "video",
+                        subscribers = SFW_MIN_SUBSCRIBERS,
+                    ),
+                )
+            }
+        }
+        // 2. Video-tagged SFW communities from the full bank, category-capped
+        //    so General/Movies & TV cannot crowd out Science/Nature/Tech/etc.
+        val candidates = entries.asSequence()
+            .filter { entry ->
+                entry.subscribers >= SFW_MIN_SUBSCRIBERS &&
+                    safe(entry) && isVideoTagged(entry) &&
+                    entry.name.lowercase() !in seen
+            }
+            .sortedByDescending { it.subscribers }
+        for (entry in candidates) {
+            if (out.size >= SFW_POOL_SIZE) break
+            add(entry)
+        }
+        // 3. Fill any remaining slots from curated SFW entries even if under-tagged,
+        //    then top SFW bank entries so a sparse/old asset never dead-ends.
+        if (out.size < SFW_POOL_SIZE) {
+            for (name in CURATED_SFW_SUBREDDITS) {
+                if (out.size >= SFW_POOL_SIZE) break
+                val entry = byName[name.lowercase()] ?: SubredditEntry(name = name, category = "Curated")
+                if (safe(entry)) add(entry)
+            }
+        }
+        if (out.size < MIN_OPEN_POOL && entries.isNotEmpty()) {
+            val extras = topBySubscribers(
+                entries = entries,
+                limit = SFW_POOL_SIZE - out.size,
+                predicate = { entry ->
+                    entry.subscribers >= SFW_MIN_SUBSCRIBERS &&
+                        safe(entry) && entry.name.lowercase() !in seen
+                },
+            )
+            for (entry in extras) add(entry, categoryCap = 0)
         }
         return out
     }
@@ -272,9 +448,14 @@ object SubredditDeckPolicy {
         private val random: Random = Random.Default,
         remainingSfw: Collection<String> = emptyList(),
         remainingNsfw: Collection<String> = emptyList(),
+        failedSubreddits: Collection<String> = emptySet(),
     ) {
-        private val cooldownSet: Set<String> = cooldown
+        private val cooldownSet: Set<String> = (cooldown + failedSubreddits)
             .map { it.trim().removePrefix("r/").lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        private val failedSet: Set<String> = failedSubreddits
+            .map { it.trim().removePrefix("r/").trim().lowercase() }
             .filter { it.isNotEmpty() }
             .toSet()
 
@@ -313,13 +494,22 @@ object SubredditDeckPolicy {
             pool: List<String>,
         ) {
             val poolSet = pool.toSet()
+            // Restored queues must honor persisted cooldown + failed entries.
             val restored = saved.asSequence()
-                .map { it.trim().lowercase() }
-                .filter { it in poolSet }
+                .map { it.trim().removePrefix("r/").lowercase() }
+                .filter { it in poolSet && it !in cooldownSet && it !in failedSet }
                 .distinct()
                 .toList()
             if (restored.isNotEmpty()) {
+                // Newly added pool entries (e.g. expanded SFW pool) were never
+                // visited: serve them first, then continue the restored cycle.
+                val restoredSet = restored.toSet()
+                val additions = pool.asSequence()
+                    .filter { it !in restoredSet && it !in cooldownSet && it !in failedSet }
+                    .shuffled(random)
+                    .toList()
                 queue.addAll(restored)
+                queue.addAll(additions)
             } else if (pool.isNotEmpty()) {
                 refillCycle(queue, pool)
             }
@@ -367,9 +557,9 @@ object SubredditDeckPolicy {
                 }
                 val name = queue.removeFirst()
                 if (name !in poolSet) continue
-                if (name in blocked) {
-                    // Failed/excluded subreddit: remove from this cycle rather
-                    // than repeating it as a replacement.
+                if (name in blocked || name in cooldownSet || name in failedSet) {
+                    // Failed/excluded/cooling subreddit: never dispatched again
+                    // by this deck instance.
                     continue
                 }
                 if (name in usedThisDeck) {
@@ -432,7 +622,9 @@ object SubredditDeckPolicy {
             exclude: Collection<String>,
             wantNsfw: Boolean = false,
         ): String? {
-            val blocked = exclude.mapTo(HashSet()) { it.trim().lowercase() }
+            val blocked = (exclude + cooldownSet + failedSet).mapTo(HashSet()) {
+                it.trim().removePrefix("r/").trim().lowercase()
+            }
             val pickNsfw = wantNsfw && nsfwNames.isNotEmpty()
             return if (pickNsfw) {
                 draw(nsfwQueue, nsfwNames, nsfwSet, blocked)
@@ -445,6 +637,36 @@ object SubredditDeckPolicy {
         val remainingSfwNames: List<String> get() = sfwQueue.toList()
         val remainingNsfwNames: List<String> get() = nsfwQueue.toList()
         val hasNsfwPool: Boolean get() = nsfwNames.isNotEmpty()
+    }
+
+    /**
+     * Empty-menu direct browse draw: pulls up to [count] unique subreddits
+     * straight from the shuffled deck without generating fallback labels or
+     * running SubredditMatcher. Honors persisted cooldown/failed exclusions
+     * (passed in [exclude]) and never repeats a name within this draw.
+     */
+    fun drawDirectBrowse(
+        deck: Deck,
+        count: Int,
+        exclude: Collection<String> = emptySet(),
+    ): List<String> {
+        val target = count.coerceIn(0, 120)
+        if (target <= 0) return emptyList()
+        val blocked = exclude.mapTo(HashSet()) {
+            it.trim().removePrefix("r/").trim().lowercase()
+        }.filterTo(HashSet()) { it.isNotEmpty() }
+        val out = ArrayList<String>(target)
+        repeat(target) {
+            val next = deck.drawUnique(
+                preferred = emptyList(),
+                wantNsfw = false,
+                exclude = blocked + out,
+            ) ?: return out
+            val clean = RedditDiscoveryPolicy.normalizeSubreddit(next)
+            if (clean.isEmpty() || clean in out) return@repeat
+            out += clean
+        }
+        return out
     }
 
     /**

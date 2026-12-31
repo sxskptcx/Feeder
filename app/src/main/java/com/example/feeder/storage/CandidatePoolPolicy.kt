@@ -38,8 +38,7 @@ internal object CandidatePoolPolicy {
      * Keeps at most [targets] unplayed rows per source (first rows win),
      * preserving every played/rejected history row. Used to bring a pool that
      * was filled under older/equal weights or stale rules back to the current
-     * per-source quota (e.g. IG/TikTok at 13/12, not 20/20 in the balanced
-     * 25/25/25 split). Pure JVM, deterministic.
+     * per-source quota. Pure JVM, deterministic.
      */
     fun trimUnplayedToTargets(
         rows: List<FeedItem>,

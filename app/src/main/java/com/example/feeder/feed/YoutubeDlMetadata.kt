@@ -80,6 +80,7 @@ object YoutubeDlMetadataParser {
     private val SPEAKER_ARROW = Regex("(?:>>+|<<+)")
     private val LEADING_SPEAKER_DASH = Regex("^(?:-|–|—|•)\\s+")
     private val MULTI_SPACE = Regex("\\s+")
+    private val CHAPTER_WS = Regex("[\\r\\n\\t]+")
 
     private val FILLER_PREFIXES: List<Regex> = listOf(
         Regex("(?i)^(?:hey|hi|hello|yo|sup|what's up|whats up)(?: guys| everyone| everybody| friends| there)?[\\s,!.;:\\-–—]+"),
@@ -128,8 +129,8 @@ object YoutubeDlMetadataParser {
     fun cleanChapterTitle(raw: String): String {
         var title = raw
             .replace('\u00A0', ' ')
-            .replace(Regex("[\\r\\n\\t]+"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(CHAPTER_WS, " ")
+            .replace(MULTI_SPACE, " ")
             .trim()
             .trim('-', '–', '—', '|', ':', '.', ',', ' ')
         if (title.length < 2) return ""
@@ -407,7 +408,7 @@ object CaptionSnippetPolicy {
         connection.readTimeout = timeoutMs
         connection.instanceFollowRedirects = true
         connection.setRequestProperty("Accept", "application/json,text/plain,*/*")
-        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Feeder/1.0")
+        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Feeder/0.1.0")
         return try {
             val code = connection.responseCode
             if (code !in 200..299) return null

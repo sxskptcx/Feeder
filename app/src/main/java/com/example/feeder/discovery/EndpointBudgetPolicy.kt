@@ -48,7 +48,7 @@ object EndpointBudgetPolicy {
         return outcome.name
     }
 
-    // YouTube endpoints (InnerTube primary, Piped/Invidious backups)
+    // YouTube endpoint (InnerTube primary; legacy Piped/Invidious removed)
     const val YT_INNERTUBE = "innertube"
 
     // Reddit endpoints: authenticated Shreddit WebView primary when connected;

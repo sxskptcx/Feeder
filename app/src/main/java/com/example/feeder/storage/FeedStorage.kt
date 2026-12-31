@@ -6,8 +6,11 @@ import com.example.feeder.evidence.EatEnrichmentPolicy
 import com.example.feeder.evidence.StoredEatEnrichment
 import com.example.feeder.evidence.StoredEnrichmentEntry
 import com.example.feeder.menu.MenuPolicy
-import com.example.feeder.discovery.StoredTikTokGraph
-import com.example.feeder.discovery.TikTokSnowballPolicy
+import com.example.feeder.discovery.DiscoveryLedger
+import com.example.feeder.discovery.MenuMutationStore
+import com.example.feeder.discovery.MenuRecoveryPolicy
+import com.example.feeder.discovery.MenuTopicTombstoneStore
+import com.example.feeder.discovery.PrefetchBufferStore
 import com.example.feeder.menu.BlacklistPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -209,10 +212,25 @@ data class StoredMenuItem(
     val searchInSubreddits: Boolean = false,
 )
 
+/**
+ * User-managed menu category. Categories are purely UI organization metadata:
+ * they are never part of the discovery projection and never affect queries,
+ * routing, subreddit discovery, weights or funnel results.
+ */
+@Serializable
+data class StoredCategory(
+    val id: String,
+    val name: String,
+    /** UI collapse state persisted across restarts. */
+    val collapsed: Boolean = false,
+)
+
 /** The user's complete editable menu. */
 @Serializable
 data class StoredUserProfile(
     val menuItems: List<StoredMenuItem> = emptyList(),
+    /** User-managed UI categories (create/rename/delete/collapse freely). */
+    val categories: List<StoredCategory> = emptyList(),
     val totalEats: Int = 0,
     val lastUpdated: Long = 0,
     /**
@@ -418,7 +436,6 @@ class FeedStorage private constructor(
     private var eatEventsCache: List<StoredEatEvent>? = null
     private var eatenUrlsCache: Set<String>? = null
     private var eatEnrichmentCache: List<StoredEnrichmentEntry>? = null
-    private var tiktokGraphCache: StoredTikTokGraph? = null
 
     init {
         writeScope.launch {
@@ -725,6 +742,9 @@ class FeedStorage private constructor(
         if (targetSources.isEmpty()) return@io 0
         flushPendingFlagsUnlocked()
         val all = loadCandidatesUnlocked(applyPending = false)
+        val clearedUnplayed = all.count { row ->
+            !row.played && !row.rejected && row.source.trim().uppercase() in targetSources
+        }
         val kept = all.filter { row ->
             row.played || row.rejected || row.source.trim().uppercase() !in targetSources
         }
@@ -733,7 +753,8 @@ class FeedStorage private constructor(
         saveCandidatesUnlocked(kept + added)
         Log.i(
             STORAGE_TAG,
-            "Refeed updated ${targetSources.sorted()}: added ${added.size}, kept ${kept.size} rows",
+            "Refeed updated ${targetSources.sorted()}: added ${added.size}, " +
+                "replaced $clearedUnplayed unplayed row(s)",
         )
         added.size
     }
@@ -1013,34 +1034,6 @@ class FeedStorage private constructor(
     }
 
     // ------------------------------------------------------------------
-    // TikTok snowball graph (C5)
-    // ------------------------------------------------------------------
-
-    suspend fun loadTikTokGraph(): TikTokSnowballPolicy.Graph = io {
-        val cached = tiktokGraphCache
-        if (cached != null) return@io cached.toGraph()
-        val text = readPayload(StorageFiles.TIKTOK_GRAPH)
-        val stored = if (text == null) {
-            StoredTikTokGraph()
-        } else {
-            try {
-                json.decodeFromString<StoredTikTokGraph>(text)
-            } catch (error: Exception) {
-                Log.w(STORAGE_TAG, "Corrupt TikTok graph; ignoring", error)
-                StoredTikTokGraph()
-            }
-        }
-        tiktokGraphCache = stored
-        stored.toGraph()
-    }
-
-    suspend fun saveTikTokGraph(graph: TikTokSnowballPolicy.Graph) = io {
-        val stored = StoredTikTokGraph.from(graph)
-        writePayload(StorageFiles.TIKTOK_GRAPH, fullJson.encodeToString(stored))
-        tiktokGraphCache = stored
-    }
-
-    // ------------------------------------------------------------------
     // User Menu
     // ------------------------------------------------------------------
 
@@ -1049,23 +1042,58 @@ class FeedStorage private constructor(
         val safe = profile.copy(
             noveltyMix = MenuPolicy.sanitizeNoveltyMix(profile.noveltyMix),
         )
-        writePayload(StorageFiles.USER_MENU, json.encodeToString(safe))
+        val payload = json.encodeToString(safe)
+        writePayload(StorageFiles.USER_MENU, payload)
+        MenuMutationStore(appContext).recordMenuSaved(
+            StorageIntegrity.sha256(payload),
+            safe.menuItems.isEmpty(),
+        )
+        // Only a semantic menu/dial change invalidates the prefetched buffer;
+        // an unchanged Refeed save (lastUpdated only) must keep it swap-ready.
+        invalidatePrefetchIfFingerprintChanged(
+            profile = safe,
+            settings = appSettingsCache ?: runCatching { loadAppSettingsUnlocked() }.getOrNull()
+                ?: StoredAppSettings(),
+            reason = "profile_changed",
+        )
     }
 
     /** Load the user profile from disk. */
     suspend fun loadUserProfile(): StoredUserProfile = io { loadUserProfileUnlocked() }
 
     private suspend fun loadUserProfileUnlocked(): StoredUserProfile {
-        val text = readPayload(StorageFiles.USER_MENU) ?: return StoredUserProfile()
+        val entry = store.read(StorageFiles.USER_MENU) ?: return StoredUserProfile()
+        val guard = MenuMutationStore(appContext)
+        if (MenuRecoveryPolicy.shouldRejectBackup(
+                fromBackup = entry.fromBackup,
+                backupPayloadSha256 = StorageIntegrity.sha256(entry.payload),
+                recordedLatestSha256 = guard.lastSavedMenuSha256(),
+                persistedMenuEmpty = guard.isMenuEmpty(),
+            )
+        ) {
+            // The backup slot predates the latest committed menu (e.g. deleted
+            // items) or the menu is known empty. Never resurrect ghost items.
+            Log.w(STORAGE_TAG, "Rejected stale user-menu backup generation")
+            return StoredUserProfile()
+        }
         return try {
-            val decoded = json.decodeFromString<StoredUserProfile>(text)
+            val decoded = json.decodeFromString<StoredUserProfile>(entry.payload)
             val sanitized = MenuPolicy.sanitizeProfile(decoded)
             val migrated = MenuPolicy.migrateLegacyMenu(sanitized)
             if (migrated != decoded) {
-                writePayload(StorageFiles.USER_MENU, json.encodeToString(migrated))
+                val payload = json.encodeToString(migrated)
+                writePayload(StorageFiles.USER_MENU, payload)
+                guard.recordMenuSaved(StorageIntegrity.sha256(payload), migrated.menuItems.isEmpty())
                 Log.i(STORAGE_TAG, "Sanitized/migrated user profile on load")
             }
-            migrated
+            val (clean, removed) = MenuRecoveryPolicy.filterTombstoned(
+                migrated,
+                MenuTopicTombstoneStore(appContext).load(),
+            )
+            if (removed > 0) {
+                Log.w(STORAGE_TAG, "Filtered $removed tombstoned menu item(s) on load")
+            }
+            clean
         } catch (error: Exception) {
             Log.w(STORAGE_TAG, "Corrupt user-menu payload", error)
             StoredUserProfile()
@@ -1216,6 +1244,29 @@ class FeedStorage private constructor(
         watchHistoryCache = null
         applyWatchHistoryRetentionUnlocked(forceWrite = true)
         maybeCompactCandidatesUnlocked(force = true)
+        // Settings/blacklist/language/source-weight changes invalidate prefetch
+        // only when the semantic fingerprint actually changes.
+        invalidatePrefetchIfFingerprintChanged(
+            profile = runCatching { loadUserProfileUnlocked() }.getOrNull() ?: StoredUserProfile(),
+            settings = sanitized,
+            reason = "settings_changed",
+        )
+    }
+
+    private fun invalidatePrefetchIfFingerprintChanged(
+        profile: StoredUserProfile,
+        settings: StoredAppSettings,
+        reason: String,
+    ) {
+        val state = PrefetchBufferStore.load(appContext)
+        if (state.items.isEmpty() && state.fingerprint.isBlank()) return
+        val weights = com.example.feeder.discovery.SourceWeightPolicy.sanitize(settings.sourceWeights)
+        val fingerprint = com.example.feeder.discovery.PrefetchBufferPolicy.fingerprint(
+            profile, settings, weights,
+        )
+        if (state.fingerprint != fingerprint) {
+            PrefetchBufferStore.invalidate(appContext, reason)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1332,6 +1383,19 @@ class FeedStorage private constructor(
         // the compaction above, but clear them defensively.
         candidateJournal.clear()
         watchJournal.clear()
+        if (StorageFiles.USER_MENU in restored) {
+            // A restore is a menu mutation too: refresh the backup guard,
+            // bump the monotonic revision and invalidate staged/stale ledger
+            // state so old staged cards cannot survive a restored menu.
+            val payload = payloads[StorageFiles.USER_MENU].orEmpty()
+            val menuEmpty = runCatching {
+                json.decodeFromString<StoredUserProfile>(payload).menuItems.isEmpty()
+            }.getOrDefault(false)
+            val guard = MenuMutationStore(appContext)
+            val revision = guard.bumpRevision(menuEmpty)
+            guard.recordMenuSaved(StorageIntegrity.sha256(payload), menuEmpty)
+            DiscoveryLedger.recordMenuMutation(appContext, revision, menuEmpty, snapshotAt)
+        }
         val localNames = StorageFiles.dataFilesIn(backend.list())
         invalidateAllCaches()
         RestoreResult(
@@ -1372,7 +1436,6 @@ class FeedStorage private constructor(
         eatEventsCache = null
         eatenUrlsCache = null
         eatEnrichmentCache = null
-        tiktokGraphCache = null
     }
 
     companion object {

@@ -142,20 +142,21 @@ class ShredditParserTest {
     }
 
     @Test
-    fun `route builders keep shreddit urls modern and scoped params intact`() {
-        val search = ShredditProtocol.searchRoutes("videos", "nature", "relevance", "year", 25)
-        assertTrue(search.first().startsWith("https://www.reddit.com/r/videos/search/"))
-        assertTrue(search.first().contains("q=nature"))
-        assertTrue(search.first().contains("restrict_sr=on"))
-        assertTrue(search.any { it.contains("https://www.reddit.com/svc/shreddit/r/videos/search/") })
-        assertFalse(search.any { it.contains("old.reddit.com") })
+    fun `browse route builders keep shreddit urls modern and support top time windows`() {
         val browse = ShredditProtocol.browseRoutes("videos", "hot", 25, "t3_cursor")
         assertTrue(browse.first().startsWith("https://www.reddit.com/svc/shreddit/community-more-posts/hot/"))
         assertTrue(browse.first().contains("name=videos"))
         assertTrue(browse.first().contains("t=DAY"))
         assertTrue(browse.first().contains("after=t3_cursor"))
         assertTrue(browse.any { it.startsWith("https://www.reddit.com/r/videos/hot/") })
-        assertFalse((search + browse).any { it.contains("old.reddit.com") })
+        val topWeek = ShredditProtocol.browseRoutes("nature", "top", 25, null, "week")
+        assertTrue(topWeek.first().contains("t=WEEK"))
+        assertFalse(browse.any { it.contains("old.reddit.com") })
+        // Post search route builder has been removed entirely.
+        val hasSearchRouteMethod = ShredditProtocol::class.java.declaredMethods.any {
+            it.name == "searchRoutes"
+        }
+        assertFalse(hasSearchRouteMethod)
     }
 
     @Test

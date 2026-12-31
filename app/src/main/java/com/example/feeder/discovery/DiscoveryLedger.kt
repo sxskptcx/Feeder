@@ -53,6 +53,10 @@ data class DiscoveryLedgerState(
      * topics best; never derived from watchtime or engagement.
      */
     val sourceMenuMatch: Map<String, Double> = emptyMap(),
+    /** Menu revision this ledger state was last reconciled against. */
+    val menuRevision: Long = 0L,
+    /** Menu revision that produced [stagedItems]; -1 = legacy/none. */
+    val stagedMenuRevision: Long = -1L,
 )
 
 object DiscoveryLedger {
@@ -75,18 +79,90 @@ object DiscoveryLedger {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val loaded = store.getString(KEY_STATE, null)?.let { raw ->
                 runCatching { json.decodeFromString<DiscoveryLedgerState>(raw) }.getOrNull()
+            } ?: DiscoveryLedgerState()
+            val currentRevision = MenuMutationStore(context.applicationContext).currentRevision()
+            val stale = loaded.menuRevision != currentRevision ||
+                (loaded.stagedItems.isNotEmpty() && loaded.stagedMenuRevision != currentRevision)
+            val reconciled = if (stale) {
+                loaded.copy(
+                    menuRevision = currentRevision,
+                    stagedMenuRevision = -1L,
+                    stagedItems = emptyList(),
+                    sourceMenuMatch = emptyMap(),
+                    queryFailures = emptyMap(),
+                )
+            } else {
+                loaded
             }
             prefs = store
-            _state.value = loaded ?: DiscoveryLedgerState()
+            _state.value = reconciled
+            if (reconciled != loaded) {
+                store.edit().putString(KEY_STATE, json.encodeToString(reconciled)).apply()
+            }
         }
     }
 
     fun current(): DiscoveryLedgerState = _state.value
 
+    /**
+     * Menu mutation invalidation: persist the new menu revision and drop every
+     * staged/pending artifact derived from the previous menu. Empty-menu
+     * mutations also mark a refeed pending for regeneration.
+     */
+    fun recordMenuMutation(
+        context: Context,
+        menuRevision: Long,
+        menuEmpty: Boolean,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        init(context)
+        update {
+            it.copy(
+                menuRevision = menuRevision,
+                stagedMenuRevision = -1L,
+                stagedItems = emptyList(),
+                sourceMenuMatch = emptyMap(),
+                queryFailures = emptyMap(),
+                pendingDeficits = emptyMap(),
+                refeedPending = it.refeedPending || menuEmpty,
+                updatedAt = now,
+            )
+        }
+    }
+
+    /** Drops stale staged/ledger state whenever the stored revision is old. */
+    fun reconcileMenuRevision(
+        context: Context,
+        currentMenuRevision: Long,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        init(context)
+        var changed = false
+        update { state ->
+            val stale = state.menuRevision != currentMenuRevision ||
+                (state.stagedItems.isNotEmpty() && state.stagedMenuRevision != currentMenuRevision)
+            if (!stale) {
+                state
+            } else {
+                changed = true
+                state.copy(
+                    menuRevision = currentMenuRevision,
+                    stagedMenuRevision = -1L,
+                    stagedItems = emptyList(),
+                    sourceMenuMatch = emptyMap(),
+                    queryFailures = emptyMap(),
+                    updatedAt = now,
+                )
+            }
+        }
+        return changed
+    }
+
     fun recordRefeedPending(
         context: Context,
         deficits: Map<String, Int>,
         now: Long = System.currentTimeMillis(),
+        menuRevision: Long = MenuMutationStore(context).currentRevision(),
     ) {
         init(context)
         update {
@@ -97,6 +173,8 @@ object DiscoveryLedger {
                 updatedAt = now,
                 // A fresh manual Refeed starts a brand-new staged generation.
                 stagedItems = emptyList(),
+                stagedMenuRevision = -1L,
+                menuRevision = menuRevision,
                 // Menu/dials may have changed; old match scores are stale.
                 sourceMenuMatch = emptyMap(),
             )
@@ -109,12 +187,15 @@ object DiscoveryLedger {
         deficits: Map<String, Int>,
         round: Int,
         now: Long = System.currentTimeMillis(),
+        menuRevision: Long = MenuMutationStore(context).currentRevision(),
     ) {
         init(context)
         update {
             it.copy(
                 refeedPending = true,
                 stagedItems = stagedItems.take(200),
+                stagedMenuRevision = if (stagedItems.isEmpty()) -1L else menuRevision,
+                menuRevision = menuRevision,
                 pendingDeficits = deficits.filterValues { v -> v > 0 },
                 round = round,
                 updatedAt = now,
@@ -149,6 +230,7 @@ object DiscoveryLedger {
         stagedItems: List<FeedItem>,
         deficits: Map<String, Int>,
         now: Long = System.currentTimeMillis(),
+        menuRevision: Long = MenuMutationStore(context).currentRevision(),
     ) {
         init(context)
         update {
@@ -156,6 +238,8 @@ object DiscoveryLedger {
                 generation = it.generation + 1L,
                 refeedPending = true,
                 stagedItems = stagedItems.take(200),
+                stagedMenuRevision = if (stagedItems.isEmpty()) -1L else menuRevision,
+                menuRevision = menuRevision,
                 pendingDeficits = deficits.filterValues { v -> v > 0 },
                 updatedAt = now,
                 lastCommitAt = now,
@@ -188,6 +272,7 @@ object DiscoveryLedger {
                 updatedAt = now,
                 lastCommitAt = now,
                 stagedItems = emptyList(),
+                stagedMenuRevision = -1L,
             )
         }
     }
@@ -207,6 +292,7 @@ object DiscoveryLedger {
                 updatedAt = now,
                 lastCommitAt = now,
                 stagedItems = emptyList(),
+                stagedMenuRevision = -1L,
             )
         }
     }

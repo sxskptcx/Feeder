@@ -15,29 +15,6 @@ import org.junit.Test
 class DiscoveryParseTest {
 
     @Test
-    fun `invidious search maps video entries only`() {
-        val body = """
-            [
-              {"type":"video","videoId":"aqz-KE-bpKQ","title":"Big Buck Bunny","author":"Blender","lengthSeconds":596,"viewCount":9000000,"description":"A giant rabbit short.","videoThumbnails":[{"quality":"medium","url":"https://i.ytimg.com/vi/aqz-KE-bpKQ/mq.jpg"}]},
-              {"type":"channel","author":"SomeChannel"},
-              {"type":"video","videoId":"dQw4w9WgXcQ","title":"Doc","author":"Docs","lengthSeconds":7200,"viewCount":42,"videoThumbnails":[]}
-            ]
-        """.trimIndent()
-        val items = parseInvidiousVideoArray(body)
-        assertEquals(2, items.size)
-        val first = items[0]
-        assertEquals("YOUTUBE", first.source)
-        assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", first.pageUrl)
-        assertEquals("Big Buck Bunny", first.title)
-        assertEquals("Blender", first.creator)
-        assertEquals(596, first.durationSec)
-        assertEquals(9_000_000L, first.viewCount)
-        assertEquals("A giant rabbit short.", first.description)
-        assertTrue(first.thumbnailUrl.startsWith("https://"))
-        assertEquals(7200, items[1].durationSec)
-    }
-
-    @Test
     fun `instagram links are extracted in every post shape`() {
         val html = """
             <a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.instagram.com%2Freel%2FDfrnryxvGcK%2F">reel</a>
@@ -68,28 +45,6 @@ class DiscoveryParseTest {
         assertTrue(urls.contains("https://www.instagram.com/reel/AbCdeFghIjk/"))
         assertTrue(urls.contains("https://www.instagram.com/tv/ZyXwVu12345/"))
         assertFalse(urls.any { it.contains("/p/") })
-    }
-
-    @Test
-    fun `piped search and nextpage fixture parse into the same youtube item shape`() {
-        val body = """
-            {"nextpage":"tok123","items":[
-              {"type":"stream","url":"/watch?v=dQw4w9WgXcQ","title":"Piped Vi","uploaderName":"Uploader","thumbnail":"https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg","duration":213,"views":123456,"shortDescription":"  desc  "},
-              {"type":"channel","url":"/channel/UC123","name":"Channel"},
-              {"type":"stream","url":"/watch?v=short","title":"Bad id"},
-              {"type":"stream","url":"/watch?v=aaaaaaaaaaa","title":"[Private video]"}
-            ]}
-        """.trimIndent()
-        val items = parsePipedSearch(body)
-        assertEquals(1, items.size)
-        val item = items.single()
-        assertEquals("YOUTUBE", item.source)
-        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", item.pageUrl)
-        assertEquals("Piped Vi", item.title)
-        assertEquals("Uploader", item.creator)
-        assertEquals(213, item.durationSec)
-        assertEquals(123456L, item.viewCount)
-        assertEquals("desc", item.description)
     }
 
     @Test
@@ -176,22 +131,6 @@ class DiscoveryParseTest {
         assertEquals(15, items[0].durationSec)
         assertEquals("TIKTOK", items[1].source)
         assertEquals("https://www.tiktok.com/@someone/video/123", items[1].pageUrl)
-    }
-
-    @Test
-    fun `invidious skips live premium paid and malformed entries`() {
-        val body = """
-            [
-              {"type":"video","videoId":"aqz-KE-bpKQ","title":"Good","author":"A","lengthSeconds":60},
-              {"type":"video","videoId":"dQw4w9WgXcQ","title":"Live","author":"B","liveNow":true},
-              {"type":"video","videoId":"aaaaaaaaaaa","title":"Paid","author":"C","paid":true},
-              {"type":"video","videoId":"bbbbbbbbbbb","title":"Premium","author":"D","premium":true},
-              {"type":"video","videoId":"not11chars","title":"Bad id","author":"E"}
-            ]
-        """.trimIndent()
-        val items = parseInvidiousVideoArray(body)
-        assertEquals(1, items.size)
-        assertEquals("https://www.youtube.com/watch?v=aqz-KE-bpKQ", items[0].pageUrl)
     }
 
     @Test

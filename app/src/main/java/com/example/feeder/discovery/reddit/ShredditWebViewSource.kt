@@ -38,7 +38,7 @@ class ShredditWebViewSource(
     private val sessionConnected: () -> Boolean,
     private val allowNsfw: () -> Boolean = { false },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val jitterMs: LongRange = 250L..600L,
+    private val jitterMs: LongRange = 600L..1_200L,
     private val logger: (String) -> Unit = {},
     private val maxSearchCandidates: Int = MAX_SEARCH_CANDIDATES,
 ) : RedditSubredditSource {
@@ -46,8 +46,8 @@ class ShredditWebViewSource(
     override val mode: RedditSourceMode = RedditSourceMode.AUTHENTICATED_SHREDDIT
 
     private val pacingMutex = Mutex()
-    /** Max 2 same-origin fetches in flight; request starts stay paced by jitter. */
-    private val concurrency = Semaphore(2)
+    /** One same-origin fetch at a time; request starts stay paced by jitter. */
+    private val concurrency = Semaphore(1)
 
     @Volatile
     private var lastRequestAtMs: Long = 0L
@@ -58,6 +58,67 @@ class ShredditWebViewSource(
     override fun isAvailable(): Boolean =
         sessionConnected() && clockMs() >= cooldownUntilMs
 
+    /** Clears a stale 429 cooldown after a fresh manual login. */
+    fun clearCooldown() {
+        cooldownUntilMs = 0L
+    }
+
+    private data class Classified(
+        val outcome: RedditFetchOutcome,
+        val authFailure: Boolean,
+        val errorCode: String,
+    )
+
+    private fun classifyHttpFailure(status: Int, finalUrl: String, body: String): Classified {
+        if (status == 401) return Classified(RedditFetchOutcome.EXPIRED, true, "HTTP_401")
+        if (status == 403) {
+            val challenge = ShredditProtocol.hasChallengeMarker(body)
+            val login = ShredditProtocol.isLoginOrRegisterUrl(finalUrl) ||
+                ShredditProtocol.hasLoginMarker(body)
+            return when {
+                login -> Classified(RedditFetchOutcome.EXPIRED, true, "HTTP_403_LOGIN")
+                challenge -> Classified(RedditFetchOutcome.CHALLENGED, true, "HTTP_403_CHALLENGE")
+                else -> Classified(RedditFetchOutcome.ERROR, false, "HTTP_403_TARGET")
+            }
+        }
+        return Classified(RedditFetchOutcome.ERROR, false, "HTTP_$status")
+    }
+
+    private fun classifyBody(
+        status: Int,
+        finalUrl: String,
+        body: String,
+        postTagCount: Int,
+    ): Classified? {
+        if (status !in 200..299) return null
+        if (ShredditProtocol.isLoginOrRegisterUrl(finalUrl)) {
+            return Classified(RedditFetchOutcome.EXPIRED, true, "LOGIN_REDIRECT")
+        }
+        if (postTagCount > 0) return null
+        if (ShredditProtocol.hasLoginMarker(body)) {
+            return Classified(RedditFetchOutcome.EXPIRED, true, "LOGIN_MARKER")
+        }
+        // HTTP 200 full app-shell HTML with no <shreddit-post> elements is a
+        // per-target markup/NSFW/route anomaly, not proof that the global
+        // Reddit login is challenged. Generic shell JS contains words like
+        // "captcha", so checking challenge markers first used to poison the
+        // whole session on a single subreddit (e.g. r/LSD partial route).
+        if (body.contains("<shreddit-app", ignoreCase = true) || body.length >= 120_000) {
+            return Classified(RedditFetchOutcome.ERROR, false, "APP_SHELL_NO_POSTS")
+        }
+        if (ShredditProtocol.hasChallengeMarker(body)) {
+            return Classified(RedditFetchOutcome.CHALLENGED, true, "CHALLENGE_MARKER")
+        }
+        if (ShredditProtocol.hasValidEmptyState(body)) {
+            return Classified(RedditFetchOutcome.EMPTY, false, "EMPTY_STATE")
+        }
+        // Modern Shreddit app-shell / markup change without auth markers:
+        // per-target failure, never global session poisoning.
+        return Classified(RedditFetchOutcome.ERROR, false, "APP_SHELL_EMPTY")
+    }
+
+    // Reddit post search is intentionally disabled/removed. Only subreddit
+    // browse (hot/new/top time windows) is supported.
     override suspend fun search(
         subreddit: String,
         query: String,
@@ -65,14 +126,10 @@ class ShredditWebViewSource(
         timeWindow: String,
         limit: Int,
         afterCursor: String?,
-    ): RedditFetchResult = search(
-        subreddit = subreddit,
-        query = query,
-        sort = sort,
-        timeWindow = timeWindow,
-        limit = limit,
-        afterCursor = afterCursor,
-        excludedPostIds = emptySet(),
+    ): RedditFetchResult = RedditFetchResult(
+        mode = mode,
+        outcome = RedditFetchOutcome.UNAVAILABLE,
+        errorCode = "POST_SEARCH_REMOVED",
     )
 
     override suspend fun search(
@@ -83,374 +140,7 @@ class ShredditWebViewSource(
         limit: Int,
         afterCursor: String?,
         excludedPostIds: Set<String>,
-    ): RedditFetchResult {
-        if (!sessionConnected()) {
-            return RedditFetchResult(
-                mode = mode,
-                outcome = RedditFetchOutcome.UNAVAILABLE,
-                errorCode = "NOT_CONNECTED",
-            )
-        }
-        if (clockMs() < cooldownUntilMs) {
-            return RedditFetchResult(
-                mode = mode,
-                outcome = RedditFetchOutcome.THROTTLED,
-                errorCode = "COOLDOWN",
-            )
-        }
-        val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty() || limit <= 0) {
-            return RedditFetchResult(mode = mode, outcome = RedditFetchOutcome.EMPTY)
-        }
-        val routes = ShredditProtocol.searchRoutes(
-            subreddit = subreddit,
-            query = cleanQuery,
-            sort = sort,
-            timeWindow = timeWindow,
-            limit = limit,
-            afterCursor = afterCursor,
-        )
-        return performSearch(routes, subreddit, limit, excludedPostIds)
-    }
-
-    private suspend fun performSearch(
-        routes: List<String>,
-        subreddit: String,
-        limit: Int,
-        excludedPostIds: Set<String>,
-    ): RedditFetchResult {
-        val started = clockMs()
-        var lastFailure = RedditFetchResult(
-            mode = mode,
-            outcome = RedditFetchOutcome.ERROR,
-            errorCode = "NO_ROUTE",
-        )
-        for (route in routes) {
-            val elapsed = (clockMs() - started).coerceAtLeast(0L)
-            val remaining = SEARCH_BUDGET_MS - elapsed
-            if (remaining < 1_200L) break
-            val timeoutMs = minOf(PER_REQUEST_TIMEOUT_MS, remaining).coerceAtLeast(1_200L)
-            val response = executePaced(route, timeoutMs)
-            val routeLatency = (clockMs() - started).coerceAtLeast(0L)
-            val errorCode = response.errorCode
-            if (!errorCode.isNullOrBlank()) {
-                lastFailure = RedditFetchResult(
-                    mode = mode,
-                    outcome = RedditFetchOutcome.ERROR,
-                    errorCode = errorCode,
-                    route = route,
-                    latencyMs = routeLatency,
-                )
-                break
-            }
-            val status = response.status
-            if (status == 429) {
-                val backoff = maxOf(
-                    MIN_429_COOLDOWN_MS,
-                    (response.retryAfterSec.coerceAtLeast(0L) * 1_000L).coerceAtMost(MAX_429_COOLDOWN_MS),
-                )
-                cooldownUntilMs = clockMs() + backoff
-                logger("mode=${mode.name} route=$route outcome=THROTTLED httpStatus=429 cooldownMs=$backoff")
-                return RedditFetchResult(
-                    mode = mode,
-                    outcome = RedditFetchOutcome.THROTTLED,
-                    statusCode = 429,
-                    errorCode = "HTTP_429",
-                    route = route,
-                    latencyMs = routeLatency,
-                )
-            }
-            if (status == 401 || status == 403) {
-                val outcome = ShredditProtocol.classifyResponse(status, response.finalUrl, response.body, 0)
-                    ?: RedditFetchOutcome.EXPIRED
-                return RedditFetchResult(
-                    mode = mode,
-                    outcome = outcome,
-                    statusCode = status,
-                    errorCode = "HTTP_$status",
-                    route = route,
-                    latencyMs = routeLatency,
-                )
-            }
-            if (status in ROUTE_MISMATCH_STATUSES) {
-                lastFailure = RedditFetchResult(
-                    mode = mode,
-                    outcome = RedditFetchOutcome.ERROR,
-                    statusCode = status,
-                    errorCode = "HTTP_$status",
-                    route = route,
-                    latencyMs = routeLatency,
-                )
-                continue
-            }
-            if (status !in 200..299) {
-                lastFailure = RedditFetchResult(
-                    mode = mode,
-                    outcome = RedditFetchOutcome.ERROR,
-                    statusCode = status,
-                    errorCode = "HTTP_$status",
-                    route = route,
-                    latencyMs = routeLatency,
-                )
-                continue
-            }
-            if (!route.contains("/svc/shreddit")) {
-                // Live-verified search HTML route: parse search SDUI units,
-                // pre-filter obvious non-video / already-seen units, then
-                // resolve only the best canonical post pages carrying <shreddit-post>.
-                val rawHits = ShredditProtocol.parseSearchPage(
-                    html = response.body,
-                    subredditHint = subreddit,
-                    limit = 20,
-                )
-                if (rawHits.isEmpty()) {
-                    val direct = ShredditProtocol.parsePosts(
-                        html = response.body,
-                        subredditHint = subreddit,
-                        allowNsfw = allowNsfw(),
-                        limit = limit,
-                    )
-                    if (direct.items.isNotEmpty()) {
-                        return RedditFetchResult(
-                            items = direct.items,
-                            mode = mode,
-                            afterCursor = direct.afterCursor,
-                            outcome = RedditFetchOutcome.SUCCESS,
-                            statusCode = status,
-                            route = route,
-                            latencyMs = routeLatency,
-                            totalPostsSeen = direct.totalPostTags,
-                        )
-                    }
-                    val classification = ShredditProtocol.classifyResponse(
-                        status = status,
-                        finalUrl = response.finalUrl.ifBlank { route },
-                        body = response.body,
-                        postTagCount = direct.totalPostTags,
-                    )
-                    if (classification == RedditFetchOutcome.EMPTY) {
-                        return RedditFetchResult(
-                            mode = mode,
-                            outcome = RedditFetchOutcome.EMPTY,
-                            statusCode = status,
-                            route = route,
-                            latencyMs = routeLatency,
-                        )
-                    }
-                    val outcome = classification ?: RedditFetchOutcome.CHALLENGED
-                    val code = if (outcome == RedditFetchOutcome.CHALLENGED &&
-                        !ShredditProtocol.hasChallengeMarker(response.body) &&
-                        !ShredditProtocol.hasLoginMarker(response.body)
-                    ) {
-                        "APP_SHELL_EMPTY"
-                    } else {
-                        outcome.name
-                    }
-                    logger(
-                        "mode=${mode.name} route=$route outcome=$outcome httpStatus=$status " +
-                            "error=$code finalUrl=${response.finalUrl} searchUnits=0 bodyLen=${response.body.length}",
-                    )
-                    return RedditFetchResult(
-                        mode = mode,
-                        outcome = outcome,
-                        statusCode = status,
-                        errorCode = code,
-                        route = route,
-                        latencyMs = routeLatency,
-                    )
-                }
-                val excludedLower = excludedPostIds
-                    .mapTo(HashSet()) { it.trim().removePrefix("t3_").lowercase() }
-                var prefilteredSeen = 0
-                var prefilteredNonVideo = 0
-                var prefilteredNsfw = 0
-                val allowNsfwNow = allowNsfw()
-                val filteredHits = rawHits.filter { hit ->
-                    when {
-                        hit.postId.lowercase() in excludedLower -> {
-                            prefilteredSeen++
-                            false
-                        }
-                        hit.nsfw && !allowNsfwNow -> {
-                            prefilteredNsfw++
-                            false
-                        }
-                        hit.isNonVideoHint -> {
-                            prefilteredNonVideo++
-                            false
-                        }
-                        else -> true
-                    }
-                }
-                val hits = filteredHits.sortedWith(
-                    compareByDescending<ShredditProtocol.ShredditSearchHit> { it.isVideoHint }
-                        .thenByDescending { it.score },
-                )
-                if (hits.isEmpty()) {
-                    val empty = RedditFetchResult(
-                        mode = mode,
-                        outcome = RedditFetchOutcome.EMPTY,
-                        statusCode = status,
-                        errorCode = "NO_VIDEO_POSTS",
-                        route = route,
-                        latencyMs = (clockMs() - started).coerceAtLeast(0L),
-                        totalPostsSeen = rawHits.size,
-                    )
-                    logger(
-                        "mode=${mode.name} route=$route outcome=EMPTY searchUnits=${rawHits.size} " +
-                            "prefilteredNonVideo=$prefilteredNonVideo prefilteredSeen=$prefilteredSeen " +
-                            "prefilteredNsfw=$prefilteredNsfw candidates=0 canonicalChecked=0 " +
-                            "latencyMs=${empty.latencyMs}",
-                    )
-                    return empty
-                }
-                val resolved = ArrayList<FeedItem>()
-                val seenUrls = HashSet<String>()
-                val candidates = hits.take(maxSearchCandidates.coerceAtLeast(1))
-                var canonicalChecked = 0
-                var canonicalFetched = 0
-                var canonicalCached = 0
-                var lastCanonicalFailure: RedditFetchResult? = null
-                var offset = 0
-                while (offset < candidates.size && resolved.size < limit &&
-                    clockMs() - started < SEARCH_BUDGET_MS - 1_200L
-                ) {
-                    val batch = candidates.drop(offset).take(CANONICAL_BATCH_SIZE)
-                    offset += batch.size
-                    val batchResults = coroutineScope {
-                        batch.map { hit ->
-                            async { fetchCanonicalCandidate(hit) }
-                        }.awaitAll()
-                    }
-                    for (outcome in batchResults) {
-                        canonicalChecked++
-                        if (outcome.cached) canonicalCached++ else canonicalFetched++
-                        if (outcome.fatal != null) return outcome.fatal
-                        if (outcome.failure != null) lastCanonicalFailure = outcome.failure
-                        val item = outcome.item ?: continue
-                        if (seenUrls.add(item.pageUrl)) resolved += item
-                        if (resolved.size >= limit) break
-                    }
-                }
-                if (resolved.isNotEmpty()) {
-                    logger(
-                        "mode=${mode.name} route=$route outcome=SUCCESS searchUnits=${rawHits.size} " +
-                            "prefilteredNonVideo=$prefilteredNonVideo prefilteredSeen=$prefilteredSeen " +
-                            "prefilteredNsfw=$prefilteredNsfw candidates=${candidates.size} " +
-                            "canonicalChecked=$canonicalChecked canonicalFetched=$canonicalFetched " +
-                            "canonicalCached=$canonicalCached videos=${resolved.size} " +
-                            "latencyMs=${(clockMs() - started).coerceAtLeast(0L)}",
-                    )
-                    return RedditFetchResult(
-                        items = resolved,
-                        mode = mode,
-                        outcome = RedditFetchOutcome.SUCCESS,
-                        statusCode = status,
-                        route = route,
-                        latencyMs = (clockMs() - started).coerceAtLeast(0L),
-                        totalPostsSeen = rawHits.size,
-                    )
-                }
-                val noVideo = RedditFetchResult(
-                    mode = mode,
-                    outcome = RedditFetchOutcome.EMPTY,
-                    statusCode = status,
-                    errorCode = lastCanonicalFailure?.errorCode ?: "NO_VIDEO_POSTS",
-                    route = route,
-                    latencyMs = (clockMs() - started).coerceAtLeast(0L),
-                    totalPostsSeen = rawHits.size,
-                )
-                logger(
-                    "mode=${mode.name} route=$route outcome=EMPTY searchUnits=${rawHits.size} " +
-                        "prefilteredNonVideo=$prefilteredNonVideo prefilteredSeen=$prefilteredSeen " +
-                        "prefilteredNsfw=$prefilteredNsfw candidates=${candidates.size} " +
-                        "canonicalChecked=$canonicalChecked canonicalFetched=$canonicalFetched " +
-                        "canonicalCached=$canonicalCached error=${noVideo.errorCode} " +
-                        "latencyMs=${noVideo.latencyMs}",
-                )
-                return noVideo
-            }
-            // Legacy /svc/shreddit search route (live probe: returns full app
-            // shell without <shreddit-post> elements). Parse strictly and try
-            // the next route on app-shell markup.
-            val parsed = ShredditProtocol.parsePosts(
-                html = response.body,
-                subredditHint = subreddit,
-                allowNsfw = allowNsfw(),
-                limit = limit,
-            )
-            if (parsed.totalPostTags == 0 && response.body.contains("<shreddit-app", ignoreCase = true)) {
-                lastFailure = RedditFetchResult(
-                    mode = mode,
-                    outcome = RedditFetchOutcome.ERROR,
-                    statusCode = status,
-                    errorCode = "APP_SHELL_NO_POSTS",
-                    route = route,
-                    latencyMs = routeLatency,
-                )
-                continue
-            }
-            val classification = ShredditProtocol.classifyResponse(
-                status,
-                response.finalUrl.ifBlank { route },
-                response.body,
-                parsed.totalPostTags,
-            )
-            if (classification != null) {
-                if (classification == RedditFetchOutcome.EMPTY) {
-                    return RedditFetchResult(
-                        mode = mode,
-                        afterCursor = parsed.afterCursor,
-                        outcome = RedditFetchOutcome.EMPTY,
-                        statusCode = status,
-                        route = route,
-                        latencyMs = routeLatency,
-                        totalPostsSeen = parsed.totalPostTags,
-                    )
-                }
-                val code = if (classification == RedditFetchOutcome.CHALLENGED &&
-                    !ShredditProtocol.hasChallengeMarker(response.body) &&
-                    !ShredditProtocol.hasLoginMarker(response.body)
-                ) {
-                    "APP_SHELL_EMPTY"
-                } else {
-                    classification.name
-                }
-                return RedditFetchResult(
-                    mode = mode,
-                    outcome = classification,
-                    statusCode = status,
-                    errorCode = code,
-                    route = route,
-                    latencyMs = routeLatency,
-                    totalPostsSeen = parsed.totalPostTags,
-                )
-            }
-            if (parsed.items.isNotEmpty()) {
-                return RedditFetchResult(
-                    items = parsed.items,
-                    mode = mode,
-                    afterCursor = parsed.afterCursor,
-                    outcome = RedditFetchOutcome.SUCCESS,
-                    statusCode = status,
-                    route = route,
-                    latencyMs = routeLatency,
-                    totalPostsSeen = parsed.totalPostTags,
-                )
-            }
-            return RedditFetchResult(
-                mode = mode,
-                afterCursor = parsed.afterCursor,
-                outcome = RedditFetchOutcome.EMPTY,
-                statusCode = status,
-                errorCode = "NO_VIDEO_POSTS",
-                route = route,
-                latencyMs = routeLatency,
-                totalPostsSeen = parsed.totalPostTags,
-            )
-        }
-        return lastFailure.copy(latencyMs = (clockMs() - started).coerceAtLeast(0L))
-    }
+    ): RedditFetchResult = search(subreddit, query, sort, timeWindow, limit, afterCursor)
 
     override suspend fun browse(
         subreddit: String,
@@ -478,6 +168,39 @@ class ShredditWebViewSource(
             sort = sort,
             limit = limit,
             afterCursor = afterCursor,
+        )
+        return perform(routes, subreddit, limit)
+    }
+
+    /** Browse with explicit sort + time window (top?t=week/month/year). */
+    suspend fun browseWindow(
+        subreddit: String,
+        sort: String,
+        timeWindow: String,
+        limit: Int,
+        afterCursor: String? = null,
+    ): RedditFetchResult {
+        if (!sessionConnected()) {
+            return RedditFetchResult(
+                mode = mode,
+                outcome = RedditFetchOutcome.UNAVAILABLE,
+                errorCode = "NOT_CONNECTED",
+            )
+        }
+        if (clockMs() < cooldownUntilMs) {
+            return RedditFetchResult(
+                mode = mode,
+                outcome = RedditFetchOutcome.THROTTLED,
+                errorCode = "COOLDOWN",
+            )
+        }
+        if (limit <= 0) return RedditFetchResult(mode = mode, outcome = RedditFetchOutcome.EMPTY)
+        val routes = ShredditProtocol.browseRoutes(
+            subreddit = subreddit,
+            sort = sort,
+            limit = limit,
+            afterCursor = afterCursor,
+            timeWindow = timeWindow,
         )
         return perform(routes, subreddit, limit)
     }
@@ -569,17 +292,20 @@ class ShredditWebViewSource(
             )
         }
         if (resp.status == 401 || resp.status == 403) {
-            val outcome = ShredditProtocol.classifyResponse(resp.status, resp.finalUrl, resp.body, 0)
-                ?: RedditFetchOutcome.EXPIRED
-            return CanonicalOutcome(
-                fatal = RedditFetchResult(
-                    mode = mode,
-                    outcome = outcome,
-                    statusCode = resp.status,
-                    errorCode = "HTTP_${resp.status}",
-                    route = hit.pageUrl,
-                ),
+            val classified = classifyHttpFailure(resp.status, resp.finalUrl, resp.body)
+            val result = RedditFetchResult(
+                mode = mode,
+                outcome = classified.outcome,
+                statusCode = resp.status,
+                errorCode = classified.errorCode,
+                route = hit.pageUrl,
+                authFailure = classified.authFailure,
             )
+            return if (classified.authFailure) {
+                CanonicalOutcome(fatal = result)
+            } else {
+                CanonicalOutcome(failure = result)
+            }
         }
         if (resp.status !in 200..299) {
             return CanonicalOutcome(
@@ -600,7 +326,38 @@ class ShredditWebViewSource(
         )
         val match = parsed.items.firstOrNull {
             it.pageUrl.contains("/comments/${hit.postId}/", ignoreCase = true)
-        } ?: parsed.items.firstOrNull() ?: return CanonicalOutcome()
+        } ?: parsed.items.firstOrNull() ?: run {
+            val classified = classifyBody(
+                status = resp.status,
+                finalUrl = resp.finalUrl.ifBlank { hit.pageUrl },
+                body = resp.body,
+                postTagCount = parsed.totalPostTags,
+            )
+            return when {
+                classified == null -> CanonicalOutcome()
+                classified.outcome == RedditFetchOutcome.EXPIRED ||
+                    classified.outcome == RedditFetchOutcome.CHALLENGED -> CanonicalOutcome(
+                    fatal = RedditFetchResult(
+                        mode = mode,
+                        outcome = classified.outcome,
+                        statusCode = resp.status,
+                        errorCode = classified.errorCode,
+                        route = hit.pageUrl,
+                        authFailure = classified.authFailure,
+                    ),
+                )
+                classified.outcome == RedditFetchOutcome.ERROR -> CanonicalOutcome(
+                    failure = RedditFetchResult(
+                        mode = mode,
+                        outcome = RedditFetchOutcome.ERROR,
+                        statusCode = resp.status,
+                        errorCode = classified.errorCode,
+                        route = hit.pageUrl,
+                    ),
+                )
+                else -> CanonicalOutcome()
+            }
+        }
         val enriched = match.copy(
             title = match.title.takeIf { it.isNotBlank() && it != "(Reddit video)" } ?: hit.title,
             creator = match.creator.takeIf { it.isNotBlank() && it != "u/unknown" }
@@ -665,20 +422,20 @@ class ShredditWebViewSource(
                 )
             }
             if (status == 401 || status == 403) {
-                val outcome = ShredditProtocol.classifyResponse(status, response.finalUrl, response.body, 0)
-                    ?: RedditFetchOutcome.EXPIRED
-                val code = "HTTP_$status"
+                val classified = classifyHttpFailure(status, response.finalUrl, response.body)
                 logger(
-                    "mode=${mode.name} route=$route outcome=$outcome httpStatus=$status " +
-                        "finalUrl=${response.finalUrl}",
+                    "mode=${mode.name} route=$route outcome=${classified.outcome.name} " +
+                        "httpStatus=$status error=${classified.errorCode} " +
+                        "authFailure=${classified.authFailure} finalUrl=${response.finalUrl}",
                 )
                 return RedditFetchResult(
                     mode = mode,
-                    outcome = outcome,
+                    outcome = classified.outcome,
                     statusCode = status,
-                    errorCode = code,
+                    errorCode = classified.errorCode,
                     route = route,
                     latencyMs = routeLatency,
+                    authFailure = classified.authFailure,
                 )
             }
             if (status in ROUTE_MISMATCH_STATUSES) {
@@ -716,14 +473,14 @@ class ShredditWebViewSource(
                 allowNsfw = allowNsfw(),
                 limit = limit,
             )
-            val classification = ShredditProtocol.classifyResponse(
+            val classified = classifyBody(
                 status = status,
                 finalUrl = response.finalUrl.ifBlank { route },
                 body = response.body,
                 postTagCount = parsed.totalPostTags,
             )
-            if (classification != null) {
-                if (classification == RedditFetchOutcome.EMPTY) {
+            if (classified != null) {
+                if (classified.outcome == RedditFetchOutcome.EMPTY) {
                     logger(
                         "mode=${mode.name} route=$route outcome=EMPTY posts=0 " +
                             "latencyMs=$routeLatency",
@@ -740,18 +497,31 @@ class ShredditWebViewSource(
                     )
                 }
                 logger(
-                    "mode=${mode.name} route=$route outcome=$classification httpStatus=$status " +
-                        "finalUrl=${response.finalUrl} posts=${parsed.totalPostTags} " +
-                        "bodyLen=${response.body.length}",
+                    "mode=${mode.name} route=$route outcome=${classified.outcome.name} " +
+                        "httpStatus=$status error=${classified.errorCode} " +
+                        "authFailure=${classified.authFailure} finalUrl=${response.finalUrl} " +
+                        "posts=${parsed.totalPostTags} bodyLen=${response.body.length}",
                 )
+                if (classified.errorCode == "APP_SHELL_NO_POSTS" && route != routes.last()) {
+                    lastFailure = RedditFetchResult(
+                        mode = mode,
+                        outcome = RedditFetchOutcome.ERROR,
+                        statusCode = status,
+                        errorCode = classified.errorCode,
+                        route = route,
+                        latencyMs = routeLatency,
+                    )
+                    continue
+                }
                 return RedditFetchResult(
                     mode = mode,
-                    outcome = classification,
+                    outcome = classified.outcome,
                     statusCode = status,
-                    errorCode = classification.name,
+                    errorCode = classified.errorCode,
                     route = route,
                     latencyMs = routeLatency,
                     totalPostsSeen = parsed.totalPostTags,
+                    authFailure = classified.authFailure,
                 )
             }
             // post tags > 0: either video items, or legitimately all non-video/NSFW.
@@ -831,7 +601,7 @@ class ShredditWebViewSource(
         private const val BUDGET_MS = 11_000L
         private const val SEARCH_BUDGET_MS = 6_000L
         private const val CANONICAL_TIMEOUT_MS = 4_000L
-        private const val MAX_SEARCH_CANDIDATES = 3
+        private const val MAX_SEARCH_CANDIDATES = 5
         private const val CANONICAL_BATCH_SIZE = 3
         private const val MAX_CANONICAL_CACHE_ENTRIES = 300
         private const val CANONICAL_POSITIVE_CACHE_TTL_MS = 60_000L

@@ -28,7 +28,7 @@ import java.util.Locale
  * keeps the pure `graphPool = null` baseline untouched, runs the five Phase 0
  * profiles through the graph planner + mix + router, runs the supplemental
  * novelty sweep, and (when `-Dfeeder.comparison.out=...` is supplied) writes
- * `docs/benchmarks/queries_after.json`.
+ * `queries_after.json`.
  */
 class QueryComparisonRealSeedTest {
 
@@ -339,7 +339,7 @@ class QueryComparisonRealSeedTest {
         }
 
     private fun capturedQueries(fileName: String, profileName: String): List<String> {
-        val file = File(projectRoot(), "docs/benchmarks/$fileName")
+        val file = File(projectRoot(), "app/src/test/resources/benchmarks/$fileName")
         val root = kotlinx.serialization.json.Json.parseToJsonElement(file.readText())
             .jsonObject
         val profile = root.getValue("profiles").jsonArray

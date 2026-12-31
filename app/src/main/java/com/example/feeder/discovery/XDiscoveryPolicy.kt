@@ -10,9 +10,9 @@ object XDiscoveryPolicy {
     // Slice 6.6: trim low-yield search fan-out. Live probes show one Yahoo
     // Video page already returns ~60 canonical status URLs, so fewer queries /
     // pages keep the X slice inside its bounded wall budget.
-    const val BING_MAX_QUERIES: Int = 8
+    const val BING_MAX_QUERIES: Int = 13
     const val BING_MAX_PAGES: Int = 2
-    const val YAHOO_MAX_QUERIES: Int = 4
+    const val YAHOO_MAX_QUERIES: Int = 13
     val BING_PAGE_FIRSTS: List<Int> = listOf(1, 11)
     val YAHOO_PAGE_OFFSETS: List<Int> = listOf(1, 31)
 
@@ -23,10 +23,113 @@ object XDiscoveryPolicy {
     const val FX_RESOLVE_HEADROOM_MULTIPLIER: Double = 2.5
 
     /** Search-engine scraping stops early; resolution uses the rest of the slice. */
-    const val SEARCH_WINDOW_MS: Long = 5_500L
+    const val SEARCH_WINDOW_MS: Long = 5_000L
 
-    /** Per-status resolution requires at least this much remaining budget. */
+    /** Bounded per-query resolve allocations while filling the X shortfall. */
+    const val MIN_RESOLVE_ATTEMPTS_PER_QUERY: Int = 5
+    const val MAX_RESOLVE_ATTEMPTS_PER_QUERY: Int = 16
+
+    /**
+     * Spread the global resolve budget across distinct queries without
+     * starving small query slices or allowing one query to consume it all.
+     */
+    fun perQueryResolveCap(totalResolves: Int, queryCount: Int): Int {
+        if (totalResolves <= 0) return 0
+        val queries = queryCount.coerceAtLeast(1)
+        val even = kotlin.math.ceil(totalResolves.toDouble() / queries).toInt()
+        return even.coerceIn(MIN_RESOLVE_ATTEMPTS_PER_QUERY, MAX_RESOLVE_ATTEMPTS_PER_QUERY)
+    }
+
+    /** Min remaining budget for a resolution start (Fx timeout reservation is stricter). */
     const val MIN_RESOLVE_BUDGET_MS: Long = 1_000L
+
+    data class LatencyHistogram(
+        val count: Int = 0,
+        val minMs: Long = 0L,
+        val p50Ms: Long = 0L,
+        val p95Ms: Long = 0L,
+        val maxMs: Long = 0L,
+    ) {
+        fun format(): String =
+            if (count <= 0) "n0/-/-/-/-" else "$count/$minMs/$p50Ms/$p95Ms/$maxMs"
+
+        companion object {
+            fun from(samples: Collection<Long>): LatencyHistogram {
+                if (samples.isEmpty()) return LatencyHistogram()
+                val sorted = samples.sorted()
+                fun percentile(p: Double): Long {
+                    val idx = ((sorted.size - 1) * p).toInt().coerceIn(0, sorted.lastIndex)
+                    return sorted[idx].coerceAtLeast(0L)
+                }
+                return LatencyHistogram(
+                    count = sorted.size,
+                    minMs = sorted.first().coerceAtLeast(0L),
+                    p50Ms = percentile(0.50),
+                    p95Ms = percentile(0.95),
+                    maxMs = sorted.last().coerceAtLeast(0L),
+                )
+            }
+        }
+    }
+
+    data class ResolveAllocation(
+        val take: Int = 0,
+        val allocatedTotal: Int = 0,
+        val surfaceSpent: Int = 0,
+    )
+
+    /**
+     * Allocates fresh resolve slots under the global max-resolve cap and the
+     * per-surface cap. The global cap is authoritative; per-surface caps are
+     * rounded so `surfaces * perSurfaceCap >= maxResolves` for even/odd caps
+     * and can never sum-drop already-allocated work.
+     */
+    fun allocateResolveSlots(
+        freshCount: Int,
+        limit: Int,
+        currentItems: Int,
+        allocationsUsed: Int,
+        surfaceSpent: Int,
+        surfaceCount: Int,
+        maxResolves: Int,
+    ): ResolveAllocation {
+        if (freshCount <= 0) return ResolveAllocation(0, allocationsUsed, surfaceSpent)
+        val remainingNeed = (limit - currentItems).coerceAtLeast(0)
+        if (remainingNeed <= 0 || maxResolves <= 0) {
+            return ResolveAllocation(0, allocationsUsed, surfaceSpent)
+        }
+        val used = allocationsUsed.coerceAtLeast(0)
+        val maxTotal = minOf(
+            maxResolves,
+            used + fxResolveCapForRemaining(remainingNeed),
+        )
+        val totalBudget = (maxTotal - used).coerceAtLeast(0)
+        val surfaces = surfaceCount.coerceAtLeast(1)
+        val perSurfaceCap = ((maxResolves + surfaces - 1) / surfaces).coerceAtLeast(1)
+        val surfaceBudget = (perSurfaceCap - surfaceSpent.coerceAtLeast(0)).coerceAtLeast(0)
+        val take = minOf(freshCount.coerceAtLeast(0), totalBudget, surfaceBudget)
+        return ResolveAllocation(
+            take = take,
+            allocatedTotal = used + take,
+            surfaceSpent = surfaceSpent.coerceAtLeast(0) + take,
+        )
+    }
+
+    /**
+     * `resolveImpossible` must never consider total allocations == maxResolves:
+     * slots already allocated by a surface still have to run (the old
+     * `allocations >= maxResolves` check with even per-surface caps dropped
+     * queued attempts). Only a real circuit break stops queued work.
+     */
+    fun isResolveImpossible(
+        throttled: Boolean,
+        deadlineReached: Boolean,
+        resolverRequests: Int,
+        resolverOk: Int,
+        resolverErrors: Int,
+    ): Boolean =
+        throttled || deadlineReached ||
+            (resolverRequests >= 6 && resolverOk == 0 && resolverErrors >= 6)
 
     /**
      * Compact per-run X telemetry line (slice 6.6). `yieldPct` is fresh video
@@ -48,6 +151,14 @@ object XDiscoveryPolicy {
         val vxFallback: Int = 0,
         val ytdlpFallback: Int = 0,
         val elapsedMs: Long = 0L,
+        val fxLatency: LatencyHistogram = LatencyHistogram(),
+        val vxLatency: LatencyHistogram = LatencyHistogram(),
+        val searchLatency: LatencyHistogram = LatencyHistogram(),
+        val hedgeStarts: Int = 0,
+        val hedgeVxWins: Int = 0,
+        val fxWins: Int = 0,
+        /** Per-surface produced item counts (BING / YAHOO yield split). */
+        val surfaceItems: Map<String, Int> = emptyMap(),
     ) {
         val yieldPct: Double
             get() = if (resolveAttempted <= 0) 0.0
@@ -60,7 +171,14 @@ object XDiscoveryPolicy {
                 "resolveAttempted=$resolveAttempted resolvedVideo=$resolvedVideo " +
                 "nonVideoSkipped=$nonVideoSkipped notFound=$notFound fxTimeout=$fxTimeout " +
                 "vxFallback=$vxFallback ytdlpFallback=$ytdlpFallback elapsedMs=$elapsedMs " +
-                "yieldPct=$yieldText"
+                "yieldPct=$yieldText hedgeStarts=$hedgeStarts hedgeVxWins=$hedgeVxWins " +
+                "fxWins=$fxWins fxLatencyMs=${fxLatency.format()} " +
+                "vxLatencyMs=${vxLatency.format()} searchLatencyMs=${searchLatency.format()}" +
+                if (surfaceItems.isEmpty()) {
+                    ""
+                } else {
+                    " surfaceItems=" + surfaceItems.entries.joinToString(",") { "${it.key}=${it.value}" }
+                }
         }
     }
 
@@ -76,7 +194,7 @@ object XDiscoveryPolicy {
     )
 
     fun compactQuery(query: String, maxWords: Int = 4): String {
-        val words = query.trim().split(Regex("[^\\p{L}\\p{N}']+"))
+        val words = com.example.feeder.graph.EntityTextPolicy.tokenList(query.trim(), allowApostrophe = true)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (words.isEmpty()) return ""
@@ -93,12 +211,16 @@ object XDiscoveryPolicy {
     fun queryVariants(queries: List<String>, maxVariants: Int = BING_MAX_QUERIES): List<String> {
         val out = LinkedHashSet<String>()
         for (raw in queries) {
-            val clean = raw.trim().replace(Regex("\\s+"), " ")
+            val clean = com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(raw.trim())
             if (clean.isNotBlank() && isSearchableQuery(clean)) out += clean
             if (out.size >= maxVariants) break
         }
         return out.take(maxVariants)
     }
+
+    /** One successful resolve per query per independent search surface. */
+    fun resolutionQueryKey(surface: String, query: String): String =
+        "${surface.trim().lowercase()}:${query.trim().lowercase()}"
 
     fun fxResolveBudget(limit: Int): Int =
         kotlin.math.ceil(limit.coerceAtLeast(1) * FX_RESOLVE_HEADROOM_MULTIPLIER)

@@ -43,8 +43,8 @@ class DiscoveryFillPolicyTest {
         )
         assertTrue(result.complete)
         assertTrue(result.committed)
-        assertEquals(100, result.items.size)
-        assertEquals(100, result.targets.values.sum())
+        assertEquals(50, result.items.size)
+        assertEquals(50, result.targets.values.sum())
         for (source in SourceWeightPolicy.SOURCES) {
             val target = SourceFetchPlanPolicy.FIXED_QUOTAS.getValue(source)
             assertEquals(target, result.targets[source])
@@ -55,7 +55,7 @@ class DiscoveryFillPolicyTest {
         }
         assertEquals(emptyMap<String, Int>(), result.deficits.filterValues { it > 0 })
         assertEquals(1, result.rounds)
-        assertEquals(1, seenCalls.count { it.startsWith("YOUTUBE:31") })
+        assertEquals(1, seenCalls.count { it.startsWith("YOUTUBE:10") })
     }
 
     @Test
@@ -105,17 +105,17 @@ class DiscoveryFillPolicyTest {
         }
         assertEquals(2, calls.getValue("INSTAGRAM").size)
         assertEquals(2, calls.getValue("TIKTOK").size)
-        assertEquals(listOf(13, 13), calls.getValue("TIKTOK"))
-        assertEquals(listOf(13, 13), calls.getValue("INSTAGRAM"))
-        assertEquals(listOf(31), calls.getValue("YOUTUBE"))
-        assertEquals(100 - 13, result.items.size)
+        assertEquals(listOf(9, 9), calls.getValue("TIKTOK"))
+        assertEquals(listOf(9, 9), calls.getValue("INSTAGRAM"))
+        assertEquals(listOf(10), calls.getValue("YOUTUBE"))
+        assertEquals(50 - 9, result.items.size)
         assertEquals(0, result.deficits.getValue("YOUTUBE"))
-        assertEquals(13, result.deficits.getValue("INSTAGRAM"))
+        assertEquals(9, result.deficits.getValue("INSTAGRAM"))
         assertEquals(0, result.deficits.getValue("TIKTOK"))
         assertFalse(result.complete)
         assertTrue(result.balancedPartial)
         assertTrue(result.committed)
-        assertEquals(31, result.itemsBySource.getValue("YOUTUBE").size)
+        assertEquals(10, result.itemsBySource.getValue("YOUTUBE").size)
     }
 
     @Test
@@ -144,9 +144,9 @@ class DiscoveryFillPolicyTest {
         val elapsed = System.currentTimeMillis() - start
         assertTrue("elapsed=$elapsed", elapsed < 1_500L)
         // Instagram timed out; the other four still delivered.
-        assertEquals(100 - 13, result.items.size)
-        assertEquals(13, result.deficits.getValue("INSTAGRAM"))
-        assertEquals(30, result.itemsBySource.getValue("REDDIT").size)
+        assertEquals(50 - 9, result.items.size)
+        assertEquals(9, result.deficits.getValue("INSTAGRAM"))
+        assertEquals(13, result.itemsBySource.getValue("REDDIT").size)
         val instagramResult = result.sourceResults.getValue("INSTAGRAM").single()
         assertEquals("source deadline exceeded", instagramResult.error)
         assertTrue(result.balancedPartial)
@@ -164,7 +164,7 @@ class DiscoveryFillPolicyTest {
                 if (source == "YOUTUBE") {
                     FetchResult(
                         source = source,
-                        items = (1..11).map { item(source, it) },
+                        items = (1..quota).map { item(source, it) },
                         requested = quota,
                     )
                 } else {
@@ -172,7 +172,7 @@ class DiscoveryFillPolicyTest {
                 }
             },
         )
-        assertEquals(11, result.items.size)
+        assertEquals(10, result.items.size)
         assertFalse(result.complete)
         assertFalse(result.balancedPartial)
         assertFalse(result.committed)
@@ -217,7 +217,7 @@ class DiscoveryFillPolicyTest {
         )
         assertEquals(listOf("REDDIT"), calls)
         assertEquals(listOf("REDDIT"), result.itemsBySource.keys.toList())
-        assertEquals(100, result.items.size)
+        assertEquals(50, result.items.size)
         assertTrue(result.complete)
     }
 

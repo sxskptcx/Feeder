@@ -67,7 +67,7 @@ import kotlinx.serialization.json.putJsonObject
  * Phase 4.7 deterministic Before/After Cook benchmark harness.
  *
  * Runs the full Phase 4 pipeline over the fixed 30-eat fixture in
- * `docs/benchmarks/cook_before.json` (read-only) against the real 402k seed
+ * `app/src/test/resources/benchmarks/cook_before.json` (read-only) against the real 402k seed
  * database:
  *  - Graph mode: EntityLinker (4.1) -> YakeKeyphraseExtractor (4.2) ->
  *    TopicClusteringEngine (4.3) -> AutoCookService propose/apply/undo (4.4),
@@ -84,7 +84,7 @@ import kotlinx.serialization.json.putJsonObject
 object CookComparisonHarness {
 
     const val SCHEMA: String = "feeder-cook-comparison-v1"
-    const val FIXTURE_FILE: String = "docs/benchmarks/cook_before.json"
+    const val FIXTURE_FILE: String = "app/src/test/resources/benchmarks/cook_before.json"
     const val SEED_ASSET_FILE: String = "app/src/main/assets/entities_seed.bin"
 
     const val FIXED_NOW_MS: Long = 1_760_000_000_000L

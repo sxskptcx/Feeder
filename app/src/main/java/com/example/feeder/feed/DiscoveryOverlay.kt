@@ -33,11 +33,11 @@ import com.example.feeder.discovery.DiscoveryDiagnosticsPolicy
 import com.example.feeder.discovery.EndpointRegistry
 
 /**
- * Always-on debug-build top strip: how many fetched videos are in the pool
- * and how many each platform fetched on the last run. Instagram and TikTok are
- * always listed even at 0 so missing platforms are obvious immediately.
- * Tap the header to collapse/expand. Kept at the top (safe-inset aware) so
- * the bottom timebar/scrubber always remains unobstructed.
+ * Debug-build top strip shown when the Settings debugMode toggle is enabled:
+ * how many fetched videos are in the pool and how many each platform fetched
+ * on the last run. Instagram and TikTok are always listed even at 0 so missing
+ * platforms are obvious immediately. Tap the header to collapse/expand. Kept
+ * at the top (safe-inset aware) so the bottom timebar/scrubber stays clear.
  */
 @Composable
 fun DebugFetchBottomBar(

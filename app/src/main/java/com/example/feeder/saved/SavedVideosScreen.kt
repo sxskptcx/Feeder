@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 
 package com.example.feeder.saved
 
@@ -66,7 +68,9 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
@@ -382,7 +386,8 @@ private fun SavedRow(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 96.dp, max = 112.dp)
-            .clickable(onClick = onClick)
+            .clickable(onClickLabel = "Open saved video", onClick = onClick)
+            .semantics { role = Role.Button }
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

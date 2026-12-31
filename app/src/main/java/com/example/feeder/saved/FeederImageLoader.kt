@@ -1,5 +1,6 @@
 package com.example.feeder.saved
 
+import android.app.ActivityManager
 import android.content.Context
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
@@ -7,6 +8,7 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import com.example.feeder.util.MemoryPressurePolicy
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toPath
 import java.io.File
@@ -40,8 +42,14 @@ class FeederImageLoaderFactory : SingletonImageLoader.Factory {
                 )
             }
             .memoryCache {
+                // Phase 8.0a: explicit bounded byte cap (<=24 MiB, ~1/8 of the
+                // app memory class) instead of an implicit percentage.
+                val activityManager =
+                    context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE)
+                        as? ActivityManager
+                val memoryClassMb = activityManager?.memoryClass ?: 256
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.15)
+                    .maxSizeBytes(MemoryPressurePolicy.imageCacheBytes(memoryClassMb))
                     .build()
             }
             .diskCache {

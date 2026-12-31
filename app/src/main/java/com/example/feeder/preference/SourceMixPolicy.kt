@@ -153,8 +153,8 @@ object SourceMixPolicy {
 
     /**
      * Served-order mix weights:
-     *  - binary on/off toggles (the default) follow the fixed 100-slot quota
-     *    table (YouTube 31 / Reddit 30 / X 13 / Instagram 13 / TikTok 13);
+     *  - binary on/off toggles (the default) follow the fixed 50-slot quota
+     *    table (Reddit 13 / YouTube 10 / X 9 / Instagram 9 / TikTok 9);
      *  - explicit fractional weights (legacy tools or menu-match preference)
      *    are preserved proportionally.
      */

@@ -51,6 +51,22 @@ class ResolverLanePolicyTest {
         assertEquals(ResolverLanePolicy.PREFETCH_TIMEOUT_MS, ResolverLanePolicy.timeoutFor(ResolvePriority.AHEAD))
         assertTrue(ResolverLanePolicy.VISIBLE_TIMEOUT_MS <= 8_000L)
         assertTrue(ResolverLanePolicy.PREFETCH_TIMEOUT_MS in 10_000L..12_000L)
+        assertEquals(
+            ResolverLanePolicy.PREFETCH_TIMEOUT_MS,
+            ResolverLanePolicy.timeoutFor(ResolvePriority.AHEAD, "https://www.instagram.com/reel/abc/"),
+        )
+        assertEquals(
+            ResolverLanePolicy.VISIBLE_TIMEOUT_MS,
+            ResolverLanePolicy.timeoutFor(ResolvePriority.VISIBLE, "https://www.instagram.com/reel/abc/"),
+        )
+        assertEquals(
+            ResolverLanePolicy.YOUTUBE_YTDLP_TIMEOUT_MS,
+            ResolverLanePolicy.timeoutFor(ResolvePriority.AHEAD, "https://www.youtube.com/watch?v=abc"),
+        )
+        assertEquals(
+            ResolverLanePolicy.PREFETCH_TIMEOUT_MS,
+            ResolverLanePolicy.timeoutFor(ResolvePriority.AHEAD, "https://www.instagram.com/reel/abc/"),
+        )
     }
 
     @Test

@@ -29,6 +29,11 @@ class QueryHistoryCodecTest {
                 targetEntityId = 11,
                 matchedTopic = "Minecraft",
                 domain = "Gaming",
+                normalizedKey = "minecraft gameplay",
+                wireQuery = "minecraft gameplay",
+                platform = "YOUTUBE",
+                normalizedEntityName = "minecraft",
+                origin = "graph",
             ),
             QueryHistoryEntry(
                 query = "radiohead album",
@@ -37,6 +42,11 @@ class QueryHistoryCodecTest {
                 targetEntityId = 33,
                 matchedTopic = "Radiohead",
                 domain = "Music",
+                normalizedKey = "radiohead album",
+                wireQuery = "radiohead album",
+                platform = "YOUTUBE",
+                normalizedEntityName = "radiohead",
+                origin = "graph",
             ),
         )
         val encoded = QueryHistoryCodec.encode(entries)

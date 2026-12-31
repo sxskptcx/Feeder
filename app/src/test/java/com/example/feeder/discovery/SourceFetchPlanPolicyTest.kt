@@ -95,13 +95,14 @@ class SourceFetchPlanPolicyTest {
     }
 
     @Test
-    fun menuItemFrequencyWeightsSplitTheMenuShare() {
+    fun menuItemSamplingSplitsTheMenuShareEqually() {
         val queries = mix(comfort = 1.0)
-        val sampled = QuerySamplingPolicy.sampleStratified(queries, 16, Random(11))
+        val sampled = QuerySamplingPolicy.sampleStratified(queries, 10, Random(11))
         val minecraft = sampled.count { it.menuItem == "Minecraft" }
         val kotlin = sampled.count { it.menuItem == "Kotlin" }
-        assertEquals(16, minecraft + kotlin)
-        assertTrue("minecraft=$minecraft kotlin=$kotlin", minecraft > kotlin)
+        assertEquals(10, minecraft + kotlin)
+        assertTrue("minecraft=$minecraft kotlin=$kotlin", Math.abs(minecraft - kotlin) <= 1)
+        assertTrue(minecraft > 0 && kotlin > 0)
     }
 
     @Test
@@ -251,5 +252,17 @@ class SourceFetchPlanPolicyTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun `youtube filter params combine upload date with duration and fix long token`() {
+        assertEquals("EgYIBRABGAE=", SourceFetchPlanPolicy.youtubeSearchFilterParams("EgIIBQ==", "short"))
+        assertEquals("EgYIBRABGAM=", SourceFetchPlanPolicy.youtubeSearchFilterParams("EgIIBQ==", "medium"))
+        assertEquals("EgYIBRABGAI=", SourceFetchPlanPolicy.youtubeSearchFilterParams("EgIIBQ==", "long"))
+        assertEquals("EgIIBQ==", SourceFetchPlanPolicy.youtubeSearchFilterParams("EgIIBQ==", "any"))
+        assertEquals("EgQQARgB", SourceFetchPlanPolicy.youtubeSearchFilterParams(null, "short"))
+        assertEquals("EgQQARgD", SourceFetchPlanPolicy.youtubeSearchFilterParams(null, "medium"))
+        assertEquals("EgQQARgC", SourceFetchPlanPolicy.youtubeSearchFilterParams(null, "long"))
+        assertNull(SourceFetchPlanPolicy.youtubeSearchFilterParams(null, "any"))
     }
 }

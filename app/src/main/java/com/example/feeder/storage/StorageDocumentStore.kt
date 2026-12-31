@@ -100,7 +100,8 @@ class StorageDocumentStore(val backend: StorageBackend) {
      * no copy could be written (disk full, SAF permission lost, ...).
      */
     suspend fun write(name: String, payload: String): Entry = writeMutex.withLock {
-        require(payload.length <= StorageIntegrity.MAX_PAYLOAD_CHARS) { "payload too large for $name" }
+        val safePayload = StorageIntegrity.sanitizeUnicode(payload)
+        require(safePayload.length <= StorageIntegrity.MAX_PAYLOAD_CHARS) { "payload too large for $name" }
         val existing = readUnlocked(name)
         val currentText = try {
             backend.read(name)
@@ -126,18 +127,18 @@ class StorageDocumentStore(val backend: StorageBackend) {
         // 2. Write the new generation.
         val generation = (existing?.generation ?: 0L) + 1L
         val savedAt = System.currentTimeMillis()
-        val envelope = StorageIntegrity.encode(payload, generation, savedAt)
+        val envelope = StorageIntegrity.encode(safePayload, generation, savedAt)
         backend.write(name, envelope)
 
         // 3. Verify what actually landed on disk.
         val verify = StorageIntegrity.decode(backend.read(name)) as? StorageIntegrity.Decoded.Current
             ?: throw java.io.IOException("Verification failed after writing $name")
-        if (verify.document.payload != payload) {
+        if (verify.document.payload != safePayload) {
             throw java.io.IOException("Payload mismatch after writing $name")
         }
         Entry(
             name = name,
-            payload = payload,
+            payload = safePayload,
             schema = StorageIntegrity.SCHEMA,
             generation = verify.document.generation,
             savedAt = savedAt,
@@ -194,7 +195,6 @@ object StorageFiles {
     const val USER_MENU = "user_menu.json"
     /** Legacy retired profile document; read once for blacklist migration, never written. */
     const val USER_IMAGE = "user_image.json"
-    const val TIKTOK_GRAPH = "tiktok_graph.json"
     const val SAVED_LINKS = "saved_links.json"
     const val APP_SETTINGS = "user_settings.json"
 
@@ -205,7 +205,6 @@ object StorageFiles {
         EAT_ENRICHMENT,
         USER_MENU,
         USER_IMAGE,
-        TIKTOK_GRAPH,
         SAVED_LINKS,
         WATCH_HISTORY,
         APP_SETTINGS,

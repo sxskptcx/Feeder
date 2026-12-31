@@ -6,7 +6,6 @@ import android.os.SystemClock
 import android.util.Log
 import com.example.feeder.menu.ScopedThemePolicy
 import com.example.feeder.storage.FeedItem
-import com.example.feeder.storage.ScopedTheme
 import com.example.feeder.storage.SourcePlatform
 import com.example.feeder.storage.StoredMenuItem
 import com.yausername.youtubedl_android.YoutubeDL
@@ -26,15 +25,19 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.random.Random
 
+private val CHANNEL_ID_REGEX = Regex("^UC[A-Za-z0-9_-]{22}$")
+private val YOUTUBE_VIDEO_PARAM_REGEX = Regex("""[?&]v=([A-Za-z0-9_-]{11})""")
+private val X_STATUS_ID_REGEX = Regex("""/status/(\d+)""")
+
+
 /**
  * Direct, zero-login, zero-cookie Creator / Subreddit fetchers.
  *
  * - YouTube:  @handle -> cached 24-char UC… channel ID; RSS + channel /videos
  *             (+ continuation pages) + channel-scoped search + InnerTube
  *             player descriptions for description-only theme matching.
- * - Reddit:   r/subreddit via the pluggable provider chain (authenticated
- *             Shreddit WebView when connected, official embed zero-login
- *             fallback). Subreddits only.
+ * - Reddit:   intentionally not handled here; r/sub and u/user are fetched
+ *             exclusively by RedditEngine (no post search / provider chain).
  * - X:        FxTwitter v2 /profile/{handle}/media with cursor pagination,
  *             own posts only, strict created_timestamp cutoff, search fallback.
  * - TikTok:   yt-dlp flat playlist (bounded process + timeout) with strict
@@ -44,7 +47,6 @@ import kotlin.random.Random
  */
 object CreatorFetcher {
     private const val TAG = "CreatorFetcher"
-    private const val WORKER_UA = "Feeder/0.1.0 (+https://github.com/feeder)"
     private const val CHANNEL_CACHE_PREFS = "creator_channel_cache"
     private const val INNERTUBE_CLIENT_VERSION = "2.20250101.00.00"
 
@@ -72,6 +74,8 @@ object CreatorFetcher {
         val other: Int = 0,
         val timestampKnown: Int = 0,
         val timestampUnknown: Int = 0,
+        /** Scoped theme queries actually dispatched for this platform. */
+        val dispatchedThemeQueries: List<String> = emptyList(),
     )
 
     /**
@@ -85,25 +89,44 @@ object CreatorFetcher {
         cutoffEpochMs: Long,
         deadlineAtMs: Long?,
         telemetry: DiscoveryTelemetrySink = DiscoveryTelemetrySink.NONE,
+        historyEntries: Collection<QueryHistoryEntry> = emptyList(),
+        nowMs: Long = 0L,
     ): FetchSummary {
         if (items.isEmpty() || quota <= 0) return FetchSummary(status = "no creator items or quota")
         val usable = items.filter { it.kind != com.example.feeder.storage.MenuItemKind.TOPIC }
         val perItemBase = (quota / usable.size).coerceAtLeast(1)
         val remainder = (quota % usable.size).coerceAtLeast(0)
+        val cooledThemeKeys = QueryHistoryCodec.activeMenuCooldownKeys(
+            historyEntries,
+            nowMs,
+            QueryHistoryCodec.MENU_COOLDOWN_MS,
+        )
         val out = ArrayList<FeedItem>()
         val statuses = ArrayList<String>()
+        val dispatchedThemes = LinkedHashSet<String>()
         var matchedTotal = 0
         var otherTotal = 0
         var knownTotal = 0
         var unknownTotal = 0
-        for ((index, item) in usable.withIndex()) {
+        for ((index, originalItem) in usable.withIndex()) {
             if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) {
-                statuses += "${item.topic}: deadline"
+                statuses += "${originalItem.topic}: deadline"
                 break
             }
             val itemQuota = perItemBase + if (index < remainder) 1 else 0
             val fetchLimit = maxOf(itemQuota * 2 + 8, 18).coerceAtMost(90)
-            val themes = item.scopedThemes
+            val allThemes = originalItem.scopedThemes
+                .distinctBy { it.query.trim().lowercase() }
+            val activeThemes = if (cooledThemeKeys.isEmpty()) {
+                allThemes
+            } else {
+                allThemes.filter {
+                    QueryHistoryCodec.normalizedKey(it.query) !in cooledThemeKeys
+                }
+            }
+            val item = originalItem.copy(scopedThemes = activeThemes)
+            val themes = activeThemes
+            themes.forEach { dispatchedThemes += it.query }
             val baseLabel = item.topic.ifBlank { item.targetHandle }
             val raw = try {
                 when (platform) {
@@ -114,14 +137,7 @@ object CreatorFetcher {
                         deadlineAtMs = deadlineAtMs,
                         telemetry = telemetry,
                     )
-                    SourcePlatform.REDDIT -> fetchRedditSubreddit(
-                        subreddit = item.targetHandle.ifBlank { item.topic }.removePrefix("r/").removePrefix("R/"),
-                        themes = themes,
-                        limit = fetchLimit,
-                        cutoffEpochMs = cutoffEpochMs,
-                        deadlineAtMs = deadlineAtMs,
-                        telemetry = telemetry,
-                    )
+                    SourcePlatform.REDDIT -> emptyList()
                     SourcePlatform.X -> fetchXCreator(
                         handle = item.targetHandle.ifBlank { item.topic },
                         limit = fetchLimit,
@@ -207,6 +223,7 @@ object CreatorFetcher {
             other = otherTotal,
             timestampKnown = knownTotal,
             timestampUnknown = unknownTotal,
+            dispatchedThemeQueries = dispatchedThemes.toList(),
         )
     }
 
@@ -233,9 +250,9 @@ object CreatorFetcher {
         deadlineAtMs: Long?,
     ): String? {
         val clean = handle.trim()
-        if (Regex("^UC[A-Za-z0-9_-]{22}$").matches(clean)) return clean
+        if (CHANNEL_ID_REGEX.matches(clean)) return clean
         val key = "yt_channel_${clean.lowercase()}"
-        prefs?.getString(key, null)?.takeIf { it.matches(Regex("^UC[A-Za-z0-9_-]{22}$")) }
+        prefs?.getString(key, null)?.takeIf { it.matches(CHANNEL_ID_REGEX) }
             ?.let { return it }
         // InnerTube WEB search avoids the EU consent HTML page that YouTube
         // serves to raw Android HttpURLConnection GETs for /@handle.
@@ -319,7 +336,7 @@ object CreatorFetcher {
                     accept = "application/atom+xml, application/xml, text/xml",
                     connectTimeoutMs = minOf(3_000, budget.toInt()),
                     readTimeoutMs = budget.toInt(),
-                    userAgent = WORKER_UA,
+                    userAgent = FEEDER_HTTP_USER_AGENT,
                 )
                 addAll(parseYouTubeRssFeed(rss, handle, channelId))
             }
@@ -461,7 +478,7 @@ object CreatorFetcher {
                             if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) {
                                 return@withPermit candidate
                             }
-                            val id = Regex("""[?&]v=([A-Za-z0-9_-]{11})""")
+                            val id = YOUTUBE_VIDEO_PARAM_REGEX
                                 .find(candidate.pageUrl)?.groupValues?.get(1) ?: return@withPermit candidate
                             try {
                                 val budget = budgetMs(deadlineAtMs, 1_800L)
@@ -511,34 +528,6 @@ object CreatorFetcher {
     }
 
     // ------------------------------------------------------------------
-    // Reddit subreddit
-    // ------------------------------------------------------------------
-
-    private suspend fun fetchRedditSubreddit(
-        subreddit: String,
-        themes: List<ScopedTheme>,
-        limit: Int,
-        cutoffEpochMs: Long,
-        deadlineAtMs: Long?,
-        telemetry: DiscoveryTelemetrySink,
-    ): List<FeedItem> {
-        if (subreddit.isBlank()) return emptyList()
-        val items = RedditDiscoveryFetchers.fetchSubredditForCreator(
-            subreddit = subreddit,
-            themes = themes,
-            limit = limit,
-            deadlineAtMs = deadlineAtMs,
-            cutoffEpochMs = cutoffEpochMs,
-        )
-        if (items.isNotEmpty()) {
-            Log.i(TAG, "Reddit r/$subreddit via provider-chain items=${items.size}")
-        } else {
-            Log.w(TAG, "Reddit r/$subreddit provider-chain returned 0 items")
-        }
-        return items
-    }
-
-    // ------------------------------------------------------------------
     // X / FxTwitter
     // ------------------------------------------------------------------
 
@@ -572,7 +561,7 @@ object CreatorFetcher {
                     accept = "application/json",
                     connectTimeoutMs = minOf(3_000, budget.toInt()),
                     readTimeoutMs = budget.toInt(),
-                    userAgent = WORKER_UA,
+                    userAgent = FEEDER_HTTP_USER_AGENT,
                 )
                 val page = parseFxTwitterProfilePage(body, clean)
                 // Stop paging once the timeline passes the cutoff.
@@ -643,7 +632,7 @@ object CreatorFetcher {
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         if (deadlineAtMs != null && System.currentTimeMillis() >= deadlineAtMs) return@withPermit null
-                        val id = Regex("""/status/(\d+)""").find(url)?.groupValues?.get(1) ?: return@withPermit null
+                        val id = X_STATUS_ID_REGEX.find(url)?.groupValues?.get(1) ?: return@withPermit null
                         try {
                             val budget = budgetMs(deadlineAtMs, 2_500L)
                             if (budget <= 0) return@withPermit null
@@ -652,7 +641,7 @@ object CreatorFetcher {
                                 accept = "application/json",
                                 connectTimeoutMs = 2_000,
                                 readTimeoutMs = budget.toInt(),
-                                userAgent = WORKER_UA,
+                                userAgent = FEEDER_HTTP_USER_AGENT,
                             )
                             val item = parseFxTwitterPost(body, url)
                             if (item != null && item.publishedAt > 0 && cutoffEpochMs > 0 &&
@@ -804,13 +793,23 @@ object CreatorFetcher {
                 try {
                     val budget = budgetMs(deadlineAtMs, 4_500L)
                     if (budget <= 0) break
-                    val html = httpGetString(
-                        url = url,
-                        accept = "text/html",
-                        connectTimeoutMs = minOf(2_500, budget.toInt()),
-                        readTimeoutMs = budget.toInt(),
-                        userAgent = DESKTOP_SEARCH_UA,
-                    )
+                    val html = if (url.startsWith("https://video.search.yahoo.com")) {
+                        httpGetYahooString(
+                            url = url,
+                            accept = "text/html",
+                            connectTimeoutMs = minOf(2_500, budget.toInt()),
+                            readTimeoutMs = budget.toInt(),
+                            userAgent = DESKTOP_SEARCH_UA,
+                        )
+                    } else {
+                        httpGetString(
+                            url = url,
+                            accept = "text/html",
+                            connectTimeoutMs = minOf(2_500, budget.toInt()),
+                            readTimeoutMs = budget.toInt(),
+                            userAgent = DESKTOP_SEARCH_UA,
+                        )
+                    }
                     for (item in parseInstagramOwnerLinks(html, clean, limit)) {
                         items.putIfAbsent(item.pageUrl, item)
                     }

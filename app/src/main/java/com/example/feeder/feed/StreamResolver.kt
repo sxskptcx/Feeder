@@ -5,13 +5,19 @@ import android.net.Uri
 import android.os.SystemClock
 import android.text.Html
 import android.util.Log
+import com.example.feeder.R
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.YoutubeDLResponse
+import com.example.feeder.discovery.FEEDER_HTTP_USER_AGENT
 import com.example.feeder.discovery.XDiscoveryPolicy
+import com.example.feeder.discovery.instagram.InstagramCookiePolicy
+import com.example.feeder.discovery.instagram.InstagramSessionStore
 import com.example.feeder.discovery.XResolverPolicy
+import com.example.feeder.discovery.httpPostJson
 import com.example.feeder.discovery.parseRedditEmbedPost
+import com.example.feeder.discovery.readBoundedText
 import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -106,6 +112,15 @@ class ResolveTimeoutException(
     val timeoutMs: Long,
 ) : IOException("Resolve timeout after ${timeoutMs}ms for $pageUrl")
 
+private fun isExternalVideoPageUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    if (!lower.startsWith("http")) return false
+    val host = runCatching { java.net.URI(url).host?.lowercase()?.removePrefix("www.") }.getOrNull().orEmpty()
+    return host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com") ||
+        host == "vimeo.com" || host == "streamable.com" || host == "dailymotion.com" ||
+        host == "clips.twitch.tv" || host == "twitch.tv"
+}
+
 /** Internal signal: a Reddit link post points at an external video page. */
 private class RedditExternalVideoException(val url: String) :
     IOException("Reddit post links to external video $url")
@@ -118,6 +133,8 @@ private class RedditExternalVideoException(val url: String) :
  * it cannot cancel the shared [Deferred] doing the extraction. Concurrent
  * requests for the same URL also share one extraction through [cache].
  */
+private val HTTP_STATUS_IN_MESSAGE = Regex("""\bHTTP (\d{3})\b""")
+
 object StreamResolver {
     private val scope = CoroutineScope(
         SupervisorJob() +
@@ -227,7 +244,7 @@ object StreamResolver {
             ResolveJob(scope.async { resolveOnLane(url, lane, priority, feedItem) })
         }
         job.waiters.incrementAndGet()
-        val timeoutMs = ResolverLanePolicy.timeoutFor(priority)
+        val timeoutMs = ResolverLanePolicy.timeoutFor(priority, key)
         val startedAt = SystemClock.elapsedRealtime()
         try {
             val result = withTimeoutOrNull(timeoutMs) { job.deferred.await() }
@@ -325,6 +342,12 @@ object StreamResolver {
             if (initialized) return@withLock Result.success(Unit)
 
             val result = runCatching {
+                // Ensure an outdated extracted yt-dlp (e.g. the stale
+                // 2025.11.12 bundled in youtubedl-android 0.18.1, whose
+                // Instagram extractor fails every reel with a login-wall
+                // error) is replaced by the bundled current release before the
+                // library initializes. Newer runtime updates are preserved.
+                syncBundledYoutubeDl(context)
                 // Blocking native init (unzips python/ffmpeg/yt-dlp payloads):
                 // both must complete before executing any request. This is a
                 // local, one-time cost and stays off the main thread.
@@ -405,6 +428,73 @@ object StreamResolver {
         }
     }
 
+    /**
+     * Keeps the extracted yt-dlp at least as new as the release bundled in
+     * this APK. Older yt-dlp builds can break extractors (Instagram returned
+     * "rate-limit reached or login required" for every reel on 2025.11.12);
+     * newer runtime updates written by [scheduleYoutubeDlUpdate] are kept.
+     */
+    private fun syncBundledYoutubeDl(context: Context) {
+        val prefs = context.getSharedPreferences(YOUTUBEDL_PREFS, Context.MODE_PRIVATE)
+        val targetDir = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp")
+        val target = File(targetDir, "yt-dlp")
+        // Android's libcore ZipFile can reject the shebang-prefixed zipapp;
+        // fall back to the library/persisted version marker when extraction
+        // probe fails so we do not rewrite the 3 MB runtime on every start.
+        val installedVersion = runCatching { readYoutubeDlVersion(target) }.getOrNull()
+            ?: prefs.getString("dlpVersion", null)
+                ?.takeIf { target.exists() && target.length() > 100_000L }
+        val needsCopy = installedVersion == null ||
+            compareVersions(installedVersion, BUNDLED_YTDLP_VERSION) < 0
+        if (needsCopy) {
+            targetDir.mkdirs()
+            context.resources.openRawResource(R.raw.ytdlp).use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            // Keep the library's updater pref in sync so it does not re-download
+            // the same release on the next app start.
+            prefs.edit()
+                .putString("dlpVersion", BUNDLED_YTDLP_VERSION)
+                .putString("dlpVersionName", "yt-dlp $BUNDLED_YTDLP_VERSION")
+                .apply()
+            Log.i(
+                RESOLVER_TAG,
+                "yt-dlp synced: installed=${installedVersion ?: "missing"} -> bundled=$BUNDLED_YTDLP_VERSION",
+            )
+        }
+        // A newly bundled extractor invalidates old login-wall/timeout
+        // failures (the stale 2025.11.12 build reported false login walls for
+        // every reel): clear any persisted Instagram pause once per bundled
+        // release so the fixed extractor is probed again.
+        val acknowledged = prefs.getString(KEY_BUNDLED_YTDLP_ACK, null)
+        if (needsCopy || acknowledged != BUNDLED_YTDLP_VERSION) {
+            runCatching {
+                com.example.feeder.discovery.DiscoveryTelemetry.requestInstagramProbe(context)
+            }
+            prefs.edit().putString(KEY_BUNDLED_YTDLP_ACK, BUNDLED_YTDLP_VERSION).apply()
+        }
+    }
+
+    private fun readYoutubeDlVersion(file: File): String? {
+        if (!file.exists() || file.length() < 100_000L) return null
+        return java.util.zip.ZipFile(file).use { zip ->
+            val entry = zip.getEntry("yt_dlp/version.py") ?: return null
+            val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+            Regex("__version__\\s*=\\s*'([^']+)'").find(text)?.groupValues?.get(1)
+        }
+    }
+
+    private fun compareVersions(a: String, b: String): Int {
+        val pa = a.split('.').mapNotNull { it.toIntOrNull() }
+        val pb = b.split('.').mapNotNull { it.toIntOrNull() }
+        for (index in 0 until maxOf(pa.size, pb.size)) {
+            val left = pa.getOrElse(index) { 0 }
+            val right = pb.getOrElse(index) { 0 }
+            if (left != right) return left.compareTo(right)
+        }
+        return 0
+    }
+
     private suspend fun resolveUncached(
         pageUrl: String,
         priority: ResolvePriority,
@@ -436,7 +526,7 @@ object StreamResolver {
                     // X: FxTwitter fast lane, yt-dlp fallback on separate lane.
                     xStatus is XUrl.Status -> resolveXPost(pageUrl, xStatus.statusId, priority)
                     // Instagram: yt-dlp lane with explicit failure classification.
-                    isInstagramUrl(pageUrl) -> resolveInstagram(pageUrl, priority)
+                    isInstagramUrl(pageUrl) -> resolveInstagram(pageUrl, priority, feedItem)
                     else -> {
                         awaitInitialization().getOrThrow()
                         resolveViaYoutubeDL(pageUrl, priority)
@@ -453,6 +543,7 @@ object StreamResolver {
     private suspend fun resolveViaYoutubeDL(
         pageUrl: String,
         priority: ResolvePriority = ResolvePriority.NEXT,
+        netscapeCookieContent: String? = null,
     ): ResolvedStream {
         // Request a single progressive stream that already contains both video
         // and audio. This avoids FFmpeg merging of separate DASH tracks (which
@@ -463,6 +554,7 @@ object StreamResolver {
             extractWithYoutubeDL(
                 pageUrl = pageUrl,
                 formatSelector = "best[ext=mp4][height<=1920]/best[ext=mp4]/best",
+                netscapeCookieContent = netscapeCookieContent,
             )
         }
     }
@@ -475,10 +567,49 @@ object StreamResolver {
     private suspend fun resolveInstagram(
         pageUrl: String,
         priority: ResolvePriority = ResolvePriority.NEXT,
+        feedItem: FeedItem? = null,
     ): ResolvedStream {
+        // Prefer the direct playable MP4 URL captured by authenticated discovery
+        // (video_versions). This is a fast HTTP preflight on the fast lane and
+        // never waits on or starts a yt-dlp process.
+        val directUrl = feedItem?.mediaUrl?.trim().orEmpty()
+        if (directUrl.isNotBlank() && isSafeHttpUrl(directUrl)) {
+            try {
+                return withLane(fastLane, ResolverLane.FAST, priority) {
+                    createResolvedStream(
+                        pageUrl = pageUrl,
+                        streamUrl = directUrl,
+                        title = feedItem?.title?.takeIf { it.isNotBlank() } ?: "(untitled)",
+                        creator = feedItem?.creator?.takeIf { it.isNotBlank() } ?: "Instagram",
+                        durationSec = feedItem?.durationSec ?: 0,
+                        httpHeaders = emptyMap(),
+                        viewCount = feedItem?.viewCount ?: 0L,
+                        likeCount = feedItem?.likeCount ?: 0L,
+                        description = feedItem?.description.orEmpty(),
+                        publishedAt = feedItem?.publishedAt ?: 0L,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.i(
+                    RESOLVER_TAG,
+                    "Instagram direct media unavailable for $pageUrl: " +
+                        error.message.orEmpty().take(120),
+                )
+            }
+        }
         awaitInitialization().getOrThrow()
+        val jar = InstagramSessionStore.currentJar()
+        val netscape = if (InstagramSessionStore.isConnectedNow() &&
+            InstagramCookiePolicy.isComplete(jar)
+        ) {
+            runCatching { InstagramCookiePolicy.netscapeCookieFile(jar) }.getOrNull()
+        } else {
+            null
+        }
         try {
-            return resolveViaYoutubeDL(pageUrl, priority)
+            return resolveViaYoutubeDL(pageUrl, priority, netscapeCookieContent = netscape)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -652,7 +783,7 @@ object StreamResolver {
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code for $pageUrl")
-            val body = conn.inputStream.use { it.bufferedReader().readText() }
+            val body = conn.inputStream.use { stream -> stream.bufferedReader().use { readBoundedText(it) } }
             val cookies = conn.headerFields
                 ?.filterKeys { it?.equals("Set-Cookie", ignoreCase = true) == true }
                 ?.values
@@ -694,21 +825,22 @@ object StreamResolver {
             if (code !in 200..299) {
                 throw IOException("HTTP $code for TikWM API")
             }
-            connection.inputStream.use { it.bufferedReader().readText() }
+            connection.inputStream.use { stream -> stream.bufferedReader().use { readBoundedText(it) } }
         } finally {
             connection.disconnect()
         }
     }
 
     // ------------------------------------------------------------------
-    // YouTube fast path — Invidious API + yt-dlp fallback
+    // YouTube fast path — direct InnerTube/player resolve + yt-dlp fallback
     // ------------------------------------------------------------------
 
     /**
-     * Resolves YouTube directly via embedded yt-dlp first (fast with warm
-     * cache and returns real spoken/caption language metadata), avoiding the
-     * 5+ s dead Invidious HTTP 403 / timeout stall observed live on device.
-     * Invidious stays as a tight-timeout backup if yt-dlp ever fails.
+     * Resolves YouTube through the keyless iOS InnerTube player first. That
+     * endpoint returns direct H.264/AAC URLs without the player-JS challenge
+     * which made the Android-VR/yt-dlp chain exceed the 12 s resolver budget.
+     * The response remains bounded by DiscoveryHttp's 2 MB cap and both
+     * adaptive legs are preflighted before the card enters the visible feed.
      */
     private suspend fun resolveYouTube(
         pageUrl: String,
@@ -716,30 +848,88 @@ object StreamResolver {
         priority: ResolvePriority = ResolvePriority.NEXT,
     ): ResolvedStream {
         val startedAt = SystemClock.elapsedRealtime()
-        try {
-            awaitInitialization().getOrThrow()
-            val resolved = resolveViaYoutubeDL(pageUrl, priority)
-            Log.i(
-                RESOLVER_TAG,
-                "YouTube yt-dlp resolved $videoId in ${SystemClock.elapsedRealtime() - startedAt} ms " +
-                    "(lang=${resolved.language.ifBlank { "und" }}, " +
-                    "queueWaitMs=${resolved.resolveQueueWaitMs}, execMs=${resolved.resolveExecMs}, " +
-                    "pid=${resolved.subprocessId.ifBlank { "-" }})",
+        val payload = JSONObject().apply {
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject()
+                        .put("clientName", "IOS")
+                        .put("clientVersion", YoutubePlayerPolicy.IOS_CLIENT_VERSION)
+                        .put("hl", "en")
+                        .put("gl", "US"),
+                ),
             )
-            return resolved
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (ytdlpError: Exception) {
-            // The old public Invidious bases are dead (HTTP 403 / timeout);
-            // fail fast with a clear diagnostic instead of burning latency.
-            Log.w(
-                RESOLVER_TAG,
-                "yt-dlp resolution failed for $pageUrl (Invidious fallback disabled: dead 403 bases)",
-                ytdlpError,
-            )
-            throw ytdlpError
+            put("videoId", videoId)
+        }.toString()
+        val headers = mapOf(
+            "User-Agent" to YoutubePlayerPolicy.IOS_USER_AGENT,
+            "Accept" to "*/*",
+        )
+        var directError: Exception? = null
+        // Bug 3: interactive cards cap 403/preflight retries so the initial
+        // card swap never waits on 10 sequential truncated-URL retries.
+        val maxAttempts = ResolverLanePolicy.maxPlayerUrlAttempts(priority)
+        for (attempt in 1..maxAttempts) {
+            try {
+                val body = httpPostJson(
+                    url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    jsonBody = payload,
+                    connectTimeoutMs = 3_500,
+                    readTimeoutMs = 6_000,
+                    userAgent = YoutubePlayerPolicy.IOS_USER_AGENT,
+                )
+                val parsed = YoutubePlayerPolicy.parse(body)
+                val resolved = createResolvedStream(
+                    pageUrl = pageUrl,
+                    streamUrl = parsed.videoUrl,
+                    audioStreamUrl = parsed.audioUrl,
+                    title = parsed.title,
+                    creator = parsed.creator,
+                    durationSec = parsed.durationSec,
+                    httpHeaders = headers,
+                    viewCount = parsed.viewCount,
+                    description = parsed.description,
+                    language = parsed.language,
+                    publishedAt = com.example.feeder.discovery.TimeWindowPolicy.parseIso8601Ms(
+                        parsed.publishedAtIso,
+                    ) ?: 0L,
+                )
+                Log.i(
+                    RESOLVER_TAG,
+                    "YouTube InnerTube resolved $videoId in " +
+                        "${SystemClock.elapsedRealtime() - startedAt} ms " +
+                        "(adaptive=${parsed.audioUrl != null}, attempt=$attempt)",
+                )
+                return resolved
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                directError = error
+                if (!isRetryablePlayerUrlError(error)) break
+                Log.w(
+                    RESOLVER_TAG,
+                    "YouTube InnerTube attempt $attempt/$maxAttempts " +
+                        "returned a truncated media URL for $videoId: " +
+                        error.message.orEmpty().take(160),
+                )
+            }
         }
+
+        Log.w(
+            RESOLVER_TAG,
+            "YouTube InnerTube failed for $pageUrl; trying yt-dlp: ${directError?.message}",
+        )
+        awaitInitialization().getOrThrow()
+        return resolveViaYoutubeDL(pageUrl, priority)
     }
+
+    /**
+     * Some player responses carry CDN URLs whose signed range is capped to the
+     * first minute; retrying the player endpoint yields a full-file URL.
+     */
+    private fun isRetryablePlayerUrlError(error: Exception): Boolean =
+        error.message.orEmpty().contains("preflight failed")
 
     // ------------------------------------------------------------------
     // X path — FxTwitter metadata + progressive MP4, yt-dlp fallback
@@ -763,7 +953,7 @@ object StreamResolver {
         } catch (xError: Exception) {
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             val remaining = (totalBudgetMs - elapsed).coerceAtLeast(0L)
-            val status = Regex("""\bHTTP (\d{3})\b""")
+            val status = HTTP_STATUS_IN_MESSAGE
                 .find(xError.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
             val definitiveMissing = status == 401 || status == 403 || status == 404 || status == 410
             if (definitiveMissing || !XResolverPolicy.shouldFallbackToYtDlp(remaining)) {
@@ -798,7 +988,7 @@ object StreamResolver {
         } catch (error: Exception) {
             error
         }
-        val status = Regex("""\bHTTP (\d{3})\b""")
+        val status = HTTP_STATUS_IN_MESSAGE
             .find(fxError.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
         val definitiveNoMedia = status == 401 || status == 403 || status == 404 || status == 410 ||
             fxError.message?.contains("has no video", ignoreCase = true) == true ||
@@ -832,7 +1022,7 @@ object StreamResolver {
             accept = "application/json",
             connectTimeoutMs = minOf(4_000, remaining.toInt().coerceAtLeast(100)),
             readTimeoutMs = minOf(6_000, remaining.toInt().coerceAtLeast(100)),
-            userAgent = X_RESOLVER_UA,
+            userAgent = FEEDER_HTTP_USER_AGENT,
         )
         val root = try {
             JSONObject(body)
@@ -912,7 +1102,7 @@ object StreamResolver {
             accept = "application/json",
             connectTimeoutMs = minOf(2_000, remaining.toInt().coerceAtLeast(100)),
             readTimeoutMs = minOf(3_500, remaining.toInt().coerceAtLeast(100)),
-            userAgent = X_RESOLVER_UA,
+            userAgent = FEEDER_HTTP_USER_AGENT,
         )
         val root = try {
             JSONObject(body)
@@ -1066,9 +1256,24 @@ object StreamResolver {
     private suspend fun extractWithYoutubeDL(
         pageUrl: String,
         formatSelector: String,
+        netscapeCookieContent: String? = null,
     ): ResolvedStream {
         awaitInitialization().getOrThrow()
         val cacheDir = ytdlpCacheDir
+        val cookieFile: File? = netscapeCookieContent?.takeIf { it.isNotBlank() }?.let { content ->
+            runCatching {
+                val dir = File(requireNotNull(appContext).cacheDir, "ytdlp-cookies").apply { mkdirs() }
+                val file = File.createTempFile("ig-", ".txt", dir)
+                file.setReadable(false, false)
+                file.setWritable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(true, true)
+                file.writeBytes(content.toByteArray(Charsets.UTF_8))
+                file
+            }.onFailure {
+                Log.w(RESOLVER_TAG, "Instagram cookie file create failed: ${it.javaClass.simpleName}")
+            }.getOrNull()
+        }
         val request = YoutubeDLRequest(pageUrl).apply {
             // Never resolve whole playlists/profiles, only the single item.
             addOption("--no-playlist")
@@ -1085,12 +1290,17 @@ object StreamResolver {
             if (!cacheDir.isNullOrBlank()) {
                 addOption("--cache-dir", cacheDir)
             }
-            // Device benchmark (yt-dlp 2026.12.12, bundled Python + QuickJS):
-            // default player clients spend ~14.5 s CPU solving the YouTube JS
-            // challenge (cold resolve ~17-23 s). android_vr/ios skip that
-            // challenge and return a progressive MP4 in ~3.0-3.6 s warm.
+            // Private per-invocation Netscape cookie file for opt-in IG session.
+            if (cookieFile != null) {
+                addOption("--cookies", cookieFile.absolutePath)
+            }
+            // yt-dlp 2026.12.12: tv_samsung is the live-verified client that
+            // returns playable progressive MP4 URLs; it solves its JS challenge
+            // through the bundled QuickJS runtime (added by youtubedl-android)
+            // and bundled EJS solver. The retired iOS client returned no video
+            // formats on live device tests.
             if (isYouTubePageUrl(pageUrl)) {
-                addOption("--extractor-args", "youtube:player_client=android_vr,ios")
+                addOption("--extractor-args", "youtube:player_client=tv_samsung")
             }
             addOption("-f", formatSelector)
         }
@@ -1202,6 +1412,7 @@ object StreamResolver {
             ).copy(subprocessId = requestId)
         } finally {
             activeExtractions.decrementAndGet()
+            runCatching { cookieFile?.delete() }
         }
     }
 
@@ -1339,6 +1550,14 @@ object StreamResolver {
             it.source.equals("REDDIT", ignoreCase = true) && it.pageUrl.contains(postId)
         } ?: feedItem?.takeIf { it.source.equals("REDDIT", ignoreCase = true) }
         if (rich != null && rich.mediaUrl.isNotBlank()) {
+            // External video link posts (e.g. r/videos -> YouTube/youtu.be)
+            // carry the external page URL in mediaUrl; resolve it through the
+            // dedicated keyless external resolver instead of treating it as a
+            // direct media stream.
+            val externalMedia = rich.mediaUrl.trim()
+            if (isExternalVideoPageUrl(externalMedia)) {
+                throw RedditExternalVideoException(externalMedia)
+            }
             try {
                 return createResolvedStream(
                     pageUrl = rich.pageUrl,
@@ -1593,7 +1812,7 @@ object StreamResolver {
                 .filter { it.isNotBlank() }
                 .distinctBy { it.lowercase() }
                 .take(8),
-            transcriptSnippet = transcriptSnippet.replace(Regex("\\s+"), " ").trim().take(500),
+            transcriptSnippet = com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(transcriptSnippet).trim().take(500),
             language = language.trim().take(MAX_METADATA_LANGUAGE_CHARS),
             region = region.trim().uppercase().take(8),
             creatorSubscribers = creatorSubscribers.coerceAtLeast(0),
@@ -1618,7 +1837,14 @@ object StreamResolver {
             readTimeoutMs = PROBE_READ_TIMEOUT_MS,
             headers = headers,
         )
-        conn.setRequestProperty("Range", "bytes=0-0")
+        val probeRange = if (
+            RangeRequestPolicy.requiresBoundedRange(conn.url.host, conn.url.query)
+        ) {
+            RangeRequestPolicy.fullFileProbeRange(conn.url.query) ?: "0-0"
+        } else {
+            "0-0"
+        }
+        conn.setRequestProperty("Range", "bytes=$probeRange")
         try {
             val (code, contentType) = suspendCancellableCoroutine<Pair<Int, String?>> { cont ->
                 val worker = Thread({
@@ -1711,7 +1937,7 @@ object StreamResolver {
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code for $url")
-            return conn.inputStream.use { it.bufferedReader().readText() }
+            return conn.inputStream.use { stream -> stream.bufferedReader().use { readBoundedText(it) } }
         } finally {
             conn.disconnect()
         }
@@ -1757,13 +1983,33 @@ object StreamResolver {
     }
 
     private fun readHtmlAttribute(tag: String, attributeName: String): String? {
-        val pattern = Regex(
-            """\b""" + Regex.escape(attributeName) +
-                """\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
-            RegexOption.IGNORE_CASE,
-        )
-        val match = pattern.find(tag) ?: return null
-        return match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+        var from = 0
+        while (true) {
+            val idx = tag.indexOf(attributeName, from, ignoreCase = true)
+            if (idx < 0) return null
+            val before = if (idx == 0) ' ' else tag[idx - 1]
+            if (before.isLetterOrDigit() || before == '_' || before == '-') {
+                from = idx + attributeName.length
+                continue
+            }
+            var i = idx + attributeName.length
+            while (i < tag.length && tag[i].isWhitespace()) i++
+            if (i >= tag.length || tag[i] != '=') {
+                from = idx + attributeName.length
+                continue
+            }
+            i++
+            while (i < tag.length && tag[i].isWhitespace()) i++
+            if (i >= tag.length) return null
+            val quote = tag[i]
+            if (quote == '"' || quote == '\'') {
+                val end = tag.indexOf(quote, i + 1)
+                return if (end < 0) null else tag.substring(i + 1, end)
+            }
+            var end = i
+            while (end < tag.length && !tag[end].isWhitespace() && tag[end] != '>') end++
+            return tag.substring(i, end)
+        }
     }
 
     private fun decodeHtmlEntities(value: String): String =
@@ -1857,7 +2103,6 @@ object StreamResolver {
     }
 
     private const val RESOLVER_TAG = "StreamResolver"
-    private const val X_RESOLVER_UA = "Feeder/0.1.0 (+https://github.com/feeder)"
     private const val DEFAULT_HTTP_UA =
         "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Feeder/0.1.0"
@@ -1870,6 +2115,10 @@ object StreamResolver {
     private const val KEY_LAST_UPDATE_ATTEMPT = "ytdlp_last_update_attempt_ms"
 
     /** yt-dlp releases are checked at most once a week, never before a video. */
+    /** Release bundled in app/src/main/res/raw/ytdlp (overrides the library's). */
+    private const val BUNDLED_YTDLP_VERSION = "2026.12.12"
+    private const val KEY_BUNDLED_YTDLP_ACK = "bundledYtdlpAcknowledged"
+    private const val YOUTUBEDL_PREFS = "youtubedl-android"
     private const val UPDATE_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
     private const val UPDATE_GRACE_MS = 15_000L
     private const val UPDATE_MAX_WAIT_MS = 120_000L
@@ -1884,7 +2133,6 @@ object StreamResolver {
     private const val MAX_METADATA_LANGUAGE_CHARS = 16
     private const val PROBE_CONNECT_TIMEOUT_MS = 3_000
     private const val PROBE_READ_TIMEOUT_MS = 5_000
-
     private const val TIKTOK_DESKTOP_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

@@ -28,7 +28,7 @@ import org.junit.Test
 
 /**
  * Real 402k-seed AutoCook smoke over the fixed 30-eat Cook fixture.
- * Reads `docs/benchmarks/cook_before.json` read-only and never writes
+ * Reads `app/src/test/resources/benchmarks/cook_before.json` read-only and never writes
  * `cook_after.json` or any other benchmark artifact.
  */
 class AutoCookServiceRealSeedTest {
@@ -107,6 +107,11 @@ class AutoCookServiceRealSeedTest {
         val started = System.nanoTime()
         val proposal = service.propose(manual = true, nowMs = FIXED_NOW)!!
         val applied = service.applyProposal(proposal, nowMs = FIXED_NOW + 1_000L)
+        // Per-eat ledger (Bug 1): applied ops burn their eats; unchecked or
+        // never-proposed eats keep the cursor in place instead of a blanket burn.
+        val burnedAfterApply = CookProcessedEatsPolicy.sanitize(
+            stateStore.readProcessedEatKeys(),
+        )
         val cursorAfterApply = stateStore.readCursor()
         val undone = service.undoLastApply(nowMs = FIXED_NOW + 2_000L)
         val totalMs = ((System.nanoTime() - started).coerceAtLeast(0L) / 1_000_000L)
@@ -127,10 +132,15 @@ class AutoCookServiceRealSeedTest {
         assertTrue(applied.applied)
         assertTrue("expected real graph clustering", proposal.diagnostics.graphAvailable)
         assertEquals(30, proposal.diagnostics.deltaEatCount)
-        assertEquals(proposal.proposedCursor, cursorAfterApply)
+        assertTrue("applied ops burn their source eats", burnedAfterApply.isNotEmpty())
+        assertTrue(
+            "cursor advances only when every inspected eat is burned",
+            cursorAfterApply == null || burnedAfterApply.size >= 30,
+        )
         assertTrue(undone.undone)
         assertEquals(initialMenu.menuItems, menu.menuItems)
         assertNull(stateStore.readCursor())
+        assertTrue("undo restores eats to pending", stateStore.readProcessedEatKeys().isEmpty())
         assertNull(stateStore.readPendingProposal())
 
         // Protected legacy/user rows preserved exactly; zero blacklist leaks.
@@ -204,7 +214,7 @@ class AutoCookServiceRealSeedTest {
             return root
         }
 
-        private fun fixtureFile(): File = File(repoRoot(), "docs/benchmarks/cook_before.json")
+        private fun fixtureFile(): File = File(repoRoot(), "app/src/test/resources/benchmarks/cook_before.json")
 
         private fun assetFile(): File =
             File(repoRoot(), "app/src/main/assets/entities_seed.bin")

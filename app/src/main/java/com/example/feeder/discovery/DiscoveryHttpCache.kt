@@ -16,8 +16,8 @@ package com.example.feeder.discovery
  */
 internal object DiscoveryHttpCache {
 
-    const val MAX_ENTRIES: Int = 64
-    const val MAX_BODY_CHARS: Int = 512 * 1024
+    const val MAX_ENTRIES: Int = 24
+    const val MAX_BODY_CHARS: Int = 256 * 1024
     const val TTL_MS: Long = 10L * 60L * 1000L
 
     private data class Entry(val at: Long, val body: String)

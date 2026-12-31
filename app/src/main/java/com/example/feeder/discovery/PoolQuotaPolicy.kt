@@ -9,20 +9,20 @@ import kotlin.math.floor
  * ENABLED sources using the fixed single-source-of-truth quota table
  * [SourceFetchPlanPolicy.FIXED_QUOTAS]:
  *
- *     YouTube 31 (lead), Reddit 30 (lead), X 13, Instagram 13, TikTok 13 = 100
+ *     Reddit 13, YouTube 10, X 9, Instagram 9, TikTok 9 = 50
  *
  * When a user mutes a source (weight 0), its slots are redistributed across
  * the remaining enabled sources proportionally to their fixed base quotas via
- * largest-remainder allocation. A single enabled source owns all 100 slots.
+ * largest-remainder allocation. A single enabled source owns all 50 slots.
  * Arbitrary non-platform weight maps (tests/tools) still use weighted
  * largest-remainder allocation.
  */
 object PoolQuotaPolicy {
 
-    const val TOTAL: Int = 100
+    const val TOTAL: Int = 50
 
     /** Refill should start below this total, even before every source is short. */
-    const val LOW_WATER_MARK: Int = 90
+    const val LOW_WATER_MARK: Int = 45
 
     val FIXED_TARGETS: Map<String, Int> get() = SourceFetchPlanPolicy.FIXED_QUOTAS
 

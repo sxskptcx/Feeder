@@ -4,7 +4,7 @@ package com.example.feeder.discovery
  * C5 - bounded, thread-safe TTL cache for successful search-engine pages.
  *
  * A Brave burst is scarce (rolling per-IP window), so an identical query
- * within [ttlMs] - most likely a snowball creator polled again - must not
+ * within [ttlMs] - most likely a repeated creator/topic query - must not
  * spend another request. Only successful fetches are stored; a 429 or a
  * network error never enters the cache. Access-ordered LRU with a hard
  * [maxEntries] bound. Pure JVM and deterministic with an injected clock.
@@ -18,6 +18,26 @@ internal class SerpCache(
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, Pair<Long, List<String>>>,
         ): Boolean = size > maxEntries
+    }
+
+    init {
+        register(this)
+    }
+
+    companion object {
+        private val instances = java.util.Collections.newSetFromMap(
+            java.util.WeakHashMap<SerpCache, Boolean>(),
+        )
+
+        @Synchronized
+        private fun register(cache: SerpCache) {
+            instances += cache
+        }
+
+        @Synchronized
+        fun clearAll() {
+            instances.forEach { it.clear() }
+        }
     }
 
     @Synchronized

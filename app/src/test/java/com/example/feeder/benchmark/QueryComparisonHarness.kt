@@ -4,6 +4,8 @@ import com.example.feeder.discovery.FallbackQueryPolicy
 import com.example.feeder.discovery.GraphQueryProvider
 import com.example.feeder.discovery.GraphQueryPool
 import com.example.feeder.discovery.QueryMixPolicy
+import com.example.feeder.discovery.mix
+import com.example.feeder.discovery.route
 import com.example.feeder.discovery.SourceQueryRouter
 import com.example.feeder.discovery.SourceWeightPolicy
 import com.example.feeder.discovery.TopicSuffixPolicy
@@ -330,7 +332,7 @@ object QueryComparisonHarness {
     }
 
     fun loadPhase1Queries(root: File): Map<String, List<BenchQuery>> {
-        val file = File(root, "docs/benchmarks/queries_phase1.json")
+        val file = File(root, "app/src/test/resources/benchmarks/queries_phase1.json")
         val parsed = Json.parseToJsonElement(file.readText()).jsonObject
         val out = LinkedHashMap<String, List<BenchQuery>>()
         for (profileElement in parsed.getValue("profiles").jsonArray) {

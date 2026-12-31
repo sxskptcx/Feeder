@@ -234,7 +234,7 @@ class AutoCookServiceTest {
     }
 
     @Test
-    fun `cursor advances past duplicates tutorials and blacklisted eats so second run is empty`() = runBlocking {
+    fun `apply burns only checked ops eats plus junk so unchecked eats stay pending`() = runBlocking {
         val events = listOf(
             event("e1", "Minecraft Hardcore Survival", tags = listOf("minecraft"), categories = listOf("Gaming"), timestamp = baseTs),
             event("e2", "Minecraft Hardcore Survival", tags = listOf("minecraft"), categories = listOf("Gaming"), timestamp = baseTs + 1_000L),
@@ -252,19 +252,30 @@ class AutoCookServiceTest {
         assertNotNull(proposal)
         val cursor = proposal!!.proposedCursor!!
         val allKeys = events.map(CookTriggerPolicy::eventKey)
-        assertTrue("cursor must cover every inspected eat", cursor.seenKeys.containsAll(allKeys))
+        assertTrue("proposed cursor must cover every inspected eat", cursor.seenKeys.containsAll(allKeys))
         assertTrue(CookTriggerPolicy.newEats(events, cursor).isEmpty())
 
-        val applied = harness.service.applyProposal(proposal, nowMs = harness.now + 1)
+        // Partial review: only the first op is checked; its eats plus the
+        // blacklisted junk burn, everything else stays pending.
+        val checked = proposal.ops.first { it.type != CookOpType.REMOVE_STALE }
+        val review = CookReview(acceptedTopics = setOf(LabelPolicy.canonicalLabel(checked.topic)))
+        val applied = harness.service.applyProposal(proposal, review, nowMs = harness.now + 1)
         assertTrue(applied.applied)
-        assertEquals(cursor, harness.stateStore.readCursor())
+        val burned = harness.stateStore.readProcessedEatKeys()
+        assertTrue(burned.isNotEmpty())
+        assertTrue("checked op eats burned", burned.containsAll(events.filter { it.videoId in checked.sourceEatIds }.map(CookTriggerPolicy::eventKey)))
+        assertTrue("blacklisted junk burned", burned.contains(CookTriggerPolicy.eventKey(events[5])))
+        assertTrue("blacklisted junk burned", burned.contains(CookTriggerPolicy.eventKey(events[6])))
+        assertTrue("blacklisted junk burned", burned.contains(CookTriggerPolicy.eventKey(events[7])))
+        assertTrue("unproposed eat stays pending", burned.none { it == CookTriggerPolicy.eventKey(events[4]) })
+        // Cursor stays put while unprocessed eats remain (Bug 1).
+        assertNull(harness.stateStore.readCursor())
         assertNull(harness.stateStore.readPendingProposal())
         assertNull(harness.stateStore.readCheckpoint())
 
         val second = harness.service.proposeDetailed(manual = false, nowMs = harness.now + 2)
-        assertTrue(second.decision is CookTriggerPolicy.Decision.Blocked)
-        assertNull(second.proposal)
-        assertNull(harness.service.preview(manual = true, nowMs = harness.now + 2))
+        // Held-back eats are pending again, so a fresh proposal can be made.
+        assertTrue(second.proposal != null || second.decision is CookTriggerPolicy.Decision.Blocked)
     }
 
     @Test
@@ -418,7 +429,15 @@ class AutoCookServiceTest {
             val applied = harness.service.applyProposal(proposal, nowMs = harness.now + 3)
             assertEquals(CookApplyStatus.APPLIED, applied.status)
             assertTrue(applied.applied)
-            assertEquals(proposal.proposedCursor, harness.stateStore.readCursor())
+            // Per-eat ledger (Bug 1): eats consumed by applied ops burn; eats
+            // matched to the protected "Minecraft" row are still pending (the
+            // protected row is never mutated), so the cursor does NOT advance
+            // blanket-style anymore.
+            val burnedKeys = harness.stateStore.readProcessedEatKeys()
+            assertTrue("applied ops' eats burned", burnedKeys.isNotEmpty())
+            val pending = events.count { CookTriggerPolicy.eventKey(it) !in burnedKeys }
+            assertTrue("held/protected-matched eats stay pending", pending > 0)
+            assertNull(harness.stateStore.readCursor())
             assertEquals(1, harness.service.menuChangeLog().items.size)
             assertNull(harness.stateStore.readPendingProposal())
             assertNull(harness.stateStore.readCheckpoint())
@@ -435,12 +454,50 @@ class AutoCookServiceTest {
             assertTrue(undone.undone)
             assertEquals(initial.menuItems, harness.menu.menuItems)
             assertNull(harness.stateStore.readCursor())
+            // Undo restores the burned eats to pending (Bug 1).
+            assertTrue(harness.stateStore.readProcessedEatKeys().isEmpty())
             assertTrue(harness.service.menuChangeLog().newestUndoableOrNull() == null)
 
             val again = harness.service.undoLastApply(nowMs = harness.now + 6)
             assertFalse(again.undone)
             assertEquals(initial.menuItems, harness.menu.menuItems)
             assertNull(harness.stateStore.readCursor())
+        }
+    }
+
+    @Test
+    fun `undo does not resurrect protected row manually deleted after apply`() = runBlocking {
+        val (core, driver) = openCoreWith("Minecraft", "Balatro")
+        driver.use {
+            val protected = protectedMc()
+            val initial = StoredUserProfile(
+                menuItems = listOf(
+                    protected,
+                    StoredMenuItem(id = "mc1", topic = "Minecraft", source = "AI", category = "Gaming", support = 2),
+                ),
+            )
+            val events = listOf(
+                event("mc1", "Minecraft Hardcore Survival", tags = listOf("minecraft"), categories = listOf("Gaming"), timestamp = baseTs),
+                event("mc2", "Minecraft Castle Build", tags = listOf("minecraft"), categories = listOf("Gaming"), timestamp = baseTs + 1_000L),
+                event("ba1", "Balatro Endless Synergy Run", tags = listOf("balatro"), categories = listOf("Gaming"), timestamp = baseTs + 2_000L),
+            )
+            val harness = Harness(menu = initial, events = events, graph = core)
+            val proposal = harness.service.propose(manual = true, nowMs = harness.now)!!
+            val applied = harness.service.applyProposal(proposal, nowMs = harness.now + 1)
+            assertTrue(applied.applied)
+            assertTrue(harness.menu.menuItems.any { it.id == protected.id })
+
+            // Simulate a subsequent manual delete of the protected row.
+            harness.menu = harness.menu.copy(
+                menuItems = harness.menu.menuItems.filterNot { it.id == protected.id },
+            )
+
+            val undone = harness.service.undoLastApply(nowMs = harness.now + 2)
+            assertTrue(undone.undone)
+            assertTrue(
+                "manually deleted protected row was resurrected by older undo snapshot",
+                harness.menu.menuItems.none { it.id == protected.id },
+            )
         }
     }
 

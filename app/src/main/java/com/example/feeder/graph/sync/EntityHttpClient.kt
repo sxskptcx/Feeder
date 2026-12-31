@@ -1,5 +1,6 @@
 package com.example.feeder.graph.sync
 
+import com.example.feeder.discovery.FEEDER_HTTP_USER_AGENT
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
@@ -20,9 +21,6 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.random.Random
-
-/** Contactable User-Agent required by Wikimedia, MusicBrainz and Open Library. */
-const val ENTITY_HTTP_USER_AGENT: String = "Feeder/1.0 (+https://github.com/sickskeptics/Feeder)"
 
 /** Accept header accepting Apple's `text/javascript` JSON response type. */
 const val ENTITY_HTTP_JSON_ACCEPT: String =
@@ -97,7 +95,7 @@ data class RetryPolicy(
 }
 
 data class EntityHttpPolicy(
-    val userAgent: String = ENTITY_HTTP_USER_AGENT,
+    val userAgent: String = FEEDER_HTTP_USER_AGENT,
     val connectTimeoutMs: Int = 10_000,
     val readTimeoutMs: Int = 20_000,
     val maxBodyBytes: Int = 2 * 1024 * 1024,

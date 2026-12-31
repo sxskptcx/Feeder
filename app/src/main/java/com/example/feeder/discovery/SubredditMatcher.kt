@@ -250,7 +250,7 @@ private fun collectIndexTokens(raw: String, out: MutableSet<String>) {
 object SubredditIndex {
     private const val ASSET = "subreddits_index.bin"
     private const val TAG = "SubredditIndex"
-    const val VERSION = "2026-12-21-v3"
+    const val VERSION = "2026-12-31-v4-enriched"
 
     @Volatile
     private var cached: List<SubredditEntry> = emptyList()
@@ -345,9 +345,12 @@ object SubredditIndex {
             }
             cached = parsed
             val parseMs = SystemClock.elapsedRealtime() - startedAt
-            val indexAt = SystemClock.elapsedRealtime()
-            fastIndex = FastSubredditIndex(parsed)
-            val indexMs = SystemClock.elapsedRealtime() - indexAt
+            // FastSubredditIndex is built lazily on first use: the new engine
+            // only needs the raw entries + a cheap lexical scan, so paying the
+            // ~5 s full inverted-index build at worker startup was wasted on
+            // every non-Reddit prefetch/refeed.
+            fastIndex = null
+            val indexMs = 0L
             loaded = true
             val heapAfterKb = ((runtime.totalMemory() - runtime.freeMemory()) / 1024L)
             Log.i(
@@ -376,7 +379,13 @@ object SubredditIndex {
 
     fun entries(): List<SubredditEntry> = cached
 
-    fun fastIndex(): FastSubredditIndex? = fastIndex?.takeIf { loaded }
+    fun fastIndex(): FastSubredditIndex? {
+        if (!loaded) return null
+        fastIndex?.let { return it }
+        return synchronized(this) {
+            fastIndex ?: FastSubredditIndex(cached).also { fastIndex = it }
+        }
+    }
 
     fun isLoaded(): Boolean = loaded
 
@@ -852,34 +861,6 @@ object SubredditMatcher {
         return result
     }
 
-    /**
-     * Matches every active menu item and splits unique subreddits fairly
-     * across ALL items (first-come by score per item; a subreddit already
-     * taken by an earlier item is skipped so item #1 cannot consume the pool).
-     */
-    suspend fun matchMenu(
-        entries: List<SubredditEntry>,
-        targets: List<SubredditMenuTarget>,
-        perItem: Int = DEFAULT_PER_ITEM,
-        allowNsfw: Boolean = true,
-    ): List<SubredditMatchGroup> {
-        if (targets.isEmpty() || entries.isEmpty()) return emptyList()
-        val used = HashSet<String>()
-        val groups = ArrayList<SubredditMatchGroup>()
-        for (target in targets) {
-            val candidates = match(
-                entries = entries,
-                target = target,
-                limit = MAX_PER_ITEM,
-                allowNsfw = allowNsfw,
-            )
-            val unique = candidates.filter { used.add(it.entry.name.lowercase()) }.take(perItem)
-            if (unique.isNotEmpty()) {
-                groups += SubredditMatchGroup(target, unique)
-            }
-        }
-        return groups
-    }
 }
 
 /** Small persistent cache of matched subreddits per menu item + index version. */

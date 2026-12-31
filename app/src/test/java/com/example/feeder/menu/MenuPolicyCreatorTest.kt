@@ -65,8 +65,10 @@ class MenuPolicyCreatorTest {
         assertTrue(MenuPolicy.validateCreator(SourcePlatform.INSTAGRAM, "@bad name", emptyList())
             is MenuPolicy.CreatorValidation.Invalid)
         val user = MenuPolicy.validateCreator(SourcePlatform.REDDIT, "u/spez", emptyList())
-        assertTrue(user is MenuPolicy.CreatorValidation.Invalid)
-        assertTrue((user as MenuPolicy.CreatorValidation.Invalid).message.contains("subreddits only"))
+        assertTrue(user is MenuPolicy.CreatorValidation.Valid)
+        assertEquals("u/spez", (user as MenuPolicy.CreatorValidation.Valid).handle)
+        assertEquals(MenuItemKind.CREATOR, user.kind)
+        assertEquals(SourcePlatform.REDDIT, user.platform)
         val shortSub = MenuPolicy.validateCreator(SourcePlatform.REDDIT, "r/a", emptyList())
         assertTrue(shortSub is MenuPolicy.CreatorValidation.Invalid)
         val xLong = MenuPolicy.validateCreator(SourcePlatform.X, "@this_name_is_too_long", emptyList())
@@ -192,7 +194,10 @@ class MenuPolicyCreatorTest {
         assertEquals("YouTube Creators", c1.category)
         assertEquals(listOf(ScopedTheme("Clash Royale", true)), c1.scopedThemes)
         val c2 = sanitized.menuItems.first { it.id == "c2" }
-        assertEquals(MenuItemKind.TOPIC, c2.kind)
+        // Scope-preserving repair: a platformless creator row never becomes
+        // an all-platform generic topic.
+        assertEquals(MenuItemKind.CREATOR, c2.kind)
+        assertEquals(null, c2.platform)
         assertEquals(TimeRange.MONTH, sanitized.timeRange)
     }
 

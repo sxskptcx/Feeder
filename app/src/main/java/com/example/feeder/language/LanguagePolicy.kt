@@ -76,6 +76,44 @@ object LanguagePolicy {
         "IN", "SE", "NO", "DK", "NL", "FI", "DE", "AT", "CH", "BE", "HK", "AE",
     )
 
+    /**
+     * Script -> languages that legitimately use it. A language filter such as
+     * ["en"] must reject Cyrillic/Han/Arabic/etc. text even when the lightweight
+     * stopword detector cannot name the exact language.
+     */
+    private val SCRIPT_LANGUAGES: List<Pair<(Char) -> Boolean, Set<String>>> = listOf(
+        { c: Char -> c.code in 0x0400..0x052F } to setOf("ru", "uk", "bg", "sr", "mk", "be", "kk"),
+        { c: Char -> c.code in 0x0370..0x03FF } to setOf("el"),
+        { c: Char -> c.code in 0x0600..0x06FF || c.code in 0x0750..0x077F } to setOf("ar", "fa", "ur"),
+        { c: Char -> c.code in 0x0590..0x05FF } to setOf("he"),
+        { c: Char -> c.code in 0x0900..0x097F } to setOf("hi", "mr", "ne"),
+        { c: Char -> c.code in 0x0980..0x09FF } to setOf("bn"),
+        { c: Char -> c.code in 0x0A00..0x0A7F } to setOf("pa"),
+        { c: Char -> c.code in 0x0A80..0x0AFF } to setOf("gu"),
+        { c: Char -> c.code in 0x0B80..0x0BFF } to setOf("ta"),
+        { c: Char -> c.code in 0x0C00..0x0C7F } to setOf("te"),
+        { c: Char -> c.code in 0x0C80..0x0CFF } to setOf("kn"),
+        { c: Char -> c.code in 0x0D00..0x0D7F } to setOf("ml"),
+        { c: Char -> c.code in 0x0E00..0x0E7F } to setOf("th"),
+        { c: Char -> c.code in 0x4E00..0x9FFF } to setOf("zh", "ja"),
+        { c: Char -> c.code in 0x3040..0x30FF } to setOf("ja"),
+        { c: Char -> c.code in 0xAC00..0xD7AF || c.code in 0x1100..0x11FF } to setOf("ko"),
+    )
+
+    fun hasNonLatinScript(text: String): Boolean =
+        text.any { ch -> ch.isLetter() && ch.code > 0x024F }
+
+    /** True when [allowedSet] contains at least one language for every non-Latin script in [text]. */
+    fun scriptsAllowed(text: String, allowedSet: Set<String>): Boolean {
+        if (text.isEmpty()) return true
+        for ((matches, langs) in SCRIPT_LANGUAGES) {
+            if (text.any { matches(it) } && allowedSet.none { it in langs }) {
+                return false
+            }
+        }
+        return true
+    }
+
     /** Normalizes BCP-47 tags ("en-US", "pt_BR", "zh-Hans") to base ISO code. */
     fun normalizeCode(raw: String): String {
         val clean = raw.trim().lowercase().replace('_', '-')
@@ -133,6 +171,11 @@ object LanguagePolicy {
         val allowedSet = allowed.mapTo(HashSet()) { normalizeCode(it) }.apply { remove("") }
         if (allowedSet.isEmpty()) {
             return Decision(true, LanguageCatalog.UNKNOWN, "unfiltered")
+        }
+        // Decisive script gate: text written in a script none of the allowed
+        // languages uses can never leak through as "unknown".
+        if (!scriptsAllowed(text, allowedSet)) {
+            return Decision(false, LanguageDetector.detect(text).ifEmpty { LanguageCatalog.UNKNOWN }, "script")
         }
 
         // Layer 1: spoken audio / original caption language (decisive — catches foreign audio with English title!)
@@ -210,9 +253,12 @@ object LanguagePolicy {
      */
     fun allowsText(text: String, allowed: Collection<String>): Boolean {
         if (allowed.isEmpty()) return true
+        val allowedSet = allowed.mapTo(HashSet()) { normalizeCode(it) }.apply { remove("") }
+        if (allowedSet.isEmpty()) return true
+        if (!scriptsAllowed(text, allowedSet)) return false
         val detected = LanguageDetector.detect(text)
         if (detected == LanguageCatalog.UNKNOWN) return true
-        return detected.trim().lowercase() in allowed
+        return detected.trim().lowercase() in allowedSet
     }
 
     /** Drops confidently off-language entries; order is preserved. */

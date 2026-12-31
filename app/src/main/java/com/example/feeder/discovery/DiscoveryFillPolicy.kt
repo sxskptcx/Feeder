@@ -2,6 +2,7 @@ package com.example.feeder.discovery
 
 import com.example.feeder.storage.FeedItem
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -24,7 +25,7 @@ import kotlin.math.floor
 object DiscoveryFillPolicy {
 
     const val DEFAULT_MAX_ROUNDS: Int = 3
-    const val DEFAULT_MIN_COMMIT_ITEMS: Int = 60
+    const val DEFAULT_MIN_COMMIT_ITEMS: Int = 30
 
     data class FillCommit(
         val itemsBySource: Map<String, List<FeedItem>> = emptyMap(),
@@ -52,10 +53,20 @@ object DiscoveryFillPolicy {
         minCommitItems: Int = DEFAULT_MIN_COMMIT_ITEMS,
         /** Minimum remaining fill budget required to start a round beyond the first. */
         minRoundBudgetMs: Long = FetchBudgetPolicy.MIN_FETCH_BUDGET_MS,
+        /** Optional per-source round cap (e.g. X single-shot to bound wall time). */
+        maxRoundsBySource: Map<String, Int> = emptyMap(),
+        /** Per-source blocking deadline (interactive Refeed uses short budgets). */
+        deadlineForSource: (String) -> Long = FetchBudgetPolicy::sourceDeadlineMs,
         nowMs: () -> Long = { System.currentTimeMillis() },
         onRound: ((round: Int, deficits: Map<String, Int>) -> Unit)? = null,
         /** Called as soon as ONE source's result is accepted (progressive commit). */
         onSourceResult: (suspend (FetchResult) -> Unit)? = null,
+        /**
+         * Optional already-running round-1 fetches (e.g. empty-menu Reddit
+         * direct browse started concurrently with graph planning). Consumed
+         * instead of calling [fetch] for that source's first round.
+         */
+        prestarted: Map<String, Deferred<FetchResult>> = emptyMap(),
         fetch: suspend (source: String, quota: Int, round: Int) -> FetchResult,
     ): FillCommit {
         val startMs = nowMs()
@@ -72,93 +83,132 @@ object DiscoveryFillPolicy {
         val seenUrls = HashSet(existingUrls)
         var roundsRun = 0
 
-        for (round in 1..maxRounds.coerceAtLeast(0)) {
-            val deficits = PoolQuotaPolicy.deficits(counts, weights, totalTarget)
-            val sourcesToRun = deficits.filterValues { it > 0 }.keys.toList()
-            if (sourcesToRun.isEmpty()) break
-            if (nowMs() >= overallDeadlineAt) break
-            if (round > 1 &&
-                FetchBudgetPolicy.remainingMs(overallDeadlineAt, nowMs()) <
-                minRoundBudgetMs.coerceAtLeast(0L)
-            ) {
-                break
-            }
-            roundsRun = round
-            onRound?.invoke(round, deficits)
-
-            val roundNow = nowMs()
+        // Per-source independent round loops: a fast source immediately fills
+        // its own remaining deficit (round 2/3) without waiting for a slow
+        // source (e.g. X) to finish round 1. Sources still start together and
+        // every source is bounded by its own deadline and the overall budget.
+        val initialDeficits = PoolQuotaPolicy.deficits(counts, weights, totalTarget)
+        val sourcesToRun = initialDeficits.filterValues { it > 0 }.keys.toList()
+        if (sourcesToRun.isNotEmpty() && maxRounds.coerceAtLeast(0) > 0) {
+            val roundLock = Any()
+            var highestRoundStarted = 0
             val stateMutex = Mutex()
+            fun announceRound(round: Int, deficits: Map<String, Int>) {
+                val announce = synchronized(roundLock) {
+                    if (round > highestRoundStarted) {
+                        highestRoundStarted = round
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (announce) onRound?.invoke(round, deficits)
+            }
+            announceRound(1, initialDeficits)
             coroutineScope {
                 sourcesToRun.forEach { source ->
                     launch {
-                        val deficit = deficits.getValue(source)
-                        val sourceBudget = (perSourceDeadlineMs
-                            ?: FetchBudgetPolicy.sourceDeadlineMs(source))
-                            .coerceIn(100L, FetchBudgetPolicy.HARD_DEADLINE_MS)
-                        val remainingOverall =
-                            FetchBudgetPolicy.remainingMs(overallDeadlineAt, roundNow)
-                        val result = if (remainingOverall <= 0L) {
-                            FetchResult(
-                                source = source,
-                                requested = deficit,
-                                error = "overall deadline exceeded",
-                            )
-                        } else {
+                        val sourceMaxRounds = (maxRoundsBySource[source.uppercase()]
+                            ?: maxRounds).coerceAtMost(maxRounds.coerceAtLeast(0))
+                        var round = 1
+                        while (round <= sourceMaxRounds) {
+                            val remainingOverall =
+                                FetchBudgetPolicy.remainingMs(overallDeadlineAt, nowMs())
+                            if (remainingOverall <= 0L) break
+                            if (round > 1 &&
+                                remainingOverall < minRoundBudgetMs.coerceAtLeast(0L)
+                            ) {
+                                break
+                            }
+                            val deficitNow = stateMutex.withLock {
+                                PoolQuotaPolicy.deficits(counts, weights, totalTarget)[source] ?: 0
+                            }
+                            if (deficitNow <= 0) break
+                            if (round > 1) {
+                                val snapshotDeficits = stateMutex.withLock {
+                                    PoolQuotaPolicy.deficits(counts, weights, totalTarget)
+                                }
+                                announceRound(round, snapshotDeficits)
+                            }
+                            val sourceBudget = (perSourceDeadlineMs
+                                ?: deadlineForSource(source))
+                                .coerceIn(100L, FetchBudgetPolicy.HARD_DEADLINE_MS)
                             val budget = minOf(sourceBudget, remainingOverall)
-                            try {
+                            val prestartedJob = if (round == 1) {
+                                prestarted[source.uppercase()]
+                            } else {
+                                null
+                            }
+                            val result = try {
                                 withTimeoutOrNull(budget) {
-                                    fetch(source, deficit, round)
-                                } ?: FetchResult(
-                                    source = source,
-                                    requested = deficit,
-                                    error = "source deadline exceeded",
-                                )
+                                    if (prestartedJob != null) {
+                                        prestartedJob.await()
+                                    } else {
+                                        fetch(source, deficitNow, round)
+                                    }
+                                } ?: run {
+                                    prestartedJob?.cancel()
+                                    FetchResult(
+                                        source = source,
+                                        requested = deficitNow,
+                                        error = "source deadline exceeded",
+                                    )
+                                }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (error: Exception) {
                                 FetchResult(
                                     source = source,
-                                    requested = deficit,
+                                    requested = deficitNow,
                                     error = error.message ?: "fetch failed",
                                 )
                             }
-                        }
-                        val accepted = stateMutex.withLock {
-                            val sourceKey = result.source.uppercase()
-                            val remainingSlot = PoolQuotaPolicy
-                                .deficits(counts, weights, totalTarget)
-                                .getOrDefault(sourceKey, 0)
-                            val kept = ArrayList<FeedItem>()
-                            var extraDeduped = 0
-                            for (item in result.items) {
-                                if (kept.size >= remainingSlot) break
-                                if (item.pageUrl.isBlank()) continue
-                                if (!seenUrls.add(item.pageUrl)) {
-                                    extraDeduped++
-                                    continue
+                            val accepted = stateMutex.withLock {
+                                val sourceKey = result.source.uppercase()
+                                val remainingSlot = PoolQuotaPolicy
+                                    .deficits(counts, weights, totalTarget)
+                                    .getOrDefault(sourceKey, 0)
+                                val kept = ArrayList<FeedItem>()
+                                var extraDeduped = 0
+                                for (item in result.items) {
+                                    if (kept.size >= remainingSlot) break
+                                    if (item.pageUrl.isBlank()) continue
+                                    if (!seenUrls.add(item.pageUrl)) {
+                                        extraDeduped++
+                                        continue
+                                    }
+                                    kept += item
                                 }
-                                kept += item
+                                val acceptedResult = result.copy(
+                                    items = kept,
+                                    requested = if (result.requested == 0) remainingSlot else result.requested,
+                                    deduped = result.deduped + extraDeduped,
+                                )
+                                sourceResults.getOrPut(sourceKey) { ArrayList() } += acceptedResult
+                                if (kept.isNotEmpty()) {
+                                    stagedBySource.getOrPut(sourceKey) { ArrayList() } += kept
+                                    counts[sourceKey] = (counts[sourceKey] ?: 0) + kept.size
+                                }
+                                acceptedResult
                             }
-                            val acceptedResult = result.copy(
-                                items = kept,
-                                requested = if (result.requested == 0) remainingSlot else result.requested,
-                                deduped = result.deduped + extraDeduped,
-                            )
-                            sourceResults.getOrPut(sourceKey) { ArrayList() } += acceptedResult
-                            if (kept.isNotEmpty()) {
-                                stagedBySource.getOrPut(sourceKey) { ArrayList() } += kept
-                                counts[sourceKey] = (counts[sourceKey] ?: 0) + kept.size
+                            // Progressive commit hook: fired per healthy source as
+                            // soon as its own result lands, never waiting for the
+                            // slowest platform.
+                            onSourceResult?.invoke(accepted)
+                            // HTTP 429 / cooldown: stop retrying THIS source for
+                            // this fill without blocking the other platforms.
+                            if (result.throttled ||
+                                result.skipReason == "cooldown" ||
+                                result.error == "cooldown"
+                            ) {
+                                break
                             }
-                            acceptedResult
+                            round++
                         }
-                        // Progressive commit hook: fired per healthy source as
-                        // soon as its own result lands, never waiting for the
-                        // slowest platform in the round.
-                        onSourceResult?.invoke(accepted)
                     }
                 }
             }
-            if (PoolQuotaPolicy.isBalanced(counts, weights, totalTarget)) break
+            roundsRun = synchronized(roundLock) { highestRoundStarted }
         }
 
         val finalDeficits = PoolQuotaPolicy.deficits(counts, weights, totalTarget)

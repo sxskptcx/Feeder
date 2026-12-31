@@ -1,7 +1,16 @@
 package com.example.feeder.repository
 
+import android.content.Context
 import android.util.Log
+import com.example.feeder.discovery.DiscoveryCachePurger
 import com.example.feeder.discovery.DiscoveryFilterPolicy
+import com.example.feeder.discovery.DiscoveryLedger
+import com.example.feeder.discovery.MenuMutationStore
+import com.example.feeder.discovery.MenuTopicTombstoneStore
+import com.example.feeder.discovery.engine.DiscoveryMenuProjection
+import com.example.feeder.discovery.MenuTopicTombstones
+import com.example.feeder.discovery.QueryHistoryStore
+import com.example.feeder.discovery.normalizeMenuTopic
 import com.example.feeder.discovery.DiscoveryFilterSettings
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.feed.ResolvePriority
@@ -17,6 +26,7 @@ import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
 import com.example.feeder.storage.StoredAppSettings
 import com.example.feeder.storage.StoredEatEvent
+import com.example.feeder.storage.StoredMenuItem
 import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.storage.StoredUserProfile
 import com.example.feeder.storage.StoredWatchHistory
@@ -59,6 +69,8 @@ private val LEGACY_TEST_VIDEO_URLS: Set<String> = setOf(
 class FeedRepository(
     private val storage: FeedStorage,
     private val scope: CoroutineScope,
+    private val appContext: Context? = null,
+    private val entityIdResolver: suspend (String) -> List<Long> = { emptyList() },
 ) {
 
     /** Preference engine - learns exclusively from explicit eat signals. */
@@ -375,8 +387,145 @@ class FeedRepository(
      * next pipeline pass. Only explicit user actions reach this method.
      */
     suspend fun updateUserMenu(profile: StoredUserProfile) {
-        menuEditMutex.withLock { saveMenu(profile) }
+        menuEditMutex.withLock {
+            val previous = loadMenuOrNull() ?: StoredUserProfile()
+            val discoveryChanged = DiscoveryMenuProjection.from(previous) !=
+                DiscoveryMenuProjection.from(profile)
+            if (previous != profile) {
+                saveMenu(profile)
+            }
+            // Category-only changes (create/rename/delete/move/collapse) are
+            // UI metadata: they persist but never bump the discovery revision,
+            // create tombstones, purge candidates or invalidate prefetched rows.
+            if (discoveryChanged) {
+                withContext(Dispatchers.IO) { handleMenuMutation(previous, profile) }
+            }
+        }
     }
+
+    private fun menuItemLabels(item: StoredMenuItem): List<String> = buildList {
+        val topic = item.topic.trim()
+        if (topic.isNotEmpty()) add(topic)
+        if (item.kind == com.example.feeder.storage.MenuItemKind.TOPIC) {
+            val search = MenuPolicy.searchTopic(item).trim()
+            if (search.isNotEmpty()) add(search)
+        } else {
+            val handle = item.targetHandle.trim().removePrefix("r/").removePrefix("@")
+            if (handle.isNotEmpty()) add(handle)
+        }
+    }.distinctBy { normalizeMenuTopic(it) }
+
+    /**
+     * Single source of truth for menu-mutation invalidation: bumps the monotonic
+     * revision, records tombstones, purges stale unplayed rows/history/caches,
+     * clears ledger staged state and marks regeneration pending for empty menus.
+     */
+    private suspend fun handleMenuMutation(
+        previous: StoredUserProfile,
+        updated: StoredUserProfile,
+    ) {
+        val ctx = appContext ?: return
+        val now = System.currentTimeMillis()
+        val oldItemsById = previous.menuItems.associateBy { it.id }
+        val newItemsById = updated.menuItems.associateBy { it.id }
+        val currentLabels = updated.menuItems.flatMap(::menuItemLabels).toSet()
+        val removedLabels = LinkedHashSet<String>()
+        for (old in previous.menuItems) {
+            val newSame = newItemsById[old.id]
+            val oldLabels = menuItemLabels(old)
+            if (newSame == null) {
+                removedLabels += oldLabels
+            } else {
+                val newLabels = menuItemLabels(newSame).toSet()
+                removedLabels += oldLabels.filter { it !in newLabels }
+            }
+        }
+        val removedNormalized = removedLabels
+            .map(::normalizeMenuTopic)
+            .filter { it.isNotEmpty() && it !in currentLabels.map(::normalizeMenuTopic) }
+            .toSet()
+        val menuEmpty = updated.menuItems.isEmpty()
+        val tombstoneStore = MenuTopicTombstoneStore(ctx)
+        if (removedNormalized.isNotEmpty()) {
+            val idsByTopic = LinkedHashMap<String, List<Long>>()
+            for (topic in removedNormalized) {
+                val ids = runCatching { entityIdResolver(topic) }.getOrDefault(emptyList())
+                if (ids.isNotEmpty()) idsByTopic[topic] = ids
+            }
+            tombstoneStore.recordDeleted(removedNormalized, idsByTopic, now)
+        }
+        val currentTopicLabels = updated.menuItems.flatMap(::menuItemLabels)
+        if (currentTopicLabels.isNotEmpty()) {
+            tombstoneStore.clearTopics(currentTopicLabels, now)
+        }
+        val blacklisted = StorageBoundary.run(emptyList(), ::logStorageError) {
+            storage.loadAppSettings().blacklistedTopics
+        }
+        val pauseTombstones = tombstoneStore.load(now)
+        val purge = MenuTopicTombstones(
+            topics = pauseTombstones.topics + blacklisted.map(::normalizeMenuTopic).filter { it.isNotEmpty() },
+            entityIds = pauseTombstones.entityIds,
+        )
+        purgeStaleReferences(ctx, purge, menuEmpty, now)
+        MenuMutationStore(ctx).bumpRevision(menuEmpty)
+        val revision = MenuMutationStore(ctx).currentRevision()
+        DiscoveryLedger.recordMenuMutation(ctx, revision, menuEmpty, now)
+        Log.i(
+            REPO_TAG,
+            "Menu mutation revision=$revision menuEmpty=$menuEmpty " +
+                "removed=${removedNormalized.size} purgedTopics=${purge.topics.size}",
+        )
+    }
+
+    private suspend fun purgeStaleReferences(
+        context: Context,
+        tombstones: MenuTopicTombstones,
+        menuEmpty: Boolean,
+        nowMs: Long,
+    ) {
+        if (menuEmpty) {
+            val freed = StorageBoundary.run(0, ::logStorageError) {
+                storage.clearUnplayedCandidates()
+            }
+            Log.i(REPO_TAG, "Empty menu mutation cleared $freed unplayed rows")
+        } else if (!tombstones.isEmpty) {
+            val dropped = StorageBoundary.run(0, ::logStorageError) {
+                val unplayed = storage.loadUnplayedCandidates()
+                val staleIds = unplayed.asSequence()
+                    .filter { matchesTombstones(it, tombstones) }
+                    .map { it.id }
+                    .toSet()
+                if (staleIds.isEmpty()) 0 else storage.removeUnplayedCandidates(staleIds)
+            }
+            if (dropped > 0) {
+                Log.i(REPO_TAG, "Menu purge removed $dropped stale unplayed candidate rows")
+            }
+        }
+        val historyRemoved = runCatching {
+            QueryHistoryStore(context).purgeMatching { entry ->
+                tombstones.matchesEntityId(entry.targetEntityId) ||
+                    tombstones.matchesTopic(entry.matchedTopic) ||
+                    tombstones.matchesTopic(entry.normalizedEntityName) ||
+                    tombstones.matchesQuery(entry.query) ||
+                    tombstones.matchesQuery(entry.wireQuery)
+            }
+        }.getOrDefault(0)
+        if (historyRemoved > 0) {
+            Log.i(REPO_TAG, "Menu purge removed $historyRemoved stale query-history entries")
+        }
+        DiscoveryCachePurger.purgeMenuReferences(context) { query ->
+            tombstones.matchesQuery(query) || tombstones.matchesTopic(query)
+        }
+    }
+
+    private fun matchesTombstones(
+        item: FeedItem,
+        tombstones: MenuTopicTombstones,
+    ): Boolean =
+        tombstones.matchesQuery(item.discoveryQuery) ||
+            tombstones.matchesQuery(item.sourceLabel) ||
+            tombstones.matchesTopic(item.discoveryQuery) ||
+            tombstones.matchesTopic(item.sourceLabel)
 
     /** Save + engine sync; callers hold [menuEditMutex]. */
     private suspend fun saveMenu(profile: StoredUserProfile) {
@@ -431,14 +580,22 @@ class FeedRepository(
 
     /** Vetoes a topic so future menu/discovery suggestions never include it. */
     suspend fun blacklistMenuTopic(topic: String) {
+        var changed = false
         settingsMutex.withLock {
             StorageBoundary.run(Unit, ::logStorageError) {
                 val current = storage.loadAppSettings()
                 val updatedTopics = BlacklistPolicy.add(current.blacklistedTopics, topic)
                 if (updatedTopics != current.blacklistedTopics) {
                     storage.saveAppSettings(current.copy(blacklistedTopics = updatedTopics))
+                    changed = true
                 }
             }
+        }
+        val ctx = appContext
+        if (changed && ctx != null) {
+            val now = System.currentTimeMillis()
+            val purged = MenuTopicTombstones.ofTopics(listOf(topic))
+            purgeStaleReferences(ctx, purged, menuEmpty = false, nowMs = now)
         }
     }
 

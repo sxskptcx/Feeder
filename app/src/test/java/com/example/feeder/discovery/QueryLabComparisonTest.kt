@@ -55,7 +55,7 @@ class QueryLabComparisonTest {
         )
         assertTrue(result.text.contains("Before:"))
         assertTrue(result.text.contains("After:"))
-        assertTrue(result.text.contains("graph=1 fallback=49"))
+        assertTrue(result.text.contains("graph=1 fallback=87"))
         assertTrue(result.text.contains("paths=seed=0,hop1=1,hop2=0,bucket_fallback=0"))
         assertTrue(result.text.contains("minecraft adventure game"))
         assertTrue(result.beforeRouting.total > 0)

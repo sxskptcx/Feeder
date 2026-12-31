@@ -2,10 +2,12 @@ package com.example.feeder.menu
 
 import android.util.Log
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,6 +19,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +36,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -197,7 +204,11 @@ fun AutoOrganizeCard(
         scope.launch {
             uiState = AutoOrganizeStateReducer.applyStarted(uiState)
             try {
-                val result = service.applyProposal(proposal)
+                val review = CookReviewSelectionPolicy.reviewFor(
+                    proposal,
+                    uiState.selection,
+                )
+                val result = service.applyProposal(proposal, review)
                 uiState = AutoOrganizeStateReducer.onApplyResult(uiState, result)
                 if (result.applied) {
                     result.menu?.let(onMenuChanged)
@@ -209,6 +220,61 @@ fun AutoOrganizeCard(
                 Log.w(AUTO_ORGANIZE_TAG, "Apply failed", error)
                 uiState = AutoOrganizeStateReducer.onApplyError(uiState)
                 refreshStatus()
+            }
+        }
+    }
+
+    /** Explicit "Skip selected / mark reviewed" — never implicit (Bug 1). */
+    fun skipSelected() {
+        val proposal = uiState.proposal ?: return
+        val service = autoCook ?: return
+        if (uiState.busy) return
+        val selectedTopics = uiState.selection
+            .map { key -> LabelPolicy.canonicalLabel(key.substringBefore("|")) }
+            .toSet()
+        if (selectedTopics.isEmpty()) return
+        scope.launch {
+            uiState = AutoOrganizeStateReducer.applyStarted(uiState)
+            try {
+                val result = service.markSelectedReviewed(proposal, selectedTopics)
+                if (result.applied) {
+                    uiState = AutoOrganizeStateReducer.onCancelReview(uiState).copy(
+                        message = result.message,
+                    )
+                } else {
+                    uiState = AutoOrganizeStateReducer.onApplyResult(uiState, result)
+                }
+                refreshStatus()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(AUTO_ORGANIZE_TAG, "Mark reviewed failed", error)
+                uiState = AutoOrganizeStateReducer.onApplyError(uiState)
+                refreshStatus()
+            }
+        }
+    }
+
+    /** "Re-scan all eats": flags-only reset, menu/history untouched (Bug 1). */
+    fun rescanAllEats() {
+        val service = autoCook ?: return
+        if (uiState.busy) return
+        scope.launch {
+            uiState = uiState.copy(busy = true, error = false)
+            try {
+                withContext(Dispatchers.IO) { service.rescanAllEats() }
+                val pending = service.pendingEatCount()
+                uiState = AutoOrganizeStateReducer.onRescanDone(uiState, pending)
+                refreshStatus()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(AUTO_ORGANIZE_TAG, "Re-scan failed", error)
+                uiState = uiState.copy(
+                    busy = false,
+                    message = "Re-scan failed — try again",
+                    error = true,
+                )
             }
         }
     }
@@ -280,6 +346,11 @@ fun AutoOrganizeCard(
                     )
                     Text(
                         text = AutoOrganizeLabels.MODE_ON_DEVICE,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = AutoOrganizeLabels.AUTO_RUN_HINT,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -397,6 +468,15 @@ fun AutoOrganizeCard(
                         Text(AutoOrganizeLabels.ACTION_ORGANIZE)
                     }
                 }
+                if (autoCook != null) {
+                    OutlinedButton(
+                        onClick = { rescanAllEats() },
+                        enabled = !uiState.busy,
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(AutoOrganizeLabels.ACTION_RESCAN)
+                    }
+                }
                 if (status.canUndo) {
                     OutlinedButton(
                         onClick = { runUndo() },
@@ -445,7 +525,12 @@ fun AutoOrganizeCard(
             busy = uiState.busy,
             message = uiState.message,
             isError = uiState.error,
+            selection = uiState.selection,
+            onSelectionChange = { next ->
+                uiState = AutoOrganizeStateReducer.onSelectionChange(uiState, next)
+            },
             onApply = { applyCurrent() },
+            onSkipSelected = { skipSelected() },
             onCancel = { cancelReview() },
         )
     }
@@ -475,9 +560,15 @@ private fun AutoOrganizeReviewDialog(
     busy: Boolean,
     message: String,
     isError: Boolean,
+    selection: Set<String>,
+    onSelectionChange: (Set<String>) -> Unit,
     onApply: () -> Unit,
+    onSkipSelected: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val suggested = CookReviewSelectionPolicy.suggestedOps(proposal)
+    val fromOneVideo = CookReviewSelectionPolicy.fromOneVideoOps(proposal)
+    val staleOps = proposal.ops.filter { it.type == CookOpType.REMOVE_STALE }
     AlertDialog(
         onDismissRequest = { if (!busy) onCancel() },
         title = { Text(AutoOrganizeLabels.REVIEW_TITLE) },
@@ -485,7 +576,7 @@ private fun AutoOrganizeReviewDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 440.dp)
+                    .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -496,27 +587,93 @@ private fun AutoOrganizeReviewDialog(
                         fontWeight = FontWeight.SemiBold,
                     )
                 } else {
-                    Text(
-                        text = "${proposal.ops.size} proposed change(s)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    for (op in proposal.ops) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${suggested.size + fromOneVideo.size} suggestion(s)" +
+                                if (staleOps.isNotEmpty()) " · ${staleOps.size} stale row(s)" else "",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                onSelectionChange(CookReviewSelectionPolicy.selectAll(proposal))
+                            },
+                            enabled = !busy,
+                            contentPadding = PaddingValues(horizontal = 6.dp),
                         ) {
-                            Text(
-                                text = AutoOrganizeFormat.opSummary(op),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            Text(
-                                text = "${AutoOrganizeFormat.opLabel(op.type)} · " +
-                                    AutoOrganizeFormat.opProvenance(op),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Text(AutoOrganizeLabels.ACTION_SELECT_ALL, maxLines = 1)
+                        }
+                        TextButton(
+                            onClick = { onSelectionChange(CookReviewSelectionPolicy.selectNone()) },
+                            enabled = !busy,
+                            contentPadding = PaddingValues(horizontal = 6.dp),
+                        ) {
+                            Text(AutoOrganizeLabels.ACTION_SELECT_NONE, maxLines = 1)
+                        }
+                    }
+                    if (suggested.isNotEmpty()) {
+                        Text(
+                            text = AutoOrganizeLabels.GROUP_SUGGESTED,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        for (op in suggested) {
+                            ReviewOpRow(
+                                op = op,
+                                proposal = proposal,
+                                checked = CookReviewSelectionPolicy.keyOf(op) in selection,
+                                enabled = !busy,
+                                onCheckedChange = {
+                                    onSelectionChange(
+                                        CookReviewSelectionPolicy.toggle(selection, op),
+                                    )
+                                },
                             )
                         }
+                    }
+                    if (fromOneVideo.isNotEmpty()) {
+                        Text(
+                            text = AutoOrganizeLabels.GROUP_FROM_ONE,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        for (op in fromOneVideo) {
+                            ReviewOpRow(
+                                op = op,
+                                proposal = proposal,
+                                checked = CookReviewSelectionPolicy.keyOf(op) in selection,
+                                enabled = !busy,
+                                onCheckedChange = {
+                                    onSelectionChange(
+                                        CookReviewSelectionPolicy.toggle(selection, op),
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    if (staleOps.isNotEmpty()) {
+                        for (op in staleOps) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = AutoOrganizeFormat.opSummary(op),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    CookReviewSelectionPolicy.filteredLine(proposal)?.let { line ->
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
                 if (isError && message.isNotBlank()) {
@@ -524,13 +681,6 @@ private fun AutoOrganizeReviewDialog(
                         text = message,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                if (proposal.skipped.isNotEmpty()) {
-                    Text(
-                        text = "Skipped: ${proposal.skipped.take(3).joinToString(" · ")}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 HorizontalDivider()
@@ -559,14 +709,78 @@ private fun AutoOrganizeReviewDialog(
             }
         },
         dismissButton = {
-            TextButton(
-                onClick = onCancel,
-                enabled = !busy,
-            ) {
-                Text(AutoOrganizeLabels.ACTION_CANCEL)
+            Row {
+                TextButton(
+                    onClick = onSkipSelected,
+                    enabled = !busy && selection.isNotEmpty(),
+                ) {
+                    Text(AutoOrganizeLabels.ACTION_MARK_REVIEWED, maxLines = 2)
+                }
+                TextButton(
+                    onClick = onCancel,
+                    enabled = !busy,
+                ) {
+                    Text(AutoOrganizeLabels.ACTION_CANCEL)
+                }
             }
         },
     )
+}
+
+@Composable
+private fun ReviewOpRow(
+    op: CookMenuOp,
+    proposal: CookProposal,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                enabled = enabled,
+                onClickLabel = if (checked) "Unselect suggestion" else "Select suggestion",
+            ) { onCheckedChange() }
+            .semantics {
+                role = Role.Checkbox
+                stateDescription = if (checked) "Selected" else "Not selected"
+            },
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = { if (enabled) onCheckedChange() },
+            enabled = enabled,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = AutoOrganizeFormat.opSummary(op),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                text = "${AutoOrganizeFormat.opLabel(op.type)} · " +
+                    AutoOrganizeFormat.opProvenance(op),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val titles = CookReviewSelectionPolicy.sourceVideoTitles(op, proposal)
+            if (titles.isNotEmpty()) {
+                Text(
+                    text = "${AutoOrganizeLabels.SOURCE_VIDEO_LABEL} " +
+                        titles.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
 }
 
 private fun formatOrganizedTime(epochMs: Long?): String {

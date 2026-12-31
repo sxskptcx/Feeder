@@ -1,4 +1,0 @@
-12-22 20:05:17.830 12933 13010 D FeederFilter: queue refresh unplayed=100 removed=1 hideNsfw=true hideAi=true
-12-22 20:05:17.833 12933 12933 D FeederFilter: toggle applied in place hideNsfw=true hideAi=true feedItems=5 unplayed=99
-12-22 20:05:20.877 12933 13010 D FeederFilter: queue refresh unplayed=99 removed=0 hideNsfw=true hideAi=false
-12-22 20:05:20.880 12933 12933 D FeederFilter: toggle applied in place hideNsfw=true hideAi=false feedItems=5 unplayed=99

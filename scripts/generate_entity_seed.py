@@ -53,7 +53,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-UA = "Feeder/1.0 (+https://github.com/sickskeptics/Feeder)"
+UA = "Feeder/1.0 (+https://github.com/sxskptcx/Feeder)"
 MAGIC = "FEEDER_ENTITY_SEED_V1"
 SCHEMA_VERSION = 1
 DEFAULT_CACHE_DIR = "scripts/.seed_cache"
@@ -1555,6 +1555,14 @@ WIKIDATA_ENTITY_SLICES = [
     # Sports athletes and clubs.
     ("athlete_footballers", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q937857", "P569", None, None, False, 6000),
     ("athlete_generic", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q2066131", "P569", None, None, False, 6000),
+    ("athlete_basketball", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q3665646", "P569", None, None, False, 10000),
+    ("athlete_tennis", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q10833314", "P569", None, None, False, 10000),
+    ("athlete_cricketers", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q12299841", "P569", None, None, False, 10000),
+    ("athlete_racing", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q10841764", "P569", None, None, False, 10000),
+    ("athlete_swimmers", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q10843402", "P569", None, None, False, 10000),
+    ("athlete_boxers", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q11338576", "P569", None, None, False, 10000),
+    ("athlete_golfers", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q11303721", "P569", None, None, False, 10000),
+    ("athlete_rugby", ATHLETE, "Sports", "start", "?item wdt:P106 wd:Q13415036", "P569", None, None, False, 10000),
     ("team_football_clubs", TEAM, "Sports", "release", "?item wdt:P31 wd:Q476028", "P571", None, None, False, 6000),
     ("team_sports_clubs", TEAM, "Sports", "release", "?item wdt:P31 wd:Q847017", "P571", None, None, False, 6000),
     # Creators / people / science occupation slices.
@@ -2315,7 +2323,73 @@ def _extra_json(rec, seed_year, seed_date):
     return text
 
 
+
+# Phase 7.5 build-time query quality filter (applies to bundled query seed).
+RAW_DROP_SOURCES = {"hn_algolia", "arxiv", "hn_firebase"}
+_JUNK_RE = re.compile(r"(?i)(?:^|\s)(?:test[-_ ]|demo[-_ ]|example[-_ ]|lorem\b)|\b\d{4,}\b")
+_NSFW_RE = re.compile(r"(?i)\b(?:bigger book of breasts|sexual quest|porn|nsfw|onlyfans|hentai|big breasts|naked|nude|sex tape|erotic)\b")
+_ACADEMIC_RE = re.compile(r"(?i)\b(?:journal of|proceedings of|transactions on|bibliography of|herpetological)\b")
+_FOREIGN_RE = re.compile(r"(?i)\bwahrheit\b.*\boder\b.*\bpflicht\b|\bmeri chargay jawani sohniyeh\b")
+
+
+PRUNE_REASONS = Counter()
+
+def build_quality_keep(key, rec, degree):
+    refs = rec.get("refs") or []
+    if not refs:
+        PRUNE_REASONS["no_refs"] += 1
+        return False
+    if all(str(s) in RAW_DROP_SOURCES for s, _ in refs):
+        PRUNE_REASONS["raw_headline"] += 1
+        return False
+    name = clean_text(rec.get("name"))
+    if not name:
+        return False
+    norm = normalize_name(name)
+    words = [w for w in norm.split(" ") if w]
+    if not words:
+        PRUNE_REASONS["words"] += 1
+        return False
+    if len(words) > 5 and degree == 0:
+        PRUNE_REASONS["words"] += 1
+        return False
+    if len(words) == 5 and degree == 0 and float(rec.get("popularity", 0.0)) < 0.5:
+        PRUNE_REASONS["five_word_zero_degree"] += 1
+        return False
+    if _JUNK_RE.search(name):
+        PRUNE_REASONS["junk"] += 1
+        return False
+    if _NSFW_RE.search(name):
+        PRUNE_REASONS["nsfw"] += 1
+        return False
+    if _ACADEMIC_RE.search(name):
+        PRUNE_REASONS["academic"] += 1
+        return False
+    # Reject mixed-script junk (Latin + Cyrillic/Greek/Han).
+    has_latin = any("a" <= ch.lower() <= "z" for ch in name)
+    has_other = any(("\u0400" <= ch <= "\u04ff") or ("\u0370" <= ch <= "\u03ff") or ("\u4e00" <= ch <= "\u9fff") for ch in name)
+    if has_latin and has_other:
+        PRUNE_REASONS["mixed_script"] += 1
+        return False
+    if _FOREIGN_RE.search(name) and rec.get("kind") not in (MUSIC_ARTIST, ALBUM, CREATOR):
+        PRUNE_REASONS["foreign"] += 1
+        return False
+    # Drop low-popularity zero-relation stubs with no year/context.
+    return True
+
+
 def build_output(builder, output_path: Path, summary_path: Path | None, limit=0, build_seconds=None):
+    # Phase 7.5: prune always-rejected raw headline rows + low-quality stubs.
+    degree = Counter()
+    for (subj_key, _pred, obj_key) in builder.relations.keys():
+        degree[subj_key] += 1
+        degree[obj_key] += 1
+    dropped_quality = 0
+    for key in list(builder.entities.keys()):
+        if not build_quality_keep(key, builder.entities[key], degree.get(key, 0)):
+            del builder.entities[key]
+            dropped_quality += 1
+    print(f"  build-time quality pruning dropped {dropped_quality} rows: {dict(PRUNE_REASONS)}", file=sys.stderr)
     keys = sorted(builder.entities.keys(), key=lambda k: (k[0], k[1]))
     if limit and limit > 0 and len(keys) > limit:
         keys = sorted(
@@ -2595,14 +2669,14 @@ def main():
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output seed path")
     parser.add_argument("--summary-out", default=DEFAULT_SUMMARY, help="Markdown summary output path")
     parser.add_argument("--steamspy-pages", type=int, default=3, help="SteamSpy request=all pages (1 request/60s)")
-    parser.add_argument("--tvmaze-pages", type=int, default=240, help="TVmaze show pages (240 shows/page)")
+    parser.add_argument("--tvmaze-pages", type=int, default=360, help="TVmaze show pages (240 shows/page; pages 0-359 cached offline)")
     parser.add_argument("--anilist-popular-pages", type=int, default=60)
     parser.add_argument("--anilist-obscure-pages", type=int, default=80)
     parser.add_argument("--anilist-recent-pages", type=int, default=40)
     parser.add_argument("--anilist-upcoming-pages", type=int, default=15)
     parser.add_argument("--wikidata-slice-limit", type=int, default=10000)
     parser.add_argument("--musicbrainz-pages", type=int, default=3)
-    parser.add_argument("--openlibrary-pages", type=int, default=2)
+    parser.add_argument("--openlibrary-pages", type=int, default=3)
     parser.add_argument("--cheapshark-pages", type=int, default=10)
     parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args()

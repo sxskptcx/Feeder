@@ -139,4 +139,13 @@ class StorageDocumentStoreTest {
             StorageFiles.dataFilesIn(names),
         )
     }
+
+    @Test
+    fun `write sanitizes unpaired surrogate payload and verifies it`() = runBlocking {
+        val store = store()
+        val written = store.write("feed_candidates.json", "title \uD83D truncated")
+        assertEquals("title \uFFFD truncated", written.payload)
+        val read = store.read("feed_candidates.json")
+        assertEquals("title \uFFFD truncated", read?.payload)
+    }
 }

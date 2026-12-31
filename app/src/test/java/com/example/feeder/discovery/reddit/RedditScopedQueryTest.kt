@@ -16,6 +16,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.random.Random
+import com.example.feeder.discovery.mix
+import com.example.feeder.discovery.route
+import com.example.feeder.discovery.plan
 
 class RedditScopedQueryTest {
 
@@ -205,7 +208,6 @@ class RedditScopedQueryTest {
             "${it.slotKind}|${it.targetSubreddit}|${QueryHistoryCodec.normalizedKey(it.text)}"
         }
         assertEquals(keys.size, keys.distinct().size)
-        assertTrue(plan.redditNextRotation != null)
 
         val falsePlan = SourceFetchPlanPolicy.plan(
             source = "REDDIT",

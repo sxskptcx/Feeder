@@ -13,15 +13,16 @@ package com.example.feeder.feed
 object RangeRequestPolicy {
     /**
      * Largest bounded Range request issued in one HTTP call.
-     * Live probe (2026-12-21): current ANDROID_VR/googlevideo URLs
-     * return 206 for 1–3 MiB ranges but HTTP 403 for 4 MiB+ or open-ended
-     * ranges. 2 MiB keeps every chunk safely below that ceiling.
+     * Live probe (2026-12-30): direct iOS InnerTube googlevideo URLs
+     * return 206 for ranges up to 384 KiB but HTTP 403 at 512 KiB+, while
+     * ANDROID_VR URLs also reject open-ended ranges. 256 KiB stays safely
+     * under both ceilings and keeps the chained-chunk reader bounded.
      */
-    const val CHUNK_BYTES = 2L * 1024L * 1024L
+    const val CHUNK_BYTES = 256L * 1024L
 
     /**
      * Whether [host]/[query] belongs to the YouTube CDN family that requires
-     * bounded Range requests. `rqh=1` also covers Invidious-proxied URLs.
+     * bounded Range requests. `rqh=1` also covers adaptive/proxied URLs.
      */
     fun requiresBoundedRange(host: String?, query: String?): Boolean {
         val normalizedHost = host?.lowercase().orEmpty()
@@ -34,6 +35,29 @@ object RangeRequestPolicy {
             val value = parameter.substringAfter('=', "")
             name.equals("rqh", ignoreCase = true) && value == "1"
         }
+    }
+
+    /**
+     * Last-byte Range spec (`start-end`) used to verify a googlevideo URL can
+     * serve the whole file. Some iOS InnerTube responses yield CDN tokens that
+     * only allow roughly the first minute (HTTP 403 for later offsets, including
+     * the last byte); probing the final byte of `clen` detects those at resolve
+     * time so they can be retried before reaching ExoPlayer.
+     *
+     * Returns null when the URL has no usable `clen` query value.
+     */
+    fun fullFileProbeRange(query: String?): String? {
+        if (query.isNullOrEmpty()) return null
+        val contentLength = query.split('&')
+            .firstOrNull { parameter ->
+                parameter.substringBefore('=').equals("clen", ignoreCase = true)
+            }
+            ?.substringAfter('=', "")
+            ?.toLongOrNull()
+            ?.takeIf { it > 1L }
+            ?: return null
+        val lastByte = contentLength - 1L
+        return "$lastByte-$lastByte"
     }
 
     /**

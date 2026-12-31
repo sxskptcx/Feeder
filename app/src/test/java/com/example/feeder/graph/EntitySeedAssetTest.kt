@@ -80,6 +80,7 @@ class EntitySeedAssetTest {
                 val obscureKinds = HashMap<String, Int>()
                 var obscureCount = 0
                 var releaseYearCount = 0
+                var rawHeadlineSourceEntities = 0
                 val releaseYears = HashSet<Int>()
                 val kindsWithReleaseYear = HashMap<String, Int>()
 
@@ -97,6 +98,7 @@ class EntitySeedAssetTest {
                         assertEquals("Entity ids must be sequential sorted", lastEntityId + 1, id)
                         lastEntityId = id
                         val source = fields[2]
+                        if (source in EntityQueryGuards.RAW_HEADLINE_SOURCES) rawHeadlineSourceEntities++
                         val sourceId = fields[3]
                         val name = fields[4]
                         val normalizedName = fields[5]
@@ -179,6 +181,17 @@ class EntitySeedAssetTest {
                 assertEquals("manifest relation_count mismatch", relationCount, seenRelations)
                 assertTrue("expected expanded entity volume, got $seenEntities", seenEntities >= 380_000)
                 assertTrue("expected expanded relation volume, got $seenRelations", seenRelations >= 350_000)
+                assertEquals(
+                    "dead HN/arXiv headline rows must not be primary entities",
+                    0,
+                    rawHeadlineSourceEntities,
+                )
+                for (dropped in EntityQueryGuards.RAW_HEADLINE_SOURCES) {
+                    assertTrue(
+                        "source_breakdown must not contain dropped source $dropped",
+                        sourceBreakdown[dropped] == null,
+                    )
+                }
                 assertEquals(expectedHash, hex(digest.digest()))
 
                 // Manifest breakdowns must match parsed rows.
@@ -193,9 +206,9 @@ class EntitySeedAssetTest {
                     EntityKinds.MUSIC_ARTIST to 15_000,
                     EntityKinds.ALBUM to 40_000,
                     EntityKinds.FILM to 20_000,
-                    EntityKinds.TV_SHOW to 50_000,
-                    EntityKinds.ANIME to 10_000,
-                    EntityKinds.BOOK to 50_000,
+                    EntityKinds.TV_SHOW to 75_000,
+                    EntityKinds.ANIME to 9_500,
+                    EntityKinds.BOOK to 44_000,
                     EntityKinds.ATHLETE to 10_000,
                     EntityKinds.TEAM to 10_000,
                     EntityKinds.CREATOR to 30_000,

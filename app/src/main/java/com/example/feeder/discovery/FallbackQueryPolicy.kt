@@ -729,7 +729,7 @@ object FallbackQueryPolicy {
 
     /** Category of a known fallback topic, or null for open/user topics. */
     fun categoryOfTopic(topic: String): String? =
-        TOPIC_INDEX[topic.trim().lowercase().replace(Regex("\\s+"), " ")]
+        TOPIC_INDEX[com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(topic.trim().lowercase())]
 
     /** Longest known fallback topic that prefixes [lowerQuery], with category. */
     fun longestTopicPrefix(lowerQuery: String): Pair<String, String>? {
@@ -778,20 +778,64 @@ object FallbackQueryPolicy {
             if (popularity.isFinite()) popularity.coerceIn(0.0, 1.0) else 0.5,
         )
 
+    /** Drops generated expanded pools on memory pressure (rebuilt on demand). */
+    fun clearExpandedCache() {
+        expandedPoolCache.clear()
+    }
+
     /** Test/diagnostic helper: number of distinct cached expanded pools. */
     internal fun expandedPoolCacheSize(): Int = expandedPoolCache.size
 
     fun expandedPool(
         formatMix: Double = 0.5,
         popularityMix: Double = 0.5,
+        tombstones: MenuTopicTombstones = MenuTopicTombstones.EMPTY,
     ): List<String> {
         val format = if (formatMix.isFinite()) formatMix.coerceIn(0.0, 1.0) else 0.5
         val popularity = if (popularityMix.isFinite()) popularityMix.coerceIn(0.0, 1.0) else 0.5
         val key = expandedPoolKey(format, popularity)
-        expandedPoolCache[key]?.let { return it }
-        val built = buildExpandedPool(format)
-        val existing = expandedPoolCache.putIfAbsent(key, built)
-        return existing ?: built
+        val cached = expandedPoolCache[key] ?: run {
+            val built = buildExpandedPool(format)
+            expandedPoolCache.putIfAbsent(key, built) ?: built
+        }
+        if (tombstones.isEmpty) return cached
+        return cached.filterNot { tombstones.matchesQuery(it) }
+    }
+
+    /**
+     * Cheap bounded fallback list for graph shortfalls (typically 1-5 slots):
+     * never builds the multi-thousand expanded pool. Deterministic for [random].
+     */
+    fun compactPool(
+        formatMix: Double,
+        random: Random,
+        limit: Int = 64,
+        tombstones: MenuTopicTombstones = MenuTopicTombstones.EMPTY,
+    ): List<String> {
+        if (limit <= 0) return emptyList()
+        val format = if (formatMix.isFinite()) formatMix.coerceIn(0.0, 1.0) else 0.5
+        val out = LinkedHashSet<String>()
+        val topics = TOPIC_POOL.shuffled(random)
+        for ((topic, category) in topics) {
+            if (out.size >= limit) break
+            val clean = normalize(topic)
+            if (QueryMixPolicy.isRealQuery(clean) && (tombstones.isEmpty || !tombstones.matchesQuery(clean))) {
+                out += clean
+            }
+            if (out.size >= limit) break
+            val words = clean.split(' ').count { it.isNotBlank() }
+            if (words <= 2) {
+                val suffix = orderedSuffixes(category, topic, format).firstOrNull() ?: continue
+                if (clean.contains(suffix, ignoreCase = true)) continue
+                val phrase = normalize("$clean $suffix")
+                if (QueryMixPolicy.isRealQuery(phrase) &&
+                    (tombstones.isEmpty || !tombstones.matchesQuery(phrase))
+                ) {
+                    out += phrase
+                }
+            }
+        }
+        return out.toList()
     }
 
     private fun buildExpandedPool(format: Double): List<String> {
@@ -877,11 +921,12 @@ object FallbackQueryPolicy {
         random: Random,
         popularityMix: Double = 0.5,
         recent: Collection<String> = emptyList(),
+        tombstones: MenuTopicTombstones = MenuTopicTombstones.EMPTY,
     ): List<String> {
-        val all = expandedPool(formatMix, popularityMix)
+        val base = expandedPool(formatMix, popularityMix, tombstones)
         val blocked = recent.map { normalize(it).lowercase() }.filter { it.isNotEmpty() }.toSet()
-        val fresh = if (blocked.isEmpty()) all else all.filter { it.lowercase() !in blocked }
-        return (fresh.ifEmpty { all }).shuffled(random)
+        val fresh = if (blocked.isEmpty()) base else base.filter { it.lowercase() !in blocked }
+        return fresh.shuffled(random)
     }
 
     /**
@@ -902,8 +947,8 @@ object FallbackQueryPolicy {
         if (!fastSample) {
             val unique = pool.distinctBy { it.trim().lowercase() }
             if (unique.size <= count) return unique.shuffled(random)
-            val weird = unique.filter { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
-            val clean = unique.filterNot { TopicSuffixPolicy.isWeirdQuery(it) }.shuffled(random)
+            val weird = unique.filter { TopicSuffixPolicy.isSelectionWeirdQuery(it) }.shuffled(random)
+            val clean = unique.filterNot { TopicSuffixPolicy.isSelectionWeirdQuery(it) }.shuffled(random)
             val share = if (weirdShare.isFinite()) weirdShare.coerceIn(0.0, 0.45) else WEIRD_SHARE
             val desiredWeird = (count * share).roundToInt().coerceIn(0, count)
             val pickedWeird = ArrayList<String>(desiredWeird)
@@ -924,7 +969,7 @@ object FallbackQueryPolicy {
                 val leftovers = unique.filter { it.trim().lowercase() !in used }
                 val need = count - pickedWeird.size - pickedClean.size
                 for (item in leftovers.take(need)) {
-                    if (TopicSuffixPolicy.isWeirdQuery(item)) pickedWeird += item else pickedClean += item
+                    if (TopicSuffixPolicy.isSelectionWeirdQuery(item)) pickedWeird += item else pickedClean += item
                 }
             }
             val out = ArrayList<String>(pickedWeird.size + pickedClean.size)
@@ -934,8 +979,8 @@ object FallbackQueryPolicy {
         }
         val unique = if (pool.size <= 1) pool else pool.distinctBy { it.trim().lowercase() }
         if (unique.size <= count) return unique.shuffled(random)
-        val weird = unique.filter { TopicSuffixPolicy.isWeirdQuery(it) }
-        val clean = unique.filterNot { TopicSuffixPolicy.isWeirdQuery(it) }
+        val weird = unique.filter { TopicSuffixPolicy.isSelectionWeirdQuery(it) }
+        val clean = unique.filterNot { TopicSuffixPolicy.isSelectionWeirdQuery(it) }
         val share = if (weirdShare.isFinite()) weirdShare.coerceIn(0.0, 0.45) else WEIRD_SHARE
         val desiredWeird = (count * share).roundToInt().coerceIn(0, count)
         val pickedWeird = sampleDistinct(weird, desiredWeird, random)
@@ -950,7 +995,7 @@ object FallbackQueryPolicy {
             for (item in unique) {
                 if (added >= need) break
                 if (item.trim().lowercase() in used) continue
-                if (TopicSuffixPolicy.isWeirdQuery(item)) pickedWeird += item else pickedClean += item
+                if (TopicSuffixPolicy.isSelectionWeirdQuery(item)) pickedWeird += item else pickedClean += item
                 added++
             }
         }

@@ -34,6 +34,22 @@ object ResolverLanePolicy {
     const val WINDOW_BEHIND: Int = 1
     const val WINDOW_AHEAD: Int = 4
 
+    /**
+     * Bug 3: YouTube InnerTube player retries. Interactive card resolution
+     * (visible / next / ahead / behind) must NEVER stall the initial swap on
+     * 10 sequential HTTP 403 preflight retries — it falls back to yt-dlp after
+     * a short cap, while background prefetch keeps the longer retry budget.
+     */
+    const val INTERACTIVE_PLAYER_URL_ATTEMPTS: Int = 3
+    const val BACKGROUND_PLAYER_URL_ATTEMPTS: Int = 10
+
+    fun maxPlayerUrlAttempts(priority: ResolvePriority): Int =
+        if (priority == ResolvePriority.BACKGROUND) {
+            BACKGROUND_PLAYER_URL_ATTEMPTS
+        } else {
+            INTERACTIVE_PLAYER_URL_ATTEMPTS
+        }
+
     fun laneFor(url: String): ResolverLane {
         val lower = url.lowercase()
         return when {
@@ -73,9 +89,20 @@ object ResolverLanePolicy {
     fun shouldCancelStale(currentIndex: Int, targetIndex: Int): Boolean =
         !withinWindow(currentIndex, targetIndex)
 
-    fun timeoutFor(priority: ResolvePriority): Long = when (priority) {
-        ResolvePriority.VISIBLE -> VISIBLE_TIMEOUT_MS
-        else -> PREFETCH_TIMEOUT_MS
+    /** tv_samsung yt-dlp fallback needs ~11-14 s for EJS on-device. */
+    const val YOUTUBE_YTDLP_TIMEOUT_MS: Long = 16_000L
+
+    fun timeoutFor(priority: ResolvePriority, pageUrl: String? = null): Long {
+        val base = when (priority) {
+            ResolvePriority.VISIBLE -> VISIBLE_TIMEOUT_MS
+            else -> PREFETCH_TIMEOUT_MS
+        }
+        val lower = pageUrl.orEmpty().lowercase()
+        return if (lower.contains("youtube.com/") || lower.contains("youtu.be/")) {
+            maxOf(base, YOUTUBE_YTDLP_TIMEOUT_MS)
+        } else {
+            base
+        }
     }
 }
 

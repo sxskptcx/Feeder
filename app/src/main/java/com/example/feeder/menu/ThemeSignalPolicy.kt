@@ -291,6 +291,13 @@ object ThemeSignalPolicy {
         "next", "wrong", "suddenly", "finally", "beat", "beating", "part", "press",
         "clippings", "media", "trash", "brain", "permanent", "gig", "himself",
         "interesting", "clearly", "read", "too", "throw", "threw", "trying", "try",
+        "shift", "shifts", "worker", "funny", "fr", "nail", "nails",
+        "cap", "bestie", "slay", "promo", "giveaway", "subscribe", "bio", "ad",
+        "left", "gone", "right", "wrong", "wont", "believe", "next", "seconds",
+        "start", "starting", "hard", "ring", "finger", "breaking", "broke",
+        "ate", "and", "no", "check", "pinned", "comment", "free", "crypto",
+        "after", "partner", "called", "flamboyance", "group", "flamingos",
+        "pran", "jit", "lovers", "pork", "dollar", "dollars", "vpn", "bestvpn",
     )
 
     fun isCommonWordToken(token: String): Boolean {

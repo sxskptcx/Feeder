@@ -12,6 +12,10 @@ import com.example.feeder.storage.FeedItem
  */
 object DiscoveryRefeedPolicy {
 
+    /** Only the newest manual request may perform a buffered Refeed pass. */
+    fun isLatestRefeedRequest(requestId: Long, latestRequestId: Long): Boolean =
+        latestRequestId <= 0L || requestId == latestRequestId
+
     /**
      * URLs that block re-insertion. During a Refeed, unplayed rows belonging
      * to an active replacement source are NOT blockers; played and rejected

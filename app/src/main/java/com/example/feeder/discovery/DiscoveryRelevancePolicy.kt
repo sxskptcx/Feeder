@@ -14,6 +14,8 @@ import com.example.feeder.storage.StoredMenuItem
  * Provenance (discoveryQuery) is deliberately excluded from the haystack so a
  * query containing the topic can never self-validate an off-topic video.
  */
+private val TIKTOK_GENERIC_TITLE_REGEX = Regex("""^TikTok by @[A-Za-z0-9_.]+$""")
+
 object DiscoveryRelevancePolicy {
 
     private val TOKEN_SPLIT = Regex("[^\\p{L}\\p{N}]+")
@@ -84,10 +86,14 @@ object DiscoveryRelevancePolicy {
      * of [menuTopic]. A topic whose tokens are all stop words/short symbols is
      * not gated (returns true) so a proper-noun-less item cannot starve.
      */
-    fun matchesMenuTopic(item: FeedItem, menuTopic: String): Boolean {
+    fun matchesMenuTopic(
+        item: FeedItem,
+        menuTopic: String,
+        requireMetadata: Boolean = false,
+    ): Boolean {
         val tokens = topicTokens(menuTopic)
         if (tokens.isEmpty()) return true
-        if (!hasSubstantiveMetadata(item)) return true
+        if (!requireMetadata && !hasSubstantiveMetadata(item)) return true
         val haystack = listOf(item.title, item.creator, item.description, subredditFor(item))
             .joinToString(" ")
             .lowercase()
@@ -128,7 +134,7 @@ object DiscoveryRelevancePolicy {
             return false
         }
         if (title.equals("TikTok video", ignoreCase = true) ||
-            Regex("""^TikTok by @[A-Za-z0-9_.]+$""").matches(title)
+            TIKTOK_GENERIC_TITLE_REGEX.matches(title)
         ) {
             return false
         }

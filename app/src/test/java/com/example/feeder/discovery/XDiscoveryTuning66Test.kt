@@ -9,7 +9,7 @@ import org.junit.Test
 
 /**
  * Offline fixtures captured by the live curl probes recorded in
- * docs/evidence/phase6_x_discovery_6_6.md (single video status 2129025464563871747
+ * historical phase 6.6 verification notes (single video status 2129025464563871747
  * via FxTwitter v2 + vxTwitter, non-video text/photo status, and search HTML).
  */
 class XDiscoveryTuning66Test {
@@ -152,8 +152,8 @@ class XDiscoveryTuning66Test {
         assertFalse(XResolverPolicy.shouldFallbackToYtDlp(4_499L))
         assertFalse(XResolverPolicy.shouldFallbackToYtDlp(3_000L))
         assertFalse(XResolverPolicy.shouldFallbackToYtDlp(0L))
-        assertTrue(XResolverPolicy.shouldTryVxFallback(1_200L))
-        assertFalse(XResolverPolicy.shouldTryVxFallback(1_199L))
+        assertTrue(XResolverPolicy.shouldTryVxFallback(800L))
+        assertFalse(XResolverPolicy.shouldTryVxFallback(799L))
     }
 
     @Test
@@ -260,7 +260,9 @@ class XDiscoveryTuning66Test {
         assertEquals(
             "x phase: asked=25 urlsFound=80 deduped=12 filteredSeen=4 cachedNeg=7 cachedPos=2 " +
                 "resolveAttempted=50 resolvedVideo=15 nonVideoSkipped=20 notFound=5 fxTimeout=3 " +
-                "vxFallback=4 ytdlpFallback=0 elapsedMs=1234 yieldPct=30.0",
+                "vxFallback=4 ytdlpFallback=0 elapsedMs=1234 yieldPct=30.0 " +
+                "hedgeStarts=0 hedgeVxWins=0 fxWins=0 fxLatencyMs=n0/-/-/-/- " +
+                "vxLatencyMs=n0/-/-/-/- searchLatencyMs=n0/-/-/-/-",
             telemetry.format(),
         )
         assertEquals(0.0, XDiscoveryPolicy.PhaseTelemetry(asked = 25).yieldPct, 0.0001)

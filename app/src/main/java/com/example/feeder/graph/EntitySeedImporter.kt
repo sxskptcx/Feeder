@@ -199,9 +199,12 @@ class EntitySeedImporter(
         val previousSynchronous = pragmaLong("synchronous", 1L).toInt()
         val previousCacheSize = pragmaLong("cache_size", -2000L)
         val previousTempStore = pragmaLong("temp_store", 0L).toInt()
-        driver.exec("PRAGMA cache_size = -16000")
+        val previousAutoCheckpoint = pragmaLong("wal_autocheckpoint", 1000L).toInt()
+        driver.exec("PRAGMA cache_size = -64000")
         driver.exec("PRAGMA temp_store = MEMORY")
         driver.exec("PRAGMA synchronous = ${if (freshDatabase) "OFF" else "NORMAL"}")
+        // One explicit truncate checkpoint runs after commit; avoid a second automatic one.
+        if (freshDatabase) driver.exec("PRAGMA wal_autocheckpoint = 0")
 
         val entityBatchLimit = ENTITY_BATCH_ROWS
         val relationBatchLimit = RELATION_BATCH_ROWS
@@ -562,6 +565,11 @@ class EntitySeedImporter(
             }
             try {
                 driver.exec("PRAGMA temp_store = $previousTempStore")
+            } catch (_: Throwable) {
+                // Best-effort restore.
+            }
+            try {
+                driver.exec("PRAGMA wal_autocheckpoint = $previousAutoCheckpoint")
             } catch (_: Throwable) {
                 // Best-effort restore.
             }
@@ -1278,7 +1286,7 @@ class EntitySeedImporter(
         // generated multi-row literal INSERTs (100 rows/statement) to avoid millions of
         // per-value bind calls on device.
         private const val ENTITY_BATCH_ROWS = 64
-        private const val FRESH_SQL_BATCH_ROWS = 100
+        private const val FRESH_SQL_BATCH_ROWS = 400
         private const val RELATION_BATCH_ROWS = 96
 
         private const val FRESH_ENTITY_INSERT_PREFIX =

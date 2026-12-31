@@ -38,7 +38,7 @@ import org.junit.Test
  * Supply a local eats JSON file instead via `-Dfeeder.eats.file=/path/file.json`
  * or env `FEEDER_EATS_FILE=/path/file.json`. Both the storage-document envelope
  * (`{"payload":"{\"items\":[...]}"}`) and a direct `{"items":[...]}`/array JSON
- * are accepted. Nothing is written; benchmark JSON files under docs/benchmarks
+ * are accepted. Nothing is written; benchmark JSON fixtures under `app/src/test/resources/benchmarks`
  * and archives stay untouched.
  */
 class CookManualInspectTest {

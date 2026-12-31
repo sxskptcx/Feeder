@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package com.example.feeder.feed
 
 import android.content.Context
@@ -127,7 +129,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
@@ -150,13 +154,18 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
+import com.example.feeder.FeederApplication
 import com.example.feeder.R
+import com.example.feeder.discovery.RefeedCooldownStore
 import com.example.feeder.discovery.DiscoveryDiagnosticsPolicy
 import com.example.feeder.discovery.DiscoveryFilterPolicy
 import com.example.feeder.discovery.DiscoveryFilterSettings
 import com.example.feeder.discovery.DiscoveryLedger
 import com.example.feeder.discovery.DiscoveryTelemetry
 import com.example.feeder.discovery.DiscoveryWorker
+import com.example.feeder.discovery.instagram.InstagramSessionStore
+import com.example.feeder.discovery.MenuMutationStore
+import com.example.feeder.discovery.MenuTopicTombstoneStore
 import com.example.feeder.discovery.PoolQuotaPolicy
 import com.example.feeder.discovery.PoolTargets
 import com.example.feeder.menu.MenuScreen
@@ -166,6 +175,7 @@ import com.example.feeder.preference.CurationPolicy
 import com.example.feeder.preference.PreferenceEngine
 import com.example.feeder.preference.SourceMixPolicy
 import com.example.feeder.discovery.SourceWeightPolicy
+import com.example.feeder.discovery.SourceHealthPolicy
 import com.example.feeder.language.LanguageDetector
 import com.example.feeder.language.LanguagePolicy
 import com.example.feeder.repository.FeedRepository
@@ -174,6 +184,7 @@ import com.example.feeder.saved.SavedVideosScreen
 import com.example.feeder.settings.SettingsSheet
 import com.example.feeder.storage.FeedItem
 import com.example.feeder.storage.FeedStorage
+import com.example.feeder.util.AppMemoryPressure
 import com.example.feeder.storage.StoredSavedLink
 import com.example.feeder.ui.components.FredLoadingMascot
 import com.example.feeder.ui.components.FredLoadingOverlay
@@ -196,10 +207,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** Streaming targets a stable 10-30 s forward buffer with a 1 s startup. */
-private const val MIN_BUFFER_MS = 10_000
-private const val MAX_BUFFER_MS = 30_000
-private const val BUFFER_FOR_PLAYBACK_MS = 1_000
-private const val BUFFER_AFTER_REBUFFER_MS = 2_000
 private const val PLAYBACK_ERROR_TAG = "FeederPlayback"
 private val HTTP_RESPONSE_CODE_PATTERN = Regex("""Response code:\s*(\d{3})""")
 
@@ -208,20 +215,13 @@ private const val DOUBLE_TAP_WINDOW_MS = 300L
 
 /**
  * How many candidates resolve in parallel to fill the prefetch window.
- * Resolution can take 3-12 s per candidate (Invidious/yt-dlp/Reddit), so a
+ * Resolution can take 3-12 s per candidate (YouTube/Reddit), so a
  * serial pipeline leaves the pager with a single page after a cold start.
  */
 private const val RESOLVE_CONCURRENCY = 3
 
-/**
- * Cap consecutive Instagram photo/login-wall resolution failures per Refeed so
- * a 90%-photo /p/ pool cannot burn dozens of yt-dlp attempts; a single reel
- * success resets the counter and a Refeed resets it too.
- */
-private const val IG_MAX_CONSECUTIVE_FAILURES = 3
-
 /** Minimum delay between WorkManager refill requests from the UI. */
-private const val DISCOVERY_REQUEST_GATE_MS = 15_000L
+private const val DISCOVERY_REQUEST_GATE_MS = 5_000L
 
 /** Deferred-retry backoff after a resolve hard timeout (never quarantined). */
 private const val DEFER_TIMEOUT_MS = 20_000L
@@ -360,12 +360,37 @@ fun VideoFeedScreen(
 ) {
     val context = LocalContext.current
     val feed = remember { FeedController(context) }
-    DisposableEffect(feed) { onDispose { feed.release() } }
+    val feedInForeground = remember { AtomicBoolean(true) }
+    DisposableEffect(feed) {
+        val hook: () -> Unit = { if (!feedInForeground.get()) feed.stopAndClear() }
+        AppMemoryPressure.addBackgroundPlaybackHook(hook)
+        onDispose {
+            AppMemoryPressure.removeBackgroundPlaybackHook(hook)
+            feed.release()
+        }
+    }
+    var playbackResumeSignal by remember { mutableIntStateOf(0) }
 
     // Phase 2: FeedStorage (DataStore + JSON) + FeedRepository for the candidate pool.
     val scope = rememberCoroutineScope()
     val storage = remember { FeedStorage.getInstance(context, scope) }
-    val repository = remember { FeedRepository(storage, scope) }
+    val repository = remember {
+        val app = context.applicationContext as? FeederApplication
+        FeedRepository(
+            storage = storage,
+            scope = scope,
+            appContext = context.applicationContext,
+            entityIdResolver = { topic ->
+                runCatching {
+                    app?.entityGraph?.existingOrNull()?.core
+                        ?.entitiesByNormalizedName(topic)
+                        ?.map { it.id }
+                        ?.distinct()
+                        .orEmpty()
+                }.getOrDefault(emptyList())
+            },
+        )
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Zero-error feed state:
@@ -383,6 +408,7 @@ fun VideoFeedScreen(
     // Debug-only force switch so the embed path is testable on a real phone.
     val forceEmbed = remember { FeedDebug.forceTikTokEmbed(context) }
     val discoveryDiagnostics by DiscoveryTelemetry.state.collectAsState()
+    val instagramConnected by InstagramSessionStore.state.collectAsState()
     var devOverlay by remember { mutableStateOf(FeedDebug.devOverlay(context)) }
     // C5: the embed tier is an endpoint too - a throttle (2005) backs it off
     // with the same exponential policy as every discovery endpoint instead of
@@ -408,7 +434,6 @@ fun VideoFeedScreen(
     val inFlightEstimatedIndex = remember { java.util.concurrent.ConcurrentHashMap<String, Int>() }
     val inFlightStartedAt = remember { java.util.concurrent.ConcurrentHashMap<String, Long>() }
     val deferredTimeoutUntil = remember { java.util.concurrent.ConcurrentHashMap<String, Long>() }
-    val igConsecutiveFailures = remember { AtomicInteger(0) }
     val rejectedUrls = remember { mutableSetOf<String>() }
     val eatenUrls = remember { mutableSetOf<String>() }
     // 3.2: user language filter (empty = all) + per-URL detection cache.
@@ -425,6 +450,18 @@ fun VideoFeedScreen(
     var activeSources by remember { mutableStateOf(SourceWeightPolicy.SOURCES.toSet()) }
     // Slice 8: full weights for weighted cross-source served-order mixing.
     var sourceWeights by remember { mutableStateOf(SourceWeightPolicy.BALANCED) }
+    // Bug 4: keep active sources in sync with health pauses (e.g. paused
+    // Instagram) so stale IG rows never enter the pick batch after a pause.
+    LaunchedEffect(discoveryDiagnostics, sourceWeights, instagramConnected) {
+        val health = SourceWeightPolicy.activeSources(
+            SourceHealthPolicy.discoveryWeights(
+                SourceWeightPolicy.sanitize(sourceWeights),
+                discoveryDiagnostics,
+                instagramConnected = InstagramSessionStore.isConnectedNow(),
+            ),
+        )
+        if (health != activeSources) activeSources = health
+    }
     // Persistent weighted pick counts so resolver batches continue the source
     // rotation instead of restarting at the same prefix and starving IG/TikTok.
     val sourceScheduleCounts = remember { mutableMapOf<String, Int>() }
@@ -444,9 +481,6 @@ fun VideoFeedScreen(
     var unplayedCount by remember { mutableIntStateOf(0) }
     var poolCountsBySource by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     val discoveryLedger by DiscoveryLedger.state.collectAsState()
-    LaunchedEffect(discoveryLedger.generation, discoveryLedger.refeedPending) {
-        igConsecutiveFailures.set(0)
-    }
     var refeedRequested by remember { mutableStateOf(false) }
     var refeedGenerationBefore by remember { mutableStateOf(0L) }
     // Adopt a refeed that was already pending when the process restarted so
@@ -548,6 +582,52 @@ fun VideoFeedScreen(
         sourceScheduleCounts.clear()
     }
 
+    fun purgeVisibleFeedForMenuMutation() {
+        val appContext = context.applicationContext
+        val menuEmpty = MenuMutationStore(appContext).isMenuEmpty()
+        val tombstones = MenuTopicTombstoneStore(appContext).load()
+        fun matches(item: FeedItem): Boolean =
+            menuEmpty ||
+                tombstones.matchesQuery(item.discoveryQuery) ||
+                tombstones.matchesQuery(item.sourceLabel) ||
+                tombstones.matchesTopic(item.discoveryQuery) ||
+                tombstones.matchesTopic(item.sourceLabel)
+        val removed = feedItems.filter(::matches)
+        if (removed.isEmpty()) return
+        val removedUrls = removed.mapTo(HashSet()) { it.pageUrl }
+        for (url in removedUrls) {
+            inFlightJobs.remove(url)?.cancel()
+            StreamResolver.cancel(url)
+            inFlightEstimatedIndex.remove(url)
+            inFlightStartedAt.remove(url)
+            deferredTimeoutUntil.remove(url)
+            resolvedStreams.remove(url)
+            curationBreakdowns.remove(url)
+            embedPages.remove(url)
+            attemptedUrls.remove(url)
+        }
+        feedItems = feedItems.filterNot { it.pageUrl in removedUrls }
+        if (feedItems.isEmpty()) placeholderCount = 0
+        if (feedItems.isNotEmpty() && pagerState.currentPage >= feedItems.size) {
+            scope.launch { pagerState.scrollToPage(0) }
+        }
+        Log.i(
+            "FeederFeed",
+            "Menu mutation purged ${removed.size} visible card(s) " +
+                "(menuEmpty=$menuEmpty remaining=${feedItems.size})",
+        )
+    }
+
+    var lastMenuRevisionSeen by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(discoveryLedger.menuRevision) {
+        val revision = discoveryLedger.menuRevision
+        val previous = lastMenuRevisionSeen
+        lastMenuRevisionSeen = revision
+        if (previous != null && previous != revision) {
+            purgeVisibleFeedForMenuMutation()
+        }
+    }
+
     // Progressive Refeed: every healthy platform bumps the generation as soon
     // as its own unplayed share commits. Drop pages ahead immediately on each
     // bump; clear the update chip when the worker finishes this bounded run.
@@ -580,9 +660,22 @@ fun VideoFeedScreen(
         }
         if (refeedRequested && !discoveryLedger.refeedPending) {
             refeedRequested = false
+            val hasPendingDeficits = discoveryLedger.pendingDeficits.isNotEmpty()
+            if (hasPendingDeficits) {
+                // Partial Refeed: a healthy platform still has quota missing.
+                // Let the low-water/resolver loop trigger a background fill
+                // immediately instead of waiting out the request gate.
+                discoveryGate.set(0L)
+                requestDiscoveryIfStale()
+            } else {
+                // The completed Refeed already topped up its deficits. Do not
+                // let the resolver's next poll immediately start a second pass.
+                discoveryGate.set(System.currentTimeMillis())
+            }
             Log.i(
                 "FeederFeed",
-                "Refeed update finished at generation ${discoveryLedger.generation}",
+                "Refeed update finished at generation ${discoveryLedger.generation} " +
+                    "pendingDeficits=${discoveryLedger.pendingDeficits}",
             )
         }
     }
@@ -650,7 +743,13 @@ fun VideoFeedScreen(
         preferenceEngine = repository.getPreferenceEngine()
         val languages = repository.languageFilter()
         val weights = repository.sourceWeights()
-        val sources = SourceWeightPolicy.activeSources(weights)
+        runCatching { InstagramSessionStore.refresh(context) }
+        val healthWeights = SourceHealthPolicy.discoveryWeights(
+            weights,
+            DiscoveryTelemetry.state.value,
+            instagramConnected = InstagramSessionStore.isConnectedNow(),
+        )
+        val sources = SourceWeightPolicy.activeSources(healthWeights)
         val filters = repository.getDiscoveryFilterSettings()
         allowedLanguages = languages
         activeSources = sources
@@ -676,8 +775,13 @@ fun VideoFeedScreen(
         // Menu-change regeneration uses the same progressive per-platform
         // commit as the Refeed button: healthy platforms update immediately.
         refeedGenerationBefore = discoveryLedger.generation
-        refeedRequested = true
-        DiscoveryWorker.enqueueRefeed(context)
+        val accepted = DiscoveryWorker.enqueueRefeed(context)
+        if (accepted) {
+            refeedRequested = true
+        } else {
+            val waitSec = (RefeedCooldownStore(context).remainingMs() + 999L) / 1000L
+            toast(context, "Refeed cooling down — try again in ${waitSec}s")
+        }
         dropPagesAheadOfPager()
         scope.launch { refreshFeedFilters(requireReadySource = false, enqueueDiscovery = false) }
         Log.i(
@@ -773,7 +877,14 @@ fun VideoFeedScreen(
         // ignore strict source/language choices.
         allowedLanguages = repository.languageFilter()
         sourceWeights = repository.sourceWeights()
-        activeSources = SourceWeightPolicy.activeSources(sourceWeights)
+        runCatching { InstagramSessionStore.refresh(context) }
+        activeSources = SourceWeightPolicy.activeSources(
+            SourceHealthPolicy.discoveryWeights(
+                sourceWeights,
+                DiscoveryTelemetry.state.value,
+                instagramConnected = InstagramSessionStore.isConnectedNow(),
+            ),
+        )
         coroutineScope {
         while (isActive) {
             val targetSize = PrefetchPolicy.targetSize(pagerState.currentPage)
@@ -851,56 +962,14 @@ fun VideoFeedScreen(
 
             val engine = preferenceEngine
             val curationContext = CurationContext.of(engine?.userProfile)
-            val rawCurated = CurationPolicy.curate(remaining, curationContext, Random)
-            val igCapReached = igConsecutiveFailures.get() >= IG_MAX_CONSECUTIVE_FAILURES
-            val curated = if (igCapReached && rawCurated.any {
-                    it.item.source.equals("INSTAGRAM", ignoreCase = true)
-                }
-            ) {
-                val deferredIg = rawCurated.filter {
-                    it.item.source.equals("INSTAGRAM", ignoreCase = true)
-                }
-                for (scored in deferredIg) attemptedUrls.add(scored.item.pageUrl)
-                Log.i(
-                    FEED_TAG,
-                    "Instagram churn cap ($IG_MAX_CONSECUTIVE_FAILURES consecutive " +
-                        "photo/login-wall failures) reached; deferring ${deferredIg.size} " +
-                        "IG candidate(s) to the next Refeed",
-                )
-                rawCurated.filterNot {
-                    it.item.source.equals("INSTAGRAM", ignoreCase = true)
-                }
-            } else {
-                rawCurated
-            }
-            // Slice 8: weighted cross-source served-order mixing (strict
-            // 100% stays single-source; equal weights stay balanced). The
-            // base split stays balanced, but the platform whose fetched
-            // candidates match the menu best gets a bounded preference boost
-            // so its videos are resolved/served first while fetching.
+            val curated = CurationPolicy.curate(remaining, curationContext, Random)
+            // Weighted source scheduling with a bounded menu-match boost.
+            // Resolver completions retain this schedule through their reserved
+            // estimatedPage instead of appearing in network-completion order.
             val preferredWeights = SourceWeightPolicy.withMenuPreference(
                 sourceWeights,
                 discoveryLedger.sourceMenuMatch,
             )
-            val mixed = SourceMixPolicy.mix(curated, preferredWeights) { it.item.source }
-
-            // Rotate the first batch away from a same-source session tail so
-            // the next appended page never extends a run to three.
-            // Visible feedItems are never reordered.
-            val lastSource = feedItems.lastOrNull()?.source
-            val lastTwoSame = feedItems.size >= 2 &&
-                feedItems[feedItems.size - 1].source == feedItems[feedItems.size - 2].source
-            val preferred = if (lastTwoSame && lastSource != null) {
-                val firstDifferent = mixed.indexOfFirst { it.item.source != lastSource }
-                if (firstDifferent > 0) {
-                    listOf(mixed[firstDifferent]) +
-                        mixed.filterIndexed { index, _ -> index != firstDifferent }
-                } else {
-                    mixed
-                }
-            } else {
-                mixed
-            }
             val need = targetSize - feedItems.size - inFlightJobs.size
             // Carry the weighted source schedule across batches so every
             // platform (including Instagram and TikTok) gets its fair turn
@@ -941,7 +1010,7 @@ fun VideoFeedScreen(
             // Resolve the batch CONCURRENTLY and append each candidate as soon
             // as its stream is ready. Serial resolution made cold start (and
             // the end of the prefetch window) feel frozen: a single slow
-            // Invidious/Reddit candidate takes 3-12 s, so the pager held only
+            // YouTube/Reddit candidate takes 3-12 s, so the pager held only
             // one page and swipes did nothing until it finished. Appending on
             // first success keeps the feed scrollable.
             batch.forEach { scored ->
@@ -1037,14 +1106,14 @@ fun VideoFeedScreen(
                             null
                         }
                         if (stream == null) {
-                            if (timedOut) return@launch
-                            if (candidate.source.equals("INSTAGRAM", ignoreCase = true)) {
-                                val reason = resolveError.orEmpty().lowercase()
-                                if (reason.contains("instagram-photo-or-carousel") ||
-                                    reason.contains("instagram-login-wall")
-                                ) {
-                                    igConsecutiveFailures.incrementAndGet()
+                            if (timedOut) {
+                                if (candidate.source.equals("INSTAGRAM", ignoreCase = true)) {
+                                    DiscoveryTelemetry.recordRuntimeError(
+                                        "INSTAGRAM",
+                                        "instagram-resolve-timeout: ${resolveError.orEmpty()}",
+                                    )
                                 }
+                                return@launch
                             }
                             // C5: a TikTok page neither TikWM nor the page
                             // parser could resolve still plays through the
@@ -1060,7 +1129,14 @@ fun VideoFeedScreen(
                                     if (DiscoveryFilterPolicy.allows(candidate, discoveryFilterSettings)) {
                                         embedPages[url] = embedPostId
                                         if (feedItems.none { it.pageUrl == url }) {
-                                            feedItems = feedItems + candidate
+                                            val insertion = FeedServeOrderPolicy.insertionIndex(
+                                                feedSize = feedItems.size,
+                                                settledPage = pagerState.currentPage,
+                                                estimatedPage = estimatedPage,
+                                            )
+                                            feedItems = feedItems.toMutableList().apply {
+                                                add(insertion, candidate)
+                                            }
                                         }
                                     }
                                 }
@@ -1111,7 +1187,7 @@ fun VideoFeedScreen(
                             }
                         }
                         if (candidate.source.equals("INSTAGRAM", ignoreCase = true)) {
-                            igConsecutiveFailures.set(0)
+                            DiscoveryTelemetry.clearRuntimeError("INSTAGRAM")
                         }
                         withContext(Dispatchers.Main.immediate) {
                             deferredTimeoutUntil.remove(url)
@@ -1124,7 +1200,14 @@ fun VideoFeedScreen(
                             if (DiscoveryFilterPolicy.allows(tagged, discoveryFilterSettings)) {
                                 resolvedStreams[url] = stream
                                 if (feedItems.none { it.pageUrl == url }) {
-                                    feedItems = feedItems + tagged
+                                    val insertion = FeedServeOrderPolicy.insertionIndex(
+                                        feedSize = feedItems.size,
+                                        settledPage = pagerState.currentPage,
+                                        estimatedPage = estimatedPage,
+                                    )
+                                    feedItems = feedItems.toMutableList().apply {
+                                        add(insertion, tagged)
+                                    }
                                 }
                             }
                             val totalMs =
@@ -1407,7 +1490,13 @@ fun VideoFeedScreen(
     }
 
     // Feed the settled page's already-validated stream into the shared player.
-    LaunchedEffect(settledPage, settledItem?.id, settledStream?.streamUrl, settledEmbed) {
+    LaunchedEffect(
+        settledPage,
+        settledItem?.id,
+        settledStream?.streamUrl,
+        settledEmbed,
+        playbackResumeSignal,
+    ) {
         if (savedOpen) return@LaunchedEffect
         // A SurfaceView draws over other views: hide it on embed pages.
         feed.setSurfaceVisible(settledEmbed == null)
@@ -1513,8 +1602,8 @@ fun VideoFeedScreen(
             Log.w(FEED_TAG, "Offline during playback; will retry ${item.pageUrl}")
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (isActive && !isNetworkAvailable(context)) delay(1_000)
+                if (isActive) feed.replay(settledPage, stream)
             }
-            if (isActive) feed.replay(settledPage, stream)
             return@LaunchedEffect
         }
         Log.w(FEED_TAG, "Runtime playback error; skipping ${item.pageUrl}: $error")
@@ -1587,11 +1676,25 @@ fun VideoFeedScreen(
     // of surprising the user on return; explicit Back/overlay precedence is
     // handled below.
     DisposableEffect(lifecycleOwner) {
+        var replayOnStart = false
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && fullscreenMode) {
-                fullscreenMode = false
-                resetZoomToFit("on_stop")
-                Log.i(FEED_TAG, "Fullscreen cleared on leaving foreground")
+            if (event == Lifecycle.Event.ON_STOP) {
+                feedInForeground.set(false)
+                if (fullscreenMode) {
+                    fullscreenMode = false
+                    resetZoomToFit("on_stop")
+                    Log.i(FEED_TAG, "Fullscreen cleared on leaving foreground")
+                }
+                // Phase 8.0a: backgrounding deterministically releases the
+                // shared decoder/sample buffers (no background playback).
+                feed.stopAndClear()
+                replayOnStart = true
+            } else if (event == Lifecycle.Event.ON_START) {
+                feedInForeground.set(true)
+                if (replayOnStart) {
+                    replayOnStart = false
+                    playbackResumeSignal++
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -2021,13 +2124,22 @@ fun VideoFeedScreen(
                         // updates its own unplayed share as soon as it lands.
                         menuConfigDirty = false
                         refeedGenerationBefore = discoveryLedger.generation
-                        refeedRequested = true
-                        DiscoveryWorker.enqueueRefeed(context)
+                        val accepted = DiscoveryWorker.enqueueRefeed(context)
+                        if (accepted) {
+                            refeedRequested = true
+                            Log.i(
+                                "FeederFeed",
+                                "Refeed requested at generation ${refeedGenerationBefore}",
+                            )
+                        } else {
+                            val waitSec = (RefeedCooldownStore(context).remainingMs() + 999L) / 1000L
+                            toast(context, "Refeed cooling down — try again in ${waitSec}s")
+                            Log.i(
+                                "FeederFeed",
+                                "Refeed coalesced (cooldown ${waitSec}s)",
+                            )
+                        }
                         menuOpen = false
-                        Log.i(
-                            "FeederFeed",
-                            "Refeed requested at generation ${refeedGenerationBefore}",
-                        )
                         refreshFeedFilters(
                             requireReadySource = false,
                             enqueueDiscovery = false,
@@ -2036,9 +2148,14 @@ fun VideoFeedScreen(
                 },
                 onConfigChanged = {
                     // Persist happened before this callback. Mark the menu
-                    // dirty; regeneration starts when the sheet closes (or
-                    // immediately via the Refeed button).
+                    // dirty and kick discovery immediately so newly added
+                    // topics start loading without waiting for sheet close.
                     menuConfigDirty = true
+                    if (!refeedRequested &&
+                        DiscoveryWorker.hasReadySource(context, activeSources)
+                    ) {
+                        DiscoveryWorker.enqueueImmediate(context)
+                    }
                 },
                 onLanguagesChanged = {
                     // Language changes clear unplayed rows in the repository;
@@ -2063,6 +2180,12 @@ fun VideoFeedScreen(
                 onDebugModeChanged = { enabled ->
                     debugMode = enabled
                     Log.d("FeederFeed", "Debug mode toggled in place: $enabled")
+                },
+                onMenuMutated = {
+                    menuConfigDirty = false
+                    if (!refeedRequested) {
+                        startProgressiveRegeneration()
+                    }
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -2170,23 +2293,28 @@ internal class FeedController(context: Context) {
         // Keep a comfortable forward buffer so long videos play through
         // network jitter without rebuffering, while still starting after only
         // ~1 second of media.
+        val buffer = PlayerMemoryPolicy.BUFFER_CONFIG
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                MIN_BUFFER_MS,
-                MAX_BUFFER_MS,
-                BUFFER_FOR_PLAYBACK_MS,
-                BUFFER_AFTER_REBUFFER_MS,
+                buffer.minBufferMs,
+                buffer.maxBufferMs,
+                buffer.bufferForPlaybackMs,
+                buffer.bufferAfterRebufferMs,
             )
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setTargetBufferBytes(buffer.targetBufferBytes)
+            .setPrioritizeTimeOverSizeThresholds(buffer.prioritizeTimeOverSizeThresholds)
             .build()
-        // Cap resolution/bitrate for adaptive streams. The YouTube test item is
-        // a 4K 60 fps clip; decoding 4K in a scrolling feed is what makes
-        // playback choppy on phones.
+        // Cap resolution/bitrate for adaptive streams: 720p-class decode is
+        // sharp on the phone feed while keeping decoder/SurfaceTexture buffers
+        // (EGL/native) small so queued videos cannot balloon media memory.
         val trackSelector = DefaultTrackSelector(context).apply {
             setParameters(
                 buildUponParameters()
-                    .setMaxVideoSize(1920, 1920)
-                    .setMaxVideoBitrate(6_000_000),
+                    .setMaxVideoSize(
+                        PlayerMemoryPolicy.MAX_VIDEO_WIDTH,
+                        PlayerMemoryPolicy.MAX_VIDEO_HEIGHT,
+                    )
+                    .setMaxVideoBitrate(PlayerMemoryPolicy.MAX_VIDEO_BITRATE),
             )
         }
         return ExoPlayer.Builder(context)
@@ -2445,6 +2573,11 @@ internal class FeedController(context: Context) {
         )
 
         try {
+            // Release the previous decoder/sample buffers deterministically
+            // before preparing the next page's media source.
+            if (player.playbackState != Player.STATE_IDLE || player.mediaItemCount > 0) {
+                runCatching { player.stop() }
+            }
             // Build the HTTP factory for this item so User-Agent, Cookie,
             // Referer, and any other yt-dlp headers are scoped to this source.
             // The wrapper keeps ordinary CDNs on plain requests while splitting
@@ -2508,10 +2641,11 @@ internal class FeedController(context: Context) {
         currentPageUrl = null
         expectedStreamUrl = null
         playbackError = null
-        // Keep the surface attached: only the media is cleared.
-        if (player.playbackState != Player.STATE_IDLE) {
-            player.stop()
-        }
+        // Keep the surface attached: only the media is cleared. Also drop the
+        // media item/load-control buffers so no decoder or sample queue stays
+        // warm for an offscreen/backgrounded page.
+        runCatching { if (player.playbackState != Player.STATE_IDLE) player.stop() }
+        runCatching { player.clearMediaItems() }
     }
 
     /** Seek the current playback to [positionMs]. No-op if nothing is loaded. */
@@ -3460,6 +3594,7 @@ private fun FullscreenToggleButton(
             .clickable(onClick = onClick)
             .semantics {
                 contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+                role = Role.Button
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -3488,6 +3623,7 @@ private fun FullscreenCornerButton(
             .clickable(enabled = enabled, onClick = onClick)
             .semantics {
                 contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+                role = Role.Button
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -3923,7 +4059,12 @@ private fun ActionRow(
         supportingContent = { Text(subtitle) },
         leadingContent = leading,
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier
+            .clickable(onClickLabel = title, onClick = onClick)
+            .semantics {
+                role = Role.Button
+                contentDescription = "$title. $subtitle"
+            },
     )
 }
 

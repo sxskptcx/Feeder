@@ -38,6 +38,12 @@ data class RedditFetchResult(
     val latencyMs: Long = 0L,
     val totalPostsSeen: Int = 0,
     val attempts: List<String> = emptyList(),
+    /**
+     * True only when the response is affirmative evidence that the global
+     * Reddit session is invalid (401/login redirect/explicit challenge), not a
+     * single-subreddit 403 or Shreddit markup/shell change.
+     */
+    val authFailure: Boolean = false,
 ) {
     val hasItems: Boolean get() = items.isNotEmpty()
 }
@@ -89,7 +95,7 @@ data class RedditSessionCallbacks(
 /**
  * Ordered provider chain:
  *  - browse: Shreddit (when connected) -> Embed
- *  - search: Shreddit (when connected) -> SearchEngine -> Embed
+ *  - search: disabled (Reddit post search removed); always UNAVAILABLE
  *
  * Logged-out sessions skip Shreddit entirely.
  */
@@ -101,6 +107,8 @@ class RedditSourceChain(
     private val logger: (String) -> Unit = {},
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val timeoutMs: Long = 12_000L,
+    /** Concrete reason logged when Shreddit was intentionally skipped. */
+    private val skippedShredditReason: String = "shreddit_unavailable_or_skipped",
 ) {
     private suspend fun <T> bounded(deadlineAtMs: Long?, block: suspend () -> T): T? {
         val remaining = if (deadlineAtMs == null) timeoutMs else {
@@ -146,9 +154,15 @@ class RedditSourceChain(
         }
         attempts += "${source.mode}:${withLatency.outcome.name}" +
             (withLatency.errorCode?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
+        val sourceLabel = if (source.mode == RedditSourceMode.AUTHENTICATED_SHREDDIT) {
+            "shreddit_auth"
+        } else {
+            "embed_fallback"
+        }
         logger(
-            "mode=${source.mode.name} outcome=${withLatency.outcome.name} " +
+            "activeSource=$sourceLabel mode=${source.mode.name} outcome=${withLatency.outcome.name} " +
                 "status=${withLatency.statusCode ?: "-"} error=${withLatency.errorCode ?: "-"} " +
+                "authFailure=${withLatency.authFailure} " +
                 "route=${withLatency.route.ifBlank { "-" }} posts=${withLatency.totalPostsSeen} " +
                 "items=${withLatency.items.size} latencyMs=${withLatency.latencyMs}",
         )
@@ -158,10 +172,12 @@ class RedditSourceChain(
                     runCatching { callbacks.onHealthy() }
                 }
                 RedditFetchOutcome.EXPIRED, RedditFetchOutcome.CHALLENGED -> {
-                    // A single subreddit/search page returning a 200 app shell
-                    // without posts is a per-target empty/unavailable surface,
-                    // not proof the whole burner session is invalid.
-                    if (withLatency.errorCode != "APP_SHELL_EMPTY") {
+                    // Only explicit auth evidence is reported. A single
+                    // subreddit 403, 429, redirect/empty app shell, or markup
+                    // change must not poison the global session; the store
+                    // additionally requires consecutive signals before
+                    // flipping CONNECTED to CHALLENGED/EXPIRED.
+                    if (withLatency.authFailure) {
                         runCatching { callbacks.onFailure(withLatency.outcome, withLatency.errorCode) }
                     }
                 }
@@ -197,6 +213,11 @@ class RedditSourceChain(
         )
     }
 
+    /**
+     * Reddit post search is removed for now (both Shreddit search and external
+     * web-post-search fallbacks). Always returns UNAVAILABLE with zero network.
+     */
+    @Suppress("UNUSED_PARAMETER")
     suspend fun search(
         subreddit: String,
         query: String,
@@ -207,31 +228,12 @@ class RedditSourceChain(
         deadlineAtMs: Long? = null,
         cutoffEpochMs: Long = 0L,
         excludedPostIds: Set<String> = emptySet(),
-    ): RedditFetchResult {
-        val attempts = ArrayList<String>()
-        val chain = buildList {
-            shreddit?.let { add(it) }
-            searchEngine?.let { add(it) }
-            embed?.let { add(it) }
-        }
-        return runChain(
-            chain = chain,
-            attempts = attempts,
-            deadlineAtMs = deadlineAtMs,
-            cutoffEpochMs = cutoffEpochMs,
-            call = { source ->
-                source.search(
-                    subreddit,
-                    query,
-                    sort,
-                    timeWindow,
-                    limit,
-                    afterCursor,
-                    excludedPostIds,
-                )
-            },
-        )
-    }
+    ): RedditFetchResult = RedditFetchResult(
+        mode = RedditSourceMode.EMBED,
+        outcome = RedditFetchOutcome.UNAVAILABLE,
+        errorCode = "POST_SEARCH_REMOVED",
+        route = "post_search_removed",
+    )
 
     private suspend fun runChain(
         chain: List<RedditSubredditSource>,
@@ -250,15 +252,40 @@ class RedditSourceChain(
         }
         var last: RedditFetchResult? = null
         var bestFailure: RedditFetchResult? = null
+        var fallbackReason: String? = null
+        if (chain.none { it.mode == RedditSourceMode.AUTHENTICATED_SHREDDIT && it.isAvailable() }) {
+            fallbackReason = if (chain.any { it.mode == RedditSourceMode.AUTHENTICATED_SHREDDIT }) {
+                "shreddit_unavailable_or_cooldown"
+            } else {
+                skippedShredditReason
+            }
+        }
         for (source in chain) {
             if (deadlineAtMs != null && clockMs() >= deadlineAtMs - 150L) {
                 attempts += "${source.mode}:skip_deadline"
+                if (fallbackReason == null) fallbackReason = "deadline"
                 break
             }
             val result = runSource(source, deadlineAtMs, attempts, call) ?: continue
             last = result
             if (result.hasItems && result.outcome != RedditFetchOutcome.THROTTLED) {
-                return result.copy(mode = source.mode, attempts = attempts.toList())
+                val selected = result.copy(mode = source.mode, attempts = attempts.toList())
+                if (source.mode != RedditSourceMode.AUTHENTICATED_SHREDDIT) {
+                    val reason = fallbackReason ?: "shreddit_returned_no_items"
+                    logger(
+                        "activeSource=embed_fallback mode=${source.mode.name} " +
+                            "fallbackReason=$reason items=${result.items.size}",
+                    )
+                } else {
+                    logger("activeSource=shreddit_auth mode=${source.mode.name} items=${result.items.size}")
+                }
+                return selected
+            }
+            if (source.mode == RedditSourceMode.AUTHENTICATED_SHREDDIT) {
+                fallbackReason = "shreddit_${result.outcome.name.lowercase()}_" +
+                    (result.errorCode?.takeIf { it.isNotBlank() } ?: "no_error_code")
+            } else if (fallbackReason == null) {
+                fallbackReason = "shreddit_not_attempted"
             }
             if (result.outcome != RedditFetchOutcome.EMPTY &&
                 result.outcome != RedditFetchOutcome.UNAVAILABLE
@@ -270,6 +297,11 @@ class RedditSourceChain(
             mode = RedditSourceMode.EMBED,
             outcome = RedditFetchOutcome.UNAVAILABLE,
             errorCode = "NO_ATTEMPT",
+        )
+        logger(
+            "activeSource=embed_fallback mode=${chosen.mode.name} " +
+                "fallbackReason=${fallbackReason ?: "no_source_returned_items"} " +
+                "outcome=${chosen.outcome.name}",
         )
         return chosen.copy(items = emptyList(), attempts = attempts.toList())
     }

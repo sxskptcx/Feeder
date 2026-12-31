@@ -19,6 +19,7 @@ package com.example.feeder.discovery
 object TopicSuffixPolicy {
 
     private val WHITESPACE = Regex("\\s+")
+    private val BROKEN_CONTRACTION = Regex("\\b[a-z]+ [tsd]\\b")
 
     /** Universal, domain-safe suffixes for open/unknown topics. */
     val UNIVERSAL_SUFFIXES: List<String> = listOf(
@@ -849,6 +850,12 @@ object TopicSuffixPolicy {
 
     private val suffixesCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
 
+    /** Drops bounded query-audit caches on memory pressure. */
+    fun clearCaches() {
+        suffixesCache.clear()
+        legacySelectionWeirdCache.clear()
+    }
+
     /** Category- and sub-topic-guarded suffixes; unknown/open topics get universal suffixes. */
     fun suffixesFor(category: String, topic: String = ""): List<String> {
         val cleanTopic = topic.trim().lowercase().replace(WHITESPACE, " ")
@@ -903,116 +910,36 @@ object TopicSuffixPolicy {
         return WEIRD_MODIFIERS_SORTED.firstOrNull { lower.startsWith("$it ") }
     }
 
-    /**
-     * True when [text] is a weird-modifier prefixed fallback phrase (weird
-     * modifier + a known topic or topic + domain suffix). Clean topic seeds
-     * that themselves start with a modifier word ("retro gaming", "retro
-     * tech", "vintage computing", "cursed objects", "underground tunnels",
-     * "miniature worlds", ...) are never treated as weird when the whole
-     * query starts with the known clean topic.
-     */
-    private val weirdCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private const val MAX_WEIRD_CACHE_ENTRIES: Int = 24_000
+    private val legacySelectionWeirdCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
-    fun isWeirdQuery(text: String): Boolean {
+    /**
+     * Frozen selection-time weird classifier used by [FallbackQueryPolicy]
+     * stratified draws so the pure graphPool=null query benchmark stays
+     * byte-identical to its captured baseline. Live audit/quality logging uses
+     * the stricter [isWeirdQuery].
+     */
+    fun isSelectionWeirdQuery(text: String): Boolean {
         val clean = text.trim().lowercase().replace(WHITESPACE, " ")
         if (clean.isEmpty()) return false
-        weirdCache[clean]?.let { return it }
-        val computed = isWeirdQueryUncached(clean)
-        if (weirdCache.size < MAX_WEIRD_CACHE_ENTRIES) {
-            weirdCache.putIfAbsent(clean, computed)
-        }
-        return computed
-    }
-
-    private const val MAX_WEIRD_CACHE_ENTRIES: Int = 24_000
-
-    private fun isWeirdQueryUncached(clean: String): Boolean {
-        val modifier = weirdModifierOf(clean) ?: return false
-        val fullTopic = FallbackQueryPolicy.longestTopicPrefix(clean)
-        if (fullTopic != null && fullTopic.first.startsWith("$modifier ")) return false
-        val rest = clean.removePrefix(modifier).trim()
-        if (rest.isEmpty()) return false
-        return FallbackQueryPolicy.isKnownTopicOrSuffix(rest)
-    }
-
-    data class QueryAudit(
-        val query: String,
-        val topic: String = "",
-        val category: String = "",
-        val suffix: String = "",
-        val weird: Boolean = false,
-        val coherent: Boolean = true,
-    )
-
-    /**
-     * Explains a query for live `FeederDiscovery` logging: matched fallback
-     * topic, its category, the suffix and whether the suffix is allowed for
-     * that category. Non-fallback/menu queries are reported honestly as open
-     * with their known suffix (never falsely flagged as incoherent).
-     */
-    private val auditCache = java.util.concurrent.ConcurrentHashMap<String, QueryAudit>()
-
-    /** Test/diagnostic helper: number of cached audit results. */
-    internal fun auditCacheSize(): Int = auditCache.size
-
-    fun audit(query: String): QueryAudit {
-        val clean = query.trim().lowercase().replace(WHITESPACE, " ")
-        if (clean.isEmpty()) return QueryAudit(query = query)
-        auditCache[clean]?.let { cached ->
-            return if (cached.query == query) cached else cached.copy(query = query)
-        }
-        val computed = auditUncached(query, clean)
-        if (auditCache.size < MAX_AUDIT_CACHE_ENTRIES) {
-            auditCache.putIfAbsent(clean, computed)
-        }
-        return computed
-    }
-
-    private const val MAX_AUDIT_CACHE_ENTRIES: Int = 24_000
-
-    private fun auditUncached(query: String, clean: String): QueryAudit {
-        val modifier = weirdModifierOf(clean)
-        val fullTopic = FallbackQueryPolicy.longestTopicPrefix(clean)
-        // A clean seed topic that starts with a modifier-like word wins over
-        // modifier parsing ("retro gaming", "vintage computing", ...).
-        if (fullTopic != null && (modifier == null || fullTopic.first.startsWith("$modifier "))) {
-            val topic = fullTopic.first
-            val category = fullTopic.second
-            val suffix = clean.removePrefix(topic).trim()
-            return QueryAudit(
-                query = query,
-                topic = topic,
-                category = category,
-                suffix = suffix,
-                weird = false,
-                coherent = suffix.isEmpty() || isSuffixAllowed(category, topic, suffix),
-            )
-        }
-        if (modifier != null) {
-            val base = clean.removePrefix(modifier).trim()
-            val matchedTopic = FallbackQueryPolicy.longestTopicPrefix(base)
-            if (matchedTopic != null) {
-                val topic = matchedTopic.first
-                val category = matchedTopic.second
-                val suffix = base.removePrefix(topic).trim()
-                return QueryAudit(
-                    query = query,
-                    topic = topic,
-                    category = category,
-                    suffix = suffix,
-                    weird = isWeirdQuery(clean),
-                    coherent = suffix.isEmpty() || isSuffixAllowed(category, topic, suffix),
-                )
+        legacySelectionWeirdCache[clean]?.let { return it }
+        val computed = run {
+            if (BROKEN_CONTRACTION.containsMatchIn(clean)) return@run true
+            val guards = com.example.feeder.graph.EntityQueryGuards
+            if (guards.looksNonEnglishLegacy(clean)) return@run true
+            if (clean.any { it.code in 0x0400..0x04FF } && clean.any { it in 'a'..'z' }) {
+                return@run true
             }
+            val modifier = weirdModifierOf(clean) ?: return@run false
+            val fullTopic = FallbackQueryPolicy.longestTopicPrefix(clean)
+            if (fullTopic != null && fullTopic.first.startsWith("$modifier ")) return@run false
+            val rest = clean.removePrefix(modifier).trim()
+            if (rest.isEmpty()) return@run false
+            FallbackQueryPolicy.isKnownTopicOrSuffix(rest)
         }
-        val suffix = ALL_SUFFIXES.firstOrNull { clean == it || clean.endsWith(" $it") }.orEmpty()
-        return QueryAudit(
-            query = query,
-            topic = "",
-            category = "",
-            suffix = suffix,
-            weird = isWeirdQuery(clean),
-            coherent = suffix.isEmpty() || suffix in ALL_SUFFIXES,
-        )
+        if (legacySelectionWeirdCache.size < MAX_WEIRD_CACHE_ENTRIES) {
+            legacySelectionWeirdCache.putIfAbsent(clean, computed)
+        }
+        return computed
     }
 }

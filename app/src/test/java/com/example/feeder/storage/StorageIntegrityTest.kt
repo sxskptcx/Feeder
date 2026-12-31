@@ -78,4 +78,19 @@ class StorageIntegrityTest {
         assertEquals(StorageIntegrity.sha256(json), StorageIntegrity.sha256(json))
         assertTrue(StorageIntegrity.sha256(json) != StorageIntegrity.sha256(json + " "))
     }
+
+    @Test
+    fun `sanitizeUnicode repairs unpaired surrogates but keeps valid emoji pairs`() {
+        val valid = "Cats \uD83D\uDE3A play"
+        assertEquals(valid, StorageIntegrity.sanitizeUnicode(valid))
+        val broken = "Trailing high\uD83D"
+        assertEquals("Trailing high\uFFFD", StorageIntegrity.sanitizeUnicode(broken))
+        val loneLow = "Bad \uDE3A low"
+        assertEquals("Bad \uFFFD low", StorageIntegrity.sanitizeUnicode(loneLow))
+        // Encoded envelope with repaired text verifies cleanly.
+        val payload = StorageIntegrity.sanitizeUnicode(broken)
+        val envelope = StorageIntegrity.encode(payload, 3L, 42L)
+        val decoded = StorageIntegrity.decode(envelope) as StorageIntegrity.Decoded.Current
+        assertEquals(payload, decoded.document.payload)
+    }
 }

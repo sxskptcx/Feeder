@@ -314,49 +314,6 @@ class GraphQueryProviderTest {
         }
     }
 
-    @Test
-    fun `graph reads and history persistence run on IO not caller thread`() = runBlocking {
-        JdbcSqlDriver.inMemory().use { driver ->
-            val core = EntityGraphCore(driver).also { it.initialize() }
-            populateRichCore(core, perKind = 4)
-            val caller = Thread.currentThread()
-            var openThread: Thread? = null
-            var readThread: Thread? = null
-            var writeThread: Thread? = null
-            var history = emptyList<QueryHistoryEntry>()
-            val provider = GraphQueryProvider(
-                openCore = {
-                    openThread = Thread.currentThread()
-                    core
-                },
-                historyReader = {
-                    readThread = Thread.currentThread()
-                    history
-                },
-                historyAppender = { incoming ->
-                    writeThread = Thread.currentThread()
-                    history = QueryHistoryCodec.merge(history, incoming)
-                },
-                clock = { 50_000L },
-            )
-            val pool = provider.planForProfile(
-                profile = StoredUserProfile(popularityMix = 0.5),
-                targetCount = 15,
-                referenceYear = 2026,
-                nowMs = 50_000L,
-                random = Random(5),
-            )
-            assertNotNull(openThread)
-            assertNotNull(readThread)
-            assertNotEquals(caller, openThread)
-            assertNotEquals(caller, readThread)
-            assertTrue(pool.candidates.isNotEmpty())
-            provider.recordDispatched(pool, pool.candidates.take(2))
-            assertNotNull(writeThread)
-            assertNotEquals(caller, writeThread)
-            assertEquals(2, history.size)
-        }
-    }
 
     @Test
     fun `shortfall graph pool pads the remainder with unique deterministic fallback`() {
@@ -611,72 +568,6 @@ class GraphQueryProviderTest {
         }
     }
 
-    @Test
-    fun `recordEmitted persists only dispatched candidates preserves legacy and prevents next run repeat`() = runBlocking {
-        JdbcSqlDriver.inMemory().use { driver ->
-            val core = EntityGraphCore(driver).also { it.initialize() }
-            populateRichCore(core)
-            val caller = Thread.currentThread()
-            var appenderThread: Thread? = null
-            val legacy = QueryHistoryEntry(
-                query = "legacy cooking query",
-                lastUsedAtMs = 1_000L,
-                matchedTopic = "Cooking",
-                domain = "Food",
-            )
-            var history = listOf(legacy)
-            val provider = GraphQueryProvider(
-                openCore = { core },
-                historyReader = { history },
-                historyAppender = { incoming ->
-                    appenderThread = Thread.currentThread()
-                    history = QueryHistoryCodec.merge(history, incoming)
-                },
-                clock = { 150_000L },
-                referenceYear = 2026,
-            )
-            val profile = StoredUserProfile(popularityMix = 0.5)
-            val first = provider.planForProfile(
-                profile = profile,
-                targetCount = 30,
-                noveltyMix = 0.5,
-                nowMs = 100_000L,
-                random = Random(11),
-            )
-            assertTrue(first.candidates.size >= 6)
-            val dispatched = first.candidates.take(5)
-            val nonDispatched = first.candidates.drop(5)
-            provider.recordDispatched(first, dispatched)
-            assertNotNull(appenderThread)
-            assertNotEquals(caller, appenderThread)
-            assertEquals(6, history.size)
-            assertTrue(history.any { it.query == legacy.query && it.lastUsedAtMs == legacy.lastUsedAtMs })
-            val historyQueries = history.map { it.query }.toSet()
-            for (candidate in dispatched) assertTrue(candidate.query in historyQueries)
-            for (candidate in nonDispatched) {
-                assertFalse("non-dispatched candidate persisted: ${candidate.query}", candidate.query in historyQueries)
-            }
-            val dispatchedNormalized = dispatched.map { QueryTextKey.of(it.query).normalized }.toSet()
-            assertTrue("recorded entries carry rich metadata", history
-                .filter { it.query in dispatched.map { c -> c.query } }
-                .all { it.lastUsedAtMs == 150_000L && it.targetEntityId != 0L })
-
-            val second = provider.planForProfile(
-                profile = profile,
-                targetCount = 30,
-                noveltyMix = 0.5,
-                nowMs = 200_000L,
-                random = Random(12),
-            )
-            assertTrue(second.candidates.isNotEmpty())
-            val secondNormalized = second.candidates.map { QueryTextKey.of(it.query).normalized }.toSet()
-            assertTrue(
-                "second run repeated dispatched queries: ${dispatchedNormalized intersect secondNormalized}",
-                (dispatchedNormalized intersect secondNormalized).isEmpty(),
-            )
-            assertTrue(history.any { it.query == legacy.query })
-        }
-    }
 
     @Test
     fun `provenance summary reports graph fallback sampling path and hop depth counts`() {

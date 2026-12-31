@@ -11,6 +11,7 @@ object RedditFetchBudgetPolicy {
     const val SCOPED_SEARCH_SUB_BUDGET_MS: Long = 7_500L
     const val MAX_SHREDDIT_RANDOM_SLOTS: Int = 8
     const val EMBED_TOPUP_CONCURRENCY: Int = 6
+    const val DIRECT_EMPTY_MENU_EMBED_CONCURRENCY: Int = 6
 
     fun searchDeadlineAt(runStartedMs: Long, sourceDeadlineAtMs: Long?): Long {
         val subBudgetDeadline = runStartedMs.coerceAtLeast(0L) + SCOPED_SEARCH_SUB_BUDGET_MS

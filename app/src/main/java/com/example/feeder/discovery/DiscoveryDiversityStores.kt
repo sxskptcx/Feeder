@@ -25,6 +25,15 @@ class SubredditDeckStore(context: Context) {
     )
 
     fun load(nowMs: Long = System.currentTimeMillis()): State {
+        // One-time upgrade cleanup: pre-7.2 failure lists accumulated hundreds
+        // of permanent-feeling entries; reset them once so the now-strict
+        // cooldown/failed gates start from a clean post-7.2 failure window.
+        if (!prefs.getBoolean(KEY_V2_FAILED_CLEARED, false)) {
+            prefs.edit()
+                .remove(KEY_FAILED)
+                .putBoolean(KEY_V2_FAILED_CLEARED, true)
+                .apply()
+        }
         val failed = readFailed(nowMs)
         val cooldown = readList(KEY_COOLDOWN).toMutableList()
         for (name in failed) if (name !in cooldown) cooldown += name
@@ -63,10 +72,26 @@ class SubredditDeckStore(context: Context) {
     fun recordFailed(name: String, nowMs: Long = System.currentTimeMillis()) {
         val clean = name.trim().lowercase()
         if (clean.isEmpty()) return
-        val failed = readFailed(nowMs).toMutableSet()
-        failed += clean
-        val encoded = failed.joinToString("\n") { "$it:${nowMs + FAILED_TTL_MS}" }
-        prefs.edit().putString(KEY_FAILED, encoded).apply()
+        val entries = LinkedHashMap<String, Long>()
+        val raw = prefs.getString(KEY_FAILED, "").orEmpty()
+        for (token in raw.split('\n')) {
+            val sep = token.lastIndexOf(':')
+            if (sep <= 0) continue
+            val key = token.substring(0, sep).trim().lowercase()
+            val expiry = token.substring(sep + 1).toLongOrNull() ?: 0L
+            if (key.isNotEmpty() && expiry > nowMs) entries[key] = expiry
+        }
+        entries.remove(clean)
+        entries[clean] = nowMs + FAILED_TTL_MS
+        // Bounded rolling failed window: never grow into a permanent
+        // whole-pool exclusion list. Keeps the newest failures.
+        val bounded = entries.entries
+            .sortedBy { it.value }
+            .takeLast(MAX_FAILED_ENTRIES)
+            .sortedBy { it.value }
+        prefs.edit()
+            .putString(KEY_FAILED, bounded.joinToString("\n") { "${it.key}:${it.value}" })
+            .apply()
     }
 
     fun clearFailed() {
@@ -109,40 +134,15 @@ class SubredditDeckStore(context: Context) {
         private const val KEY_REMAINING_SFW = "remaining_sfw"
         private const val KEY_REMAINING_NSFW = "remaining_nsfw"
         private const val KEY_FAILED = "failed"
+        private const val KEY_V2_FAILED_CLEARED = "deck_v2_failed_cleared"
         private const val FAILED_TTL_MS = 30L * 60L * 1000L
-    }
-}
-
-/**
- * Persistent run counter used to rotate bare menu topic assignment across
- * platforms between consecutive Refeeds (metadata only, no user secrets).
- */
-class MenuRotationStore(context: Context) {
-    private val prefs: SharedPreferences = context.applicationContext
-        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-
-    /** Returns current offset and advances the persisted counter. */
-    @Synchronized
-    fun nextOffset(): Int {
-        val current = prefs.getInt(KEY_OFFSET, 0).coerceAtLeast(0)
-        val next = (current + 1) % MODULUS
-        prefs.edit().putInt(KEY_OFFSET, next).apply()
-        return current
-    }
-
-    /** Read-only current offset (does not advance). */
-    fun currentOffset(): Int = prefs.getInt(KEY_OFFSET, 0).coerceAtLeast(0) % MODULUS
-
-    companion object {
-        private const val PREFS = "discovery_menu_rotation"
-        private const val KEY_OFFSET = "offset"
-        private const val MODULUS = 1_000_000
+        private const val MAX_FAILED_ENTRIES = 160
     }
 }
 
 /**
  * Rolling cooldown history for open-discovery free queries (last 150 terms).
- * Passed to [QueryMixPolicy.mix] so repeated fetches/refills never recycle the
+ * Passed to the legacy query mixer / fallback selection so repeated fetches never recycle the
  * same random queries until the rolling window has moved past them.
  *
  * Intentional failed-vs-succeeded behavior: queries are recorded when the
@@ -154,17 +154,101 @@ class MenuRotationStore(context: Context) {
  * untried pool entries before any reuse.
  */
 class QueryHistoryStore(context: Context) {
-    private val prefs: SharedPreferences = context.applicationContext
+    private val appContext: Context = context.applicationContext
+    private val prefs: SharedPreferences = appContext
         .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /** Legacy-compatible rolling query strings (last [COOLDOWN] entries). */
     fun recent(): List<String> = recentEntries().map { it.query }.takeLast(COOLDOWN)
 
-    /** Rich history with optional graph cooldown metadata; legacy entries decode with defaults. */
-    fun recentEntries(): List<QueryHistoryEntry> = QueryHistoryCodec.decode(
-        entriesJson = prefs.getString(KEY_ENTRIES, ""),
-        legacyRaw = prefs.getString(KEY, ""),
-    )
+    /**
+     * One-time v2 migration: pre-7.2 routed history (origin blank, including
+     * permanent legacy timestamp=0 entries and stale deleted-menu topics) is
+     * expired cleanly instead of blocking wire-only cooldown.
+     */
+    private fun ensureMigrated() {
+        if (migratedChecked) return
+        synchronized(storeLock) {
+            if (migratedChecked) return
+            if (!prefs.getBoolean(KEY_V2_MIGRATED, false)) {
+                val decoded = QueryHistoryCodec.decode(
+                    entriesJson = prefs.getString(KEY_ENTRIES, ""),
+                    legacyRaw = prefs.getString(KEY, ""),
+                )
+                val now = System.currentTimeMillis()
+                val repeatedTopics = decoded
+                    .filter { it.origin.isBlank() }
+                    .groupBy { normalizeMenuTopic(it.matchedTopic) }
+                    .filter { (topic, rows) -> topic.isNotEmpty() && rows.size >= 3 }
+                    .keys
+                if (repeatedTopics.isNotEmpty()) {
+                    runCatching {
+                        MenuTopicTombstoneStore(appContext).recordDeleted(repeatedTopics, emptyMap(), now)
+                    }
+                }
+                val kept = QueryHistoryCodec.pruneSanitized(decoded, now, QueryHistoryCodec.TTL_MS)
+                    .filter { it.origin.isNotBlank() }
+                persistLocked(kept)
+                prefs.edit().putBoolean(KEY_V2_MIGRATED, true).apply()
+            }
+            migratedChecked = true
+        }
+    }
+
+    /**
+     * Rich history with optional graph cooldown metadata; legacy entries decode
+     * with defaults and expired/legacy-zero entries are pruned by the 48h TTL
+     * so they can never block discovery permanently. Decoded/sanitized entries
+     * are cached process-wide by the exact stored JSON string, so the large
+     * 2,000-entry document is parsed and sanitized once per mutation instead
+     * of once per call/worker/source.
+     */
+    fun recentEntries(nowMs: Long = System.currentTimeMillis()): List<QueryHistoryEntry> {
+        val sanitized = entriesRaw()
+        val ttl = QueryHistoryCodec.TTL_MS.coerceAtLeast(0L)
+        return sanitized.filter { entry ->
+            val stamp = entry.lastUsedAtMs
+            stamp > 0L && nowMs < stamp + ttl
+        }
+    }
+
+    fun entriesRaw(): List<QueryHistoryEntry> {
+        ensureMigrated()
+        val entriesJson = prefs.getString(KEY_ENTRIES, "").orEmpty()
+        val legacyRaw = prefs.getString(KEY, "").orEmpty()
+        val cached = cachedEntries
+        if (cached != null && cachedEntriesJson == entriesJson && cachedLegacy == legacyRaw) {
+            return cached
+        }
+        synchronized(storeLock) {
+            val again = cachedEntries
+            if (again != null && cachedEntriesJson == entriesJson && cachedLegacy == legacyRaw) {
+                return again
+            }
+            val decoded = QueryHistoryCodec.decode(entriesJson, legacyRaw)
+            val sanitized = decoded.mapNotNull(QueryHistoryCodec::sanitize)
+            cachedEntriesJson = entriesJson
+            cachedLegacy = legacyRaw
+            cachedEntries = sanitized
+            return sanitized
+        }
+    }
+
+    fun purgeMatching(predicate: (QueryHistoryEntry) -> Boolean): Int = synchronized(storeLock) {
+        val existing = entriesRaw()
+        if (existing.isEmpty()) return 0
+        val kept = existing.filterNot(predicate)
+        val removed = existing.size - kept.size
+        if (removed > 0) persistLocked(kept)
+        removed
+    }
+
+    fun subredditHistory(nowMs: Long = System.currentTimeMillis()): Set<String> =
+        QueryHistoryCodec.subredditHistory(
+            entries = recentEntries(nowMs),
+            nowMs = nowMs,
+            window = SUBREDDIT_HISTORY_WINDOW,
+        )
 
     fun record(
         queries: Collection<String>,
@@ -181,38 +265,91 @@ class QueryHistoryStore(context: Context) {
         appendEntries(entries)
     }
 
-    /** Appends rich graph-planner records (used by Phase 3.4 wiring / tests). */
+    /** Appends rich wire-dispatched records. */
     fun appendEntries(entries: Collection<QueryHistoryEntry>) {
-        val merged = QueryHistoryCodec.merge(recentEntries(), entries)
-        persist(merged)
+        if (entries.isEmpty()) return
+        synchronized(storeLock) {
+            val now = System.currentTimeMillis()
+            val merged = QueryHistoryCodec.mergeSanitized(entriesRaw(), entries)
+            persistLocked(QueryHistoryCodec.pruneSanitized(merged, now, QueryHistoryCodec.TTL_MS))
+        }
     }
 
     /** Replaces the complete history snapshot, e.g. from planner.recordEmitted persistence. */
     fun replaceEntries(entries: Collection<QueryHistoryEntry>) {
-        val clean = entries.mapNotNull(QueryHistoryCodec::sanitize)
-            .takeLast(QueryHistoryCodec.MAX_ENTRIES)
-        persist(clean)
+        synchronized(storeLock) {
+            val clean = QueryHistoryCodec.prune(
+                entries,
+                System.currentTimeMillis(),
+                QueryHistoryCodec.TTL_MS,
+            ).takeLast(QueryHistoryCodec.MAX_ENTRIES)
+            persistLocked(clean)
+        }
+    }
+
+    /** Drops the decoded in-memory copy; persisted history is untouched. */
+    fun clearDecodedCache() {
+        synchronized(storeLock) {
+            cachedEntriesJson = null
+            cachedLegacy = null
+            cachedEntries = null
+        }
     }
 
     fun clear() {
-        prefs.edit().remove(KEY).remove(KEY_ENTRIES).apply()
+        synchronized(storeLock) {
+            prefs.edit().remove(KEY).remove(KEY_ENTRIES).apply()
+            cachedEntriesJson = ""
+            cachedLegacy = ""
+            cachedEntries = emptyList()
+        }
     }
 
     private fun persist(entries: List<QueryHistoryEntry>) {
+        synchronized(storeLock) { persistLocked(entries) }
+    }
+
+    private fun persistLocked(entries: List<QueryHistoryEntry>) {
         val edit = prefs.edit()
+        val entriesJson = if (entries.isEmpty()) "" else QueryHistoryCodec.encodeSanitized(entries)
+        val legacy = if (entries.isEmpty()) "" else QueryHistoryCodec.legacyQueriesSanitized(entries, COOLDOWN)
         if (entries.isEmpty()) {
             edit.remove(KEY).remove(KEY_ENTRIES)
         } else {
-            edit.putString(KEY, QueryHistoryCodec.legacyQueries(entries, COOLDOWN))
-            edit.putString(KEY_ENTRIES, QueryHistoryCodec.encode(entries))
+            edit.putString(KEY, legacy)
+            edit.putString(KEY_ENTRIES, entriesJson)
         }
         edit.apply()
+        synchronized(storeLock) {
+            cachedEntriesJson = entriesJson
+            cachedLegacy = legacy
+            cachedEntries = entries.toList()
+        }
     }
 
     companion object {
+        private val storeLock = Any()
         private const val PREFS = "discovery_query_history"
         private const val KEY = "recent"
         private const val KEY_ENTRIES = "recent_entries_v1"
+        private const val KEY_V2_MIGRATED = "wire_only_v2_migrated"
+        @Volatile @JvmStatic private var migratedChecked: Boolean = false
+        @Volatile @JvmStatic private var cachedEntriesJson: String? = null
+        @Volatile @JvmStatic private var cachedLegacy: String? = null
+        @Volatile @JvmStatic private var cachedEntries: List<QueryHistoryEntry>? = null
+
+        /** Drops the decoded history cache without touching persisted history. */
+        @JvmStatic
+        fun dropCachedEntries() {
+            synchronized(storeLock) {
+                cachedEntriesJson = null
+                cachedLegacy = null
+                cachedEntries = null
+            }
+        }
         const val COOLDOWN = FallbackQueryPolicy.COOLDOWN_SIZE
+        const val RETENTION_ENTRIES = QueryHistoryCodec.MAX_ENTRIES
+        const val TTL_MS = QueryHistoryCodec.TTL_MS
+        const val SUBREDDIT_HISTORY_WINDOW = 120
     }
 }

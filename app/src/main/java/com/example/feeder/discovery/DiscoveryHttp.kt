@@ -6,19 +6,26 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -42,7 +49,63 @@ internal const val DISCOVERY_UA =
 internal const val DESKTOP_SEARCH_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+/** Shared contactable Feeder UA with the canonical repository URL. */
+const val FEEDER_HTTP_USER_AGENT: String =
+    "Feeder/0.1.0 (+https://github.com/sxskptcx/Feeder)"
+
 internal val discoveryJson = Json { ignoreUnknownKeys = true }
+
+// Phase 8.0b: every hot discovery parser uses precompiled regexes (never
+// allocate an ICU Pattern per page/item/query, which caused native heap spikes).
+private val GOOGLE_NEWS_LINK_REGEX = Regex("""<link>(https://news\.google\.com/rss/articles/[^<]+)</link>""")
+private val GOOGLE_NEWS_ARTICLE_ID_REGEX = Regex("""/rss/articles/([^?"#]+)""")
+private val GOOGLE_NEWS_SIGNATURE_REGEX = Regex("""data-n-a-sg="([^"]+)"""")
+private val GOOGLE_NEWS_TIMESTAMP_REGEX = Regex("""data-n-a-ts="([^"]+)"""")
+private val GOOGLE_NEWS_PAGE_ID_REGEX = Regex("""data-n-a-id="([^"]+)"""")
+private val LATIN_3_PLUS_REGEX = Regex("[\\p{L}]{3,}")
+private val YOUTUBE_PATH_ID_REGEX = Regex("""(?:v=|/)([A-Za-z0-9_-]{11})(?:[&?/#]|$)""")
+private val YOUTUBE_EXACT_ID_REGEX = Regex("[A-Za-z0-9_-]{11}")
+private val VIEW_COUNT_TEXT_REGEX = Regex("""(\d+(?:\.\d+)?)\s*([kmb])?""")
+private val YOUTUBE_EXTRACT_PATTERNS = listOf(
+    Regex("""youtube\.com/watch\?[^"'\s<>]*?\bv=([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
+    Regex("""youtu\.be/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
+    Regex("""youtube\.com/shorts/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
+    Regex(""""videoId"\s*:\s*"([A-Za-z0-9_-]{11})""""),
+)
+private val REDDIT_POST_REFS_REGEX = Regex(
+    """reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})""",
+    RegexOption.IGNORE_CASE,
+)
+private val REDDIT_SEARCH_HITS_REGEX = Regex(
+    """(?:https?://)?(?:www\.)?reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})(?:/([^"'\s<>\\]*))?""",
+    RegexOption.IGNORE_CASE,
+)
+private val REDDIT_SEARCH_TITLE_REGEX = Regex(
+    """<(?:h[1-4]|a)[^>]*>(.*?)</(?:h[1-4]|a)>""",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+private val REDDIT_POST_IDS_REGEX = Regex(
+    """reddit\.com/r/[A-Za-z0-9_]+/comments/([a-z0-9]{5,8})""",
+    RegexOption.IGNORE_CASE,
+)
+private val X_STATUS_URL_CANDIDATE_REGEX = Regex(
+    """(?:https?://)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/[A-Za-z0-9_/]+""",
+    RegexOption.IGNORE_CASE,
+)
+private val TIKTOK_LITERAL_URL_REGEX = Regex(
+    """tiktok\.com/@([A-Za-z0-9_.-]{1,30})/video/(\d{10,25})""",
+)
+private val TIKTOK_ENCODED_URL_REGEX = Regex(
+    """tiktok\.com%2F%40([A-Za-z0-9_.-]{1,30})%2Fvideo%2F(\d{10,25})""",
+    RegexOption.IGNORE_CASE,
+)
+private val TIKTOK_VIDEO_URL_REGEX = Regex(
+    """tiktok\.com/@([A-Za-z0-9_.]{1,30})/video/(\d{10,25})""",
+)
+private val TIKTOK_PLAYER_V1_REGEX = Regex("""/player/v1/(\d{15,22})""")
+private val TIKTOK_PLAYER_VIDEO_ID_REGEX = Regex(""""videoId"\s*:\s*"(\d{15,22})"""")
+private val IFRAME_SRC_REGEX = Regex("""src="([^"]+)"""")
+private val BRAVE_GO_HREF_REGEX = Regex("""href=["']([^"']*?/go/v1/[A-Za-z0-9_\-=%]+)["']""")
 
 /** Non-2xx HTTP answer; [status] lets callers distinguish throttles (429). */
 internal class HttpStatusException(
@@ -68,9 +131,16 @@ internal fun Throwable.isHttpTimeout(): Boolean =
  * IO threads across fetchers; connections are closed on coroutine cancellation
  * by disconnecting the active [HttpURLConnection], which unblocks reads.
  */
-private val discoveryHttpExecutor = Executors.newCachedThreadPool { runnable ->
-    Thread(runnable, "feeder-discovery-http").apply { isDaemon = true }
-}
+private val discoveryHttpExecutor = ThreadPoolExecutor(
+    48,
+    48,
+    30L,
+    TimeUnit.SECONDS,
+    LinkedBlockingQueue(),
+    ThreadFactory { runnable ->
+        Thread(runnable, "feeder-discovery-http").apply { isDaemon = true }
+    },
+).apply { allowCoreThreadTimeOut(true) }
 
 /**
  * Run one blocking connection operation on the shared pool and resume the
@@ -132,6 +202,32 @@ private suspend fun <T> cancellableHttp(
     }
 }
 
+/** Hard cap on any discovery response body so a hostile/garbled page cannot balloon RAM. */
+internal const val MAX_HTTP_BODY_CHARS: Int = 2_000_000
+
+/**
+ * Reads at most [maxChars] UTF-16 chars from [reader] without buffering the
+ * whole response. Consolidates duplicate streams on large HTML pages.
+ */
+internal fun readBoundedText(
+    reader: java.io.Reader,
+    maxChars: Int = MAX_HTTP_BODY_CHARS,
+): String {
+    val limit = maxChars.coerceAtLeast(0)
+    if (limit == 0) return ""
+    val out = StringBuilder(minOf(limit, 64 * 1024))
+    val buffer = CharArray(8 * 1024)
+    var total = 0
+    while (total < limit) {
+        val wanted = minOf(buffer.size, limit - total)
+        val read = reader.read(buffer, 0, wanted)
+        if (read <= 0) break
+        out.append(buffer, 0, read)
+        total += read
+    }
+    return out.toString()
+}
+
 /**
  * GET [url] and return the body as a string. Suspend + cancellation-aware.
  * Throws [HttpStatusException] on non-2xx and [SocketTimeoutException] on
@@ -165,16 +261,123 @@ internal suspend fun httpGetString(
                 val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull() ?: 0L
                 val snippet = runCatching {
                     conn.errorStream?.use { stream ->
-                        stream.bufferedReader().use { it.readText().take(240) }
-                    }.orEmpty().replace(Regex("\\s+"), " ").trim()
+                        stream.bufferedReader().use { reader -> readBoundedText(reader, 240) }
+                    }.orEmpty().let { com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(it) }.trim()
                 }.getOrDefault("")
                 throw HttpStatusException(code, url, retryAfter, snippet)
             }
-            conn.inputStream.use { it.bufferedReader().readText() }
+            conn.inputStream.use { stream ->
+                stream.bufferedReader().use { reader -> readBoundedText(reader) }
+            }
         },
     )
     DiscoveryHttpCache.put(cacheKey, body)
     return body
+}
+
+/** Raw HTTP response used by cookie-authenticated endpoints (no shared cache). */
+data class DiscoveryHttpResponse(
+    val status: Int,
+    val finalUrl: String,
+    val body: String,
+)
+
+internal suspend fun httpGetRaw(
+    url: String,
+    headers: Map<String, String> = emptyMap(),
+    accept: String = "*/*",
+    connectTimeoutMs: Int = 2_500,
+    readTimeoutMs: Int = 3_500,
+    userAgent: String = DISCOVERY_UA,
+): DiscoveryHttpResponse = cancellableHttp(
+    url = url,
+    configure = { conn ->
+        conn.requestMethod = "GET"
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = true
+        conn.useCaches = false
+        conn.setRequestProperty("User-Agent", userAgent)
+        conn.setRequestProperty("Accept", accept)
+        headers.forEach { (name, value) ->
+            if (name.isNotBlank() && value.isNotBlank()) conn.setRequestProperty(name, value)
+        }
+    },
+    block = { conn ->
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.use { raw ->
+            raw.bufferedReader().use { reader -> readBoundedText(reader) }
+        }.orEmpty()
+        DiscoveryHttpResponse(
+            status = code,
+            finalUrl = conn.url?.toString().orEmpty().ifBlank { url },
+            body = body,
+        )
+    },
+)
+
+/** Keyless Google Translate proxy fallback for Yahoo Video when direct Yahoo is blocked. */
+internal fun yahooTranslateFallbackUrl(url: String): String? {
+    val prefix = "https://video.search.yahoo.com"
+    if (!url.startsWith(prefix)) return null
+    val rest = url.removePrefix(prefix)
+    if (!rest.startsWith("/")) return null
+    val separator = if (rest.contains('?')) "&" else "?"
+    return "https://video-search-yahoo-com.translate.goog$rest" +
+        "${separator}_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
+}
+
+private val yahooDirectRetryAfterMs = java.util.concurrent.atomic.AtomicLong(0L)
+private val yahooProxySemaphore = Semaphore(2)
+
+/**
+ * GET a Yahoo Video URL, transparently falling back to the keyless Google
+ * Translate proxy host when direct Yahoo returns an error/TLS failure. Once a
+ * direct failure is observed, direct Yahoo is skipped for 60 s so a batch of
+ * queries does not pay 23 failed requests before switching over. Proxy calls
+ * are globally capped at 2 in flight with one short retry on 429 to avoid
+ * Google Translate throttling.
+ */
+internal suspend fun httpGetYahooString(
+    url: String,
+    accept: String = "text/html",
+    connectTimeoutMs: Int = FetchBudgetPolicy.CONNECT_TIMEOUT_MS,
+    readTimeoutMs: Int = FetchBudgetPolicy.READ_TIMEOUT_MS,
+    userAgent: String = DISCOVERY_UA,
+    allowProxy: Boolean = false,
+): String {
+    if (allowProxy) {
+        val now = System.currentTimeMillis()
+        val skipDirect = now < yahooDirectRetryAfterMs.get()
+        if (!skipDirect) {
+            try {
+                val body = httpGetString(url, accept, connectTimeoutMs, readTimeoutMs, userAgent)
+                yahooDirectRetryAfterMs.set(0L)
+                return body
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (error.isHttpThrottle()) throw error
+                yahooDirectRetryAfterMs.compareAndSet(0L, now + 60_000L)
+            }
+        }
+        val proxy = yahooTranslateFallbackUrl(url) ?: return httpGetString(
+            url, accept, connectTimeoutMs, readTimeoutMs, userAgent,
+        )
+        return yahooProxySemaphore.withPermit {
+            try {
+                httpGetString(proxy, accept, connectTimeoutMs, readTimeoutMs, userAgent)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (!error.isHttpThrottle()) throw error
+                delay(650L)
+                httpGetString(proxy, accept, connectTimeoutMs, readTimeoutMs, userAgent)
+            }
+        }
+    }
+    return httpGetString(url, accept, connectTimeoutMs, readTimeoutMs, userAgent)
 }
 
 /**
@@ -235,7 +438,9 @@ internal suspend fun httpPostForm(
         conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         if (code !in 200..299) throw HttpStatusException(code, url)
-        conn.inputStream.use { it.bufferedReader().readText() }
+        conn.inputStream.use { stream ->
+            stream.bufferedReader().use { reader -> readBoundedText(reader) }
+        }
     },
 )
 
@@ -262,7 +467,9 @@ internal suspend fun httpPostJson(
         conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         if (code !in 200..299) throw HttpStatusException(code, url)
-        conn.inputStream.use { it.bufferedReader().readText() }
+        conn.inputStream.use { stream ->
+            stream.bufferedReader().use { reader -> readBoundedText(reader) }
+        }
     },
 )
 
@@ -277,7 +484,7 @@ internal suspend fun httpPostJson(
 
 /** Item links of a Google News RSS page, deduped and bounded. */
 internal fun parseGoogleNewsLinks(rss: String, limit: Int = 12): List<String> =
-    Regex("""<link>(https://news\.google\.com/rss/articles/[^<]+)</link>""")
+    GOOGLE_NEWS_LINK_REGEX
         .findAll(rss)
         .map { it.groupValues[1].trim() }
         .distinct()
@@ -296,7 +503,7 @@ internal data class GoogleNewsArticle(
 
 /** The article id token from a Google News RSS item link, or null. */
 internal fun googleNewsArticleId(link: String): String? =
-    Regex("""/rss/articles/([^?"#]+)""")
+    GOOGLE_NEWS_ARTICLE_ID_REGEX
         .find(link)
         ?.groupValues
         ?.get(1)
@@ -308,12 +515,12 @@ internal fun googleNewsArticleId(link: String): String? =
  * fallback.
  */
 internal fun parseGoogleNewsArticle(html: String, linkId: String? = null): GoogleNewsArticle? {
-    val signature = Regex("""data-n-a-sg="([^"]+)"""")
+    val signature = GOOGLE_NEWS_SIGNATURE_REGEX
         .find(html)?.groupValues?.get(1) ?: return null
-    val timestamp = Regex("""data-n-a-ts="([^"]+)"""")
+    val timestamp = GOOGLE_NEWS_TIMESTAMP_REGEX
         .find(html)?.groupValues?.get(1) ?: return null
     val articleId = linkId?.takeIf { it.isNotBlank() }
-        ?: Regex("""data-n-a-id="([^"]+)"""")
+        ?: GOOGLE_NEWS_PAGE_ID_REGEX
             .find(html)?.groupValues?.get(1)
             ?.takeIf { it.isNotBlank() }
         ?: return null
@@ -419,7 +626,7 @@ internal fun fxTwitterApiUrl(tweetUrl: String): String =
  * three or more letters. Chaos-mix entries ("🐢", "# z", "a a", "123 !") fail.
  */
 internal fun isSearchableQuery(query: String): Boolean =
-    Regex("[\\p{L}]{3,}").containsMatchIn(query)
+    LATIN_3_PLUS_REGEX.containsMatchIn(query)
 
 /**
  * Parses numeric epoch seconds/milliseconds or an ISO/RFC date string into
@@ -504,99 +711,127 @@ internal fun feedItem(
  * WHY each video was served. Bounded; never a preference signal.
  */
 internal fun tagDiscoveryQuery(items: List<FeedItem>, query: String?): List<FeedItem> {
-    val clean = query?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+    val clean = query?.trim()?.let { com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(it) }.orEmpty()
     if (clean.isEmpty()) return items
     return items.map { it.copy(discoveryQuery = clean) }
 }
 
-// ----------------------------------------------------------------------
-// YouTube — Invidious /api/v1/search response array.
-// Each video entry: { type: "video", videoId, title, author, lengthSeconds,
-// viewCount, videoThumbnails: [{ quality, url }] }
-// (Search always carries lengthSeconds/viewCount; /trending on some
-// instances returns them as 0, so discovery uses search only.)
-// ----------------------------------------------------------------------
+/**
+ * Extract canonical YouTube video IDs from search-engine HTML/redirect URLs.
+ */
+private fun isYouTubeIdChar(c: Char): Boolean =
+    c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' || c == '-'
 
-internal fun parseInvidiousVideoArray(body: String): List<FeedItem> {
-    val root = discoveryJson.parseToJsonElement(body)
-    val items = root.arr() ?: return emptyList()
-    return items.mapNotNull { el ->
-        val o = el.obj() ?: return@mapNotNull null
-        val type = o.str("type").ifBlank { "video" }
-        if (type != "video" && type != "shortVideo") return@mapNotNull null
-        val videoId = o.str("videoId")
-        if (!YT_VIDEO_ID_REGEX.matches(videoId)) return@mapNotNull null
-        // Live/premium/paid entries are frequently unavailable or non-playable
-        // as plain videos; skip them at discovery instead of surfacing errors.
-        if (o.bool("liveNow") || o.bool("paid") || o.bool("premium")) return@mapNotNull null
-        val title = o.str("title")
-        if (title == "[Deleted video]" || title == "[Private video]") return@mapNotNull null
-        val thumb = o["videoThumbnails"]?.arr()
-            ?.mapNotNull { t -> t.obj()?.str("url") }
-            ?.firstOrNull { it.startsWith("http") }
-            .orEmpty()
-        feedItem(
-            pageUrl = "https://www.youtube.com/watch?v=$videoId",
-            source = "YOUTUBE",
-            title = title,
-            creator = o.str("author"),
-            durationSec = o.int("lengthSeconds"),
-            thumbnailUrl = thumb,
-            viewCount = o.long("viewCount"),
-            description = o.str("description"),
-        )
-    }
+private fun takeYouTubeIdAt(text: String, index: Int): String? {
+    if (index < 0 || index + 11 > text.length) return null
+    for (i in index until index + 11) if (!isYouTubeIdChar(text[i])) return null
+    // Never truncate a longer token into a different, syntactically valid ID.
+    if (index + 11 < text.length && isYouTubeIdChar(text[index + 11])) return null
+    return text.substring(index, index + 11)
 }
 
-// ----------------------------------------------------------------------
-// Piped — /search and /nextpage/search share this JSON shape:
-// { "items": [ { "type":"stream", "url":"/watch?v=ID", "title", "thumbnail",
-//   "uploaderName", "duration", "views", "shortDescription" } ],
-//   "nextpage": "..." }
-// Only real 11-char YouTube video ids are admitted.
-// ----------------------------------------------------------------------
-
-internal fun parsePipedSearch(body: String): List<FeedItem> {
-    val root = runCatching { discoveryJson.parseToJsonElement(body).obj() }.getOrNull()
-        ?: return emptyList()
-    val items = root["items"]?.arr() ?: return emptyList()
-    return items.mapNotNull { el ->
-        val o = el.obj() ?: return@mapNotNull null
-        val type = o.str("type")
-        if (type.isNotBlank() && type !in setOf("stream", "video", "shortVideo")) {
-            return@mapNotNull null
-        }
-        val rawUrl = o.str("url").ifBlank { o.str("uploaderUrl") }
-        val videoId = Regex("""(?:v=|/)([A-Za-z0-9_-]{11})(?:[&?/#]|$)""")
-            .find(rawUrl)?.groupValues?.get(1)
-            ?: o.str("id").takeIf { YT_VIDEO_ID_REGEX.matches(it) }
-            ?: return@mapNotNull null
-        if (!YT_VIDEO_ID_REGEX.matches(videoId)) return@mapNotNull null
-        val title = o.str("title")
-        if (title.isBlank() || title == "[Deleted video]" || title == "[Private video]") {
-            return@mapNotNull null
-        }
-        if (o.bool("isLive") || o.bool("livestream")) return@mapNotNull null
-        feedItem(
-            pageUrl = "https://www.youtube.com/watch?v=$videoId",
-            source = "YOUTUBE",
-            title = title,
-            creator = o.str("uploaderName").ifBlank { o.str("uploader") },
-            durationSec = o.int("duration"),
-            thumbnailUrl = o.str("thumbnail").ifBlank { o.str("thumbnailUrl") },
-            viewCount = o.long("views"),
-            description = o.str("shortDescription").ifBlank { o.str("description") },
-        )
+/** Manual scan (no native ICU matcher over multi-megabyte search HTML). */
+internal fun extractYouTubeVideoIds(html: String, limit: Int = 20): List<String> {
+    if (limit <= 0 || html.isBlank()) return emptyList()
+    val cleaned = html.replace("&amp;", "&").replace("\\/", "/")
+    val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
+    val out = LinkedHashSet<String>()
+    fun add(id: String?): Boolean {
+        if (id != null) out += id
+        return out.size >= limit
     }
+    for (text in listOf(cleaned, decoded)) {
+        // youtube.com/watch?...v=<id>
+        var from = 0
+        while (true) {
+            val idx = text.indexOf("youtube.com/watch", from, ignoreCase = true)
+            if (idx < 0) break
+            var end = idx + "youtube.com/watch".length
+            while (end < text.length && text[end] != '"' && text[end] != '\'' &&
+                !text[end].isWhitespace() && text[end] != '<' && text[end] != '>'
+            ) end++
+            val query = text.substring(idx, end)
+            var vFrom = 0
+            while (true) {
+                val v = query.indexOf("v=", vFrom)
+                if (v < 0) break
+                val parameterStart = query.getOrNull(v - 1)
+                if (parameterStart == '?' || parameterStart == '&') {
+                    if (add(takeYouTubeIdAt(query, v + 2))) return out.toList()
+                }
+                vFrom = v + 2
+            }
+            from = idx + 1
+        }
+        // youtu.be/<id>
+        from = 0
+        while (true) {
+            val idx = text.indexOf("youtu.be/", from, ignoreCase = true)
+            if (idx < 0) break
+            if (add(takeYouTubeIdAt(text, idx + "youtu.be/".length))) return out.toList()
+            from = idx + 1
+        }
+        // youtube.com/shorts/<id>, /embed/<id>, /live/<id>
+        for (path in listOf("shorts", "embed", "live")) {
+            from = 0
+            val prefix = "youtube.com/$path/"
+            while (true) {
+                val idx = text.indexOf(prefix, from, ignoreCase = true)
+                if (idx < 0) break
+                if (add(takeYouTubeIdAt(text, idx + prefix.length))) return out.toList()
+                from = idx + 1
+            }
+        }
+        // "videoId" : "<id>"
+        from = 0
+        while (true) {
+            val idx = text.indexOf("\"videoId\"", from)
+            if (idx < 0) break
+            var i = idx + "\"videoId\"".length
+            while (i < text.length && text[i].isWhitespace()) i++
+            if (i < text.length && text[i] == ':') {
+                i++
+                while (i < text.length && text[i].isWhitespace()) i++
+                if (i < text.length && text[i] == '"') {
+                    if (add(takeYouTubeIdAt(text, i + 1))) return out.toList()
+                }
+            }
+            from = idx + 1
+        }
+        if (out.size >= limit) break
+    }
+    return out.toList()
 }
 
-// ----------------------------------------------------------------------
-
-/** Piped `/nextpage/search` cursor token from a search response, or null. */
-internal fun parsePipedNextPageToken(body: String): String? =
-    runCatching {
-        discoveryJson.parseToJsonElement(body).obj()?.str("nextpage")
-    }.getOrNull()?.takeIf { it.isNotBlank() }
+/**
+ * Parse YouTube's public keyless oEmbed JSON into a discovery card. Returns
+ * null on malformed JSON or missing title/author so callers can try another id.
+ */
+internal fun parseYouTubeOEmbed(body: String, videoId: String): FeedItem? {
+    if (videoId.isBlank() || !YOUTUBE_EXACT_ID_REGEX.matches(videoId)) return null
+    val root = runCatching {
+        discoveryJson.parseToJsonElement(body) as? JsonObject
+    }.getOrNull() ?: return null
+    val title = root["title"]?.jsonPrimitive?.content.orEmpty()
+        .let { com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(it) }
+        .trim()
+        .take(180)
+    val author = root["author_name"]?.jsonPrimitive?.content.orEmpty()
+        .let { com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(it) }
+        .trim()
+        .take(120)
+    if (title.isBlank()) return null
+    val thumb = root["thumbnail_url"]?.jsonPrimitive?.content.orEmpty().trim()
+    return FeedItem(
+        id = 0L,
+        pageUrl = "https://www.youtube.com/watch?v=$videoId",
+        source = "YOUTUBE",
+        title = title,
+        creator = author.ifBlank { "YouTube" },
+        durationSec = 0,
+        thumbnailUrl = thumb.takeIf { it.startsWith("http", ignoreCase = true) }.orEmpty(),
+    )
+}
 
 /** Parsed page of a direct YouTube InnerTube WEB `/youtubei/v1/search` call. */
 internal data class InnerTubeSearchPage(
@@ -639,7 +874,7 @@ internal fun parseYouTubeInnerTubeSearch(body: String): InnerTubeSearchPage {
 
     fun parseViewCount(raw: String): Long {
         val lower = raw.lowercase().replace(",", "").trim()
-        val match = Regex("""(\d+(?:\.\d+)?)\s*([kmb])?""").find(lower) ?: return 0L
+        val match = VIEW_COUNT_TEXT_REGEX.find(lower) ?: return 0L
         val num = match.groupValues[1].toDoubleOrNull() ?: return 0L
         val mult = when (match.groupValues[2]) {
             "k" -> 1_000.0
@@ -756,44 +991,238 @@ internal data class RedditEmbedPost(
     val flair: String = "",
 )
 
-private val HTML_ENTITY_REGEX = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);""")
+/*
+ * Phase 8.0a: the embed/post HTML parsers below are deliberately
+ * regex-free on large documents. ICU/JNI regex matchers copy the whole input
+ * into native memory; parsing a ~770 KB embed page with dozens of per-post
+ * regexes across 12 concurrent fetches ballooned native heap to >4 GB and
+ * aborted the process in a JNI OutOfMemoryError. Manual scanning + a single
+ * linear HTML-entity decoder keep the same results with bounded Java-heap
+ * allocations and zero native matcher state.
+ */
+private const val MAX_ENTITY_CHARS = 12
+
+private val SUBREDDIT_PATH_REGEX = Regex("""/r/([A-Za-z0-9_]+)/comments/""")
+private val PACKAGED_URL_REGEX = Regex(""""url"\s*:\s*"(https://packaged-media\.redd\.it/[^"]+)"""")
+private val REDDIT_USER_REGEX = Regex("""https?://(?:www\.)?reddit\.com/user/([A-Za-z0-9_-]+)""")
+private val POST_ID_REGEX = Regex("""(?:t3_|/comments/)([a-z0-9]{5,8})""")
+private val RESOLUTION_REGEX = Regex("""res_(\d+)p""")
+private val VENDOR_URL_REGEX = Regex(
+    """https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)[A-Za-z0-9_-]+|youtu\.be/[A-Za-z0-9_-]+|vimeo\.com/\d+|streamable\.com/[A-Za-z0-9]+|dailymotion\.com/video/[A-Za-z0-9]+|clips\.twitch\.tv/[A-Za-z0-9_-]+|twitch\.tv/videos/\d+)""",
+    RegexOption.IGNORE_CASE,
+)
 
 internal fun decodeHtmlEntities(raw: String, maxLength: Int = 1_000_000): String {
-    val input = if (raw.length > maxLength) raw.substring(0, maxLength) else raw
-    return HTML_ENTITY_REGEX.replace(input) { match ->
-        when (val entity = match.groupValues[1]) {
-            "amp" -> "&"
-            "quot" -> "\""
-            "apos", "#39", "#x27", "#X27" -> "'"
-            "lt" -> "<"
-            "gt" -> ">"
-            "nbsp" -> " "
-            else -> {
-                when {
-                    entity.startsWith("#x", ignoreCase = true) -> {
-                        entity.substring(2).toIntOrNull(16)
-                            ?.let { if (it in 0..0x10FFFF) String(Character.toChars(it)) else null }
-                            ?: match.value
-                    }
-                    entity.startsWith("#") -> {
-                        entity.substring(1).toIntOrNull()
-                            ?.let { if (it in 0..0x10FFFF) String(Character.toChars(it)) else null }
-                            ?: match.value
-                    }
-                    else -> match.value
-                }
-            }
+    val limit = minOf(raw.length, maxLength.coerceAtLeast(0))
+    if (limit == 0) return ""
+    var first = -1
+    var i = 0
+    while (i < limit) {
+        if (raw[i] == '&') {
+            first = i
+            break
         }
+        i++
+    }
+    if (first < 0) {
+        return if (raw.length == limit) raw else raw.substring(0, limit)
+    }
+    val out = StringBuilder(limit)
+    out.append(raw, 0, first)
+    i = first
+    while (i < limit) {
+        val c = raw[i]
+        if (c != '&') {
+            out.append(c)
+            i++
+            continue
+        }
+        val semi = raw.indexOf(';', i + 1)
+        if (semi < 0 || semi >= limit || semi - i > MAX_ENTITY_CHARS + 2) {
+            out.append(c)
+            i++
+            continue
+        }
+        val replacement = decodeHtmlEntity(raw.substring(i + 1, semi))
+        if (replacement != null) {
+            out.append(replacement)
+            i = semi + 1
+        } else {
+            out.append(c)
+            i++
+        }
+    }
+    return out.toString()
+}
+
+private fun decodeHtmlEntity(entity: String): String? = when (entity) {
+    "amp" -> "&"
+    "quot" -> "\""
+    "apos", "#39", "#x27", "#X27" -> "'"
+    "lt" -> "<"
+    "gt" -> ">"
+    "nbsp" -> " "
+    else -> when {
+        entity.startsWith("#x", ignoreCase = true) -> {
+            entity.substring(2).toIntOrNull(16)
+                ?.let { if (it in 0..0x10FFFF) String(Character.toChars(it)) else null }
+        }
+        entity.startsWith("#") -> {
+            entity.substring(1).toIntOrNull()
+                ?.let { if (it in 0..0x10FFFF) String(Character.toChars(it)) else null }
+        }
+        else -> null
     }
 }
 
-private fun stripHtmlTags(raw: String): String = raw
-    .replace(Regex("""<script[^>]*>.*?</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-    .replace(Regex("""<style[^>]*>.*?</style>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-    .replace(Regex("""<[^>]+>"""), " ")
-    .let(::decodeHtmlEntities)
-    .replace(Regex("""\s+"""), " ")
-    .trim()
+private fun stripHtmlTags(raw: String): String {
+    if (raw.isEmpty()) return ""
+    val text = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val c = raw[i]
+        if (c != '<') {
+            text.append(c)
+            i++
+            continue
+        }
+        val closing = i + 1 < raw.length && raw[i + 1] == '/'
+        val nameStart = if (closing) i + 2 else i + 1
+        var j = nameStart
+        while (j < raw.length && (raw[j].isLetterOrDigit() || raw[j] == '-')) j++
+        val name = raw.substring(nameStart, j).lowercase()
+        if (!closing && (name == "script" || name == "style")) {
+            val end = findClosingTag(raw, name, j)
+            text.append(' ')
+            i = if (end >= 0) end else raw.length
+            continue
+        }
+        val gt = raw.indexOf('>', j)
+        if (gt < 0) {
+            text.append(raw, i, raw.length)
+            break
+        }
+        text.append(' ')
+        i = gt + 1
+    }
+    val decoded = decodeHtmlEntities(text.toString())
+    val out = StringBuilder(decoded.length)
+    var pendingSpace = false
+    for (ch in decoded) {
+        if (ch.isWhitespace()) {
+            if (out.isNotEmpty()) pendingSpace = true
+        } else {
+            if (pendingSpace) {
+                out.append(' ')
+                pendingSpace = false
+            }
+            out.append(ch)
+        }
+    }
+    return out.toString()
+}
+
+private fun findClosingTag(raw: String, name: String, from: Int): Int {
+    var idx = from
+    while (idx < raw.length) {
+        val start = raw.indexOf("</", idx)
+        if (start < 0) return -1
+        if (raw.regionMatches(start + 2, name, 0, name.length, ignoreCase = true)) {
+            val end = raw.indexOf('>', start + 2 + name.length)
+            if (end >= 0) return end + 1
+        }
+        idx = start + 2
+    }
+    return -1
+}
+
+private fun findTagEnd(html: String, from: Int): Int {
+    var i = from
+    var quote = '\u0000'
+    while (i < html.length) {
+        val c = html[i]
+        if (quote != '\u0000') {
+            if (c == quote) quote = '\u0000'
+        } else if (c == '"' || c == '\'') {
+            quote = c
+        } else if (c == '>') {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+private fun findAttributeValue(tag: String, attribute: String): String? {
+    var from = 0
+    while (true) {
+        val idx = tag.indexOf(attribute, from)
+        if (idx < 0) return null
+        val before = if (idx == 0) ' ' else tag[idx - 1]
+        if (before.isLetterOrDigit() || before == '_' || before == '-') {
+            from = idx + attribute.length
+            continue
+        }
+        var i = idx + attribute.length
+        while (i < tag.length && tag[i].isWhitespace()) i++
+        if (i >= tag.length || tag[i] != '=') {
+            from = idx + attribute.length
+            continue
+        }
+        i++
+        while (i < tag.length && tag[i].isWhitespace()) i++
+        if (i >= tag.length) return null
+        val quote = tag[i]
+        if (quote == '"' || quote == '\'') {
+            val end = tag.indexOf(quote, i + 1)
+            if (end < 0) return null
+            return tag.substring(i + 1, end)
+        }
+        var end = i
+        while (end < tag.length && !tag[end].isWhitespace() && tag[end] != '>') end++
+        return tag.substring(i, end)
+    }
+}
+
+private fun findTagAttributeValue(html: String, tagName: String, attribute: String): String? {
+    val open = "<$tagName"
+    var from = 0
+    while (true) {
+        val tagStart = html.indexOf(open, from)
+        if (tagStart < 0) return null
+        val afterName = tagStart + open.length
+        if (afterName < html.length &&
+            (html[afterName].isLetterOrDigit() || html[afterName] == '-' || html[afterName] == '_')
+        ) {
+            from = afterName
+            continue
+        }
+        val tagEnd = findTagEnd(html, afterName)
+        val endExclusive = if (tagEnd < 0) html.length else tagEnd + 1
+        val tag = html.substring(tagStart, endExclusive)
+        findAttributeValue(tag, attribute)?.let { return it }
+        if (tagEnd < 0) return null
+        from = tagEnd + 1
+    }
+}
+
+private data class PostDataMatch(val start: Int, val raw: String)
+
+private fun findPostDataMatches(html: String): List<PostDataMatch> {
+    val marker = "data-postdata=\""
+    val out = ArrayList<PostDataMatch>()
+    var from = 0
+    while (true) {
+        val idx = html.indexOf(marker, from)
+        if (idx < 0) break
+        val valueStart = idx + marker.length
+        val end = html.indexOf('"', valueStart)
+        if (end < 0) break
+        out += PostDataMatch(idx, html.substring(valueStart, end))
+        from = end + 1
+    }
+    return out
+}
 
 /** Extracts the text of the first element carrying `attr="..."`, supporting nested tags. */
 private fun elementTextByAttr(html: String, attr: String): String? {
@@ -807,11 +1236,165 @@ private fun elementTextByAttr(html: String, attr: String): String? {
     }
     val tagName = html.substring(tagStart + 1, nameEnd)
     if (tagName.isEmpty()) return null
-    val openEnd = html.indexOf('>', attrIndex)
+    val openEnd = findTagEnd(html, attrIndex)
     if (openEnd < 0) return null
     val closeIndex = html.indexOf("</$tagName", openEnd + 1)
     if (closeIndex < 0) return null
     return stripHtmlTags(html.substring(openEnd + 1, closeIndex))
+}
+
+private fun findJsonLong(decoded: String, field: String): Long? {
+    val needle = "\"$field\""
+    var from = 0
+    while (true) {
+        val idx = decoded.indexOf(needle, from)
+        if (idx < 0) return null
+        var i = idx + needle.length
+        while (i < decoded.length && decoded[i].isWhitespace()) i++
+        if (i >= decoded.length || decoded[i] != ':') {
+            from = idx + needle.length
+            continue
+        }
+        i++
+        while (i < decoded.length && decoded[i].isWhitespace()) i++
+        val start = i
+        if (i < decoded.length && decoded[i] == '-') i++
+        while (i < decoded.length && decoded[i].isDigit()) i++
+        if (i > start) return decoded.substring(start, i).toLongOrNull()
+        from = idx + needle.length
+    }
+}
+
+private fun containsJsonTrue(decoded: String, field: String): Boolean {
+    val needle = "\"$field\""
+    var from = 0
+    while (true) {
+        val idx = decoded.indexOf(needle, from)
+        if (idx < 0) return false
+        var i = idx + needle.length
+        while (i < decoded.length && decoded[i].isWhitespace()) i++
+        if (i >= decoded.length || decoded[i] != ':') {
+            from = idx + needle.length
+            continue
+        }
+        i++
+        while (i < decoded.length && decoded[i].isWhitespace()) i++
+        if (decoded.regionMatches(i, "true", 0, 4, ignoreCase = true)) return true
+        from = idx + needle.length
+    }
+}
+
+/** Checks `"field":true` in raw or HTML-escaped (`&quot;`) JSON without decoding the whole block. */
+private fun containsHtmlJsonTrue(raw: String, field: String): Boolean {
+    if (containsJsonTrue(raw, field)) return true
+    val needles = arrayOf("&quot;$field&quot;", "&#34;$field&#34;")
+    for (needle in needles) {
+        var from = 0
+        while (true) {
+            val idx = raw.indexOf(needle, from)
+            if (idx < 0) break
+            var i = idx + needle.length
+            while (i < raw.length && raw[i].isWhitespace()) i++
+            if (i < raw.length && raw[i] == ':') {
+                i++
+                while (i < raw.length && raw[i].isWhitespace()) i++
+                if (raw.regionMatches(i, "true", 0, 4, ignoreCase = true)) return true
+            }
+            from = idx + needle.length
+        }
+    }
+    return false
+}
+
+private fun extractJsonString(decoded: String, field: String): String {
+    val needle = "\"$field\""
+    var from = 0
+    while (true) {
+        val idx = decoded.indexOf(needle, from)
+        if (idx < 0) return ""
+        var i = idx + needle.length
+        while (i < decoded.length && decoded[i].isWhitespace()) i++
+        if (i >= decoded.length || decoded[i] != ':') {
+            from = idx + needle.length
+            continue
+        }
+        i++
+        while (i < decoded.length && decoded[i].isWhitespace()) i++
+        if (i >= decoded.length || decoded[i] != '"') return ""
+        i++
+        val raw = StringBuilder()
+        var escaped = false
+        while (i < decoded.length) {
+            val c = decoded[i]
+            if (escaped) {
+                raw.append('\\').append(c)
+                escaped = false
+                i++
+                continue
+            }
+            if (c == '\\') {
+                escaped = true
+                i++
+                continue
+            }
+            if (c == '"') break
+            raw.append(c)
+            i++
+        }
+        return decodeHtmlEntities(
+            raw.toString()
+                .replace("\\/", "/")
+                .replace("\\\"", "\"")
+                .replace("\\u0026", "&"),
+        )
+    }
+}
+
+private fun extractFirstTagInnerText(html: String, tagName: String): String? {
+    val open = "<$tagName"
+    var from = 0
+    while (true) {
+        val start = html.indexOf(open, from, ignoreCase = true)
+        if (start < 0) return null
+        val after = start + open.length
+        if (after < html.length &&
+            (html[after].isLetterOrDigit() || html[after] == '-' || html[after] == '_')
+        ) {
+            from = after
+            continue
+        }
+        val openEnd = findTagEnd(html, after)
+        if (openEnd < 0) return null
+        val close = html.indexOf("</$tagName", openEnd + 1, ignoreCase = true)
+        if (close < 0) return null
+        return html.substring(openEnd + 1, close)
+    }
+}
+
+private fun extractRedditVideoIdFromPreview(value: String): String? {
+    val prefix = "v.redd.it/"
+    val idx = value.indexOf(prefix, ignoreCase = true)
+    if (idx < 0) return null
+    var end = idx + prefix.length
+    while (end < value.length && (value[end].isLetterOrDigit())) end++
+    return if (end > idx + prefix.length) value.substring(idx + prefix.length, end) else null
+}
+
+private fun findVendorVideoUrl(text: String): String {
+    var from = 0
+    while (true) {
+        val start = text.indexOf("http", from)
+        if (start < 0) return ""
+        var end = start
+        while (end < text.length && !text[end].isWhitespace() &&
+            text[end] != '"' && text[end] != '\'' && text[end] != '<' && text[end] != '>'
+        ) {
+            end++
+        }
+        val candidate = text.substring(start, end).replace("\\/", "/").trim()
+        if (VENDOR_URL_REGEX.matches(candidate)) return candidate
+        from = start + 4
+    }
 }
 
 /**
@@ -837,14 +1420,14 @@ private fun parseRedditEmbedFeedInternal(
     requirePlayableMedia: Boolean,
 ): List<FeedItem> {
     if (html.isBlank()) return emptyList()
-    val postDataMatches = Regex("""data-postdata="([^"]+)"""").findAll(html).toList()
+    val postDataMatches = findPostDataMatches(html)
     if (postDataMatches.isEmpty()) return emptyList()
     val out = ArrayList<FeedItem>()
     val seen = HashSet<String>()
     for ((index, match) in postDataMatches.withIndex()) {
-        val blockEnd = postDataMatches.getOrNull(index + 1)?.range?.first ?: html.length
-        val block = html.substring(match.range.first, blockEnd)
-        val rawJson = decodeHtmlEntities(match.groupValues[1])
+        val blockEnd = postDataMatches.getOrNull(index + 1)?.start ?: html.length
+        val block = html.substring(match.start, blockEnd)
+        val rawJson = decodeHtmlEntities(match.raw)
         val obj = runCatching {
             discoveryJson.parseToJsonElement(rawJson).jsonObject
         }.getOrNull() ?: continue
@@ -853,16 +1436,16 @@ private fun parseRedditEmbedFeedInternal(
         if (id.isEmpty()) continue
         val postUrl = obj["url"]?.jsonPrimitive?.content.orEmpty()
         val effectiveSub = subreddit.ifBlank {
-            Regex("""/r/([A-Za-z0-9_]+)/comments/""").find(postUrl)?.groupValues?.get(1).orEmpty()
+            SUBREDDIT_PATH_REGEX.find(postUrl)?.groupValues?.get(1).orEmpty()
         }
         val pageUrl = postUrl.substringBefore('?').ifBlank {
             "https://www.reddit.com/r/$effectiveSub/comments/$id/"
         }
         if (!pageUrl.contains("/comments/$id")) continue
-        val playerSrc = Regex("""<shreddit-player[^>]+src="([^"]+)"""").find(block)
-            ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
-        val previewVideoId = Regex("""preview="https?://v\.redd\.it/([A-Za-z0-9]+)""")
-            .find(block)?.groupValues?.get(1)
+        val playerSrc = findTagAttributeValue(block, "shreddit-player", "src")
+            ?.let(::decodeHtmlEntities)
+        val previewVideoId = findAttributeValue(block, "preview")
+            ?.let(::extractRedditVideoIdFromPreview)
         if (requirePlayableMedia && playerSrc.isNullOrBlank() && previewVideoId.isNullOrBlank()) continue
         if (!seen.add(pageUrl)) continue
         val title = elementTextByAttr(block, "data-testid=\"post-title\"")
@@ -871,22 +1454,24 @@ private fun parseRedditEmbedFeedInternal(
         val author = elementTextByAttr(block, "data-testid=\"user-name\"")
             ?.removePrefix("u/")?.takeIf { it.isNotBlank() }
             ?: "unknown"
-        val decodedBlock = decodeHtmlEntities(block)
-        val durationSec = Regex("""packaged-media-json="([^"]+)"""").find(block)
-            ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
-            ?.let { Regex(""""duration"\s*:\s*(\d+)""").find(it)?.groupValues?.get(1)?.toIntOrNull() }
-            ?: Regex(""""duration"\s*:\s*(\d+)""").find(decodedBlock)?.groupValues?.get(1)?.toIntOrNull()
-            ?: 0
-        val poster = Regex("""\bposter="([^"]+)"""").find(block)
-            ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+        val packaged = findAttributeValue(block, "packaged-media-json")
+            ?.let(::decodeHtmlEntities)
+        val durationSec = (packaged?.let { findJsonLong(it, "duration") }
+            ?: findJsonLong(block, "duration")
+            ?: 0L).toInt()
+        val poster = findAttributeValue(block, "poster")?.let(::decodeHtmlEntities).orEmpty()
             .ifBlank {
-                Regex("""<faceplate-img[^>]+src="([^"]+)"""").find(block)
-                    ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+                findTagAttributeValue(block, "faceplate-img", "src")
+                    ?.let(::decodeHtmlEntities).orEmpty()
             }
         val nsfwFlag = obj["nsfw"]?.jsonPrimitive?.booleanOrNull == true ||
             obj["over_18"]?.jsonPrimitive?.booleanOrNull == true ||
-            obj["over18"]?.jsonPrimitive?.booleanOrNull == true
+            obj["over18"]?.jsonPrimitive?.booleanOrNull == true ||
+            containsHtmlJsonTrue(block, "nsfw") ||
+            containsHtmlJsonTrue(block, "over_18") ||
+            containsHtmlJsonTrue(block, "over18")
         val subredditOver18 = obj["subreddit_over_18"]?.jsonPrimitive?.booleanOrNull == true ||
+            containsHtmlJsonTrue(block, "subreddit_over_18") ||
             RedditNsfwPolicy.isKnownNsfwSubreddit(effectiveSub)
         val flair = obj["link_flair_text"]?.jsonPrimitive?.content.orEmpty()
         val nsfw = nsfwFlag || subredditOver18 || RedditNsfwPolicy.isNsfwFlair(flair)
@@ -929,52 +1514,35 @@ private fun parseRedditEmbedFeedInternal(
 internal fun extractRedditExternalVideoUrl(html: String): String {
     if (html.isBlank()) return ""
     val decoded = decodeHtmlEntities(html).replace("\\u0026", "&")
-    val postUrlRegex = Regex(
-        """"post"\s*:\s*\{[^{}]{0,600}?"url"\s*:\s*"([^"]+)"""",
-        RegexOption.DOT_MATCHES_ALL,
-    )
-    val candidates = ArrayList<String>()
-    postUrlRegex.findAll(decoded).forEach { candidates += it.groupValues[1] }
-    val vendorRegex = Regex(
-        """https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)[A-Za-z0-9_-]+|youtu\.be/[A-Za-z0-9_-]+|vimeo\.com/\d+|streamable\.com/[A-Za-z0-9]+|dailymotion\.com/video/[A-Za-z0-9]+|clips\.twitch\.tv/[A-Za-z0-9_-]+|twitch\.tv/videos/\d+)""",
-        RegexOption.IGNORE_CASE,
-    )
-    for (raw in candidates) {
+    var from = 0
+    while (true) {
+        val postIdx = decoded.indexOf("\"post\"", from)
+        if (postIdx < 0) break
+        val windowEnd = (postIdx + 700).coerceAtMost(decoded.length)
+        val window = decoded.substring(postIdx, windowEnd)
+        val raw = extractJsonString(window, "url")
         val clean = raw.replace("\\/", "/").trim()
-        if (vendorRegex.matches(clean)) return clean
+        if (clean.isNotEmpty() && VENDOR_URL_REGEX.matches(clean)) return clean
+        from = postIdx + 6
     }
-    return vendorRegex.find(decoded)?.value.orEmpty()
-}
-
-private fun regexJsonStringField(decoded: String, field: String): String {
-    val match = Regex(""""${Regex.escape(field)}"\s*:\s*"((?:\\.|[^"\\])*)"""")
-        .find(decoded) ?: return ""
-    return runCatching {
-        decodeHtmlEntities(
-            match.groupValues[1]
-                .replace("\\/", "/")
-                .replace("\\\"", "\"")
-                .replace("\\u0026", "&"),
-        )
-    }.getOrDefault("")
+    return findVendorVideoUrl(decoded)
 }
 
 /** Parses a single `embed.reddit.com/r/<sub>/comments/<id>/?embed=true` page. */
 internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
     if (html.isBlank()) return null
-    val playerSrc = Regex("""<shreddit-player[^>]+src="([^"]+)"""").find(html)
-        ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }
+    val playerSrc = findTagAttributeValue(html, "shreddit-player", "src")
+        ?.let(::decodeHtmlEntities)
         ?.takeIf { it.startsWith("http") }
-    val packagedRaw = Regex("""packaged-media-json="([^"]+)"""").find(html)
-        ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
-    val previewVideoId = Regex("""preview="https?://v\.redd\.it/([A-Za-z0-9]+)""")
-        .find(html)?.groupValues?.get(1)
+    val packagedRaw = findAttributeValue(html, "packaged-media-json")
+        ?.let(::decodeHtmlEntities).orEmpty()
+    val previewVideoId = findAttributeValue(html, "preview")
+        ?.let(::extractRedditVideoIdFromPreview)
     val mp4Url = if (packagedRaw.isNotBlank()) {
-        Regex(""""url"\s*:\s*"(https://packaged-media\.redd\.it/[^"]+)"""")
-            .findAll(packagedRaw)
+        PACKAGED_URL_REGEX.findAll(packagedRaw)
             .map { decodeHtmlEntities(it.groupValues[1]).replace("\\u0026", "&") }
             .maxByOrNull { url ->
-                Regex("""res_(\d+)p""").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                RESOLUTION_REGEX.find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             }
     } else null
     val streamUrl = playerSrc
@@ -982,34 +1550,29 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
         ?: previewVideoId?.let { "https://v.redd.it/$it/HLSPlaylist.m3u8" }
     val externalUrl = if (streamUrl == null) extractRedditExternalVideoUrl(html) else ""
     if (streamUrl == null && externalUrl.isBlank()) return null
-    val postId = Regex("""(?:t3_|/comments/)([a-z0-9]{5,8})""").find(html)
-        ?.groupValues?.get(1).orEmpty()
-    val subreddit = Regex("""/r/([A-Za-z0-9_]+)/comments/""").find(html)
-        ?.groupValues?.get(1).orEmpty()
-    val title = Regex("""<h1[^>]*>(.*?)</h1>""", RegexOption.DOT_MATCHES_ALL)
-        .find(html)?.groupValues?.get(1)?.let(::stripHtmlTags)
+    val postId = POST_ID_REGEX.find(html)?.groupValues?.get(1).orEmpty()
+    val subreddit = SUBREDDIT_PATH_REGEX.find(html)?.groupValues?.get(1).orEmpty()
+    val title = extractFirstTagInnerText(html, "h1")
+        ?.let(::stripHtmlTags)
         ?.takeIf { it.isNotBlank() }
         ?: "(Reddit video)"
-    val author = Regex("""https?://(?:www\.)?reddit\.com/user/([A-Za-z0-9_-]+)""")
-        .find(html)?.groupValues?.get(1) ?: "unknown"
-    val durationSec = Regex(""""duration"\s*:\s*(\d+)""").find(packagedRaw)
-        ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    val author = REDDIT_USER_REGEX.find(html)?.groupValues?.get(1) ?: "unknown"
+    val durationSec = findJsonLong(packagedRaw, "duration")?.toInt() ?: 0
     val decoded = decodeHtmlEntities(html)
-    val nsfw = Regex(""""nsfw"\s*:\s*true""").containsMatchIn(decoded) ||
-        Regex(""""over_18"\s*:\s*true""").containsMatchIn(decoded) ||
-        Regex(""""over18"\s*:\s*true""").containsMatchIn(decoded) ||
-        Regex(""""subreddit_over_18"\s*:\s*true""").containsMatchIn(decoded) ||
+    val nsfw = containsJsonTrue(decoded, "nsfw") ||
+        containsJsonTrue(decoded, "over_18") ||
+        containsJsonTrue(decoded, "over18") ||
+        containsJsonTrue(decoded, "subreddit_over_18") ||
         RedditNsfwPolicy.isKnownNsfwSubreddit(subreddit)
-    val poster = Regex("""\bposter="([^"]+)"""").find(html)
-        ?.groupValues?.get(1)?.let { decodeHtmlEntities(it) }.orEmpty()
-    val rawSelftext = regexJsonStringField(decoded, "selftext")
+    val poster = findAttributeValue(html, "poster")
+        ?.let(::decodeHtmlEntities).orEmpty()
+    val rawSelftext = extractJsonString(decoded, "selftext")
     val selftext = VideoMetadata.cleanDescription(
         stripHtmlTags(rawSelftext.replace("\\n", "\n")),
     )
-    val score = Regex(""""score"\s*:\s*(-?\d+)""").find(decoded)
-        ?.groupValues?.getOrNull(1)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-    val flair = regexJsonStringField(decoded, "link_flair_text")
-        .ifBlank { regexJsonStringField(decoded, "post_flair") }
+    val score = findJsonLong(decoded, "score")?.coerceAtLeast(0L) ?: 0L
+    val flair = extractJsonString(decoded, "link_flair_text")
+        .ifBlank { extractJsonString(decoded, "post_flair") }
         .trim()
         .take(40)
     return RedditEmbedPost(
@@ -1022,22 +1585,18 @@ internal fun parseRedditEmbedPost(html: String): RedditEmbedPost? {
         thumbnailUrl = poster.takeIf { it.startsWith("http") }.orEmpty(),
         nsfw = nsfw,
         externalUrl = externalUrl,
-        selftext = selftext,
+        selftext = selftext.take(2000),
         score = score,
         flair = flair,
     )
 }
 
-/** Extracts (subreddit, postId) pairs from search-engine HTML. */
 internal fun extractRedditPostRefs(html: String, limit: Int = 20): List<Pair<String, String>> {
     if (limit <= 0) return emptyList()
     val normalized = runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
         .replace("&amp;", "&")
         .replace("\\/", "/")
-    val regex = Regex(
-        """reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})""",
-        RegexOption.IGNORE_CASE,
-    )
+    val regex = REDDIT_POST_REFS_REGEX
     val out = ArrayList<Pair<String, String>>()
     val seen = HashSet<String>()
     for (match in regex.findAll(normalized)) {
@@ -1076,10 +1635,7 @@ internal fun parseRedditSearchHits(
         runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
             .replace("&amp;", "&").replace("\\/", "/"),
     )
-    val urlRegex = Regex(
-        """(?:https?://)?(?:www\.)?reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{5,8})(?:/([^"'\s<>\\]*))?""",
-        RegexOption.IGNORE_CASE,
-    )
+    val urlRegex = REDDIT_SEARCH_HITS_REGEX
     val out = ArrayList<RedditSearchHit>()
     val seen = HashSet<String>()
     for (source in candidates) {
@@ -1095,10 +1651,7 @@ internal fun parseRedditSearchHits(
             val contextHtml = source.substring(start, end)
             val snippet = stripHtmlTags(contextHtml).take(420)
             // Prefer a nearby heading as a clean title.
-            val title = Regex(
-                """<(?:h[1-4]|a)[^>]*>(.*?)</(?:h[1-4]|a)>""",
-                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-            ).findAll(contextHtml)
+            val title = REDDIT_SEARCH_TITLE_REGEX.findAll(contextHtml)
                 .map { stripHtmlTags(it.groupValues[1]) }
                 .map { it.trim() }
                 .filter { it.length in 3..180 && it.any { ch -> ch.isLetter() } }
@@ -1126,7 +1679,7 @@ internal fun extractRedditPostIds(html: String, limit: Int = 20): List<String> {
     val normalized = runCatching { java.net.URLDecoder.decode(html, "UTF-8") }.getOrElse { html }
         .replace("&amp;", "&")
         .replace("\\/", "/")
-    val regex = Regex("""reddit\.com/r/[A-Za-z0-9_]+/comments/([a-z0-9]{5,8})""", RegexOption.IGNORE_CASE)
+    val regex = REDDIT_POST_IDS_REGEX
     return regex.findAll(normalized)
         .map { it.groupValues[1].lowercase() }
         .distinct()
@@ -1212,6 +1765,41 @@ internal fun canonicalInstagramUrl(raw: String): String? {
     return "https://www.instagram.com/$shape/$code/"
 }
 
+/**
+ * Parse Instagram's public keyless oEmbed JSON (`/api/v1/oembed/?url=...`)
+ * into real caption/title/author/thumbnail metadata. Falls back to the
+ * generic discovery card when the payload is empty/malformed or carries no
+ * usable title, so a failed enrichment never corrupts or hangs the feed.
+ */
+internal fun parseInstagramOEmbed(
+    body: String,
+    fallback: FeedItem,
+): FeedItem {
+    val root = runCatching {
+        discoveryJson.parseToJsonElement(body) as? JsonObject
+    }.getOrNull() ?: return fallback
+    val title = root["title"]?.jsonPrimitive?.content.orEmpty()
+        .let { com.example.feeder.graph.EntityTextPolicy.collapseWhitespace(it) }
+        .trim()
+        .take(180)
+    val author = root["author_name"]?.jsonPrimitive?.content.orEmpty()
+        .trim()
+        .take(80)
+    val thumb = root["thumbnail_url"]?.jsonPrimitive?.content.orEmpty()
+        .trim()
+    val usableTitle = title.takeUnless {
+        it.isEmpty() || it.equals("Instagram", ignoreCase = true) ||
+            it.equals("Instagram reel", ignoreCase = true) ||
+            it.equals("Instagram post", ignoreCase = true)
+    }
+    if (usableTitle == null && author.isBlank()) return fallback
+    return fallback.copy(
+        title = usableTitle ?: fallback.title,
+        creator = if (author.isNotBlank()) author else fallback.creator,
+        thumbnailUrl = if (thumb.startsWith("http", ignoreCase = true)) thumb else fallback.thumbnailUrl,
+    )
+}
+
 internal fun parseInstagramLinks(
     body: String,
     limit: Int,
@@ -1264,10 +1852,7 @@ internal fun parseInstagramLinks(
 internal fun extractTweetUrls(html: String): List<String> {
     val cleaned = html.replace("&amp;", "&").replace("\\/", "/")
     val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
-    val candidate = Regex(
-        """(?:https?://)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/[A-Za-z0-9_/]+""",
-        RegexOption.IGNORE_CASE,
-    )
+    val candidate = X_STATUS_URL_CANDIDATE_REGEX
     val found = LinkedHashSet<String>()
     for (source in listOf(cleaned, decoded)) {
         candidate.findAll(source).forEach { match ->
@@ -1280,6 +1865,79 @@ internal fun extractTweetUrls(html: String): List<String> {
     return found.toList()
 }
 
+
+
+private val X_QUOTE_KEYS = listOf(
+    "quote", "quoted_status", "quoted_tweet", "quotedTweet",
+    "quoted_status_result", "qrt",
+)
+
+/**
+ * Extracts quote-tweet context (quoted text + quoted author) from FxTwitter /
+ * vxTwitter / syndication JSON shapes. Searchable metadata only; never used to
+ * validate a video by itself (own text or quote text still must mention the
+ * menu topic at the relevance gate).
+ */
+private fun extractXQuoteText(vararg roots: JsonObject?): String {
+    val parts = ArrayList<String>()
+    fun authorOf(obj: JsonObject): String {
+        val nested = (obj["author"] as? JsonObject) ?: (obj["user"] as? JsonObject)
+        val fromNested = nested?.let { a ->
+            listOf("screen_name", "username", "handle", "name").firstNotNullOfOrNull { key ->
+                (a[key] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }
+        val direct = listOf("author_screen_name", "user_screen_name", "author_handle", "screen_name")
+            .firstNotNullOfOrNull { key ->
+                (obj[key] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        return (fromNested ?: direct).orEmpty().removePrefix("@")
+    }
+    fun textOf(obj: JsonObject): String =
+        listOf("text", "full_text", "caption", "content", "note_tweet").firstNotNullOfOrNull { key ->
+            (obj[key] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+        }.orEmpty()
+    fun visit(container: JsonObject?, depth: Int) {
+        if (container == null || depth > 2 || parts.size >= 3) return
+        for (key in X_QUOTE_KEYS) {
+            val raw = container[key] ?: continue
+            val obj = when (raw) {
+                is JsonObject -> {
+                    val result = raw["result"] as? JsonObject
+                    if (result != null && textOf(result).isBlank()) result else raw
+                }
+                else -> null
+            } ?: continue
+            val text = textOf(obj)
+            if (text.isNotBlank()) {
+                val author = authorOf(obj)
+                val prefix = if (author.isNotBlank()) "Quoted @$author: " else "Quoted: "
+                val line = (prefix + text).replace(Regex("\\s+"), " ").trim().take(600)
+                if (parts.none { it == line }) parts += line
+            }
+            visit(obj, depth + 1)
+        }
+    }
+    for (root in roots) visit(root, 0)
+    return parts.joinToString("\n").take(1000)
+}
+
+private fun xTitleAndDescription(ownText: String, quoteText: String): Pair<String, String> {
+    val own = ownText.trim()
+    val quote = quoteText.trim()
+    val description = listOf(own, quote)
+        .filter { it.isNotBlank() }
+        .joinToString("\n")
+        .take(1200)
+    val titleSource = if (own.isNotBlank()) {
+        own
+    } else {
+        quote.substringAfter("Quoted @", quote).let { rest ->
+            if (rest.startsWith("Quoted: ")) rest.removePrefix("Quoted: ") else rest.substringAfter(": ", rest)
+        }
+    }
+    return titleSource.trim().take(180) to description
+}
 
 /**
  * vxTwitter fallback answer as a FeedItem (video tweets only). Flat shape:
@@ -1314,6 +1972,8 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
                 ?.firstOrNull { isVideoUrl(it) }
             ?: return null
         val text = str("text")
+        val quoteText = extractXQuoteText(root)
+        val (titleText, descriptionText) = xTitleAndDescription(text, quoteText)
         val author = str("author_screen_name").ifBlank { str("user_screen_name") }
         val publishedAt = firstTimestampMs(
             str("created_timestamp"),
@@ -1326,7 +1986,7 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             id = 0L,
             pageUrl = pageUrl,
             source = "X",
-            title = text.take(180),
+            title = titleText,
             creator = author.takeIf { it.isNotBlank() }?.let { "@${it.removePrefix("@")}" }.orEmpty(),
             durationSec = (strOf(videoExtended, "duration_millis").toLongOrNull() ?: 0L)
                 .let { (it / 1000L).toInt() },
@@ -1338,7 +1998,7 @@ internal fun parseVxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             commentCount = str("replies").toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
             thumbnailUrl = strOf(videoExtended, "thumbnail_url")
                 .ifBlank { mediaUrl },
-            description = text,
+            description = descriptionText,
             videoLanguage = com.example.feeder.language.LanguagePolicy.normalizeCode(str("lang")),
             publishedAt = publishedAt,
         )
@@ -1384,6 +2044,8 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             } ?: return null
         val author = tweet["author"] as? kotlinx.serialization.json.JsonObject
         val text = str(tweet, "text")
+        val quoteText = extractXQuoteText(tweet, root)
+        val (titleText, descriptionText) = xTitleAndDescription(text, quoteText)
         val lang = com.example.feeder.language.LanguagePolicy.normalizeCode(str(tweet, "lang"))
         fun longOf(obj: kotlinx.serialization.json.JsonObject, vararg keys: String): Long =
             keys.asSequence()
@@ -1404,7 +2066,7 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             id = 0L,
             pageUrl = str(tweet, "url").ifBlank { fallbackUrl },
             source = "X",
-            title = text.take(180),
+            title = titleText,
             creator = author?.let { str(it, "screen_name") }?.takeIf { it.isNotBlank() }
                 ?.let { "@$it" }.orEmpty(),
             durationSec = (video["duration"] as? kotlinx.serialization.json.JsonPrimitive)
@@ -1413,7 +2075,7 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
             viewCount = views,
             likeCount = likes,
             commentCount = replies,
-            description = text,
+            description = descriptionText,
             videoLanguage = lang,
             publishedAt = created,
         )
@@ -1430,13 +2092,8 @@ internal fun parseFxTwitterPost(body: String, fallbackUrl: String = ""): FeedIte
 internal fun extractTikTokUrls(html: String): List<String> {
     val cleaned = html.replace("&amp;", "&").replace("\\/", "/")
     val decoded = runCatching { java.net.URLDecoder.decode(cleaned, "UTF-8") }.getOrElse { cleaned }
-    val literal = Regex(
-        """tiktok\.com/@([A-Za-z0-9_.-]{1,30})/video/(\d{10,25})""",
-    )
-    val encoded = Regex(
-        """tiktok\.com%2F%40([A-Za-z0-9_.-]{1,30})%2Fvideo%2F(\d{10,25})""",
-        RegexOption.IGNORE_CASE,
-    )
+    val literal = TIKTOK_LITERAL_URL_REGEX
+    val encoded = TIKTOK_ENCODED_URL_REGEX
     val found = LinkedHashSet<String>()
     for (source in listOf(cleaned, decoded)) {
         literal.findAll(source).forEach {
@@ -1449,20 +2106,6 @@ internal fun extractTikTokUrls(html: String): List<String> {
     return found.toList()
 }
 
-/**
- * Captured `/embed/v2/:id` player HTML carries its canonical `/player/v1/<id>`
- * pathname in the SSR payload (or a numeric video id attribute). Returns that
- * numeric id for display/validation; null for non-video HTML.
- */
-internal fun parseTikTokEmbedV2Id(body: String): String? {
-    val normalized = body
-        .replace("\\u002F", "/")
-        .replace("\\u002f", "/")
-        .replace("\\/", "/")
-    Regex("""/player/v1/(\d{15,22})""").find(normalized)?.let { return it.groupValues[1] }
-    Regex(""""videoId"\s*:\s*"(\d{15,22})"""").find(normalized)?.let { return it.groupValues[1] }
-    return null
-}
 
 /**
  * OEmbed metadata (TikTok official oEmbed / Meta tokenless Instagram oEmbed).
@@ -1482,7 +2125,7 @@ internal fun parseOEmbedMetadata(
         val thumbnail = str("thumbnail_url")
         val embedId = str("embed_product_id")
         val html = str("html")
-        val iframeSrc = Regex("""src="([^"]+)"""").find(html)?.groupValues?.get(1).orEmpty()
+        val iframeSrc = IFRAME_SRC_REGEX.find(html)?.groupValues?.get(1).orEmpty()
         val hasDisplay = title.isNotBlank() || author.isNotBlank() ||
             thumbnail.isNotBlank() || embedId.isNotBlank() || html.isNotBlank()
         if (!hasDisplay) return null
@@ -1525,6 +2168,8 @@ internal fun parseXSyndication(body: String, fallbackUrl: String = ""): FeedItem
         fun str(obj: JsonObject, key: String): String =
             (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
         val text = str(root, "text")
+        val quoteText = extractXQuoteText(root)
+        val (titleText, descriptionText) = xTitleAndDescription(text, quoteText)
         val media = root["mediaDetails"]?.arr()?.firstOrNull()?.obj() ?: return null
         val variant = media["video_info"]?.obj()?.get("variants")?.arr()
             ?.mapNotNull { it.obj() }
@@ -1543,11 +2188,11 @@ internal fun parseXSyndication(body: String, fallbackUrl: String = ""): FeedItem
             id = 0L,
             pageUrl = fallbackUrl.ifBlank { "https://x.com/$handle/status/${str(root, "id_str")}" },
             source = "X",
-            title = text.take(180),
+            title = titleText,
             creator = handle.takeIf { it.isNotBlank() }?.let { "@$it" }.orEmpty(),
             durationSec = 0,
             thumbnailUrl = str(media, "media_url_https"),
-            description = text,
+            description = descriptionText,
             publishedAt = publishedAt,
         )
     } catch (_: Exception) {
@@ -1557,7 +2202,7 @@ internal fun parseXSyndication(body: String, fallbackUrl: String = ""): FeedItem
 
 /** Normalizes any text containing a TikTok video URL, or null. */
 internal fun tiktokVideoUrl(raw: String): String? {
-    val match = Regex("""tiktok\.com/@([A-Za-z0-9_.]{1,30})/video/(\d{10,25})""").find(raw)
+    val match = TIKTOK_VIDEO_URL_REGEX.find(raw)
         ?: return null
     return "https://www.tiktok.com/@${match.groupValues[1]}/video/${match.groupValues[2]}"
 }
@@ -1570,7 +2215,7 @@ internal fun tiktokVideoUrl(raw: String): String? {
  * wrappers so the fetcher can do that; it never tries to decode them.
  */
 internal fun extractBraveGoLinks(html: String): List<String> {
-    val href = Regex("""href=["']([^"']*?/go/v1/[A-Za-z0-9_\-=%]+)["']""")
+    val href = BRAVE_GO_HREF_REGEX
     return href.findAll(html)
         .map { it.groupValues[1] }
         .filter {

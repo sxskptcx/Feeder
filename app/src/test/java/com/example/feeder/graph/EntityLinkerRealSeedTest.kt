@@ -19,7 +19,7 @@ import org.junit.Test
 
 /**
  * Real 402,792-entity seed test for [EntityLinker] over the fixed 30-eat Cook fixture.
- * Reads `docs/benchmarks/cook_before.json` read-only (never writes `cook_after.json`; that
+ * Reads `app/src/test/resources/benchmarks/cook_before.json` read-only (never writes `cook_after.json`; that
  * belongs to slice 4.7) and prints per-eat top links plus total batch latency.
  */
 class EntityLinkerRealSeedTest {
@@ -208,7 +208,7 @@ class EntityLinkerRealSeedTest {
         }
 
         private fun fixtureFile(): File =
-            File(repoRoot(), "docs/benchmarks/cook_before.json")
+            File(repoRoot(), "app/src/test/resources/benchmarks/cook_before.json")
 
         private fun assetFile(): File =
             File(repoRoot(), "app/src/main/assets/entities_seed.bin")

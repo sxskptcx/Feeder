@@ -119,6 +119,98 @@ class AutoCookService(
         withContext(dispatcher) { stateStore.clearPending() }
     }
 
+    /** Number of eats still pending review (never organized, never marked reviewed). */
+    suspend fun pendingEatCount(): Int = withContext(dispatcher) {
+        val allEvents = eatReader()
+        if (allEvents.isEmpty()) return@withContext 0
+        val processed = stateStore.readProcessedEatKeys()
+        val cursor = stateStore.readCursor()
+        val delta = CookTriggerPolicy.newEats(allEvents, cursor)
+        delta.count { event -> CookTriggerPolicy.eventKey(event) !in processed }
+    }
+
+    /**
+     * Explicit "Mark as reviewed" for selected topics (Bug 1): burns only the
+     * eats consumed by the selected ops — never triggered implicitly by Apply
+     * or Cancel. Does not touch the menu.
+     */
+    suspend fun markSelectedReviewed(
+        proposal: CookProposal,
+        selectedTopics: Set<String>,
+        nowMs: Long = clock(),
+    ): CookApplyResult = withContext(dispatcher) {
+        if (isProposalActivelyApplied(proposal.id)) {
+            return@withContext CookApplyResult(
+                status = CookApplyStatus.ALREADY_APPLIED,
+                applied = false,
+                menu = null,
+                message = "This proposal was already applied",
+            )
+        }
+        val ops = proposal.ops.filter { op ->
+            op.type != CookOpType.REMOVE_STALE &&
+                LabelPolicy.canonicalLabel(op.topic) in selectedTopics
+        }
+        val burnedKeys = CookProcessedEatsPolicy.burnedKeysForApply(proposal, ops)
+        if (burnedKeys.isEmpty() && ops.isNotEmpty()) {
+            return@withContext CookApplyResult(
+                status = CookApplyStatus.NO_OP,
+                applied = false,
+                menu = null,
+                message = "Nothing to mark for those topics",
+            )
+        }
+        val previousProcessed = stateStore.readProcessedEatKeys()
+        val nextProcessedKeys = CookProcessedEatsPolicy.sanitize(previousProcessed + burnedKeys)
+        val allInspectedBurned = CookProcessedEatsPolicy.coversAllInspected(burnedKeys, proposal)
+        val previousCursor = stateStore.readCursor()
+        val nextCursor = if (allInspectedBurned) {
+            CookCursorPolicy.onApply(previousCursor, proposal.proposedCursor)
+        } else {
+            previousCursor
+        }
+        val current = menuReader()
+        val change = MenuChange(
+            id = "chg_" + StableHash.short(
+                "menu-review|${proposal.id}|$nowMs|${nextProcessedKeys.size}",
+                12,
+            ),
+            at = nowMs.coerceAtLeast(0L),
+            trigger = proposal.trigger,
+            summary = listOf("Marked ${ops.size} topic(s) reviewed (menu unchanged)"),
+            previous = current,
+            previousCursor = previousCursor,
+            appliedCursor = nextCursor,
+            proposalId = proposal.id,
+            resultingMenuHash = menuHash(current),
+            processedEatKeysAdded = CookProcessedEatsPolicy.addedKeys(previousProcessed, burnedKeys),
+        )
+        stateStore.recordApplied(
+            cursor = nextCursor,
+            change = change,
+            proposalId = proposal.id,
+            processedEatKeys = nextProcessedKeys,
+        )
+        CookApplyResult(
+            status = CookApplyStatus.APPLIED,
+            applied = true,
+            menu = current,
+            change = change,
+            message = "Marked ${ops.size} topic(s) reviewed · menu unchanged",
+            opsApplied = 0,
+            skipped = proposal.skipped,
+        )
+    }
+
+    /**
+     * "Re-scan all eats" (Bug 1): resets ONLY the organized/cursor flags so
+     * eats burned by earlier runs become reviewable again. Never deletes or
+     * mutates user menu items or eat history.
+     */
+    suspend fun rescanAllEats() = withContext(dispatcher) {
+        stateStore.resetOrganizedEats()
+    }
+
     // ------------------------------------------------------------------
     // Proposal pipeline
     // ------------------------------------------------------------------
@@ -134,14 +226,19 @@ class AutoCookService(
         val allEvents = eatReader()
         val blacklist = BlacklistPolicy.sanitize(blacklistReader())
         val storedCursor = stateStore.readCursor()
+        val processedKeys = stateStore.readProcessedEatKeys()
         val fullHistory = rebuildFromFullHistory || storedCursor == null
         val deltaEvents = if (fullHistory) {
-            allEvents
+            allEvents.filter { event ->
+                // Per-eat ledger (Bug 1): eats the user already organized stay
+                // processed even when an older blanket cursor was rolled back.
+                CookTriggerPolicy.eventKey(event) !in processedKeys
+            }
         } else {
             CookTriggerPolicy.newEats(allEvents, storedCursor)
         }
         val skippedAlreadyProcessed = if (fullHistory) {
-            0
+            (allEvents.size - deltaEvents.size).coerceAtLeast(0)
         } else {
             (allEvents.size - deltaEvents.size).coerceAtLeast(0)
         }
@@ -219,7 +316,7 @@ class AutoCookService(
             fallbackCluster(deltaEvents, currentMenu.menuItems, blacklist)
         }
 
-        val built = buildOps(clusterResult, currentMenu, blacklist)
+        val built = buildOps(clusterResult, currentMenu, blacklist, manual = manual || rebuildFromFullHistory)
         val elapsedMs = ((System.nanoTime() - startedNanos).coerceAtLeast(0L) / 1_000_000L)
         val diagnostics = AutoCookDiagnostics(
             elapsedMs = elapsedMs,
@@ -240,13 +337,20 @@ class AutoCookService(
             skippedTagOnly = built.skippedTagOnly,
             skippedGenericPhrase = built.skippedGenericPhrase,
             groundingReasons = built.groundingReasons,
+            heldReviewOpCount = built.heldOps.size,
         )
         val proposedCursor = CookTriggerPolicy.proposedCursor(deltaEvents, storedCursor)
+        // Junk eats (blacklist hits) the user will see as "X filtered" and
+        // which therefore burn on Apply; everything else stays pending.
+        val junkEatKeys = deltaEvents
+            .filter { it.videoId.isNotEmpty() && isJunkEat(it, clusterResult, blacklist) }
+            .map(CookTriggerPolicy::eventKey)
+            .distinct()
         val proposal = CookProposal(
             id = candidateId,
             trigger = trigger,
             createdAtMs = nowMs.coerceAtLeast(0L),
-            ops = built.ops,
+            ops = built.ops + built.heldOps,
             summary = boundLines(built.summary),
             skipped = boundLines(built.skipped),
             diagnostics = diagnostics,
@@ -257,6 +361,9 @@ class AutoCookService(
                 .filter(MenuPolicy::isProtected)
                 .map { it.id }
                 .sorted(),
+            inspectedEatEvents = deltaEvents,
+            processedEatKeys = CookProcessedEatsPolicy.sanitize(processedKeys),
+            junkEatKeys = junkEatKeys,
         )
         if (persist) {
             val checkpoint = CookCheckpoint(
@@ -315,9 +422,11 @@ class AutoCookService(
 
     private data class BuiltOps(
         val ops: List<CookMenuOp>,
+        val heldOps: List<CookMenuOp> = emptyList(),
         val summary: List<String>,
         val skipped: List<String>,
         val groundingReasons: Map<String, String> = emptyMap(),
+        val heldReasons: Map<String, String> = emptyMap(),
         val keptMultiEat: Int = 0,
         val keptMultiFieldCorroborated: Int = 0,
         val keptSpecificMultiwordTitle: Int = 0,
@@ -332,6 +441,7 @@ class AutoCookService(
         result: TopicClusteringResult,
         menu: StoredUserProfile,
         blacklistRaw: Collection<String>,
+        manual: Boolean = false,
     ): BuiltOps {
         val blacklist = blacklistTerms(blacklistRaw)
         fun blacklisted(text: String): Boolean = matchesBlacklist(text, blacklist)
@@ -344,9 +454,11 @@ class AutoCookService(
         val unlockedItems = allItems.filterNot(MenuPolicy::isProtected)
         val allIds = allItems.mapTo(HashSet()) { it.id }
         val ops = ArrayList<CookMenuOp>()
+        val heldOps = ArrayList<CookMenuOp>()
         val summary = ArrayList<String>()
         val skipped = ArrayList<String>()
         val groundingReasons = LinkedHashMap<String, String>()
+        val heldReasons = LinkedHashMap<String, String>()
         var keptMultiEat = 0
         var keptMultiFieldCorroborated = 0
         var keptSpecificMultiwordTitle = 0
@@ -421,6 +533,21 @@ class AutoCookService(
                 ThemeGroundingPolicy.SKIPPED_GENERIC_PHRASE -> skippedGenericPhrase++
             }
             if (!grounding.keep) {
+                if (manual && ThemeGroundingPolicy.isHeldReason(grounding.reason) &&
+                    isCleanHeldCandidate(topic)
+                ) {
+                    // Bug 2: manual runs surface clean single-eat clusters for
+                    // review ("From 1 video") instead of silently dropping them.
+                    // Genuine junk was already filtered earlier (blacklist,
+                    // generic phrases, invalid labels); only corroboration-held
+                    // clusters become reviewable ops.
+                    heldOps += buildHeldOp(
+                        cluster, topic, category, subcategory, aliases,
+                        grounding.reason, activeUnlocked,
+                    )
+                    heldReasons.putIfAbsent(topic, grounding.reason)
+                    continue
+                }
                 skipped += "Held \"$topic\" (${grounding.reason})"
                 continue
             }
@@ -543,11 +670,19 @@ class AutoCookService(
                 !blacklisted(op.subcategory) &&
                 op.aliases.none(::blacklisted)
         }
+        val safeHeldOps = heldOps.filter { op ->
+            !blacklisted(op.topic) &&
+                !blacklisted(op.category) &&
+                !blacklisted(op.subcategory) &&
+                op.aliases.none(::blacklisted)
+        }
         return BuiltOps(
             ops = safeOps,
+            heldOps = safeHeldOps,
             summary = summary,
             skipped = skipped.distinct(),
             groundingReasons = groundingReasons.entries.take(64).associate { it.key to it.value },
+            heldReasons = heldReasons.entries.take(64).associate { it.key to it.value },
             keptMultiEat = keptMultiEat,
             keptMultiFieldCorroborated = keptMultiFieldCorroborated,
             keptSpecificMultiwordTitle = keptSpecificMultiwordTitle,
@@ -557,6 +692,65 @@ class AutoCookService(
             skippedTagOnly = skippedTagOnly,
             skippedGenericPhrase = skippedGenericPhrase,
         )
+    }
+
+    /**
+     * Bug 2: builds a reviewable op for a clean held-back single-eat cluster.
+     * ADD when the menu has no match yet; REINFORCE/UPDATE when an unlocked
+     * row already covers the topic. Tagged with the held grounding reason so
+     * the review dialog groups it under "From 1 video" (unchecked by default;
+     * checked for strongly corroborated Tier-1 singles).
+     */
+    private fun buildHeldOp(
+        cluster: TopicClusterResult,
+        topic: String,
+        category: String,
+        subcategory: String,
+        aliases: List<String>,
+        reason: String,
+        activeUnlocked: List<StoredMenuItem>,
+    ): CookMenuOp {
+        val support = cluster.support.coerceAtLeast(1)
+        val weight = if (cluster.weight.isFinite()) {
+            cluster.weight.coerceIn(0.0, 1.0)
+        } else {
+            0.5
+        }
+        val existing = activeUnlocked.firstOrNull { item ->
+            MenuRebuildPolicy.matches(item, topic, subcategory)
+        }
+        return if (existing == null) {
+            CookMenuOp(
+                type = CookOpType.ADD,
+                itemId = "auto_" + StableHash.short(
+                    "autocook|${MenuRebuildPolicy.interestKey(topic, subcategory)}",
+                    12,
+                ),
+                topic = topic,
+                category = category,
+                subcategory = subcategory,
+                aliases = aliases,
+                weight = weight,
+                supportDelta = support,
+                sourceEatIds = cluster.sourceEatIds,
+                reason = cluster.provenance,
+                groundingReason = reason,
+            )
+        } else {
+            CookMenuOp(
+                type = CookOpType.REINFORCE_SUPPORT,
+                itemId = existing.id,
+                topic = existing.topic,
+                category = existing.category,
+                subcategory = existing.subcategory,
+                aliases = aliases,
+                weight = weight,
+                supportDelta = support,
+                sourceEatIds = cluster.sourceEatIds,
+                reason = cluster.provenance,
+                groundingReason = reason,
+            )
+        }
     }
 
     private fun sanitizeSubcategory(
@@ -647,8 +841,25 @@ class AutoCookService(
             )
         }
         val previousCursor = stateStore.readCursor()
-        val nextCursor = CookCursorPolicy.onApply(previousCursor, proposal.proposedCursor)
-        if (reviewedOps.isEmpty() && nextCursor == previousCursor && updated.menuItems == current.menuItems) {
+        // Per-eat processed state (Bug 1): only checked ops' source eats (plus
+        // acknowledged junk) burn. The cursor stays put while unprocessed eats
+        // remain so the next Auto-organize run re-proposes from the same point.
+        val burnedKeys = CookProcessedEatsPolicy.burnedKeysForApply(proposal, reviewedOps)
+        val allInspectedBurned = CookProcessedEatsPolicy.coversAllInspected(burnedKeys, proposal)
+        val nextCursor = if (allInspectedBurned) {
+            CookCursorPolicy.onApply(previousCursor, proposal.proposedCursor)
+        } else {
+            previousCursor
+        }
+        val previousProcessed = stateStore.readProcessedEatKeys()
+        val nextProcessedKeys = CookProcessedEatsPolicy.sanitize(
+            previousProcessed + burnedKeys,
+        )
+        if (reviewedOps.isEmpty() &&
+            nextCursor == previousCursor &&
+            updated.menuItems == current.menuItems &&
+            nextProcessedKeys.size == previousProcessed.size
+        ) {
             return@withContext CookApplyResult(
                 status = CookApplyStatus.NO_OP,
                 applied = false,
@@ -658,6 +869,11 @@ class AutoCookService(
         }
         val appliedSummary = buildSummary(proposal, reviewedOps)
         val counts = countOps(reviewedOps)
+        val previousById = current.menuItems.associateBy { it.id }
+        val updatedById = updated.menuItems.associateBy { it.id }
+        val mutatedIds = (previousById.keys + updatedById.keys).filter { id ->
+            previousById[id] != updatedById[id]
+        }
         val change = MenuChange(
             id = "chg_" + StableHash.short(
                 "menu-change|${proposal.id}|$nowMs|${updated.menuItems.hashCode()}",
@@ -672,22 +888,37 @@ class AutoCookService(
             appliedCursor = nextCursor,
             proposalId = proposal.id,
             resultingMenuHash = menuHash(updated),
+            mutatedItemIds = mutatedIds,
+            appliedItemIds = updated.menuItems.map { it.id },
+            processedEatKeysAdded = CookProcessedEatsPolicy.addedKeys(
+                previousProcessed,
+                burnedKeys,
+            ),
         )
         menuWriter(updated)
         stateStore.recordApplied(
             cursor = nextCursor,
             change = change,
             proposalId = proposal.id,
+            processedEatKeys = nextProcessedKeys,
         )
+        val remainingPending = proposal.inspectedEatEvents.count { event ->
+            CookTriggerPolicy.eventKey(event) !in nextProcessedKeys.toSet()
+        }
         CookApplyResult(
             status = CookApplyStatus.APPLIED,
             applied = true,
             menu = updated,
             change = change,
             message = if (counts.first == 0) {
-                "Marked ${proposal.diagnostics.deltaEatCount} eat(s) as processed"
+                if (remainingPending > 0) {
+                    "Marked reviewed · ${remainingPending} eat(s) still pending"
+                } else {
+                    "Marked ${proposal.diagnostics.deltaEatCount} eat(s) as processed"
+                }
             } else {
-                "Applied ${counts.first} menu change(s)"
+                "Applied ${counts.first} menu change(s)" +
+                    if (remainingPending > 0) " · ${remainingPending} eat(s) still pending" else ""
             },
             opsApplied = counts.first,
             added = counts.second,
@@ -695,6 +926,7 @@ class AutoCookService(
             merged = counts.fourth,
             removed = counts.fifth,
             skipped = proposal.skipped,
+            pendingEats = remainingPending,
         )
     }
 
@@ -709,14 +941,20 @@ class AutoCookService(
                     message = "Nothing to undo",
                 )
             val current = menuReader()
-            val restored = restoreMenu(current, change.previous, nowMs)
+            val restored = restoreMenu(current, change, nowMs)
             val restoredCursor = CookCursorPolicy.onUndo(
                 stateStore.readCursor(),
                 change.previousCursor,
             )
             menuWriter(restored)
             val updatedLog = MenuChangeLogPolicy.markUndone(log, change.id, nowMs)
-            stateStore.recordUndo(restoredCursor, updatedLog)
+            // Bug 1: undo also restores this change's eat keys to pending so
+            // eats organized by the reverted apply reappear on the next run.
+            val restoredProcessedKeys = CookProcessedEatsPolicy.keysAfterUndo(
+                stateStore.readProcessedEatKeys(),
+                change,
+            )
+            stateStore.recordUndo(restoredCursor, updatedLog, restoredProcessedKeys)
             CookUndoResult(
                 undone = true,
                 menu = restored,
@@ -1049,28 +1287,74 @@ class AutoCookService(
 
     private fun restoreMenu(
         current: StoredUserProfile,
-        previous: StoredUserProfile,
+        change: MenuChange,
         nowMs: Long,
     ): StoredUserProfile {
-        // Reuse MenuRebuildPolicy.undo for dial-preserving semantics, then
-        // restore the exact pre-apply snapshot items (including legacy
-        // categorySource values) while keeping any protected rows the user
-        // added or edited after Apply.
+        // Only revert item ids actually changed by THIS apply token. Rows the
+        // user manually deleted afterward (present in appliedItemIds but absent
+        // from current) are never resurrected by an older undo snapshot.
+        val previous = change.previous
         val restored = MenuRebuildPolicy.undo(current, previous, nowMs)
-        val currentProtected = current.menuItems.filter(MenuPolicy::isProtected)
-        val currentProtectedById = currentProtected.associateBy { it.id }
-        val previousIds = previous.menuItems.mapTo(HashSet()) { it.id }
-        val items = previous.menuItems.map { item ->
-            if (MenuPolicy.isProtected(item)) {
-                currentProtectedById[item.id] ?: item
-            } else {
-                item
+        val currentById = current.menuItems.associateBy { it.id }
+        val previousById = previous.menuItems.associateBy { it.id }
+        val mutated = change.mutatedItemIds.toSet()
+        val appliedIds = change.appliedItemIds.toSet()
+        if (mutated.isEmpty()) {
+            // Legacy change entries: preserve protected rows/current deletions.
+            val items = previous.menuItems.mapNotNull { item ->
+                if (MenuPolicy.isProtected(item)) currentById[item.id] else item
+            }.toMutableList()
+            for (row in current.menuItems) {
+                if (row.id !in previousById) items += row
             }
-        }.toMutableList()
-        for (protected in currentProtected) {
-            if (protected.id !in previousIds) items += protected
+            return withRestoredCategories(restored, previous, items, current)
         }
-        return restored.copy(menuItems = items)
+        val items = ArrayList<StoredMenuItem>()
+        for (item in previous.menuItems) {
+            if (item.id in mutated) {
+                val manualDeletedAfterApply = item.id in appliedIds && item.id !in currentById
+                if (manualDeletedAfterApply) continue
+                val currentRow = currentById[item.id]
+                if (currentRow == null) {
+                    // Apply removed this row; restore prior version.
+                    items += item
+                } else {
+                    items += item
+                }
+            } else {
+                // Not touched by this apply: current state wins (keeps
+                // manual edits/deletions made after apply).
+                currentById[item.id]?.let { items += it }
+            }
+        }
+        for (row in current.menuItems) {
+            if (row.id in previousById) continue
+            if (row.id in mutated) {
+                // Row added by this apply; undo removes it unless the user
+                // added an unrelated row later (not in mutated).
+                continue
+            }
+            items += row
+        }
+        return withRestoredCategories(restored, previous, items, current)
+    }
+
+    /** Undo restores the pre-apply category list (removing categories that
+     *  existed only because apply added a new item) while keeping collapse
+     *  state for categories that still exist. */
+    private fun withRestoredCategories(
+        restored: StoredUserProfile,
+        previous: StoredUserProfile,
+        items: List<StoredMenuItem>,
+        current: StoredUserProfile,
+    ): StoredUserProfile {
+        val collapsedByName = current.categories.associate { it.name.lowercase() to it.collapsed }
+        val sanitized = MenuCategoryPolicy.sanitize(previous.copy(menuItems = items))
+        val cats = sanitized.categories.map { cat ->
+            val collapsed = collapsedByName[cat.name.lowercase()]
+            if (collapsed != null && collapsed != cat.collapsed) cat.copy(collapsed = collapsed) else cat
+        }
+        return restored.copy(menuItems = items, categories = cats)
     }
 
     // ------------------------------------------------------------------
@@ -1121,6 +1405,38 @@ class AutoCookService(
 
     private fun blacklistTerms(raw: Collection<String>): List<String> =
         BlacklistPolicy.sanitize(raw).map(::normalizeLabel).filter { it.isNotEmpty() }.distinct()
+
+    /**
+     * Bug 2 gate: a held-back single-eat cluster is reviewable only when its
+     * label is a specific, non-generic phrase — never clickbait, common-word
+     * or format noise. Junk stays filtered with the compact "X filtered"
+     * line instead of becoming a "From 1 video" suggestion.
+     */
+    private fun isCleanHeldCandidate(topic: String): Boolean =
+        !ThemeSignalPolicy.isGenericResidualPhrase(topic) &&
+            !ThemeSignalPolicy.isClickbaitPhrase(topic) &&
+            !ThemeSignalPolicy.isJunkLabelPhrase(topic)
+
+    /**
+     * True for eats filtered as genuine junk before clustering (blacklist
+     * hits reported by the engine). These burn on Apply — the review dialog
+     * shows the filtered count; junk never becomes a suggestion.
+     */
+    private fun isJunkEat(
+        event: StoredEatEvent,
+        clusterResult: TopicClusteringResult,
+        blacklist: Collection<String>,
+    ): Boolean {
+        if (clusterResult.diagnostics.filteredBlacklistEats <= 0) return false
+        fun blacklisted(text: String): Boolean = matchesBlacklist(text, blacklist)
+        if (blacklisted(event.title)) return true
+        val evidence = event.evidence ?: return false
+        if (blacklisted(evidence.description)) return true
+        if (evidence.tags.any(::blacklisted)) return true
+        if (blacklisted(evidence.platformContext)) return true
+        if (evidence.platformExtras.values.any(::blacklisted)) return true
+        return false
+    }
 
     private fun normalizeLabel(raw: String): String =
         LabelPolicy.canonicalLabel(raw)

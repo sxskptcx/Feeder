@@ -11,16 +11,23 @@ object FetchBudgetPolicy {
     const val CONNECT_TIMEOUT_MS: Int = 3_500
     const val READ_TIMEOUT_MS: Int = 7_000
 
-    /** Target per-source wall-clock budget (~10-15 s). */
+    /** Target per-source wall-clock budget (~10-15 s) for background fills. */
     const val SOURCE_DEADLINE_MS: Long = 15_000L
 
-    /** Hard cap for any source or fill round. */
+    /** Hard cap for any source or fill round in background fills. */
     const val HARD_DEADLINE_MS: Long = 20_000L
+
+    /**
+     * Interactive Refeed wall budget (Bug 3): the visible update chip/spinner
+     * must never block behind the slowest or dead source for 10-30 s. Slow
+     * top-ups and retries continue in background fills after the Refeed.
+     */
+    const val REFEED_HARD_DEADLINE_MS: Long = 9_000L
 
     /** Round 2+ is skipped when the remaining overall fill budget is below this. */
     const val MIN_FETCH_BUDGET_MS: Long = 4_000L
 
-    const val MAX_CONCURRENCY: Int = 4
+    const val MAX_CONCURRENCY: Int = 6
     const val MAX_ATTEMPTS_WHEN_EMPTY: Int = 2
     const val MAX_ATTEMPTS_WHEN_UNDER_QUOTA: Int = 2
 
@@ -50,19 +57,43 @@ object FetchBudgetPolicy {
 
     fun sourceDeadlineMs(source: String): Long = when (source.uppercase()) {
         // Reddit provider chain and X video validation run concurrently with
-        // fast sources (which commit in ~3-5 s). X is kept well inside the 20 s
-        // Refeed wall with a bounded search window + right-sized resolver budget.
-        "REDDIT" -> 19_000L
+        // fast sources (which commit in ~3-5 s). Bounds keep the perceived
+        // Refeed wall within the 8-15 s targets even when a login-walled source
+        // is slow: legacy 15-19 s deadlines let Instagram alone hold the fill.
+        "REDDIT" -> 12_000L
+        // X's non-video rate needs a bounded resolve window beyond search;
+        // still well inside the 20 s overall fill cap.
         "X" -> 13_000L
-        "INSTAGRAM" -> 15_000L
-        else -> 12_000L
+        "INSTAGRAM" -> 8_000L
+        "YOUTUBE" -> 10_000L
+        // Two tag/Yahoo chunks plus a retry need more than the legacy 8 s
+        // single-pass window; still bounded by the 20 s overall fill cap.
+        "TIKTOK" -> 15_000L
+        else -> 8_000L
     }
+
+    /**
+     * Per-source blocking deadline for an interactive Refeed (Bug 3): every
+     * source gets a short wall budget so the first batch surfaces fast and the
+     * Refeed completes without waiting on a slow/dead platform's retry loops.
+     */
+    fun refeedSourceDeadlineMs(source: String): Long = when (source.uppercase()) {
+        "YOUTUBE" -> 6_000L
+        "REDDIT" -> 8_000L
+        "X" -> 9_000L
+        "TIKTOK" -> 8_000L
+        "INSTAGRAM" -> 6_000L
+        else -> 6_000L
+    }
+
+    /** Rounds allowed per source during an interactive Refeed (single bounded pass). */
+    fun refeedMaxRounds(source: String): Int = 1
 
     fun concurrencyFor(source: String): Int = when (source.uppercase()) {
         "YOUTUBE" -> 4
         "REDDIT" -> 2
         "X" -> 3
-        "INSTAGRAM" -> 4
+        "INSTAGRAM" -> 6
         "TIKTOK" -> 2
         else -> 2
     }

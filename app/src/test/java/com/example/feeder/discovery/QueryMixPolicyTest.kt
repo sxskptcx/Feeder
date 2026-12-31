@@ -216,7 +216,7 @@ class QueryMixPolicyTest {
     }
 
     @Test
-    fun menuFrequencyWeightBiasestheWeightedFirstDraw() {
+    fun menuItemsShareQuerySlotsEquallyRegardlessOfFrequencyWeight() {
         val items = listOf(
             QueryMixPolicy.MenuSeed("HeavyTopic", 0.95, "Tech"),
             QueryMixPolicy.MenuSeed("LightTopic", 0.05, "Tech"),
@@ -230,10 +230,14 @@ class QueryMixPolicyTest {
                 seed = seed,
                 count = 20,
             ).queries.filter { it.text.contains("topic", ignoreCase = true) }
+            // Equal shuffled balanced split: 12 variants over 2 items = 6 each.
+            assertEquals(6, menuOnly.count { it.text.contains("HeavyTopic") })
+            assertEquals(6, menuOnly.count { it.text.contains("LightTopic") })
             heavy += menuOnly.count { it.text.contains("HeavyTopic") }
             light += menuOnly.count { it.text.contains("LightTopic") }
         }
-        assertTrue("heavy=$heavy light=$light", heavy > light)
+        assertEquals(600, heavy)
+        assertEquals(600, light)
     }
 
     @Test

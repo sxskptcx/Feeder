@@ -150,7 +150,7 @@ object ShredditWebViewPool {
         // (no curl/bot spoofing).
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(view, false)
+        cookieManager.setAcceptThirdPartyCookies(view, true)
         view.addJavascriptInterface(Bridge(), "FeederRedditBridge")
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView, url: String?) {

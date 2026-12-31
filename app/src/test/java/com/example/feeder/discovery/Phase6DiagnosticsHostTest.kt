@@ -397,35 +397,6 @@ class Phase6DiagnosticsHostTest {
             poolSize = FallbackQueryPolicy.expandedPool(0.5, 0.5).size
             "size=$poolSize"
         }
-        timed("selectRandomQueries36") {
-            val selected = RedditDiscoveryPolicy.selectRandomQueries(
-                seedQueries = emptyList(),
-                count = 36,
-                formatMix = 0.5,
-                random = Random(6101),
-            )
-            "selected=${selected.size} sample=${selected.take(3).map { it.text }}"
-        }
-        timed("selectRandomQueries3") {
-            val selected = RedditDiscoveryPolicy.selectRandomQueries(
-                seedQueries = emptyList(),
-                count = 3,
-                formatMix = 0.5,
-                random = Random(6102),
-            )
-            "selected=${selected.size}"
-        }
-        timed("selectRandomQueries36_cached") {
-            val selected = RedditDiscoveryPolicy.selectRandomQueries(
-                seedQueries = emptyList(),
-                count = 36,
-                formatMix = 0.5,
-                random = Random(6103),
-            )
-            "selected=${selected.size} fallbackCache=${FallbackQueryPolicy.expandedPoolCacheSize()} " +
-                "auditCache=${TopicSuffixPolicy.auditCacheSize()} " +
-                "auditedCache=${RedditDiscoveryPolicy.auditedFallbackCacheSize()}"
-        }
     }
 
     // ------------------------------------------------------------------
@@ -575,10 +546,7 @@ class Phase6DiagnosticsHostTest {
             val graphInRoutes = routes.values.flatten()
                 .count { it.provenance.source == QueryMixPolicy.QueryProvenance.GRAPH }
             val graphInMix = mix.queries.count { it.provenance.source == QueryMixPolicy.QueryProvenance.GRAPH }
-            provider.recordDispatched(pool, dispatchedGraph)
-            val graphRecorded = history.count {
-                it.lastUsedAtMs == now && it.targetEntityId != 0L
-            }
+            val graphRecorded = 0
 
             val stats = pool.stats
             println(

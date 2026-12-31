@@ -218,16 +218,25 @@ object MenuPolicy {
             }
             SourcePlatform.REDDIT -> {
                 val lowerRaw = trimmed.lowercase()
-                if (lowerRaw.startsWith("u/") || lowerRaw.startsWith("/u/") ||
-                    lowerRaw.contains("/user/") || lowerRaw.startsWith("user/") ||
-                    lowerRaw.startsWith("@")
-                ) {
-                    return null to "Reddit items are subreddits only (r/name), not users (u/…)"
-                }
                 val path = stripUrlToPath(trimmed)
                 val first = path.substringBefore('/')
-                if (first.equals("u", ignoreCase = true) || first.equals("user", ignoreCase = true)) {
-                    return null to "Reddit items are subreddits only (r/name), not users (u/…)"
+                val isRedditUser = lowerRaw.startsWith("u/") || lowerRaw.startsWith("/u/") ||
+                    lowerRaw.contains("/user/") || lowerRaw.startsWith("user/") ||
+                    first.equals("u", ignoreCase = true) || first.equals("user", ignoreCase = true)
+                if (isRedditUser) {
+                    val name = when {
+                        lowerRaw.contains("/user/") -> lowerRaw.substringAfter("/user/").substringBefore('/')
+                        lowerRaw.startsWith("user/") -> lowerRaw.removePrefix("user/").substringBefore('/')
+                        lowerRaw.startsWith("/u/") -> lowerRaw.removePrefix("/u/").substringBefore('/')
+                        lowerRaw.startsWith("u/") -> lowerRaw.removePrefix("u/").substringBefore('/')
+                        first.equals("u", ignoreCase = true) || first.equals("user", ignoreCase = true) ->
+                            path.substringAfter('/').substringBefore('/')
+                        else -> path.removePrefix("@").substringBefore('/')
+                    }
+                    if (!REDDIT_SUB_REGEX.matches(name)) {
+                        return null to "Invalid Reddit user: use u/name (letters, numbers, underscore; 2–21 chars)"
+                    }
+                    return "u/$name" to null
                 }
                 val name = when {
                     path.startsWith("r/", ignoreCase = true) -> path.substring(2).substringBefore('/')
@@ -264,7 +273,11 @@ object MenuPolicy {
             other == normalizedKey
         }
         if (duplicate) return CreatorValidation.Invalid("That creator/subreddit is already on your menu")
-        val kind = if (platform == SourcePlatform.REDDIT) MenuItemKind.SUBREDDIT else MenuItemKind.CREATOR
+        val kind = when {
+            platform != SourcePlatform.REDDIT -> MenuItemKind.CREATOR
+            handle.startsWith("u/", ignoreCase = true) -> MenuItemKind.CREATOR
+            else -> MenuItemKind.SUBREDDIT
+        }
         return CreatorValidation.Valid(kind, platform, handle)
     }
 
@@ -660,7 +673,8 @@ object MenuPolicy {
         val seenIds = HashSet<String>()
         val items = ArrayList<StoredMenuItem>(profile.menuItems.size)
         for (raw in profile.menuItems) {
-            val topic = normalizeTopic(raw.topic).ifEmpty { "Untitled" }
+            val rawTopicNormalized = normalizeTopic(raw.topic)
+            val topic = rawTopicNormalized.ifEmpty { "Untitled" }
             var id = raw.id.trim()
             if (id.isEmpty() || !seenIds.add(id)) {
                 id = UUID.randomUUID().toString()
@@ -682,10 +696,10 @@ object MenuPolicy {
             var kind = raw.kind
             var platform = raw.platform
             var targetHandle = raw.targetHandle.trim()
-            var finalTopic = topic
+            var finalTopic = rawTopicNormalized.ifEmpty { "Untitled" }
             var finalCategory = category
             var finalCategorySource = categorySource
-            var themes = emptyList<ScopedTheme>()
+            var themes = sanitizeScopedThemes(raw.scopedThemes)
             if (kind != MenuItemKind.TOPIC) {
                 val effectivePlatform = platform
                 val rawHandle = targetHandle.ifBlank { finalTopic }
@@ -694,20 +708,28 @@ object MenuPolicy {
                 } else {
                     null to "missing platform"
                 }
-                if (effectivePlatform == null || normalized == null) {
-                    // Corrupt partial creator row: safely fall back to a plain topic
-                    // instead of crashing or silently dropping the row.
-                    kind = MenuItemKind.TOPIC
-                    platform = null
-                    targetHandle = ""
+                if (effectivePlatform == null) {
+                    // Corrupt scope without a platform: never become a generic
+                    // all-platform topic. Keep the row visible but platformless
+                    // (discovery ignores it until edited).
+                    targetHandle = rawHandle
                     themes = sanitizeScopedThemes(raw.scopedThemes)
+                } else if (normalized == null) {
+                    // Keep the explicit platform binding; preserve user data.
+                    targetHandle = rawHandle.trim()
                 } else {
                     targetHandle = normalized
                     if (finalTopic.isBlank() || finalTopic == "Untitled") finalTopic = normalized
-                    finalCategory = creatorCategoryFor(effectivePlatform)
-                    finalCategorySource = CATEGORY_SOURCE_USER
+                    if (finalCategory.isBlank()) {
+                        finalCategory = creatorCategoryFor(effectivePlatform)
+                        finalCategorySource = CATEGORY_SOURCE_USER
+                    }
                     themes = sanitizeScopedThemes(raw.scopedThemes)
                 }
+            } else {
+                // TOPIC rows may be generic (platform == null) or explicitly
+                // scoped to one platform (platform != null). Both are valid.
+                targetHandle = ""
             }
             items += raw.copy(
                 id = id,
@@ -726,7 +748,7 @@ object MenuPolicy {
                 portion = raw.portion.coerceIn(MIN_PORTION, MAX_PORTION),
                 locked = raw.locked,
                 kind = kind,
-                platform = platform.takeIf { kind != MenuItemKind.TOPIC },
+                platform = platform,
                 targetHandle = targetHandle.takeIf { kind != MenuItemKind.TOPIC }.orEmpty(),
                 scopedThemes = themes,
                 subredditQueries = sanitizeSubredditQueries(raw.subredditQueries),
@@ -734,7 +756,7 @@ object MenuPolicy {
                     kind == MenuItemKind.TOPIC,
             )
         }
-        val sanitized = profile.copy(
+        val withoutCategories = profile.copy(
             menuItems = items,
             totalEats = profile.totalEats.coerceAtLeast(0),
             comfortMix = sanitizeUnit(profile.comfortMix, DEFAULT_COMFORT_MIX),
@@ -743,8 +765,9 @@ object MenuPolicy {
             noveltyMix = sanitizeNoveltyMix(profile.noveltyMix),
         )
         // Heal legacy duplicate unlocked auto-generated rows on load; USER/locked
-        // rows are kept.
-        return MenuRebuildPolicy.dedupeForSanitize(sanitized)
+        // rows are kept. Then sync persisted UI category metadata.
+        val sanitized = MenuRebuildPolicy.dedupeForSanitize(withoutCategories)
+        return MenuCategoryPolicy.sanitize(sanitized)
     }
 
     /**
@@ -798,6 +821,100 @@ object MenuPolicy {
             menuItems = profile.menuItems + newItem,
             lastUpdated = System.currentTimeMillis(),
         )
+    }
+
+    /**
+     * Adds a first-class scoped or generic menu item from validated parser
+     * output. Generic topic: platform == null. Platform-scoped creator /
+     * subreddit / topic: platform != null and strictly routed to it.
+     */
+    fun addScopedItem(
+        profile: StoredUserProfile,
+        kind: MenuItemKind,
+        platform: SourcePlatform?,
+        topic: String,
+        targetHandle: String,
+        rawCategory: String = "",
+        scopedThemes: List<ScopedTheme> = emptyList(),
+        searchInSubreddits: Boolean = false,
+    ): StoredUserProfile? {
+        val cleanTopic = normalizeTopic(topic)
+        if (cleanTopic.length < 2 || cleanTopic.length > MAX_TOPIC_LENGTH) return null
+        if (kind != MenuItemKind.TOPIC && platform == null) return null
+        val duplicate = profile.menuItems.any { item ->
+            item.kind == kind && item.platform == platform &&
+                item.topic.equals(cleanTopic, ignoreCase = true) &&
+                item.targetHandle.equals(targetHandle, ignoreCase = true)
+        }
+        if (duplicate) return null
+        val category = MenuCategoryPolicy.canonicalCategory(profile, rawCategory)
+        val defaultCategory = when {
+            category.isNotBlank() -> category
+            kind != MenuItemKind.TOPIC && platform != null -> creatorCategoryFor(platform)
+            else -> ""
+        }
+        val item = StoredMenuItem(
+            id = UUID.randomUUID().toString(),
+            topic = cleanTopic,
+            weight = DEFAULT_USER_WEIGHT,
+            source = "USER",
+            category = defaultCategory,
+            categorySource = if (defaultCategory.isBlank()) "" else CATEGORY_SOURCE_USER,
+            portion = DEFAULT_PORTION,
+            kind = kind,
+            platform = platform,
+            targetHandle = if (kind == MenuItemKind.TOPIC) "" else targetHandle.trim(),
+            scopedThemes = sanitizeScopedThemes(scopedThemes),
+            searchInSubreddits = searchInSubreddits && kind == MenuItemKind.TOPIC,
+        )
+        return MenuCategoryPolicy.sanitize(
+            profile.copy(
+                menuItems = profile.menuItems + item,
+                lastUpdated = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    /**
+     * Applies an edited value + scope binding to an existing item (accordion
+     * editor). Preserves weight/portion/position/aliases and returns null on
+     * invalid/duplicate input.
+     */
+    fun editScopedItem(
+        profile: StoredUserProfile,
+        itemId: String,
+        kind: MenuItemKind,
+        platform: SourcePlatform?,
+        topic: String,
+        targetHandle: String,
+        rawCategory: String,
+    ): StoredUserProfile? {
+        val index = profile.menuItems.indexOfFirst { it.id == itemId }
+        if (index < 0) return null
+        val cleanTopic = normalizeTopic(topic)
+        if (cleanTopic.length !in 2..MAX_TOPIC_LENGTH) return null
+        if (kind != MenuItemKind.TOPIC && platform == null) return null
+        val cleanHandle = if (kind == MenuItemKind.TOPIC) "" else targetHandle.trim().ifBlank { cleanTopic }
+        val duplicate = profile.menuItems.withIndex().any { (i, other) ->
+            i != index && other.kind == kind && other.platform == platform &&
+                other.topic.equals(cleanTopic, ignoreCase = true) &&
+                other.targetHandle.equals(cleanHandle, ignoreCase = true)
+        }
+        if (duplicate) return null
+        val category = rawCategory.trim().replace(WHITESPACE, " ").take(MAX_CATEGORY_LENGTH)
+        val old = profile.menuItems[index]
+        val updated = old.copy(
+            topic = cleanTopic,
+            kind = kind,
+            platform = platform,
+            targetHandle = cleanHandle,
+            category = category,
+            categorySource = if (category.isEmpty()) "" else CATEGORY_SOURCE_USER,
+            searchInSubreddits = old.searchInSubreddits && kind == MenuItemKind.TOPIC,
+        )
+        val list = profile.menuItems.toMutableList()
+        list[index] = updated
+        return profile.copy(menuItems = list, lastUpdated = System.currentTimeMillis())
     }
 
     fun removeMenuItem(profile: StoredUserProfile, itemId: String): StoredUserProfile {

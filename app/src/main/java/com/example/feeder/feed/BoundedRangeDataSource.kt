@@ -33,7 +33,7 @@ internal class BoundedRangeDataSourceFactory(
  * HTTP data source that fetches adaptive YouTube/googlevideo streams with
  * bounded `Range: bytes=start-end` requests.
  *
- * Why: Invidious returns `rqh=1` adaptive URLs whose CDN rejects ExoPlayer's
+ * Why: some adaptive YouTube URLs (`rqh=1`) reject ExoPlayer's
  * first request (position 0, unknown length -> no Range header) and open-ended
  * Range requests with HTTP 403. Bounded ranges work (206). This source asks for
  * at most [chunkBytes] per HTTP call and chains chunks transparently, so

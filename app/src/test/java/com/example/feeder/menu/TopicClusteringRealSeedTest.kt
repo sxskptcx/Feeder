@@ -28,7 +28,7 @@ import org.junit.Test
 
 /**
  * Real 402k-seed end-to-end clustering smoke over the fixed 30-eat Cook fixture.
- * Reads `docs/benchmarks/cook_before.json` read-only and never writes `cook_after.json`.
+ * Reads `app/src/test/resources/benchmarks/cook_before.json` read-only and never writes `cook_after.json`.
  */
 class TopicClusteringRealSeedTest {
 
@@ -283,7 +283,7 @@ class TopicClusteringRealSeedTest {
             return root
         }
 
-        private fun fixtureFile(): File = File(repoRoot(), "docs/benchmarks/cook_before.json")
+        private fun fixtureFile(): File = File(repoRoot(), "app/src/test/resources/benchmarks/cook_before.json")
 
         private fun assetFile(): File =
             File(repoRoot(), "app/src/main/assets/entities_seed.bin")

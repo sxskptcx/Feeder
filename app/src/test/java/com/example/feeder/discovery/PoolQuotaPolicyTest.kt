@@ -10,23 +10,23 @@ class PoolQuotaPolicyTest {
     private val allOn = SourceWeightPolicy.sanitize(emptyMap())
 
     @Test
-    fun fixedQuotaTableIsSingleSourceOfTruthAndSumsTo100() {
+    fun fixedQuotaTableIsSingleSourceOfTruthAndSumsTo50() {
         val fixed = SourceFetchPlanPolicy.FIXED_QUOTAS
-        assertEquals(31, fixed["YOUTUBE"])
-        assertEquals(30, fixed["REDDIT"])
-        assertEquals(13, fixed["X"])
-        assertEquals(13, fixed["INSTAGRAM"])
-        assertEquals(13, fixed["TIKTOK"])
-        assertEquals(100, fixed.values.sum())
+        assertEquals(10, fixed["YOUTUBE"])
+        assertEquals(13, fixed["REDDIT"])
+        assertEquals(9, fixed["X"])
+        assertEquals(9, fixed["INSTAGRAM"])
+        assertEquals(9, fixed["TIKTOK"])
+        assertEquals(50, fixed.values.sum())
         assertEquals(fixed, PoolQuotaPolicy.FIXED_TARGETS)
 
         val targets = PoolQuotaPolicy.targets(allOn)
-        assertEquals(100, targets.values.sum())
-        assertEquals(31, targets.getValue("YOUTUBE"))
-        assertEquals(30, targets.getValue("REDDIT"))
-        assertEquals(13, targets.getValue("X"))
-        assertEquals(13, targets.getValue("INSTAGRAM"))
-        assertEquals(13, targets.getValue("TIKTOK"))
+        assertEquals(50, targets.values.sum())
+        assertEquals(10, targets.getValue("YOUTUBE"))
+        assertEquals(13, targets.getValue("REDDIT"))
+        assertEquals(9, targets.getValue("X"))
+        assertEquals(9, targets.getValue("INSTAGRAM"))
+        assertEquals(9, targets.getValue("TIKTOK"))
     }
 
     @Test
@@ -42,26 +42,27 @@ class PoolQuotaPolicyTest {
         val sanitized = SourceWeightPolicy.sanitize(legacy)
         assertTrue(sanitized.values.all { it == 1.0 })
         val targets = PoolQuotaPolicy.targets(legacy)
-        assertEquals(31, targets.getValue("YOUTUBE"))
-        assertEquals(30, targets.getValue("REDDIT"))
-        assertEquals(13, targets.getValue("X"))
-        assertEquals(13, targets.getValue("INSTAGRAM"))
-        assertEquals(13, targets.getValue("TIKTOK"))
+        assertEquals(10, targets.getValue("YOUTUBE"))
+        assertEquals(13, targets.getValue("REDDIT"))
+        assertEquals(9, targets.getValue("X"))
+        assertEquals(9, targets.getValue("INSTAGRAM"))
+        assertEquals(9, targets.getValue("TIKTOK"))
     }
 
     @Test
     fun mutedSourceRedistributesItsSlotsProportionally() {
         val noX = allOn + ("X" to 0.0)
         val targets = PoolQuotaPolicy.targets(noX)
-        assertEquals(100, targets.values.sum())
+        assertEquals(50, targets.values.sum())
         assertEquals(0, targets.getValue("X"))
-        assertTrue(targets.getValue("YOUTUBE") >= 35)
-        assertTrue(targets.getValue("REDDIT") >= 34)
-        assertTrue(targets.getValue("INSTAGRAM") in 14..16)
-        assertTrue(targets.getValue("TIKTOK") in 14..16)
+        assertEquals(12, targets.getValue("YOUTUBE"))
+        assertEquals(16, targets.getValue("REDDIT"))
+        assertEquals(11, targets.getValue("INSTAGRAM"))
+        assertEquals(11, targets.getValue("TIKTOK"))
         // Largest active base keeps the largest share.
-        assertTrue(targets.getValue("YOUTUBE") >= targets.getValue("REDDIT"))
-        assertTrue(targets.getValue("REDDIT") >= targets.getValue("INSTAGRAM"))
+        assertTrue(targets.getValue("REDDIT") >= targets.getValue("YOUTUBE"))
+        assertTrue(targets.getValue("YOUTUBE") >= targets.getValue("INSTAGRAM"))
+        assertTrue(targets.getValue("INSTAGRAM") >= targets.getValue("TIKTOK"))
     }
 
     @Test
@@ -70,12 +71,12 @@ class PoolQuotaPolicyTest {
             if (it == "INSTAGRAM") 1.0 else 0.0
         }
         val targets = PoolQuotaPolicy.targets(strict)
-        assertEquals(100, targets.getValue("INSTAGRAM"))
+        assertEquals(50, targets.getValue("INSTAGRAM"))
         for (source in SourceWeightPolicy.SOURCES - "INSTAGRAM") {
             assertEquals(0, targets.getValue(source))
         }
         val counts = SourceWeightPolicy.SOURCES.associateWith {
-            if (it == "INSTAGRAM") 100 else 0
+            if (it == "INSTAGRAM") 50 else 0
         }
         assertTrue(PoolQuotaPolicy.deficits(counts, strict).values.all { it == 0 })
         assertTrue(PoolQuotaPolicy.isBalanced(counts, strict))
@@ -85,13 +86,13 @@ class PoolQuotaPolicyTest {
     fun zeroWeightSourcesGetZeroAndNeverReceiveDeficits() {
         val weights = mapOf("YOUTUBE" to 1.0, "TIKTOK" to 0.0)
         val targets = PoolQuotaPolicy.targets(weights)
-        assertEquals(100, targets.getValue("YOUTUBE"))
+        assertEquals(50, targets.getValue("YOUTUBE"))
         assertEquals(0, targets.getValue("TIKTOK"))
         val deficits = PoolQuotaPolicy.deficits(
             mapOf("YOUTUBE" to 10, "TIKTOK" to 0),
             weights,
         )
-        assertEquals(90, deficits.getValue("YOUTUBE"))
+        assertEquals(40, deficits.getValue("YOUTUBE"))
         assertEquals(0, deficits.getValue("TIKTOK"))
     }
 
@@ -116,10 +117,10 @@ class PoolQuotaPolicyTest {
         )
         val deficits = PoolQuotaPolicy.deficits(counts, allOn)
         assertEquals(0, deficits.getValue("YOUTUBE"))
-        assertEquals(20, deficits.getValue("REDDIT"))
-        assertEquals(13, deficits.getValue("X"))
-        assertEquals(1, deficits.getValue("INSTAGRAM"))
-        assertEquals(8, deficits.getValue("TIKTOK"))
+        assertEquals(3, deficits.getValue("REDDIT"))
+        assertEquals(9, deficits.getValue("X"))
+        assertEquals(0, deficits.getValue("INSTAGRAM"))
+        assertEquals(4, deficits.getValue("TIKTOK"))
         assertTrue(deficits.values.all { it >= 0 })
         assertFalse(PoolQuotaPolicy.isBalanced(counts, allOn))
         assertTrue(PoolQuotaPolicy.needsRefill(counts, allOn))
@@ -128,9 +129,9 @@ class PoolQuotaPolicyTest {
             mapOf("YOUTUBE" to -50, "UNKNOWN" to 999),
             allOn,
         )
-        assertEquals(31, hostile.getValue("YOUTUBE"))
-        assertEquals(30, hostile.getValue("REDDIT"))
-        assertEquals(100, hostile.values.sum())
+        assertEquals(10, hostile.getValue("YOUTUBE"))
+        assertEquals(13, hostile.getValue("REDDIT"))
+        assertEquals(50, hostile.values.sum())
     }
 
     @Test
@@ -150,7 +151,7 @@ class PoolQuotaPolicyTest {
         assertFalse(PoolQuotaPolicy.isBalanced(skewed, allOn))
         assertTrue(PoolQuotaPolicy.needsRefill(skewed, allOn))
 
-        val low = SourceWeightPolicy.SOURCES.associateWith { 17 }
+        val low = SourceWeightPolicy.SOURCES.associateWith { 8 }
         assertTrue(PoolQuotaPolicy.activeCount(low, allOn) < PoolQuotaPolicy.LOW_WATER_MARK)
         assertTrue(PoolQuotaPolicy.needsRefill(low, allOn))
     }

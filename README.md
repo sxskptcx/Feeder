@@ -1,67 +1,64 @@
 # Feeder
 
-Feeder is an open-source, zero-login, on-device Android video discovery app. It aggregates **YouTube, Reddit, X (Twitter), Instagram, and TikTok** into one vertical feed and learns only from explicit double-tap **Eat** signals — never watch time, completion rate, scroll depth, or hidden engagement metrics.
+Feeder is a local-first Android video discovery app (`com.example.feeder`, version **0.1.0**, versionCode **3**) that combines **YouTube, Reddit, X (Twitter), Instagram, and TikTok** into one vertical feed. It learns only from explicit double-tap **Eat** signals — never watch time, completion rate, scroll depth, or other hidden engagement metrics. Discovery and menu organization are deterministic, on-device Kotlin policies; there is no runtime LLM, ONNX, embedding model, or model-download stack.
 
-Feeder is **AI-free at runtime**: there is no on-device LLM, ONNX, embedding model, tokenizer, or model-download stack. Discovery and menu organization run through deterministic Kotlin policies on top of a bundled SQLite knowledge graph. The only database dependency used by app code is `androidx.sqlite:sqlite-bundled:2.7.1` with FTS5 + BM25 (SQLite runs in WAL mode).
-
-> **Note on the separate "Hide AI-generated" feed filter:** Feeder has a user-controlled setting called **Hide AI-generated** (default off). It is a deterministic metadata/hashtag/text filter for *videos in the feed*, powered by platform metadata flags and word-boundary patterns — it does **not** run or call any local or remote AI model. It is intentionally retained alongside the "Hide NSFW (Reddit only)" filter; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for its policy rules.
+> **AI filter note:** The optional **Hide AI-generated** setting (default off) is a deterministic metadata/hashtag/text filter, not a model. **Hide NSFW (Reddit only)** is default on.
 
 ## Features
 
-- **Feed & multi-source discovery** — a 100-candidate pool with fixed per-source quotas and on/off source toggles, progressive per-platform Refeed, local-only state, no accounts/cookies. Stream resolution uses direct HTTP paths (Reddit `v.redd.it` HLS, X/FxTwitter, TikTok/TikWM) and a bundled Python + yt-dlp/FFmpeg runtime for YouTube, Instagram, and fallbacks.
-- **On-device knowledge graph + delta sync** — `402,792` entities and `386,048` relations across games, music, TV/film, anime, books, sports, science, tech, history, creators, and topics, stored in SQLite with FTS5/BM25. First boot imports the bundled seed offline; a 12-hour WorkManager sync applies bounded per-source deltas with per-host rate limits and persisted cooldowns.
-- **Graph-connected query generation** — `popularityMix` (obscure ↔ mainstream) × `noveltyMix` (retro/archive ↔ balanced ↔ new & upcoming) dials drive 2D bucket sampling, 2-hop neighbor exploration, cooldown/dedupe planning, and diversity quotas, with a deterministic pure fallback when the graph is empty or still seeding.
-- **Deterministic Auto-organize** — `EntityLinker` → Kotlin YAKE! keyphrase extraction → graph + TF-IDF topic clustering → `AutoCookService` proposal/review/apply/undo. No prompt, model, network, or Room dependency; protected user/legacy rows are never overwritten, and the cursor advances only on apply or explicit no-op acknowledgment.
-- **Menu & Dials** — `Novelty` slider (`Retro` ↔ `Balanced` ↔ `New & upcoming`) persisted in `StoredUserProfile.noveltyMix` (default `0.5`), alongside Comfort, Format, Popularity, Time, Languages, and Sources controls.
-- **FTS5 topic autocomplete** — live, read-only menu add/edit suggestions from the 402k-entity graph (exact name/alias ranked above prefix/token/BM25; bounded results; free-text still works when the DB is absent or seeding).
-- **Separate safety/filter policies** — `AiContentFilterPolicy` (metadata/hashtag/text "Hide AI-generated" filter), `RedditNsfwPolicy` (default-on hide + 1-in-7 ratio cap when allowed), `LanguageDetector`/`LanguagePolicy` (offline 47-language filter), and user-owned `BlacklistPolicy`.
+- **Five-source feed with fixed 50-slot quotas:** YouTube 10 · Reddit 13 · X 9 · Instagram 9 · TikTok 9. Strict single-source mode gives all 50 slots to the enabled source. Progressive per-source Refeed keeps the current video playing; rapid Refeed taps are coalesced for 20 seconds. A persisted seen-URL v2 history blocks recent/active/rejected URLs and recycles only stale entries (>5 min) when a source has a deficit.
+- **Resilient platform discovery:** YouTube InnerTube search with combined upload-date + duration filter tokens (short/long live-verified; sort applied client-side by rounds); Reddit Shreddit/embed with open pool of 495 safe video-tagged subreddits and `u/user` only through authenticated `browseUser` (no Reddit post-search); Instagram authenticated GraphQL search with shape diagnostics, endpoint invalidation/recapture, per-term fairness, pacing, and 429 cooldown; TikTok SERP + hardened metadata parsers with TikTok excluded from yt-dlp; X FxTwitter/vxTwitter + quote-tweet text extraction and a strict metadata relevance gate.
+- **On-device knowledge graph + deterministic Auto-organize:** bundled seed of 444,482 entities and 458,253 relations imported into SQLite (FTS5/BM25, WAL); 12-hour bounded delta sync; `EntityLinker` → YAKE!/TF-IDF fallback → `AutoCookService` propose/review/apply/undo; manual review shows single-video suggestions with `From 1 video` unchecked by default.
+- **Menu & dials:** Comfort, Format, Popularity, Novelty, Time, Languages, Sources, blacklist, categories (UI-only metadata, never affects discovery), weight compatibility, and an honest Auto-organize hint.
+- **Playback & reliability:** one shared ExoPlayer (24 MiB target buffer, 1280×1280/4 Mbps caps), bounded `KEEP_BEHIND=24` page compaction, lazy indexes, memory-pressure trim handling, offline wait + automatic retry without quarantining valid items, silent quarantine for dead streams, fullscreen with pinch zoom/pan, saved videos list/player, and accessibility semantics across feed/menu/settings/saved/auto-organize.
+- **Privacy & sessions:** network requests use sanitized User-Agents (`Feeder/0.1.0`); session cookies are stored only in encrypted/private session stores and are never logged or committed. Install updates with `adb install -r` to preserve device data and real sessions. Retained documentation: this file and [`FEEDER_APP_COMPLETE.md`](FEEDER_APP_COMPLETE.md).
 
 ## Build, test & seed rebuild
 
-Requirements: JDK 17 and the Android SDK configured for the project. The app targets `arm64-v8a` only and never runs `connectedAndroidTest` by default (use `adb install -r` for device smoke checks so existing app data is preserved).
+Requirements: JDK 17+ and Android SDK configured for the project. The app targets `arm64-v8a`; device verification uses `adb install -r` so existing app data is preserved.
 
 ```bash
-# Unit tests (host JVM; sqlite-jdbc only, zero live network calls)
-./gradlew testDebugUnitTest
+# JVM unit tests (host JVM; sqlite-jdbc only, zero live network calls)
+./gradlew testDebugUnitTest --console=plain
 
-# Debug APK
-./gradlew assembleDebug
+# Build debug APK (release compilation excludes debug-only legacy Query Lab/planner)
+./gradlew assembleDebug --console=plain
+./gradlew assembleRelease --console=plain   # signs with untracked keystore.properties or FEEDER_* env vars
+./gradlew lint --console=plain
 
-# Optional: install on a connected test device without wiping data
+# Optional: install on connected test device without wiping data/sessions
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 
-# Rebuild the offline entity seed deterministically
-# (uses the gitignored scripts/.seed_cache/ response cache; writes
-#  app/src/main/assets/entities_seed.bin with a byte-identical SHA-256)
+# Read-only device smoke test (PASS 13/13 on SM-F956B, Android 17)
+bash scripts/smoke_test_device.sh
+
+# Rebuild offline entity seed deterministically (uses gitignored scripts/.seed_cache/)
 python3 scripts/generate_entity_seed.py --offline
+
+# Subreddit metadata enrichment is idempotent (deterministic gzip)
+python3 scripts/enrich_subreddit_index.py
 ```
 
-The seed builder also supports a full live collection (`python3 scripts/generate_entity_seed.py`) and prints its summary; see [docs/SOURCES_AND_LICENSES.md](docs/SOURCES_AND_LICENSES.md) for source endpoints, rate limits, attribution, and provenance. The bundled subreddit index can be regenerated with `python3 scripts/generate_subreddit_index.py`.
+## Current verified metrics (v0.1.0)
 
-## Current verified headline metrics
-
-Verified at Phase 5.1 (2026-12-29) and re-verified in the Phase 5.3 final release audit (2026-12-29) with `./gradlew testDebugUnitTest && ./gradlew assembleDebug`; full evidence is in [docs/evidence/phase5_release_audit_5_3.md](docs/evidence/phase5_release_audit_5_3.md) and [docs/evidence/phase5_static_scan_5_1.md](docs/evidence/phase5_static_scan_5_1.md).
-
-| Area | Verified result |
+| Area | Result |
 |---|---|
-| Unit tests | **130 result files / 894 tests / 0 failures / 0 errors / 0 skipped** |
-| Debug APK | **`112,587,318 B`** (Phase 0: `141,051,124 B`; **`-28,463,806 B` / `-20.2%`**), 542 entries, 2 assets + 8 non-AI native libs, zero model/AI weight or native libs |
-| Entity seed | **`402,792` entities / `386,048` relations**; `17,004,949 B` gzip / `89,027,596 B` raw; `63.96%` with release year; `55.99%` obscure (`popularity < 0.25`); file SHA-256 `1488945de73c69784d8f2b01f09ef932bda3434fe44aebddf812456df57378f4`; content SHA-256 `0c8ff2a122e2e7a2c9fe09150197c9421b11e4ff6280ef13b672c718fbc1a00a` |
-| Seed hydration / cold start | Fresh device bulk import **`18,244 ms`** (`0 B` WAL after import; old `58,026 ms`); subsequent relaunch seed no-op `20–29 ms`; cold start median **`917 ms`** |
-| Query benchmark (Phase 3.5) | Specific-entity queries `92.2% → 99.0%`; distinct-primary entities/query `41.0% → 63.2%`; obscure `<0.25` `31.4% → 35.6%` (graph-only `49.3%`); strict 2–4-word valid `95.0% → 98.4%`; junk `0%` before and after; host planning `273–1,432 ms` per 100 queries; novelty sweep moves monotonically with `0` far-future entries |
-| Cook benchmark (Phase 4.7) | Graph Auto-organize propose+apply+undo **`381 ms`** (empty menu `295 ms`; no-graph fallback `105 ms`; budget `< 2,000 ms`); **`0` hallucinations**; `13/13` seed-present + `6/6` seed-absent expected entities handled; `5/5` duplicate groups folded; `19` clean clusters; `0` generated blacklist hits; deterministic across runs |
+| Source size | **201** Kotlin files / **76,610** lines in `app/src/main/java`; **15** debug-only files / **6,373** lines in `app/src/debug/java`; **176** test files / **44,664** lines / **1,148** `@Test` in `app/src/test/java` |
+| Unit tests | **PASS: 172 test classes, 1148 tests, 0 failures, 0 errors, 0 skipped** |
+| Build / lint | debug APK **`app/build/outputs/apk/debug/app-debug.apk` (111,303,582 B, SHA-256 `db3e289e272f…`)**; signed release APK **`app/build/outputs/apk/release/app-release.apk` (86,279,502 B, SHA-256 `ceed9d6d0aa5b5647ed5439c50fe6c006cd858d2fafe5e9d79bc0ecab26b403e`, signing cert SHA-256 `11c05fa2b09b6d29b4310f405f2412991554f51dfd8d1ed828fd199b330462fb`)**; lint **PASS (0 errors, 103 warnings, 11 hints)** |
+| Device | Samsung SM-F956B, Android 17 (API 37); `versionName=0.1.0`, `versionCode=3`; bundled yt-dlp `2026.12.12`; smoke **PASS 13/13** |
+| Live verification | Empty-menu Refeed + follow-up 50/50; open Reddit pool 495; Refeed 20 s coalescing; 1-topic `nature` repeats zero drift/overlap; mixed 3-topic 49/50 in 7.6 s; explicit `r/videos`, `r/LSD`, `u/user`, `@FifqoYT`, `FiFqo`/`Slovakia`, `priroda`/`košice`; YouTube short/any/long filters; Instagram stale-200 recapture + 23 fetched; TikTok live playback; X strict relevance + 60 s VX circuit; 60 fast swipes 0 FATAL/ANR/OOM/quarantine; trim PSS 527→414 MB; background/offline recovery; fullscreen/saved/debugMode UI checks |
+| Device data | Backup restored byte-for-byte; real Reddit/Instagram session hashes unchanged; baseline `debugMode=true` preserved (fresh default `false`) |
 
-The benchmark details and frozen fixtures live in [query_comparison_report.md](docs/benchmarks/query_comparison_report.md) and [cook_comparison_report.md](docs/benchmarks/cook_comparison_report.md). Historical 1.0 notes (including the retired model stack) remain available in [docs/RELEASE_1_0_NOTES.md](docs/RELEASE_1_0_NOTES.md).
+## Honest limits
+
+- Live logged-out Reddit/Instagram end-to-end could not be exercised without clearing real device sessions; those paths are unit/code-verified only.
+- Instagram GraphQL recapture works live via a debug-build stale-response hook; release builds are inert. Production checkpoint/expiry recovery on a real account remains an operational risk (pacing, 20 s Refeed coalescing, 429 cooldown mitigate).
+- X relevance prioritizes precision: captionless/short visual tweets are dropped (live post-gate drop ratios 29–53% across runs). X/TikTok search remain dependent on third-party SERP endpoints.
+- YouTube wire sort tokens are not wired (client-side sort retained); `medium` duration enum is unit-tested while the format dial maps mid-range to `any`.
+- See `FEEDER_APP_COMPLETE.md` §10 for full evidence matrix and follow-ups.
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — storage/schema, seed & sync pipeline, discovery/query generation, deterministic Auto-organize, safety/filter policies, and current architectural contracts.
-- [docs/SOURCES_AND_LICENSES.md](docs/SOURCES_AND_LICENSES.md) — every graph source, exact in-code attribution notes, license status, rate limits, User-Agent/banned-endpoint policy, seed provenance, and bundled third-party runtime components.
-- [docs/RELEASE_NOTES_AI_FREE.md](docs/RELEASE_NOTES_AI_FREE.md) — Phases 0–5.1 release notes (AI removal, `-28.5 MB` APK reduction, knowledge graph, graph queries, deterministic Auto-organize, `noveltyMix`, FTS5 autocomplete, limitations).
-- [docs/RELEASE_1_0_NOTES.md](docs/RELEASE_1_0_NOTES.md) — historical 1.0.0 release notes, preserved as-is with a dated pointer to the AI-free notes.
-- [docs/AI_FREE_OVERHAUL_ROADMAP.md](docs/AI_FREE_OVERHAUL_ROADMAP.md) — active multi-session checklist, slice log, and verified metrics.
-- [docs/evidence/phase5_static_scan_5_1.md](docs/evidence/phase5_static_scan_5_1.md) — Phase 5.1 static dependency/keeper audit and APK inventory.
-- [docs/evidence/phase5_release_audit_5_3.md](docs/evidence/phase5_release_audit_5_3.md) — Phase 5.3 final release verification, non-destructive device audit, and AI-free overhaul closeout.
-- [docs/evidence/entity_seed_expansion_2_10.md](docs/evidence/entity_seed_expansion_2_10.md) — seed expansion, bulk importer benchmarks, and source breakdown.
-- [docs/evidence/endpoint_probes_phase2.md](docs/evidence/endpoint_probes_phase2.md) — live keyless endpoint probes and rate-limit guidance.
-- [docs/benchmarks/query_comparison_report.md](docs/benchmarks/query_comparison_report.md) and [docs/benchmarks/cook_comparison_report.md](docs/benchmarks/cook_comparison_report.md) — Before/After benchmark reports.
+- [`FEEDER_APP_COMPLETE.md`](FEEDER_APP_COMPLETE.md) — single source of truth: architecture, complete Kotlin file map, all constants, disk schema, platform notes, UI map, dead-code register, live verification matrix, and developer operations.
+- Legacy docs, screenshots, evidence logs/dumps, old prompt manifest, and stale roadmap files were removed as part of the v0.1.0 cleanup.
